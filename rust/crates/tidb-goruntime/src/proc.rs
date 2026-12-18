@@ -338,11 +338,43 @@ thread_local! {
     static STACK_CACHE: std::cell::RefCell<Vec<(usize, DefaultStack, Box<Running>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Stacks mapped so far (the stack cache's misses).
+/// Stacks mapped so far (the misses of the stack cache and the pool).
 static STACKS_MAPPED: AtomicU64 = AtomicU64::new(0);
 
+/// How many stacks move between a worker's cache and [`STACK_POOL`] at once
+/// (Go `stackcacherefill` / `stackcacherelease` move half a cache).
+const STACK_POOL_BATCH: usize = STACK_CACHE_MAX / 2;
+
+/// Go's global stack pool (`stackpool`): the stacks a worker's full cache
+/// gave up, for any worker whose cache has none of a size. Goroutines end in
+/// bursts (one batch response completes a dozen requests' helpers) and start
+/// in bursts; without the pool each burst unmapped the stacks the next one
+/// mapped again, and every new stack faults in each page its goroutine
+/// touches (18 page faults per sysbench write transaction, 88% of them in
+/// client helper goroutines).
+///
+/// Go frees pooled stacks at a GC cycle; here sysmon unmaps the ones that
+/// went unused for a whole [`STACK_POOL_TRIM_TICKS`] period.
+struct StackPool {
+    /// Per stack size: the pooled stacks, and the fewest there were since
+    /// the last trim (that many were never needed in the period).
+    classes: Vec<(usize, Vec<(DefaultStack, Box<Running>)>, usize)>,
+}
+
+// SAFETY: a pooled stack is unused memory, and the state box with it was
+// emptied when its goroutine ended (no context, yielder, goroutine, locals,
+// runtime entries or waiter: `cache_stack`); the worker that takes the pair
+// makes the box its own (`Running::shared`) before a goroutine uses it.
+unsafe impl Send for StackPool {}
+
+static STACK_POOL: Mutex<StackPool> = Mutex::new(StackPool { classes: Vec::new() });
+
+/// Sysmon trims [`STACK_POOL`] every this many of its periods (10 s).
+const STACK_POOL_TRIM_TICKS: u64 = 1000;
+
 /// A stack for a goroutine of `stack_bytes`, with the emptied state box of
-/// the goroutine that last ran on it: a cached pair, else a new map.
+/// the goroutine that last ran on it: a cached pair, else pooled ones (which
+/// refill the cache), else a new map.
 fn take_stack(stack_bytes: usize) -> std::io::Result<(DefaultStack, Option<Box<Running>>)> {
     let cached = STACK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -350,13 +382,55 @@ fn take_stack(stack_bytes: usize) -> std::io::Result<(DefaultStack, Option<Box<R
         let (_, stack, running) = cache.swap_remove(position);
         Some((stack, running))
     });
-    match cached {
-        Some((stack, running)) => Ok((stack, Some(running))),
-        None => {
-            STACKS_MAPPED.fetch_add(1, Ordering::Relaxed);
-            Ok((DefaultStack::new(stack_bytes)?, None))
-        }
+    if let Some((stack, running)) = cached {
+        return Ok((stack, Some(running)));
     }
+    let mut pooled = {
+        let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pool.classes.iter_mut().find(|(size, ..)| *size == stack_bytes) {
+            Some((_, stacks, low)) => {
+                let keep = stacks.len().saturating_sub(STACK_POOL_BATCH);
+                let taken = stacks.split_off(keep);
+                *low = (*low).min(keep);
+                taken
+            }
+            None => Vec::new(),
+        }
+    };
+    let Some((stack, mut running)) = pooled.pop() else {
+        STACKS_MAPPED.fetch_add(1, Ordering::Relaxed);
+        return Ok((DefaultStack::new(stack_bytes)?, None));
+    };
+    // The boxes are this worker's from here on.
+    WORKER.with(|worker| {
+        let shared = &worker.get().expect("a goroutine starts on its worker").shared;
+        running.shared = Arc::clone(shared);
+        STACK_CACHE.with(|cache| {
+            cache.borrow_mut().extend(pooled.into_iter().map(|(stack, mut running)| {
+                running.shared = Arc::clone(shared);
+                (stack_bytes, stack, running)
+            }));
+        });
+    });
+    Ok((stack, Some(running)))
+}
+
+/// Go's stack freeing at a GC cycle: unmaps the pooled stacks that went
+/// unused since the last call. Returns how many.
+fn trim_stack_pool() -> usize {
+    let unused: Vec<_> = {
+        let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.classes
+            .iter_mut()
+            .flat_map(|(_, stacks, low)| {
+                let unused: Vec<_> = stacks.drain(..(*low).min(stacks.len())).collect();
+                *low = stacks.len();
+                unused
+            })
+            .collect()
+    };
+    // Unmapped outside the lock.
+    unused.len()
 }
 
 /// Keeps a finished goroutine's stack, and its emptied state box, for the
@@ -374,15 +448,26 @@ fn cache_stack(task: Task) {
     let entered = std::mem::take(&mut *running.entered.borrow_mut());
     drop(entered);
     drop(running.waiter.take());
-    // Full, the oldest stack goes: the cache follows the sizes in use now
-    // (a burst of one size must not leave the next size mapping afresh).
-    let evicted = STACK_CACHE.with(|cache| {
+    // Full, the oldest stacks go to the pool: the cache follows the sizes in
+    // use now (a burst of one size must not leave the next size mapping
+    // afresh), and the next burst of theirs finds them there.
+    let released: Vec<_> = STACK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let evicted = (cache.len() >= STACK_CACHE_MAX).then(|| cache.remove(0));
+        let released =
+            if cache.len() >= STACK_CACHE_MAX { cache.drain(..STACK_POOL_BATCH).collect() } else { Vec::new() };
         cache.push((stack_bytes, stack, running));
-        evicted
+        released
     });
-    drop(evicted);
+    if released.is_empty() {
+        return;
+    }
+    let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (size, stack, running) in released {
+        match pool.classes.iter_mut().find(|(class, ..)| *class == size) {
+            Some((_, stacks, _)) => stacks.push((stack, running)),
+            None => pool.classes.push((size, vec![(stack, running)], 0)),
+        }
+    }
 }
 
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static Location<'static>) -> std::io::Result<Task> {
@@ -2688,6 +2773,9 @@ fn sysmon(workers: &[Arc<Shared>]) {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
         let (mut picks, mut waiting) = (0u64, 0u64);
+        if ticks % STACK_POOL_TRIM_TICKS == 0 {
+            trim_stack_pool();
+        }
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
@@ -3164,6 +3252,82 @@ mod tests {
         .unwrap()
         .join()
         .unwrap();
+    }
+
+    /// How many pooled stacks there are of `size`.
+    fn pooled_stacks(size: usize) -> usize {
+        let pool = STACK_POOL.lock().unwrap();
+        pool.classes.iter().find(|(class, ..)| *class == size).map_or(0, |(_, stacks, _)| stacks.len())
+    }
+
+    /// `count` goroutines of `size` alive at once on this worker, then all
+    /// finished: how many stacks that mapped.
+    fn burst(size: usize, count: usize) -> u64 {
+        let before = STACKS_MAPPED.load(Ordering::Relaxed);
+        let held: Vec<_> = (0..count)
+            .map(|_| {
+                let (release, wait) = crate::chan::bounded::<()>(1);
+                (spawn_local(size, move || wait.recv().unwrap()).unwrap(), release)
+            })
+            .collect();
+        yield_now();
+        for (goroutine, release) in held {
+            release.send(()).unwrap();
+            goroutine.join().unwrap();
+        }
+        STACKS_MAPPED.load(Ordering::Relaxed) - before
+    }
+
+    /// Go's global stack pool: a burst larger than a worker's cache ends,
+    /// and the next burst runs on its stacks (a batch response completes a
+    /// dozen requests' helper goroutines at once, and the next statements
+    /// start as many).
+    #[test]
+    fn a_burst_of_goroutines_runs_on_the_stacks_of_the_last_burst() {
+        // A size no other test uses: the pool is the process's.
+        const SIZE: usize = STACK + 3 * 4096;
+        const BURST: usize = 2 * STACK_CACHE_MAX;
+        let (first, second) = spawn(STACK, || (burst(SIZE, BURST), burst(SIZE, BURST))).unwrap().join().unwrap();
+        assert_eq!(first, BURST as u64);
+        assert!(second <= 2, "{second} stacks mapped for a burst of {BURST} right after another");
+    }
+
+    /// A stack one worker gave up serves a goroutine on another, whose
+    /// blocking and waking go through its own worker.
+    #[test]
+    fn a_pooled_stack_serves_another_worker() {
+        const SIZE: usize = STACK + 5 * 4096;
+        const BURST: usize = 2 * STACK_CACHE_MAX;
+        assert_eq!(spawn(STACK, || burst(SIZE, BURST)).unwrap().join().unwrap(), BURST as u64);
+        let pooled = pooled_stacks(SIZE);
+        assert!(pooled >= STACK_CACHE_MAX, "{pooled} stacks pooled after a burst of {BURST}");
+        // Another thread's worker: started from a plain thread, a goroutine
+        // is placed on a worker other than a busy one.
+        let mapped = std::thread::spawn(move || spawn(STACK, move || burst(SIZE, pooled)).unwrap().join().unwrap())
+            .join()
+            .unwrap();
+        assert!(mapped <= 2, "{mapped} stacks mapped for {pooled} goroutines with {pooled} stacks pooled");
+    }
+
+    /// Go frees unused stacks at a GC cycle; sysmon's trim unmaps the pooled
+    /// stacks that nothing took over a whole period.
+    #[test]
+    fn pooled_stacks_unused_for_a_period_are_unmapped() {
+        const SIZE: usize = STACK + 7 * 4096;
+        spawn(STACK, || burst(SIZE, 2 * STACK_CACHE_MAX)).unwrap().join().unwrap();
+        let pooled = pooled_stacks(SIZE);
+        assert!(pooled >= STACK_CACHE_MAX);
+        // The first trim after they arrived starts their period...
+        trim_stack_pool();
+        assert_eq!(pooled_stacks(SIZE), pooled);
+        // ...a burst within it uses some, which stay...
+        spawn(STACK, || burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH)).unwrap().join().unwrap();
+        trim_stack_pool();
+        let kept = pooled_stacks(SIZE);
+        assert!(kept > 0 && kept <= pooled, "{kept} of {pooled} pooled stacks kept after a smaller burst");
+        // ...and a period nothing ran in frees the rest.
+        trim_stack_pool();
+        assert_eq!(pooled_stacks(SIZE), 0);
     }
 
     /// A cache filled with one size's stacks still serves the next size:
