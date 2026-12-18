@@ -207,18 +207,22 @@ pub enum RunLoopError {
     Cancelled,
 }
 
+/// One scope of a cancellation tree: a single shared allocation that also
+/// holds its parent, so a child costs one allocation and a clone one
+/// reference.
 #[derive(Clone)]
 pub struct Cancellation {
     inner: Arc<CancellationInner>,
-    parent: Option<Arc<Cancellation>>,
 }
 
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
     notify: Notify,
-    /// Go `context.WithDeadline`'s own deadline.
+    /// Go `ctx.Deadline()`: the earliest of this scope's own deadline
+    /// (`context.WithDeadline`) and its parents', fixed when it is created.
     deadline: Option<std::time::Instant>,
+    parent: Option<Cancellation>,
     // Reproduce cancellation between the state check and suspending a waiter.
     #[cfg(test)]
     before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -229,8 +233,11 @@ impl Cancellation {
     /// the child, while cancelling the child leaves the parent unaffected.
     pub fn child(&self) -> Self {
         Self {
-            inner: Arc::new(CancellationInner::default()),
-            parent: Some(Arc::new(self.clone())),
+            inner: Arc::new(CancellationInner {
+                deadline: self.inner.deadline,
+                parent: Some(self.clone()),
+                ..CancellationInner::default()
+            }),
         }
     }
 
@@ -239,21 +246,17 @@ impl Cancellation {
     pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
         Self {
             inner: Arc::new(CancellationInner {
-                deadline: Some(deadline),
+                deadline: Some(self.inner.deadline.map_or(deadline, |parent| parent.min(deadline))),
+                parent: Some(self.clone()),
                 ..CancellationInner::default()
             }),
-            parent: Some(Arc::new(self.clone())),
         }
     }
 
     /// Go `ctx.Deadline()`: the earliest deadline of this scope and its
     /// parents.
     pub fn deadline(&self) -> Option<std::time::Instant> {
-        let parent = self.parent.as_ref().and_then(|parent| parent.deadline());
-        match (self.inner.deadline, parent) {
-            (Some(own), Some(parent)) => Some(own.min(parent)),
-            (own, parent) => own.or(parent),
-        }
+        self.inner.deadline
     }
 
     /// Cancels current and future waits.
@@ -283,11 +286,16 @@ impl Cancellation {
     }
 
     fn is_cancel_requested(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancel_requested())
+        let mut scope = self;
+        loop {
+            if scope.inner.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            match &scope.inner.parent {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
     }
 
     /// Waits for this scope or any parent to be cancelled or to pass its
@@ -322,7 +330,7 @@ impl Cancellation {
                     before_wait();
                 }
             }
-            if let Some(parent) = &self.parent {
+            if let Some(parent) = &self.inner.parent {
                 let parent_cancelled = Box::pin(parent.cancel_requested());
                 tokio::select! {
                     _ = &mut notified => {}
@@ -339,7 +347,6 @@ impl Default for Cancellation {
     fn default() -> Self {
         Self {
             inner: Arc::new(CancellationInner::default()),
-            parent: None,
         }
     }
 }

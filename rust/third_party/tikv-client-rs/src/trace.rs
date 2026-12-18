@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
@@ -1176,14 +1176,18 @@ fn default_trace_control(_: &TraceContext) -> TraceControlFlags {
 }
 fn no_op_grpc_trace_injector(_: &mut tonic::metadata::MetadataMap) {}
 
+// The installed handlers, read on every request (Go keeps them in plain
+// package variables). A load takes no lock and writes no shared counter;
+// installing one is rare.
 lazy_static! {
-    static ref TRACE_EVENT_HANDLER: RwLock<TraceEventHandler> = RwLock::new(Arc::new(no_op_event));
-    static ref CATEGORY_ENABLED_HANDLER: RwLock<CategoryEnabledHandler> =
-        RwLock::new(Arc::new(no_categories));
-    static ref TRACE_CONTROL_EXTRACTOR: RwLock<TraceControlExtractor> =
-        RwLock::new(Arc::new(default_trace_control));
-    static ref GRPC_TRACE_METADATA_INJECTOR: RwLock<GrpcTraceMetadataInjector> =
-        RwLock::new(Arc::new(no_op_grpc_trace_injector));
+    static ref TRACE_EVENT_HANDLER: arc_swap::ArcSwap<TraceEventHandler> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_op_event));
+    static ref CATEGORY_ENABLED_HANDLER: arc_swap::ArcSwap<CategoryEnabledHandler> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_categories));
+    static ref TRACE_CONTROL_EXTRACTOR: arc_swap::ArcSwap<TraceControlExtractor> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(default_trace_control));
+    static ref GRPC_TRACE_METADATA_INJECTOR: arc_swap::ArcSwap<GrpcTraceMetadataInjector> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_op_grpc_trace_injector));
 }
 
 tokio::task_local! {
@@ -1328,14 +1332,14 @@ static GRPC_TRACE_INJECTOR_CUSTOM: AtomicBool = AtomicBool::new(false);
 /// Replace the event handler; `None` restores the no-op implementation.
 pub fn set_trace_event_handler(handler: Option<TraceEventHandler>) {
     let is_custom = handler.is_some();
-    *TRACE_EVENT_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_op_event));
+    TRACE_EVENT_HANDLER.store(Arc::new(handler.unwrap_or_else(|| Arc::new(no_op_event))));
     TRACE_EVENT_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 /// Replace the category predicate; `None` restores the always-disabled implementation.
 pub fn set_category_enabled_handler(handler: Option<CategoryEnabledHandler>) {
     let is_custom = handler.is_some();
-    *CATEGORY_ENABLED_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_categories));
+    CATEGORY_ENABLED_HANDLER.store(Arc::new(handler.unwrap_or_else(|| Arc::new(no_categories))));
     CATEGORY_ENABLED_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1345,8 +1349,7 @@ pub fn trace_event(context: &TraceContext, category: Category, name: &str, field
     if !TRACE_EVENT_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
     }
-    let handler = TRACE_EVENT_HANDLER.read().unwrap().clone();
-    handler(context, category, name, fields);
+    (TRACE_EVENT_HANDLER.load())(context, category, name, fields);
 }
 
 #[inline]
@@ -1354,15 +1357,13 @@ pub fn is_category_enabled(category: Category) -> bool {
     if !CATEGORY_ENABLED_CUSTOM.load(AtomicOrdering::Acquire) {
         return false;
     }
-    let handler = CATEGORY_ENABLED_HANDLER.read().unwrap().clone();
-    handler(category)
+    (CATEGORY_ENABLED_HANDLER.load())(category)
 }
 
 /// Replace the control extractor; `None` restores request-category tracing.
 pub fn set_trace_control_extractor(extractor: Option<TraceControlExtractor>) {
     let is_custom = extractor.is_some();
-    *TRACE_CONTROL_EXTRACTOR.write().unwrap() =
-        extractor.unwrap_or_else(|| Arc::new(default_trace_control));
+    TRACE_CONTROL_EXTRACTOR.store(Arc::new(extractor.unwrap_or_else(|| Arc::new(default_trace_control))));
     TRACE_CONTROL_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1371,8 +1372,7 @@ pub fn set_trace_control_extractor(extractor: Option<TraceControlExtractor>) {
 /// global tracer behavior.
 pub fn set_grpc_trace_metadata_injector(injector: Option<GrpcTraceMetadataInjector>) {
     let is_custom = injector.is_some();
-    *GRPC_TRACE_METADATA_INJECTOR.write().unwrap() =
-        injector.unwrap_or_else(|| Arc::new(no_op_grpc_trace_injector));
+    GRPC_TRACE_METADATA_INJECTOR.store(Arc::new(injector.unwrap_or_else(|| Arc::new(no_op_grpc_trace_injector))));
     GRPC_TRACE_INJECTOR_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1390,8 +1390,7 @@ pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata:
     if GRPC_OPEN_TRACING_ENABLED.try_with(|enabled| *enabled) != Ok(true) {
         return;
     }
-    let injector = GRPC_TRACE_METADATA_INJECTOR.read().unwrap().clone();
-    injector(metadata);
+    (GRPC_TRACE_METADATA_INJECTOR.load())(metadata);
 }
 
 pub(crate) fn inject_grpc_trace_metadata(
@@ -1401,8 +1400,7 @@ pub(crate) fn inject_grpc_trace_metadata(
     if !enabled || !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
     }
-    let injector = GRPC_TRACE_METADATA_INJECTOR.read().unwrap().clone();
-    injector(metadata);
+    (GRPC_TRACE_METADATA_INJECTOR.load())(metadata);
 }
 
 #[inline]
@@ -1410,8 +1408,7 @@ pub fn trace_control_flags(context: &TraceContext) -> TraceControlFlags {
     if !TRACE_CONTROL_CUSTOM.load(AtomicOrdering::Acquire) {
         return default_trace_control(context);
     }
-    let extractor = TRACE_CONTROL_EXTRACTOR.read().unwrap().clone();
-    extractor(context)
+    (TRACE_CONTROL_EXTRACTOR.load())(context)
 }
 
 pub fn immediate_logging_enabled(context: &TraceContext) -> bool {

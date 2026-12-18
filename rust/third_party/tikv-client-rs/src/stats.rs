@@ -1325,6 +1325,10 @@ impl StoreRpcMetrics {
                 .source_external_oltp
                 .get_or_init(|| self.source_metrics("external_oltp"));
             m.observe(command, stale, internal, seconds);
+        } else if let Some(m) = self.by_source.load().get(source) {
+            // client-go `rpcSrcLatSum.Load(source)`: a lookup, not a
+            // reference taken on the shared entry.
+            m.observe(command, stale, internal, seconds);
         } else {
             self.source_metrics(source)
                 .observe(command, stale, internal, seconds);

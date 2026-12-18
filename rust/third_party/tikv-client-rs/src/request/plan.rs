@@ -462,13 +462,11 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
                     self.send_physical(Cow::Borrowed(&self.request), Some(&mut dispatched_target))
                         .await
                 } else if self.request.tikv_context_mut().is_some() {
-                    let context = self.dispatch_context(&self.request);
-                    let original = self.request.tikv_context_mut().and_then(Option::take);
-                    let attempt = DispatchContextAttempt {
-                        dispatch: self,
-                        original,
-                    };
-                    attempt.dispatch.request.attach_context(context);
+                    // The attempt's context differs from the request's own
+                    // only in the fields `dispatch_context` sets: they are
+                    // set in place for this send and restored after it,
+                    // rather than the whole context copied.
+                    let attempt = DispatchContextAttempt::begin(self, trace_flags);
                     attempt
                         .dispatch
                         .send_physical(
@@ -502,15 +500,63 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 }
 
 /// Restores the logical context after each attempt, including cancellation.
+/// One send of a plan's own request under the attempt's dispatch context
+/// ([`Dispatch::dispatch_context`]): its trace id, trace control flags and
+/// default request origin are written into the request's context, and the
+/// request's own values come back when the attempt ends.
 struct DispatchContextAttempt<'a, Req: KvRequest> {
     dispatch: &'a mut Dispatch<Req>,
-    original: Option<kvrpcpb::Context>,
+    /// The request had no context of its own.
+    had_none: bool,
+    trace_id: Option<Vec<u8>>,
+    trace_control_flags: u64,
+    request_origin: i32,
+}
+
+impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
+    fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
+        let trace_id = dispatch
+            .trace_context
+            .trace_id()
+            .filter(|id| !id.is_empty())
+            .map(<[u8]>::to_vec);
+        let slot = dispatch
+            .request
+            .tikv_context_mut()
+            .expect("an attempt begins only on a request that carries a context");
+        let had_none = slot.is_none();
+        let context = slot.get_or_insert_with(kvrpcpb::Context::default);
+        let trace_id = trace_id.map(|id| std::mem::replace(&mut context.trace_id, id));
+        let trace_control_flags = std::mem::replace(&mut context.trace_control_flags, trace_flags);
+        let request_origin = context.request_origin;
+        if request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
+            context.request_origin = crate::store::get_default_request_origin() as i32;
+        }
+        Self {
+            dispatch,
+            had_none,
+            trace_id,
+            trace_control_flags,
+            request_origin,
+        }
+    }
 }
 
 impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
     fn drop(&mut self) {
-        if let Some(slot) = self.dispatch.request.tikv_context_mut() {
-            *slot = self.original.take();
+        let Some(slot) = self.dispatch.request.tikv_context_mut() else {
+            return;
+        };
+        if self.had_none {
+            *slot = None;
+            return;
+        }
+        if let Some(context) = slot.as_mut() {
+            if let Some(trace_id) = self.trace_id.take() {
+                context.trace_id = trace_id;
+            }
+            context.trace_control_flags = self.trace_control_flags;
+            context.request_origin = self.request_origin;
         }
     }
 }

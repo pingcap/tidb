@@ -2277,6 +2277,11 @@ impl BatchCommandsDispatcher {
                     );
                     let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
                     let mut idle_sleep = crate::go::transport::sleep_until(idle_deadline);
+                    // One wait for the close, kept across the loop's turns
+                    // (each of its exits returns): a new one per turn would
+                    // register with the cancellation again each time.
+                    let cancelled = dispatcher.cancellation.cancelled();
+                    tokio::pin!(cancelled);
                     loop {
                         collected.reset();
                         let send_loop_started = Instant::now();
@@ -2285,7 +2290,7 @@ impl BatchCommandsDispatcher {
                         // stops waiting for its turn.
                         let receiver = tokio::select! {
                             biased;
-                            _ = dispatcher.cancellation.cancelled() => None,
+                            _ = &mut cancelled => None,
                             receiver = queue.receiver.lock() => Some(receiver),
                         };
                         let Some(mut receiver) = receiver else {
@@ -2306,7 +2311,7 @@ impl BatchCommandsDispatcher {
                             Some(head)
                         } else {
                             tokio::select! {
-                                _ = dispatcher.cancellation.cancelled() => None,
+                                _ = &mut cancelled => None,
                                 _ = &mut idle_sleep => {
                                     if tokio::time::Instant::now() < idle_deadline {
                                         idle_sleep = crate::go::transport::sleep_until(idle_deadline);
