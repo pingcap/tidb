@@ -23,8 +23,8 @@ Add index is a “normal” DDL action in terms of SQL surface, but the job args
 
 - Global index validation: `pkg/ddl/executor.go:checkCreateGlobalIndex`
 - Partial index predicate:
-  - Build: `pkg/ddl/executor.go:CheckAndBuildIndexConditionString`
-  - Apply: `pkg/ddl/index.go:onCreateIndex` (restores `ConditionExprString` on the built `IndexInfo`)
+  - Build: `pkg/ddl/index.go:CheckAndBuildIndexConditionString`
+  - Apply: `pkg/ddl/index.go:checkAndBuildIndexInfo` (restores `ConditionExprString` and builds `AffectColumn` before checking implicit primary-key visibility)
 - Expression / generated-key indexes may introduce hidden columns:
   - Build: `pkg/ddl/executor.go:checkIndexNameAndColumns`
   - Publish: `pkg/ddl/index.go:moveAndUpdateHiddenColumnsToPublic` (done when moving `StateNone` → `StateDeleteOnly`)
@@ -71,7 +71,7 @@ At each boundary, the worker updates table metadata and schema version so all no
    - State machine: `job.ReorgMeta.AnalyzeState` (see `pkg/ddl/index.go:onCreateIndex`)
    - Execution: `pkg/ddl/index.go:startAnalyzeAndWait`
 
-Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job.
+Only after analyze is **done/skipped/timeout/failed** does the worker finalize the index to `StatePublic` and finish the job. The worker waits for the analyze with no time limit; `timeout` occurs only in jobs from earlier versions. If the job finishes first, for example after a cancel, the worker stops the analyze (`pkg/ddl/ddl.go:removeJobCtx`). The analyze scans with the `tidb_distsql_scan_concurrency` of the session that submitted the DDL, which the job records, not with `tidb_sysproc_scan_concurrency`. Jobs from earlier versions do not record it and use the default, 15.
 
 ## Reorg meta: what controls backfill mode
 

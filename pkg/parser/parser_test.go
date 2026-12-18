@@ -6552,6 +6552,19 @@ func TestExplain(t *testing.T) {
 		{"EXPLAIN ALTER TABLE t1 ADD INDEX (a)", true, "EXPLAIN FORMAT = 'row' ALTER TABLE `t1` ADD INDEX(`a`)"},
 		{"EXPLAIN ALTER TABLE t1 ADD a varchar(255)", true, "EXPLAIN FORMAT = 'row' ALTER TABLE `t1` ADD COLUMN `a` VARCHAR(255)"},
 		{"EXPLAIN FORMAT = TIDB_JSON FOR CONNECTION 1", true, "EXPLAIN FORMAT = 'TIDB_JSON' FOR CONNECTION 1"},
+		{"EXPLAIN FORMAT = VARS SELECT 1", true, "EXPLAIN FORMAT = 'VARS' SELECT 1"},
+		{"EXPLAIN FORMAT = vars SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
+		{"EXPLAIN FORMAT = 'vars' SELECT 1", true, "EXPLAIN FORMAT = 'vars' SELECT 1"},
+		// VARS is not a parser keyword: the format name is accepted as a plain identifier and
+		// validated later, so vars stays usable as an identifier everywhere.
+		{"SELECT vars FROM vars", true, "SELECT `vars` FROM `vars`"},
+		{"CALL vars()", true, "CALL `vars`()"},
+		{"CREATE ROLE vars", true, "CREATE ROLE `vars`@`%`"},
+		{"SET ROLE vars", true, "SET ROLE `vars`@`%`"},
+		{"GRANT vars TO u1", true, "GRANT `vars`@`%` TO `u1`@`%`"},
+		{"SELECT vars()", true, "SELECT VARS()"},
+		{"SELECT `vars`()", true, "SELECT VARS()"},
+		{"CREATE TABLE t (a INT DEFAULT vars())", true, "CREATE TABLE `t` (`a` INT DEFAULT (VARS()))"},
 		{"EXPLAIN FORMAT = tidb_json SELECT 1", true, "EXPLAIN FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN ANALYZE FORMAT = tidb_json SELECT 1", true, "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT 1"},
 		{"EXPLAIN 'sqldigest'", true, "EXPLAIN FORMAT = 'row' 'sqldigest'"},
@@ -7778,6 +7791,64 @@ func TestUnderscoreCharset(t *testing.T) {
 
 func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
+	for _, sql := range []string{
+		"CREATE TABLE fts_match_word(a INT)",
+		"CREATE PROCEDURE fts_match_word() SELECT 1",
+		"CALL fts_match_word()",
+		"CREATE ROLE fts_match_word",
+		"SET ROLE fts_match_word",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := p.ParseOneStmt(sql, "", "")
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("function name followed by whitespace", func(t *testing.T) {
+		p := parser.New()
+		_, err := p.ParseOneStmt("SELECT fts_match_word ('hello', col) FROM t", "", "")
+		require.NoError(t, err)
+
+		const annotated = "SELECT fts_match_word ('hello', col WITH PARSER NGRAM) FROM t"
+		_, err = p.ParseOneStmt(annotated, "", "")
+		require.Error(t, err)
+
+		p.SetSQLMode(mysql.ModeIgnoreSpace)
+		stmt, err := p.ParseOneStmt(annotated, "", "")
+		require.NoError(t, err)
+		args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+		require.Equal(t, "NGRAM", args[1].(*ast.FTSQueryFieldExpr).ParserName)
+	})
+
+	RunTest(t, []testCase{
+		{
+			src:     "SELECT fts_match_word('hello', col1, col2 WITH PARSER STANDARD, t.col3 WITH PARSER nGram) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1`, `col2` WITH PARSER STANDARD, `t`.`col3` WITH PARSER NGRAM) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_word('hello', col1 WITH PARSER EXACT, col2 WITH PARSER PATH_HIERARCHY, col3 WITH PARSER MULTILINGUAL) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'hello', `col1` WITH PARSER EXACT, `col2` WITH PARSER PATH_HIERARCHY, `col3` WITH PARSER MULTILINGUAL) FROM `t`",
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1@'STANDARD_V1') FROM t",
+			ok:  false,
+		},
+		{
+			src: "SELECT fts_match_word('hello', col1 WITH PARSER custom) FROM t",
+			ok:  false,
+		},
+	}, false, false)
+
+	stmt, err := p.ParseOneStmt("SELECT fts_match_word('hello', col1, (col2), t.col3 WITH PARSER NGRAM) FROM t", "", "")
+	require.NoError(t, err)
+	args := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.FuncCallExpr).Args
+	require.IsType(t, &ast.ColumnNameExpr{}, args[1])
+	require.IsType(t, &ast.ParenthesesExpr{}, args[2])
+	field := args[3].(*ast.FTSQueryFieldExpr)
+	require.Equal(t, "NGRAM", field.ParserName)
+	require.Equal(t, "t.col3", field.Expr.(*ast.ColumnNameExpr).Name.String())
 
 	st, err := p.ParseOneStmt("SELECT * FROM fulltext_test WHERE MATCH(content) AGAINST('search')", "", "")
 	require.NoError(t, err)
