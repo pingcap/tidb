@@ -7838,7 +7838,7 @@ GroupByClause:
 			}
 			items = append(items, &ast.ByItem{Expr: expr, NullOrder: true})
 		}
-		$$ = &ast.GroupByClause{Items: items, Rollup: true}
+		$$ = &ast.GroupByClause{Items: items, Rollup: true, RollupStandardSyntax: true}
 	}
 
 HavingClause:

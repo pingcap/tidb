@@ -20393,7 +20393,7 @@ yynewstate:
 				}
 				items = append(items, &ast.ByItem{Expr: expr, NullOrder: true})
 			}
-			parser.yyVAL.item = &ast.GroupByClause{Items: items, Rollup: true}
+			parser.yyVAL.item = &ast.GroupByClause{Items: items, Rollup: true, RollupStandardSyntax: true}
 		}
 	case 908:
 		{

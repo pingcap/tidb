@@ -638,4 +638,26 @@ Projection	8000.00	root		Column#7->Column#11, Column#8->Column#12, Column#10
       └─Projection	10000.00	root		executor__expand.t_rollup.profit, executor__expand.t_rollup.product->Column#7, executor__expand.t_rollup.country_id->Column#8
         └─TableReader	10000.00	root		data:TableFullScan
           └─TableFullScan	10000.00	cop[tikv]	table:t_rollup	keep order:false, stats:pseudo
+DROP VIEW IF EXISTS v_rollup_std, v_rollup_old;
+CREATE VIEW v_rollup_std AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY ROLLUP (product, country_id);
+CREATE VIEW v_rollup_old AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY product, country_id WITH ROLLUP;
+SHOW CREATE VIEW v_rollup_std;
+View	Create View	character_set_client	collation_connection
+v_rollup_std	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v_rollup_std` (`product`, `country_id`, `p`) AS SELECT `product` AS `product`,`country_id` AS `country_id`,SUM(`profit`) AS `p` FROM `executor__expand`.`t_rollup` GROUP BY ROLLUP(`product`,`country_id`)	utf8mb4	utf8mb4_general_ci
+SHOW CREATE VIEW v_rollup_old;
+View	Create View	character_set_client	collation_connection
+v_rollup_old	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v_rollup_old` (`product`, `country_id`, `p`) AS SELECT `product` AS `product`,`country_id` AS `country_id`,SUM(`profit`) AS `p` FROM `executor__expand`.`t_rollup` GROUP BY `product`,`country_id` WITH ROLLUP	utf8mb4	utf8mb4_general_ci
+SELECT * FROM v_rollup_std;
+product	country_id	p
+NULL	NULL	3075
+Calculator	NULL	125
+Calculator	1	50
+Calculator	2	75
+Computer	NULL	2700
+Computer	1	1500
+Computer	2	1200
+TV	NULL	250
+TV	1	150
+TV	2	100
+DROP VIEW v_rollup_std, v_rollup_old;
 DROP TABLE t_rollup;

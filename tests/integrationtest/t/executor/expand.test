@@ -340,4 +340,13 @@ SELECT product, SUM(profit) FROM t_rollup GROUP BY country_id, ROLLUP (product);
 -- error 1064
 SELECT SUM(profit) FROM t_rollup GROUP BY ROLLUP ();
 EXPLAIN FORMAT='brief' SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product, country_id);
+# A view keeps the ROLLUP form it was written in.
+DROP VIEW IF EXISTS v_rollup_std, v_rollup_old;
+CREATE VIEW v_rollup_std AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY ROLLUP (product, country_id);
+CREATE VIEW v_rollup_old AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY product, country_id WITH ROLLUP;
+SHOW CREATE VIEW v_rollup_std;
+SHOW CREATE VIEW v_rollup_old;
+--sorted_result
+SELECT * FROM v_rollup_std;
+DROP VIEW v_rollup_std, v_rollup_old;
 DROP TABLE t_rollup;
