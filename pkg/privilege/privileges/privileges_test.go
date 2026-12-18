@@ -2738,3 +2738,28 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
 }
+
+func TestSchemataVisibleWithTableOrColumnGrant(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database schemata_vis_db")
+	rootTk.MustExec("create table schemata_vis_db.t(a int, b int)")
+	rootTk.MustExec("create user 'schemata_tbl'@'%'")
+	rootTk.MustExec("create user 'schemata_col'@'%'")
+	rootTk.MustExec("create user 'schemata_none'@'%'")
+	rootTk.MustExec("grant select on schemata_vis_db.t to 'schemata_tbl'@'%'")
+	rootTk.MustExec("grant select(a) on schemata_vis_db.t to 'schemata_col'@'%'")
+
+	for user, visible := range map[string]bool{"schemata_tbl": true, "schemata_col": true, "schemata_none": false} {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: user, Hostname: "%"}, nil, nil, nil))
+		expected := testkit.Rows()
+		if visible {
+			expected = testkit.Rows("schemata_vis_db")
+		}
+		// SHOW DATABASES, SCHEMATA and SCHEMATA_EXTENSIONS must agree on which databases are visible.
+		tk.MustQuery("show databases like 'schemata_vis_db'").Check(expected)
+		tk.MustQuery("select schema_name from information_schema.schemata where schema_name = 'schemata_vis_db'").Check(expected)
+		tk.MustQuery("select schema_name from information_schema.schemata_extensions where schema_name = 'schemata_vis_db'").Check(expected)
+	}
+}
