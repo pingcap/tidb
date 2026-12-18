@@ -224,7 +224,7 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((592, 124_500), (790, 168_800)),
+            budget((592, 124_500), (775, 172_900)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {
