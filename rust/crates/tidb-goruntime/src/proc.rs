@@ -2714,25 +2714,55 @@ struct Workers {
     spinning: AtomicUsize,
 }
 
-/// Go `runtime.GOMAXPROCS(0)`: the `GOMAXPROCS` environment variable when it
-/// is a positive integer, else the available parallelism; read once, as Go
-/// reads it at startup.
+/// Go `runtime.GOMAXPROCS(0)`: the count [`set_gomaxprocs`] set, else the
+/// `GOMAXPROCS` environment variable when it is a positive integer, else the
+/// available parallelism; the default is read once, as Go reads it at
+/// startup.
 #[must_use]
 pub fn gomaxprocs() -> usize {
-    static PROCS: OnceLock<usize> = OnceLock::new();
-    *PROCS.get_or_init(|| {
-        std::env::var("GOMAXPROCS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|procs| *procs > 0)
-            .unwrap_or_else(default_gomaxprocs)
-    })
+    match PROCS.load(Ordering::Acquire) {
+        0 => {
+            let procs = std::env::var("GOMAXPROCS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|procs| *procs > 0)
+                .unwrap_or_else(default_gomaxprocs);
+            match PROCS.compare_exchange(0, procs, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => procs,
+                Err(set) => set,
+            }
+        }
+        procs => procs,
+    }
+}
+
+/// [`gomaxprocs`]' count; 0 until it is first read or set.
+static PROCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Set when the workers are created: their number is fixed from then on.
+static WORKERS_CREATED: AtomicBool = AtomicBool::new(false);
+
+/// Go `runtime.GOMAXPROCS(n)` for a positive `n`: sets the count and returns
+/// the previous one. Go `main` calls it at startup (automaxprocs, the config
+/// file's `max-procs`, the CPU affinity list), before the server starts.
+///
+/// Go resizes a running scheduler. This one creates its workers when the
+/// first goroutine starts and keeps that many, so a call after that changes
+/// nothing.
+pub fn set_gomaxprocs(procs: usize) -> usize {
+    let previous = gomaxprocs();
+    if procs > 0 && !WORKERS_CREATED.load(Ordering::Acquire) {
+        PROCS.store(procs, Ordering::Release);
+    }
+    previous
 }
 
 /// Go `runtime.defaultGOMAXPROCS`: the CPUs the process may run on, lowered
 /// to its cgroup's CPU limit rounded up (at least 2). Rust's
-/// `available_parallelism` rounds the limit down: a pod limited to 14.23
-/// CPUs ran 14 workers where Go runs 15 Ps.
+/// `available_parallelism` rounds the limit down. This is the runtime's
+/// default only: a pod limited to 14.23 CPUs gets 15 here, and Go TiDB's
+/// `main` then sets 14 (automaxprocs rounds down), through
+/// [`set_gomaxprocs`].
 fn default_gomaxprocs() -> usize {
     crate::cgroup::adjust_cgroup_gomaxprocs(cpu_count(), crate::cgroup::cpu_limit())
 }
@@ -2761,6 +2791,7 @@ fn cpu_count() -> usize {
 fn workers() -> &'static Workers {
     static WORKERS: OnceLock<Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
+        WORKERS_CREATED.store(true, Ordering::Release);
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
@@ -3225,6 +3256,25 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    /// Go `runtime.GOMAXPROCS(n)` as `main` calls it before the server
+    /// starts: the workers created afterwards are that many, and a later
+    /// call leaves them.
+    #[test]
+    fn gomaxprocs_set_before_the_first_goroutine_is_the_worker_count() {
+        if WORKERS_CREATED.load(Ordering::Acquire) {
+            // Another test of this process started the workers (a runner
+            // that shares one process between tests).
+            return;
+        }
+        let default = gomaxprocs();
+        assert_eq!(set_gomaxprocs(3), default);
+        assert_eq!(gomaxprocs(), 3);
+        assert_eq!(workers().shared.len(), 3);
+        assert_eq!(set_gomaxprocs(5), 3);
+        assert_eq!(gomaxprocs(), 3, "the workers exist: their count stays");
+        assert_eq!(set_gomaxprocs(0), 3, "Go: n < 1 only reads");
+    }
 
     #[test]
     fn io_prefers_its_worker_until_the_steal_deadline() {
