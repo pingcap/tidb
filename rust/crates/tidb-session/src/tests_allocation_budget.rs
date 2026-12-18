@@ -329,3 +329,49 @@ fn allocation_sites_of_a_statement() {
         eprintln!("{:6.1} {site}", count as f64 / RUNS as f64);
     }
 }
+
+/// A CPU profile target for the session's statement path: one prepared
+/// statement (`TRACE_SQL`, one `?` bound to 3; a prepared update by
+/// default) run in a loop for `LOOP_SECS` seconds (default 20), printing
+/// statements per second. Sample the test process meanwhile, e.g.
+/// `sample <pid> 10 -file out.txt`, for per-function time.
+///
+///     LOOP_SECS=30 cargo nextest run -p tidb-session --lib --run-ignored only \
+///       -E 'test(statement_cpu_loop)' --no-capture
+#[test]
+#[ignore]
+fn statement_cpu_loop() {
+    tidb_logutil::set_level("info").unwrap();
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "update t set c1 = c1 + 1 where id = ?".to_owned());
+    let secs: u64 = std::env::var("LOOP_SECS").ok().and_then(|value| value.parse().ok()).unwrap_or(20);
+    let mut session = Session::new();
+    if let Ok(setup) = std::env::var("TRACE_SETUP") {
+        for stmt in setup.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+            session.run(stmt).unwrap();
+        }
+    }
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let prepared = session.prepare_stmt(&sql).unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let started = std::time::Instant::now();
+    let mut count = 0u64;
+    while std::time::Instant::now() < deadline {
+        for _ in 0..100 {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        }
+        count += 100;
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "{count} statements in {elapsed:?}: {:.1} us per statement: {sql}",
+        elapsed.as_secs_f64() * 1e6 / count as f64
+    );
+}
