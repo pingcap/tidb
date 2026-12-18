@@ -1512,14 +1512,28 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 			pprof.SetGoroutineLabels(ctx)
 		}
 	}
-	token := cc.server.getToken()
+	if cmd == mysql.ComQuery && len(data) > 0 && data[len(data)-1] == 0 {
+		// For issue 1989
+		// Input payload may end with byte '\0', we didn't find related mysql document about it, but mysql
+		// implementation accept that case. So trim the last '\0' here as if the payload an EOF string.
+		// See http://dev.mysql.com/doc/internals/en/com-query.html
+		data = data[:len(data)-1]
+	}
+	dataStr := string(hack.String(data))
+
+	var token *util.Token
+	if !cc.shouldBypassTokenLimit(cmd, dataStr) {
+		token = cc.server.getToken()
+	}
 	defer func() {
 		// if handleChangeUser failed, cc.ctx may be nil
 		if ctx := cc.getCtx(); ctx != nil {
 			ctx.SetProcessInfo("", t, mysql.ComSleep, 0)
 		}
 
-		cc.server.releaseToken(token)
+		if token != nil {
+			cc.server.releaseToken(token)
+		}
 		cc.lastActive = time.Now()
 		if cc.server.StandbyController != nil {
 			cc.server.StandbyController.OnConnActive()
@@ -1534,7 +1548,6 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 		cc.ctx.SetCommandValue(cmd)
 	}
 
-	dataStr := string(hack.String(data))
 	switch cmd {
 	case mysql.ComPing, mysql.ComStmtClose, mysql.ComStmtSendLongData, mysql.ComStmtReset,
 		mysql.ComSetOption, mysql.ComChangeUser:
@@ -1555,15 +1568,15 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 		}
 		return cc.writeOK(ctx)
 	case mysql.ComQuery: // Most frequently used command.
-		// For issue 1989
-		// Input payload may end with byte '\0', we didn't find related mysql document about it, but mysql
-		// implementation accept that case. So trim the last '\0' here as if the payload an EOF string.
-		// See http://dev.mysql.com/doc/internals/en/com-query.html
-		if len(data) > 0 && data[len(data)-1] == 0 {
-			data = data[:len(data)-1]
-			dataStr = string(hack.String(data))
+		var acquireToken func()
+		if token == nil {
+			acquireToken = func() {
+				if token == nil {
+					token = cc.server.getToken()
+				}
+			}
 		}
-		return cc.handleQuery(ctx, dataStr)
+		return cc.handleQueryWithTokenFallback(ctx, dataStr, acquireToken)
 	case mysql.ComFieldList:
 		return cc.handleFieldList(ctx, dataStr)
 	// ComCreateDB, ComDropDB
@@ -1610,6 +1623,134 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 	// ComEnd
 	default:
 		return mysql.NewErrf(mysql.ErrUnknown, "command %d not supported now", nil, cmd)
+	}
+}
+
+func (cc *clientConn) shouldBypassTokenLimit(cmd byte, dataStr string) bool {
+	switch cmd {
+	case mysql.ComQuit, mysql.ComPing:
+		return true
+	case mysql.ComQuery:
+		isKill, isShowProcessList := isAdminBypassCandidateSQL(dataStr)
+		if isKill {
+			return cc.hasAdminKillPriv()
+		}
+		if isShowProcessList {
+			return cc.hasProcessListPriv()
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (cc *clientConn) hasAdminKillPriv() bool {
+	ctx := cc.getCtx()
+	if ctx == nil || ctx.Session == nil {
+		return false
+	}
+	checker := privilege.GetPrivilegeManager(ctx.Session)
+	if checker == nil {
+		return config.GetGlobalConfig().Security.SkipGrantTable
+	}
+	activeRoles := ctx.GetSessionVars().ActiveRoles
+	return checker.RequestDynamicVerification(activeRoles, "CONNECTION_ADMIN", false) ||
+		checker.RequestVerification(activeRoles, "", "", "", mysql.SuperPriv)
+}
+
+func (cc *clientConn) hasProcessListPriv() bool {
+	ctx := cc.getCtx()
+	if ctx == nil || ctx.Session == nil {
+		return false
+	}
+	checker := privilege.GetPrivilegeManager(ctx.Session)
+	if checker == nil {
+		return config.GetGlobalConfig().Security.SkipGrantTable
+	}
+	activeRoles := ctx.GetSessionVars().ActiveRoles
+	return checker.RequestVerification(activeRoles, "", "", "", mysql.ProcessPriv) ||
+		checker.RequestDynamicVerification(activeRoles, "CONNECTION_ADMIN", false) ||
+		checker.RequestVerification(activeRoles, "", "", "", mysql.SuperPriv)
+}
+
+func (cc *clientConn) isPureAdminBypassStmt(stmts []ast.StmtNode) bool {
+	if len(stmts) != 1 {
+		return false
+	}
+	switch stmt := stmts[0].(type) {
+	case *ast.KillStmt:
+		return cc.hasAdminKillPriv()
+	case *ast.ShowStmt:
+		return stmt.Tp == ast.ShowProcessList && cc.hasProcessListPriv()
+	default:
+		return false
+	}
+}
+
+func isAdminBypassCandidateSQL(sql string) (isKill, isShowProcessList bool) {
+	s := skipLeadingSQLSpaceAndComments(sql)
+	if len(s) > 4 && strings.EqualFold(s[:4], "KILL") && isSQLTokenBoundary(s[4]) {
+		return true, false
+	}
+	if len(s) > 4 && strings.EqualFold(s[:4], "SHOW") && isSQLTokenBoundary(s[4]) {
+		rest := skipLeadingSQLSpaceAndComments(s[4:])
+		if len(rest) > 4 && strings.EqualFold(rest[:4], "FULL") && isSQLTokenBoundary(rest[4]) {
+			rest = skipLeadingSQLSpaceAndComments(rest[4:])
+		}
+		const kw = "PROCESSLIST"
+		if len(rest) >= len(kw) && strings.EqualFold(rest[:len(kw)], kw) &&
+			(len(rest) == len(kw) || isSQLTokenBoundary(rest[len(kw)]) || rest[len(kw)] == ';') {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func skipLeadingSQLSpaceAndComments(s string) string {
+	for len(s) > 0 {
+		switch s[0] {
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			s = s[1:]
+		case '/':
+			if len(s) >= 2 && s[1] == '*' {
+				end := strings.Index(s[2:], "*/")
+				if end < 0 {
+					return ""
+				}
+				s = s[2+end+2:]
+				continue
+			}
+			return s
+		case '-':
+			if len(s) >= 2 && s[1] == '-' && (len(s) == 2 || s[2] == ' ' || s[2] == '\t' || s[2] == '\n' || s[2] == '\r') {
+				nl := strings.IndexByte(s[2:], '\n')
+				if nl < 0 {
+					return ""
+				}
+				s = s[2+nl+1:]
+				continue
+			}
+			return s
+		case '#':
+			nl := strings.IndexByte(s[1:], '\n')
+			if nl < 0 {
+				return ""
+			}
+			s = s[1+nl+1:]
+			continue
+		default:
+			return s
+		}
+	}
+	return s
+}
+
+func isSQLTokenBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\f', '\v', '/', '-', '#':
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1873,6 +2014,10 @@ func (cc *clientConn) audit(ctx context.Context, eventType plugin.GeneralEvent) 
 // As the execution time of this function represents the performance of TiDB, we do time log and metrics here.
 // Some special queries like `load data` that does not return result, which is handled in handleFileTransInConn.
 func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
+	return cc.handleQueryWithTokenFallback(ctx, sql, nil)
+}
+
+func (cc *clientConn) handleQueryWithTokenFallback(ctx context.Context, sql string, acquireToken func()) (err error) {
 	defer trace.StartRegion(ctx, "handleQuery").End()
 	sessVars := cc.ctx.GetSessionVars()
 	// Reset before parsing so empty queries and parse errors cannot reuse the last request's flag.
@@ -1894,6 +2039,10 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 
 	if len(stmts) == 0 {
 		return cc.writeOK(ctx)
+	}
+
+	if acquireToken != nil && !cc.isPureAdminBypassStmt(stmts) {
+		acquireToken()
 	}
 
 	warns := sc.GetWarnings()

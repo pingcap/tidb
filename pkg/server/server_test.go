@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	pkgutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -457,4 +458,134 @@ func TestStartShutdownMarksUnhealthyBeforeStarterCallback(t *testing.T) {
 	default:
 		require.Fail(t, "starter shutdown callback was not called")
 	}
+}
+
+func TestIsAdminBypassCandidateSQL(t *testing.T) {
+	cases := []struct {
+		sql             string
+		wantKill        bool
+		wantProcessList bool
+	}{
+		{sql: "SHOW PROCESSLIST", wantProcessList: true},
+		{sql: "show full processlist;", wantProcessList: true},
+		{sql: "  \t\n SHOW   FULL   PROCESSLIST  ", wantProcessList: true},
+		{sql: "/* proxy */ SHOW PROCESSLIST", wantProcessList: true},
+		{sql: "-- comment\nSHOW FULL PROCESSLIST", wantProcessList: true},
+		{sql: "# comment\nSHOW PROCESSLIST", wantProcessList: true},
+		{sql: "KILL 123", wantKill: true},
+		{sql: "kill tidb 123", wantKill: true},
+		{sql: "KILL QUERY 123", wantKill: true},
+		{sql: "/* c */ KILL 123", wantKill: true},
+		{sql: "SELECT 1"},
+		{sql: "SHOW TABLES"},
+		{sql: "SHOW PROCESSLIST_EXTRA"},
+		{sql: "KILL_IT 123"},
+		{sql: "/* unclosed"},
+		{sql: ""},
+	}
+	for _, tc := range cases {
+		gotKill, gotProcessList := isAdminBypassCandidateSQL(tc.sql)
+		require.Equal(t, tc.wantKill, gotKill, "sql=%q", tc.sql)
+		require.Equal(t, tc.wantProcessList, gotProcessList, "sql=%q", tc.sql)
+	}
+}
+
+func TestTokenLimitBypassForAdminCommands(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER IF NOT EXISTS 'plain'@'%'")
+
+	cfg := util.NewTestConfig()
+	cfg.TokenLimit = 1
+	svr := NewTestServer(cfg)
+	svr.concurrentLimiter = pkgutil.NewTokenLimiter(1)
+	svr.health.Store(true)
+	tk.Session().SetSessionManager(svr)
+
+	adminCC := &clientConn{
+		connectionID: 1001,
+		server:       svr,
+		alloc:        arena.NewAllocator(1024),
+		chunkAlloc:   chunk.NewAllocator(),
+		pkt:          packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+	}
+	adminCC.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+
+	// Exhaust the single token in concurrentLimiter.
+	held := svr.getToken()
+	released := false
+	defer func() {
+		if !released {
+			svr.releaseToken(held)
+		}
+	}()
+
+	ctx := context.Background()
+
+	// Wire lifecycle commands must bypass token-limit.
+	require.NoError(t, adminCC.dispatch(ctx, packetio.Command{Type: mysql.ComPing}))
+	require.ErrorIs(t, adminCC.dispatch(ctx, packetio.Command{Type: mysql.ComQuit}), io.EOF)
+
+	// SHOW [FULL] PROCESSLIST and KILL must bypass token-limit for privileged sessions.
+	require.NoError(t, adminCC.dispatch(ctx, packetio.Command{
+		Type: mysql.ComQuery,
+		Data: []byte("SHOW PROCESSLIST"),
+	}))
+	require.NoError(t, adminCC.dispatch(ctx, packetio.Command{
+		Type: mysql.ComQuery,
+		Data: []byte("SHOW FULL PROCESSLIST"),
+	}))
+	err := adminCC.dispatch(ctx, packetio.Command{
+		Type: mysql.ComQuery,
+		Data: []byte("KILL 999999"),
+	})
+	require.Error(t, err)
+
+	// Multi-statement starting with KILL must fall back to acquiring a normal token.
+	done := make(chan error, 1)
+	go func() {
+		done <- adminCC.dispatch(ctx, packetio.Command{
+			Type: mysql.ComQuery,
+			Data: []byte("KILL 999999; SELECT 1"),
+		})
+	}()
+	select {
+	case err := <-done:
+		require.Failf(t, "expected multi-statement to block on token limit", "got err=%v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	svr.releaseToken(held)
+	released = true
+	require.Error(t, <-done)
+
+	// Re-exhaust token and verify unprivileged session cannot bypass token-limit.
+	held = svr.getToken()
+	released = false
+	plainTK := testkit.NewTestKit(t, store)
+	plainTK.Session().SetSessionManager(svr)
+	require.NoError(t, plainTK.Session().Auth(&auth.UserIdentity{Username: "plain", Hostname: "%"}, nil, nil, nil))
+	plainCC := &clientConn{
+		connectionID: 1002,
+		server:       svr,
+		alloc:        arena.NewAllocator(1024),
+		chunkAlloc:   chunk.NewAllocator(),
+		pkt:          packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+	}
+	plainCC.SetCtx(&TiDBContext{Session: plainTK.Session(), stmts: make(map[int]*TiDBStatement)})
+
+	plainDone := make(chan error, 1)
+	go func() {
+		plainDone <- plainCC.dispatch(ctx, packetio.Command{
+			Type: mysql.ComQuery,
+			Data: []byte("SHOW PROCESSLIST"),
+		})
+	}()
+	select {
+	case err := <-plainDone:
+		require.Failf(t, "expected unprivileged SHOW PROCESSLIST to block on token limit", "got err=%v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	svr.releaseToken(held)
+	released = true
+	require.NoError(t, <-plainDone)
 }
