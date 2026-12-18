@@ -321,7 +321,6 @@ impl Default for SummaryValue {
 }
 
 impl SummaryValue {
-    #[inline]
     fn shard_index() -> usize {
         thread_local! {
             static SHARD: usize = {
@@ -332,7 +331,6 @@ impl SummaryValue {
         SHARD.with(|idx| *idx)
     }
 
-    #[inline]
     fn observe(&self, value: f64) {
         let shard = &self.shards[Self::shard_index()];
         shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -570,7 +568,6 @@ impl ShardedHistogramValue {
         }
     }
 
-    #[inline]
     fn observe(&self, value: f64) {
         let shard = &self.shards[SummaryValue::shard_index()];
         shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1749,7 +1749,6 @@ lazy_static::lazy_static! {
 }
 
 /// Convert Duration to seconds.
-#[inline]
 fn duration_to_sec(d: Duration) -> f64 {
     let nanos = f64::from(d.subsec_nanos());
     // In most cases, we can't have so large Duration, so here just panic if overflow now.

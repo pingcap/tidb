@@ -1764,7 +1764,6 @@ impl KvRpcClient {
             .unwrap_or_default()
     }
 
-    #[inline]
     pub(crate) fn batch_metric_target_eq(&self, expected: &str) -> bool {
         self.connection
             .load()

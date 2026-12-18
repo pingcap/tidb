@@ -1383,7 +1383,6 @@ where
     GRPC_OPEN_TRACING_ENABLED.scope(enabled, future)
 }
 
-#[inline]
 pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
     if !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
@@ -1395,7 +1394,6 @@ pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata:
     injector(metadata);
 }
 
-#[inline]
 pub(crate) fn inject_grpc_trace_metadata(
     metadata: &mut tonic::metadata::MetadataMap,
     enabled: bool,
