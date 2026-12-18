@@ -32,11 +32,52 @@ func TestPoint(t *testing.T) {
 	bare, err := StoredToBare(stored)
 	require.NoError(t, err)
 	require.NoError(t, CheckBare(bare))
+	// PostGIS 3.6.1's ST_AsEWKB(ST_MakePoint(1, 2, 3)) and of (1, 2, 3, 4), with the SRID before
+	// the type, as the bare value holds it.
+	stored, err = Point(0, 1, 2, 3)
+	require.NoError(t, err)
+	require.Equal(t, "01000000000101000080000000000000F03F00000000000000400000000000000840", hexUpper(stored))
+	stored, err = Point(0, 1, 2, 3, 4)
+	require.NoError(t, err)
+	require.Equal(t, "010000000001010000C0000000000000F03F000000000000004000000000000008400000000000001040", hexUpper(stored))
+	require.NoError(t, CheckBare(stored[1:]))
+	_, err = Point(0, 1, 2, 3, 4, 5)
+	require.ErrorIs(t, err, ErrInvalid)
 	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
 		_, err := Point(0, v, 0)
 		require.ErrorIs(t, err, ErrInvalid)
 		_, err = Point(0, 0, v)
 		require.ErrorIs(t, err, ErrInvalid)
+		_, err = Point(0, 0, 0, v)
+		require.ErrorIs(t, err, ErrInvalid)
+		_, err = Point(0, 0, 0, 0, v)
+		require.ErrorIs(t, err, ErrInvalid)
+	}
+}
+
+func TestPointZM(t *testing.T) {
+	for b, want := range map[string][4]any{
+		"00000000010100000000000000000000F03F0000000000000040":                               {0.0, false, 0.0, false},
+		"000000000101000080000000000000F03F00000000000000400000000000000840":                 {3.0, true, 0.0, false},
+		"000000000101000040000000000000F03F00000000000000400000000000001040":                 {0.0, false, 4.0, true},
+		"0000000001010000C0000000000000F03F000000000000004000000000000008400000000000001040": {3.0, true, 4.0, true},
+	} {
+		z, hasZ, err := PointZ(mustHex(t, b))
+		require.NoError(t, err)
+		m, hasM, err := PointM(mustHex(t, b))
+		require.NoError(t, err)
+		require.Equal(t, want, [4]any{z, hasZ, m, hasM}, b)
+	}
+	for _, b := range []string{
+		"000000000101000080000000000000F87F000000000000F87F000000000000F87F",                         // POINT Z EMPTY
+		"0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F", // LINESTRING(0 0,1 1)
+		"000000000101000080000000000000F03F0000000000000040",                                         // cut short
+		"0000000001",
+	} {
+		_, _, err := PointZ(mustHex(t, b))
+		require.ErrorIs(t, err, ErrInvalid, b)
+		_, _, err = PointM(mustHex(t, b))
+		require.ErrorIs(t, err, ErrInvalid, b)
 	}
 }
 

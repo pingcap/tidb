@@ -57,6 +57,15 @@ const (
 	bareEmpty = "0x00000000010700000000000000"
 	// LINESTRING(0 0,1 1) as EWKB
 	ewkbLine = "0x01020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"
+	// As EWKB: POINT M (1 2 4), POINT Z EMPTY, LINESTRING ZM (1 2 3 4,5 6 7 8) and
+	// GEOMETRYCOLLECTION Z EMPTY
+	ewkbPointM      = "0x0101000040000000000000F03F00000000000000400000000000001040"
+	ewkbPointZEmpty = "0x0101000080000000000000F87F000000000000F87F000000000000F87F"
+	ewkbLineZM      = "0x01020000C002000000000000000000F03F000000000000004000000000000008400000000000001040000000000000144000000000000018400000000000001C400000000000002040"
+	ewkbCollectionZ = "0x010700008000000000"
+	// POINT Z (1 2 3) at 4326, and at longitude 200
+	bareZ4326   = "0xE61000000101000080000000000000F03F00000000000000400000000000000840"
+	bareZLon200 = "0xE610000001010000800000000000006940000000000000F03F0000000000000840"
 )
 
 // pointHex is HEX of a 2D point.
@@ -206,12 +215,15 @@ func TestGeometryPointCoordinates(t *testing.T) {
 		ST_Longitude(ST_SRID(Point(1, 2), 4326)), ST_Latitude(ST_SRID(Point(1, 2), 4326)), ST_X(` + bare0 + `), ST_Y(` + bare0 + `),
 		ST_X(` + bare4326 + `), ST_Y(` + bare4326 + `), ST_Latitude(` + bare4326 + `)`).Check(testkit.Rows("1.5 -2.5 2 1 1 2 1 2 2 1 2"))
 	tk.MustQuery("SELECT ST_X(NULL) IS NULL, ST_Y(NULL) IS NULL, ST_Latitude(NULL) IS NULL, ST_Longitude(NULL) IS NULL").Check(testkit.Rows("1 1 1 1"))
-	// TiDB only: a getter returns a number, so it reads POINT M as 2D, as PostGIS does.
+	// TiDB only: a getter returns a number, so it reads X and Y of a point with Z or M, as
+	// PostGIS does.
 	tk.MustQuery(`SELECT ST_X(ST_GeomFromEWKB(0x0101000040000000000000F03F00000000000000400000000000001040)),
 		ST_Y(ST_GeomFromEWKB(0x0101000040000000000000F03F00000000000000400000000000001040)),
 		ST_X(ST_GeomFromEWKB(0x0101000060E6100000000000000000F03F00000000000000400000000000001040)),
 		ST_Latitude(ST_GeomFromEWKB(0x0101000060E6100000000000000000F03F00000000000000400000000000001040)),
-		ST_Longitude(ST_GeomFromEWKB(0x0101000060E6100000000000000000F03F00000000000000400000000000001040))`).Check(testkit.Rows("1 2 2 2 1"))
+		ST_Longitude(ST_GeomFromEWKB(0x0101000060E6100000000000000000F03F00000000000000400000000000001040)),
+		ST_X(ST_MakePoint(1, 2, 3)), ST_Y(ST_MakePoint(1, 2, 3, 4)), ST_X(` + bareZ4326 + `), ST_Latitude(` + bareZ4326 + `),
+		ST_Longitude(ST_SRID(ST_MakePoint(1, 2, 3, 4), 4326))`).Check(testkit.Rows("1 2 2 2 1 1 2 2 2 1"))
 	tk.MustQuery(`SELECT ST_X(CAST(Point(1, 2) AS BINARY)), ST_Y(UNHEX(HEX(Point(1, 2)))), ST_SRID(CAST(ST_SRID(Point(1, 2), 4326) AS BINARY)),
 		ST_Latitude(CAST(ST_SRID(Point(1, 2), 4326) AS BINARY)), HEX(ST_X(CAST(Point(1, 2) AS BINARY), 5)),
 		HEX(ST_Longitude(CAST(ST_SRID(Point(1, 2), 4326) AS BINARY), 9)), HEX(ST_SRID(CAST(Point(1, 2) AS BINARY), 4326))`).Check(
@@ -263,10 +275,8 @@ func TestGeometryPointCoordinates(t *testing.T) {
 		"SELECT ST_Latitude(ST_SRID(Point(1, 2), 4269))":                                     noSRS,
 		"SELECT ST_X(ST_GeomFromEWKB(0x0101000020110F0000000000000000F03F0000000000000040))": noSRS,
 		"SELECT ST_X(CAST(ST_SRID(Point(1, 2), 12345) AS BINARY))":                           noSRS,
-		// TiDB only: Z, and POINT EMPTY.
-		"SELECT ST_X(ST_GeomFromEWKB(0x0101000080000000000000F03F00000000000000400000000000000840))":                invalid,
-		"SELECT ST_Latitude(ST_GeomFromEWKB(0x01010000A0E6100000000000000000F03F00000000000000400000000000000840))": invalid,
-		"SELECT ST_Y(ST_GeomFromEWKB(0x0101000000000000000000F87F000000000000F87F))":                                invalid,
+		// TiDB only: POINT EMPTY, which PostGIS reads as NULL.
+		"SELECT ST_Y(ST_GeomFromEWKB(0x0101000000000000000000F87F000000000000F87F))": invalid,
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
@@ -392,6 +402,138 @@ func TestGeometryPointColumns(t *testing.T) {
 		pointHex(4326, 1, 2) + " 2 " + pointHex(4326, 1, 5)))
 }
 
+// TestGeometryPointZM: TiDB only, as PostGIS 3.6.1, ST_Z and ST_M read a point's Z and M, NULL
+// for a point without them.
+func TestGeometryPointZM(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustQuery(`SELECT ST_Z(ST_MakePoint(1, 2, 3)), ST_M(ST_MakePoint(1, 2, 3)) IS NULL, ST_Z(ST_MakePoint(1, 2, 3, 4)),
+		ST_M(ST_MakePoint(1, 2, 3, 4)), ST_Z(Point(1, 2)) IS NULL, ST_M(Point(1, 2)) IS NULL, ST_Z(ST_GeomFromEWKB(` + ewkbPointM + `)) IS NULL,
+		ST_M(ST_GeomFromEWKB(` + ewkbPointM + `)), ST_Z(NULL) IS NULL, ST_M(NULL) IS NULL`).Check(testkit.Rows("3 1 3 4 1 1 1 4 1 1"))
+	// Z and M stay last on 4326, and no SRS axis order applies, so any SRID is read.
+	tk.MustQuery(`SELECT ST_Z(ST_SRID(ST_MakePoint(1, 2, 3), 4326)), ST_M(ST_SetSRID(ST_MakePoint(1, 2, 3, 4), 3857)), ST_Z(` + bareZ4326 + `),
+		ST_Z(CAST(ST_MakePoint(1, 2, -0.5) AS BINARY))`).Check(testkit.Rows("3 4 3 -0.5"))
+
+	invalid := sqlError{code: errno.ErrGISInvalidData, state: "22023"}
+	wrongType := sqlError{code: errno.ErrUnexpectedGeometryType, state: "22S01"}
+	paramCount := sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"}
+	for sql, want := range map[string]sqlError{
+		"SELECT ST_Z('abc')":                               invalid,
+		"SELECT ST_M(1)":                                   invalid,
+		"SELECT ST_Z(" + bareLine + ")":                    wrongType,
+		"SELECT ST_M(" + bareMultiPoint + ")":              wrongType,
+		"SELECT ST_Z(ST_GeomFromEWKB(" + ewkbLineZM + "))": wrongType,
+		// Bytes are range-checked on 4326, as in ST_SRID(g).
+		"SELECT ST_Z(" + bareZLon200 + ")": {code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"},
+		// As in ST_X, where PostGIS returns NULL.
+		"SELECT ST_Z(ST_GeomFromEWKB(" + ewkbPointZEmpty + "))": invalid,
+		"SELECT ST_Z()":               paramCount,
+		"SELECT ST_M(Point(1, 2), 1)": paramCount,
+	} {
+		requireSQLError(t, tk, sql, want)
+	}
+	for _, fn := range []string{"st_z", "st_m"} {
+		requireSQLError(t, tk, fmt.Sprintf("SELECT %s('abc')", fn), sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
+	}
+}
+
+// TestGeometryMakePoint: TiDB only, as PostGIS 3.6.1, ST_MakePoint(x, y [, z [, m]]) at SRID 0,
+// ST_Point(x, y [, srid]) and ST_SetSRID(g, srid), which follow ST_SRID(g, srid).
+func TestGeometryMakePoint(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// PostGIS 3.6.1's ST_AsEWKB of the same calls, with the SRID flag even for SRID 0, which
+	// TiDB's ST_AsEWKB always writes.
+	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_MakePoint(1, 2))), HEX(ST_AsEWKB(ST_MakePoint(1, 2, 3))), HEX(ST_AsEWKB(ST_MakePoint(1, 2, 3, 4))),
+		HEX(ST_AsEWKB(ST_Point(1, 2, 4326))), HEX(ST_AsEWKB(ST_SetSRID(ST_MakePoint(1, 2, 3), 4326)))`).Check(testkit.Rows(strings.Join([]string{
+		"010100002000000000000000000000F03F0000000000000040",
+		"01010000A000000000000000000000F03F00000000000000400000000000000840",
+		"01010000E000000000000000000000F03F000000000000004000000000000008400000000000001040",
+		"0101000020E6100000000000000000F03F0000000000000040",
+		"01010000A0E6100000000000000000F03F00000000000000400000000000000840"}, " ")))
+	tk.MustQuery(`SELECT HEX(ST_MakePoint(1, 2)), HEX(ST_Point(1, 2)), HEX(ST_Point(1, 2, 4326)), HEX(ST_Point('1', 2, '0')), ST_SRID(ST_Point(1, 2, 3857)),
+		HEX(ST_SetSRID(Point(1, 2), 4326)), HEX(ST_SetSRID(` + bare4326 + `, 0)), ST_SRID(ST_SetSRID(Point(1, 200), 12345))`).Check(testkit.Rows(strings.Join([]string{
+		pointHex(0, 1, 2), pointHex(0, 1, 2), pointHex(4326, 1, 2), pointHex(0, 1, 2), "3857", pointHex(4326, 1, 2), pointHex(0, 1, 2), "12345"}, " ")))
+	for _, e := range []string{
+		"ST_MakePoint(NULL, 1)", "ST_MakePoint(1, 2, NULL)", "ST_MakePoint(1, 2, 3, NULL)", "ST_Point(1, NULL)", "ST_Point(1, 2, NULL)",
+		"ST_Point(NULL, 2, -1)", "ST_SetSRID(NULL, 4326)", "ST_SetSRID(Point(1, 2), NULL)",
+	} {
+		tk.MustQuery("SELECT " + e + " IS NULL").Check(testkit.Rows("1"))
+	}
+	tk.MustExec("CREATE VIEW v AS SELECT ST_MakePoint(1, 2, 3) m, ST_Point(1, 2, 4326) p, ST_SetSRID(Point(1, 2), 4326) s")
+	tk.MustQuery("SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v' ORDER BY ORDINAL_POSITION").Check(
+		testkit.Rows("m point", "p point", "s geometry"))
+
+	latitude := sqlError{code: errno.ErrGeometryParamLatitudeOutOfRange, state: "22S03"}
+	longitude := sqlError{code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"}
+	srid := sqlError{code: errno.ErrDataOutOfRange, state: "22003"}
+	wrongArgs := sqlError{code: errno.ErrWrongArguments, state: "HY000"}
+	paramCount := sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"}
+	for sql, want := range map[string]sqlError{
+		// TiDB only: the range is checked on 4326, where PostGIS 3.6.1 accepts POINT(1 100).
+		"SELECT ST_Point(1, 100, 4326)":           latitude,
+		"SELECT ST_Point(200, 1, 4326)":           longitude,
+		"SELECT ST_SetSRID(Point(1, 100), 4326)":  latitude,
+		"SELECT ST_Point(1, 2, -1)":               srid,
+		"SELECT ST_Point(1, 2, 4294967296)":       srid,
+		"SELECT ST_SetSRID(Point(1, 2), -1)":      srid,
+		"SELECT ST_SetSRID('abc', 4326)":          {code: errno.ErrGISInvalidData, state: "22023"},
+		"SELECT ST_MakePoint(Point(1, 1), 1)":     wrongArgs,
+		"SELECT ST_Point(1, ST_MakePoint(1, 2))":  wrongArgs,
+		"SELECT ST_MakePoint(1)":                  paramCount,
+		"SELECT ST_MakePoint(1, 2, 3, 4, 5)":      paramCount,
+		"SELECT ST_Point(1)":                      paramCount,
+		"SELECT ST_Point(1, 2, 3, 4)":             paramCount,
+		"SELECT ST_SetSRID(Point(1, 2))":          paramCount,
+		"SELECT ST_SetSRID(Point(1, 2), 4326, 1)": paramCount,
+	} {
+		requireSQLError(t, tk, sql, want)
+	}
+	// ST_SetSRID is ST_SRID's setter, which its errors name.
+	requireSQLError(t, tk, "SELECT ST_SetSRID('abc', 4326)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_srid."})
+
+	// Executed twice, so that the second may come from the plan cache.
+	tk.MustExec("PREPARE s FROM 'SELECT HEX(ST_Point(?, ?, ?)), HEX(ST_AsEWKB(ST_MakePoint(?, ?, ?))), HEX(ST_SetSRID(ST_MakePoint(?, ?), ?))'")
+	tk.MustExec("SET @x = 1, @y = 2, @z = 3, @s = 4326")
+	for range 2 {
+		tk.MustQuery("EXECUTE s USING @x, @y, @s, @x, @y, @z, @x, @y, @s").Check(testkit.Rows(
+			pointHex(4326, 1, 2) + " 01010000A000000000000000000000F03F00000000000000400000000000000840 " + pointHex(4326, 1, 2)))
+	}
+}
+
+// TestGeometryDimensions: TiDB only, as PostGIS 3.6.1, ST_HasZ, ST_HasM and ST_CoordDim read the
+// root header of any geometry, empty or not.
+func TestGeometryDimensions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustQuery(`SELECT ST_HasZ(Point(1, 2)), ST_HasM(Point(1, 2)), ST_CoordDim(Point(1, 2)),
+		ST_HasZ(ST_MakePoint(1, 2, 3)), ST_HasM(ST_MakePoint(1, 2, 3)), ST_CoordDim(ST_MakePoint(1, 2, 3)),
+		ST_HasZ(ST_GeomFromEWKB(` + ewkbPointM + `)), ST_HasM(ST_GeomFromEWKB(` + ewkbPointM + `)), ST_CoordDim(ST_GeomFromEWKB(` + ewkbPointM + `)),
+		ST_CoordDim(ST_MakePoint(1, 2, 3, 4)), ST_CoordDim(ST_GeomFromEWKB(` + ewkbLineZM + `)),
+		ST_HasZ(ST_GeomFromEWKB(` + ewkbCollectionZ + `)), ST_HasM(ST_GeomFromEWKB(` + ewkbCollectionZ + `)),
+		ST_CoordDim(` + bareLine + `), ST_HasZ(` + bareZ4326 + `), ST_HasZ(NULL) IS NULL, ST_HasM(NULL) IS NULL, ST_CoordDim(NULL) IS NULL`).Check(
+		testkit.Rows("0 0 2 1 0 3 0 1 3 4 4 1 0 2 1 1 1 1"))
+
+	invalid := sqlError{code: errno.ErrGISInvalidData, state: "22023"}
+	for sql, want := range map[string]sqlError{
+		"SELECT ST_HasZ('abc')":              invalid,
+		"SELECT ST_CoordDim(1)":              invalid,
+		"SELECT ST_HasM(" + bareLon200 + ")": {code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"},
+		"SELECT ST_HasZ()":                   {code: errno.ErrWrongParamcountToNativeFct, state: "42000"},
+	} {
+		requireSQLError(t, tk, sql, want)
+	}
+	for _, fn := range []string{"st_hasz", "st_hasm", "st_coorddim"} {
+		requireSQLError(t, tk, fmt.Sprintf("SELECT %s('abc')", fn), sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
+	}
+}
+
 // TestGeometryPointResultTypes: MySQL 9.7.2 types ST_SRID(g) as a BIGINT of width 10.
 func TestGeometryPointResultTypes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
@@ -399,7 +541,8 @@ func TestGeometryPointResultTypes(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("CREATE TABLE t (g GEOMETRY, x DOUBLE)")
 	rs, err := tk.Exec(`SELECT Point(x, x), ST_SRID(g), ST_SRID(g, 4326), ST_X(g), ST_X(g, x), ST_Y(g), ST_Y(g, x),
-		ST_Latitude(g), ST_Latitude(g, x), ST_Longitude(g), ST_Longitude(g, x) FROM t`)
+		ST_Latitude(g), ST_Latitude(g, x), ST_Longitude(g), ST_Longitude(g, x), ST_MakePoint(x, x, x), ST_Point(x, x, 4326),
+		ST_SetSRID(g, 4326), ST_Z(g), ST_M(g), ST_HasZ(g), ST_HasM(g), ST_CoordDim(g) FROM t`)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rs.Close()) }()
 	got := make([]string, 0, len(rs.Fields()))
@@ -409,6 +552,7 @@ func TestGeometryPointResultTypes(t *testing.T) {
 	}
 	require.Equal(t, []string{
 		"geometry -1 0", "bigint 10 0", "geometry -1 0", "double 23 -1", "geometry -1 0", "double 23 -1", "geometry -1 0",
-		"double 23 -1", "geometry -1 0", "double 23 -1", "geometry -1 0",
+		"double 23 -1", "geometry -1 0", "double 23 -1", "geometry -1 0", "geometry -1 0", "geometry -1 0",
+		"geometry -1 0", "double 23 -1", "double 23 -1", "bigint 1 0", "bigint 1 0", "bigint 1 0",
 	}, got)
 }

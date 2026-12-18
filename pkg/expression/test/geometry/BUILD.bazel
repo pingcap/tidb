@@ -9,7 +9,7 @@ go_test(
         "point_test.go",
     ],
     flaky = True,
-    shard_count = 10,
+    shard_count = 13,
     deps = [
         "//pkg/config",
         "//pkg/errno",
