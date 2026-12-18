@@ -317,12 +317,23 @@ func TestMaskingPolicyDiagnosticsUnclassified(t *testing.T) {
 	root.MustExec("insert into ts values ('secret')")
 	root.MustExec("create masking policy ps on ts(c) as case when current_user() = 'root@%' then c else mask_full(c) end" + restrictOn)
 	root.MustExec("create user u2")
-	root.MustExec("grant select on test.* to u2")
+	root.MustExec("grant select on test.ti to u2")
+	root.MustExec("grant select on test.ts to u2")
 	reader := testkit.NewTestKit(t, root.Session().GetStore())
 	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "u2", Hostname: "%"}, nil, nil, nil))
 	reader.MustExec("use test")
 	reader.MustExec("set session tidb_enable_non_prepared_plan_cache = off")
 	root.MustExec("set session tidb_enable_non_prepared_plan_cache = off")
+
+	// LASTVAL resolves an evaluated name before checking sequence privileges.
+	lastval := "select 1 from ts where `lastval`(c) is null"
+	require.Equal(t, []string{"Error 1146 (42S02): Table '?.?' doesn't exist"}, maskingDiagnostics(reader, lastval))
+	require.Equal(t, []string{"Error 1146 (42S02): Table 'test.secret' doesn't exist"}, maskingDiagnostics(root, lastval))
+	root.MustExec("create sequence secret")
+	require.Equal(t, []string{"Error 1142 (42000): ? command denied to user '?'@'?' for table '?'"}, maskingDiagnostics(reader, lastval))
+	root.MustQuery(lastval).Check(testkit.Rows("1"))
+	root.MustExec("grant select on test.secret to u2")
+	reader.MustQuery(lastval).Check(testkit.Rows("1"))
 
 	now := "select 1 from (select c from ti limit 1) d where now(d.c) > '2000-01-01'"
 	for _, vectorized := range []string{"off", "on"} {

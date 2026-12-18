@@ -171,8 +171,16 @@ func (p *PhysicalTableScan) GetPlanCostVer2(taskType property.TaskType, option *
 	useLateMaterializationCost := p.StoreType == kv.TiFlash && len(p.LateMaterializationFilterCondition) > 0 && p.lateMaterializationSelectivity > 0
 	if useLateMaterializationCost {
 		filterRows := rows / p.lateMaterializationSelectivity
+		// Predicates such as BETWEEN reference a column twice, but TiFlash reads it once.
+		seen := make(map[int64]struct{})
 		cols := make([]*expression.Column, 0, len(p.Columns))
-		cols = expression.ExtractColumnsFromExpressions(cols, p.LateMaterializationFilterCondition, nil)
+		cols = expression.ExtractColumnsFromExpressions(cols, p.LateMaterializationFilterCondition, func(col *expression.Column) bool {
+			if _, ok := seen[col.UniqueID]; ok {
+				return false
+			}
+			seen[col.UniqueID] = struct{}{}
+			return true
+		})
 		lmRowSize := getAvgRowSize(p.StatsInfo(), cols)
 		totalRowCount := filterRows + TiFlashStartupRowPenalty
 		p.PlanCostVer2 = costusage.NewCostVer2(option, scanFactor,

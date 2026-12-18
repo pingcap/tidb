@@ -40,6 +40,7 @@ go_library(
         "//pkg/util/mathutil",
         "//pkg/util/ranger",
         "//pkg/util/set",
+        "//pkg/util/stringutil",
         "//pkg/util/tracing",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",
@@ -60,7 +61,7 @@ go_test(
     data = glob(["testdata/**"]),
     embed = [":cardinality"],
     flaky = True,
-    shard_count = 43,
+    shard_count = 45,
     deps = [
         "//pkg/config",
         "//pkg/domain",

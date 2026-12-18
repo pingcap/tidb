@@ -504,6 +504,42 @@ func TestResetStmtCtx(t *testing.T) {
 	require.Equal(t, errctx.NewContextWithLevels(levels, sc.EvalWarnAppender()), sc.ErrCtx())
 }
 
+func TestResetPreservesReferences(t *testing.T) {
+	preservedFields := []string{
+		"CTEStorageMap", "LockTableIDs", "TableStats", "RelatedTableIDs", "TblInfo2UnionScan",
+		"WarnHandler", "ExtraWarnHandler", "IndexUsageCollector", "mu", "stmtCache", "StaleTSOProvider",
+	}
+	for _, name := range preservedFields {
+		t.Run(name, func(t *testing.T) {
+			sc := stmtctx.NewStmtCtx()
+			field := reflect.ValueOf(sc).Elem().FieldByName(name)
+			require.True(t, field.IsValid(), "unknown StatementContext field %q", name)
+			// Use the constructor's reference when it supplies one.
+			if field.IsNil() {
+				switch field.Kind() {
+				case reflect.Map:
+					field.Set(reflect.MakeMap(field.Type()))
+				case reflect.Pointer:
+					field.Set(reflect.New(field.Type().Elem()))
+				case reflect.Interface:
+					field.Set(reflect.ValueOf(new(int)))
+				}
+			}
+			reference := func() reflect.Value {
+				if field.Kind() == reflect.Interface {
+					return field.Elem()
+				}
+				return field
+			}
+			require.False(t, field.IsNil())
+			want := reference().UnsafePointer()
+			require.True(t, sc.Reset())
+			require.False(t, field.IsNil())
+			require.Equal(t, want, reference().UnsafePointer())
+		})
+	}
+}
+
 func TestStmtCtxID(t *testing.T) {
 	sc := stmtctx.NewStmtCtx()
 	currentID := sc.CtxID()
@@ -643,6 +679,15 @@ func TestRedactMaskingDiagnostics(t *testing.T) {
 		{types.ErrTooBigScale.GenWithStackByArgs(123456789, "c", 30), "1425 Too big scale 123456789 specified for column 'c'. Maximum is 30.",
 			"1425 Too big scale ? specified for column '?'. Maximum is ?."},
 		{types.ErrTooBigPrecision.GenWithStackByArgs(123456789, "now", 6), "1426 Too-big precision ? specified for 'now'. Maximum is 6.", ""},
+		// Object names can be computed from data by sequence functions.
+		{dbterror.ClassSchema.Synthesize(mysql.ErrNoSuchTable, "Table '%s.%s' doesn't exist").GenWithStackByArgs("test", "secret"), "1146 Table 'test.secret' doesn't exist",
+			"1146 Table '?.?' doesn't exist"},
+		{dbterror.ClassExpression.Synthesize(mysql.ErrTableaccessDenied, "%s command denied to user '%s'@'%s' for table '%s'").GenWithStackByArgs("SELECT", "u", "%", "secret"), "1142 SELECT command denied to user 'u'@'%' for table 'secret'",
+			"1142 ? command denied to user '?'@'?' for table '?'"},
+		{dbterror.ClassSchema.Synthesize(mysql.ErrNoSuchTable, "Table 'test.secret' doesn't exist"), "1146 Table 'test.secret' doesn't exist",
+			"1146 Table '?.?' doesn't exist"},
+		{dbterror.ClassExpression.Synthesize(mysql.ErrTableaccessDenied, "SELECT command denied to user 'u'@'%' for table 'secret'"), "1142 SELECT command denied to user 'u'@'%' for table 'secret'",
+			"1142 ? command denied to user '?'@'?' for table '?'"},
 		// A message formatted by the store is rebuilt from the template of its
 		// code unless it is that template.
 		{dbterror.ClassTiKV.Synthesize(mysql.ErrDivisionByZero, "Division by 0"), "1365 Division by 0", ""},

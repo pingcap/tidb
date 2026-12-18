@@ -20,7 +20,9 @@ import (
 // fakeRawkvClient is a mock for rawkv.client
 type fakeRawkvClient struct {
 	rawkv.Client
-	kvs []kv.Entry
+	kvs        []kv.Entry
+	batchSizes []int
+	failNext   bool
 }
 
 func newFakeRawkvClient() *fakeRawkvClient {
@@ -35,6 +37,11 @@ func (f *fakeRawkvClient) BatchPut(
 	values [][]byte,
 	options ...rawkv.RawOption,
 ) error {
+	f.batchSizes = append(f.batchSizes, len(keys))
+	if f.failNext {
+		f.failNext = false
+		return errors.New("batch failed")
+	}
 	if len(keys) != len(values) {
 		return errors.Annotate(berrors.ErrInvalidArgument,
 			"the length of keys don't equal the length of values")
@@ -91,12 +98,51 @@ func TestRawKVBatchClient(t *testing.T) {
 }
 
 func TestRawKVBatchClientDuplicated(t *testing.T) {
+	t.Run("batch default versions by physical key", func(t *testing.T) {
+		ctx := context.Background()
+		const capacity = 64
+		sink := newFakeRawkvClient()
+		client := rawclient.NewRawKVBatchClient(sink, capacity)
+		defer client.Close()
+		client.SetColumnFamily("default")
+		var expected []kv.Entry
+		for ts := uint64(1); ts <= capacity; ts++ {
+			entry := kv.Entry{Key: codec.EncodeUintDesc([]byte("key"), ts), Value: []byte{byte(ts)}}
+			expected = append(expected, entry)
+			if ts == 1 {
+				require.NoError(t, client.Put(ctx, entry.Key, entry.Value, ts))
+			}
+			require.NoError(t, client.Put(ctx, entry.Key, entry.Value, ts))
+		}
+		require.NoError(t, client.PutRest(ctx))
+		require.Equal(t, []int{capacity}, sink.batchSizes)
+		require.ElementsMatch(t, expected, sink.kvs)
+	})
+
+	t.Run("retry a full default batch", func(t *testing.T) {
+		ctx := context.Background()
+		sink := newFakeRawkvClient()
+		client := rawclient.NewRawKVBatchClient(sink, 2)
+		defer client.Close()
+		client.SetColumnFamily("default")
+		first := kv.Entry{Key: codec.EncodeUintDesc([]byte("key"), 100), Value: []byte("first")}
+		second := kv.Entry{Key: codec.EncodeUintDesc([]byte("key"), 130), Value: []byte("second")}
+		require.NoError(t, client.Put(ctx, first.Key, first.Value, 100))
+		sink.failNext = true
+		require.EqualError(t, client.Put(ctx, second.Key, second.Value, 130), "batch failed")
+		require.Empty(t, sink.kvs)
+		require.NoError(t, client.Put(ctx, second.Key, second.Value, 130))
+		require.NoError(t, client.PutRest(ctx))
+		require.Equal(t, []int{2, 2}, sink.batchSizes)
+		require.ElementsMatch(t, []kv.Entry{first, second}, sink.kvs)
+	})
+
 	fakeRawkvClient := newFakeRawkvClient()
 	batchCount := 3
 	rawkvBatchClient := rawclient.NewRawKVBatchClient(fakeRawkvClient, batchCount)
 	defer rawkvBatchClient.Close()
 
-	rawkvBatchClient.SetColumnFamily("default")
+	rawkvBatchClient.SetColumnFamily("write")
 
 	kvs := []kv.Entry{
 		{Key: codec.EncodeUintDesc([]byte("key1"), 1), Value: []byte("v1")},
