@@ -730,7 +730,7 @@ var fieldTypeMergeRules = [29][29]byte{
 		// mysql.TypeNull         mysql.TypeTimestamp
 		mysql.TypeLonglong, mysql.TypeVarchar,
 		// mysql.TypeLonglong     mysql.TypeInt24
-		mysql.TypeLonglong, mysql.TypeLong,
+		mysql.TypeLonglong, mysql.TypeLonglong,
 		// mysql.TypeDate         mysql.TypeTime
 		mysql.TypeVarchar, mysql.TypeVarchar,
 		// mysql.TypeDatetime     mysql.TypeYear
