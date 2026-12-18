@@ -868,8 +868,8 @@ github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2 h1:mbAskLJ0oJf
 github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2/go.mod h1:2PfKggNGDuadAa0LElHrByyrz4JPZ9fFx6Gs7nx7ZZU=
 github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a h1:J/YdBZ46WKpXsxsW93SG+q0F8KI+yFrcIDT4c/RNoc4=
 github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a/go.mod h1:h4xBhSNtOeEosLJ4P7JyKXX7Cabg7AVkWCK5gV2vOrM=
-github.com/tikv/client-go/v2 v2.0.8-0.20261105030141-19ea779ec6a9 h1:tnEAi5KT1SAxccj4mUEjZyVNrC4Iae0pCHQxpADDsas=
-github.com/tikv/client-go/v2 v2.0.8-0.20261105030141-19ea779ec6a9/go.mod h1:XkjQupkgKR0F2CkrW32mWMfLHFQS8m1zUnb3dM3VmLM=
+github.com/tikv/client-go/v2 v2.0.8-0.20261216104459-8c360a4261e3 h1:KV0UXzQ7gFi/ziDv4g1FOM9vvSqH1qd8D87G3ql2Vx0=
+github.com/tikv/client-go/v2 v2.0.8-0.20261216104459-8c360a4261e3/go.mod h1:XkjQupkgKR0F2CkrW32mWMfLHFQS8m1zUnb3dM3VmLM=
 github.com/tikv/pd/client v0.0.0-20261104080702-f2e5cd84949f h1:N44PCpC6jeUu6KoVE7cmIqB1+iOE7W1Ck7pfs/Bvag4=
 github.com/tikv/pd/client v0.0.0-20261104080702-f2e5cd84949f/go.mod h1:WS/5ZIkkhlaXAHGIxe3cH0fzyNcldevTa08dCChWlPk=
 github.com/timakin/bodyclose v0.0.0-20240125160201-f835fa56326a h1:A6uKudFIfAEpoPdaal3aSqGxBzLyU8TqyXImLwo6dIo=

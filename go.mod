@@ -108,7 +108,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tdakkota/asciicheck v0.2.0
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
-	github.com/tikv/client-go/v2 v2.0.8-0.20261105030141-19ea779ec6a9
+	github.com/tikv/client-go/v2 v2.0.8-0.20261216104459-8c360a4261e3
 	github.com/tikv/pd/client v0.0.0-20261104080702-f2e5cd84949f
 	github.com/timakin/bodyclose v0.0.0-20240125160201-f835fa56326a
 	github.com/twmb/murmur3 v1.1.6

@@ -538,23 +538,33 @@ func (sc *StatementContext) Reset() bool {
 		}
 		defer sc.StaleTSOProvider.Unlock()
 	}
-	*sc = StatementContext{
-		ctxID:               contextutil.GenContextID(),
-		CTEStorageMap:       sc.CTEStorageMap,
-		LockTableIDs:        sc.LockTableIDs,
-		TableStats:          sc.TableStats,
-		MDLRelatedTableIDs:  sc.MDLRelatedTableIDs,
-		TblInfo2UnionScan:   sc.TblInfo2UnionScan,
-		WarnHandler:         sc.WarnHandler,
-		ExtraWarnHandler:    sc.ExtraWarnHandler,
-		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
-	}
-	sc.mu = sc.mu.reset()
-	sc.stmtCache = sc.stmtCache.reset()
-	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
+	// Save reused fields before zeroing in place. A nonzero struct literal
+	// referencing sc's own fields can require a full StatementContext temporary
+	// on the stack for every statement.
+	cteStorageMap := sc.CTEStorageMap
+	lockTableIDs := sc.LockTableIDs
+	tableStats := sc.TableStats
+	mdlRelatedTableIDs := sc.MDLRelatedTableIDs
+	tblInfo2UnionScan := sc.TblInfo2UnionScan
+	warnHandler := sc.WarnHandler
+	extraWarnHandler := sc.ExtraWarnHandler
+	indexUsageCollector := sc.IndexUsageCollector
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSOProvider := sc.StaleTSOProvider
+	*sc = StatementContext{}
+	sc.ctxID = contextutil.GenContextID()
+	sc.CTEStorageMap = cteStorageMap
+	sc.LockTableIDs = lockTableIDs
+	sc.TableStats = tableStats
+	sc.MDLRelatedTableIDs = mdlRelatedTableIDs
+	sc.TblInfo2UnionScan = tblInfo2UnionScan
+	sc.WarnHandler = warnHandler
+	sc.ExtraWarnHandler = extraWarnHandler
+	sc.IndexUsageCollector = indexUsageCollector
+	sc.mu = mu.reset()
+	sc.stmtCache = stmtCache.reset()
+	sc.StaleTSOProvider = staleTSOProvider.reset()
 	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc)
 	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc)
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)

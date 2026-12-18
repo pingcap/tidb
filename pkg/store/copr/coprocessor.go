@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +47,12 @@ import (
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/driver/options"
 	util2 "github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/paging"
-	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/pingcap/tidb/pkg/util/trxevents"
 	"github.com/pingcap/tipb/go-tipb"
@@ -450,10 +450,12 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	tasks := builder.build()
 	elapsed := time.Since(start)
 	if elapsed > time.Millisecond*500 {
-		logutil.BgLogger().Warn("buildCopTasks takes too much time",
-			zap.Duration("elapsed", elapsed),
-			zap.Int("range len", rangesLen),
-			zap.Int("task len", len(tasks)))
+		coldpath.Run(func() {
+			logutil.BgLogger().Warn("buildCopTasks takes too much time",
+				zap.Duration("elapsed", elapsed),
+				zap.Int("range len", rangesLen),
+				zap.Int("task len", len(tasks)))
+		})
 	}
 	if opt.elapsed != nil {
 		*opt.elapsed = *opt.elapsed + elapsed
@@ -838,10 +840,7 @@ func (worker *copIteratorWorker) run(ctx context.Context) {
 		})
 		worker.wg.Done()
 	}()
-	// 16KB ballast helps grow the stack to the requirement of copIteratorWorker.
-	// This reduces the `morestack` call during the execution of `handleTask`, thus improvement the efficiency of TiDB.
-	// TODO: remove ballast after global pool is applied.
-	ballast := make([]byte, 16*size.KB)
+	hack.GrowStack16K()
 	for task := range worker.taskCh {
 		respCh := worker.respChan
 		if respCh == nil {
@@ -860,7 +859,6 @@ func (worker *copIteratorWorker) run(ctx context.Context) {
 			return
 		}
 	}
-	runtime.KeepAlive(ballast)
 }
 
 // open starts workers and sender goroutines.
@@ -1426,6 +1424,7 @@ const (
 	minLogKVProcessTime = 100
 )
 
+//go:noinline
 func (worker *copIteratorWorker) logTimeCopTask(costTime time.Duration, task *copTask, bo *Backoffer, resp *coprocessor.Response) {
 	logStr := fmt.Sprintf("[TIME_COP_PROCESS] resp_time:%s txnStartTS:%d region_id:%d store_addr:%s", costTime, worker.req.StartTs, task.region.GetID(), task.storeAddr)
 	if worker.kvclient.Stats != nil {
@@ -1551,27 +1550,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.R
 		return worker.handleBatchRemainsOnErr(bo, rpcCtx, []*copTask{task}, resp.pbResp, task)
 	}
 	if otherErr := resp.pbResp.GetOtherError(); otherErr != "" {
-		err := errors.Errorf("other error: %s", otherErr)
-
-		firstRangeStartKey := task.ranges.At(0).StartKey
-		lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
-
-		logutil.Logger(bo.GetCtx()).Warn("other error",
-			zap.Uint64("txnStartTS", worker.req.StartTs),
-			zap.Uint64("regionID", task.region.GetID()),
-			zap.Uint64("regionVer", task.region.GetVer()),
-			zap.Uint64("regionConfVer", task.region.GetConfVer()),
-			zap.Uint64("bucketsVer", task.bucketsVer),
-			zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
-			zap.Int("rangeNums", task.ranges.Len()),
-			zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-			zap.ByteString("lastRangeEndKey", lastRangeEndKey),
-			zap.String("storeAddr", task.storeAddr),
-			zap.String("error", otherErr))
-		if strings.Contains(err.Error(), "write conflict") {
-			return nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
-		}
-		return nil, errors.Trace(err)
+		return nil, worker.handleCopOtherError(bo, task, resp, otherErr)
 	}
 	// When the request is using paging API, the `Range` is not nil.
 	if resp.pbResp.Range != nil {
@@ -1667,18 +1646,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 			batchResp.RegionError = &errorpb.Error{}
 		})
 		if regionErr := batchResp.GetRegionError(); regionErr != nil {
-			errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
-			if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
-				return batchRespList, nil, errors.Trace(err)
-			}
-			remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
-				req:                         worker.req,
-				cache:                       worker.store.GetRegionCache(),
-				respChan:                    false,
-				eventCb:                     task.eventCb,
-				ignoreTiKVClientReadTimeout: true,
-			})
+			remains, err := worker.handleBatchCopRegionError(bo, task, regionErr)
 			if err != nil {
 				return batchRespList, nil, err
 			}
@@ -1695,28 +1663,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 			continue
 		}
 		if otherErr := batchResp.GetOtherError(); otherErr != "" {
-			err := errors.Errorf("other error: %s", otherErr)
-
-			firstRangeStartKey := task.ranges.At(0).StartKey
-			lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
-
-			logutil.Logger(bo.GetCtx()).Warn("other error",
-				zap.Uint64("txnStartTS", worker.req.StartTs),
-				zap.Uint64("regionID", task.region.GetID()),
-				zap.Uint64("regionVer", task.region.GetVer()),
-				zap.Uint64("regionConfVer", task.region.GetConfVer()),
-				zap.Uint64("bucketsVer", task.bucketsVer),
-				// TODO: add bucket version in log
-				//zap.Uint64("latestBucketsVer", batchResp.GetLatestBucketsVersion()),
-				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
-				zap.String("storeAddr", task.storeAddr),
-				zap.Error(err))
-			if strings.Contains(err.Error(), "write conflict") {
-				return batchRespList, nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
-			}
-			return batchRespList, nil, errors.Trace(err)
+			return batchRespList, nil, worker.handleBatchCopOtherError(bo, task, otherErr)
 		}
 		if err := worker.handleCollectExecutionInfo(bo, dummyRPCCtx, resp); err != nil {
 			return batchRespList, nil, err
@@ -1729,19 +1676,21 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 		// when the error is generated by client or a load-based server busy,
 		// response is empty by design, skip warning for this case.
 		if len(batchResps) != 0 {
-			firstRangeStartKey := task.ranges.At(0).StartKey
-			lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
-			logutil.Logger(bo.GetCtx()).Error("response of batched task missing",
-				zap.Uint64("id", task.taskID),
-				zap.Uint64("txnStartTS", worker.req.StartTs),
-				zap.Uint64("regionID", task.region.GetID()),
-				zap.Uint64("regionVer", task.region.GetVer()),
-				zap.Uint64("regionConfVer", task.region.GetConfVer()),
-				zap.Uint64("bucketsVer", task.bucketsVer),
-				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
-				zap.String("storeAddr", task.storeAddr))
+			coldpath.Run(func() {
+				firstRangeStartKey := task.ranges.At(0).StartKey
+				lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
+				logutil.Logger(bo.GetCtx()).Error("response of batched task missing",
+					zap.Uint64("id", task.taskID),
+					zap.Uint64("txnStartTS", worker.req.StartTs),
+					zap.Uint64("regionID", task.region.GetID()),
+					zap.Uint64("regionVer", task.region.GetVer()),
+					zap.Uint64("regionConfVer", task.region.GetConfVer()),
+					zap.Uint64("bucketsVer", task.bucketsVer),
+					zap.Int("rangeNums", task.ranges.Len()),
+					zap.ByteString("firstRangeStartKey", firstRangeStartKey),
+					zap.ByteString("lastRangeEndKey", lastRangeEndKey),
+					zap.String("storeAddr", task.storeAddr))
+			})
 		}
 		appendRemainTasks(t.task)
 	}
@@ -1751,17 +1700,92 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 			return batchRespList, nil, errors.New("store batched coprocessor with server is busy error shouldn't contain responses")
 		}
 		busyThresholdFallback = true
-		handler := newBatchTaskBuilder(bo, worker.req, worker.store.GetRegionCache(), kv.ReplicaReadFollower)
-		for _, task := range remainTasks {
-			// do not set busy threshold again.
-			task.busyThreshold = 0
-			if err = handler.handle(task); err != nil {
-				return batchRespList, nil, err
-			}
+		remainTasks, err = worker.rebuildBatchTasksForFollowerFallback(bo, remainTasks)
+		if err != nil {
+			return batchRespList, nil, err
 		}
-		remainTasks = handler.build()
 	}
 	return batchRespList, remainTasks, nil
+}
+
+//go:noinline
+func (worker *copIteratorWorker) handleCopOtherError(bo *Backoffer, task *copTask, resp *copResponse, otherErr string) error {
+	err := errors.Errorf("other error: %s", otherErr)
+
+	firstRangeStartKey := task.ranges.At(0).StartKey
+	lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
+
+	logutil.Logger(bo.GetCtx()).Warn("other error",
+		zap.Uint64("txnStartTS", worker.req.StartTs),
+		zap.Uint64("regionID", task.region.GetID()),
+		zap.Uint64("regionVer", task.region.GetVer()),
+		zap.Uint64("regionConfVer", task.region.GetConfVer()),
+		zap.Uint64("bucketsVer", task.bucketsVer),
+		zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
+		zap.Int("rangeNums", task.ranges.Len()),
+		zap.ByteString("firstRangeStartKey", firstRangeStartKey),
+		zap.ByteString("lastRangeEndKey", lastRangeEndKey),
+		zap.String("storeAddr", task.storeAddr),
+		zap.String("error", otherErr))
+	if strings.Contains(err.Error(), "write conflict") {
+		return kv.ErrWriteConflict.FastGen("%s", otherErr)
+	}
+	return errors.Trace(err)
+}
+
+//go:noinline
+func (worker *copIteratorWorker) handleBatchCopRegionError(bo *Backoffer, task *copTask, regionErr *errorpb.Error) ([]*copTask, error) {
+	errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
+		task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
+	if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
+		return nil, errors.Trace(err)
+	}
+	return buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
+		req:                         worker.req,
+		cache:                       worker.store.GetRegionCache(),
+		respChan:                    false,
+		eventCb:                     task.eventCb,
+		ignoreTiKVClientReadTimeout: true,
+	})
+}
+
+//go:noinline
+func (worker *copIteratorWorker) handleBatchCopOtherError(bo *Backoffer, task *copTask, otherErr string) error {
+	err := errors.Errorf("other error: %s", otherErr)
+
+	firstRangeStartKey := task.ranges.At(0).StartKey
+	lastRangeEndKey := task.ranges.At(task.ranges.Len() - 1).EndKey
+
+	logutil.Logger(bo.GetCtx()).Warn("other error",
+		zap.Uint64("txnStartTS", worker.req.StartTs),
+		zap.Uint64("regionID", task.region.GetID()),
+		zap.Uint64("regionVer", task.region.GetVer()),
+		zap.Uint64("regionConfVer", task.region.GetConfVer()),
+		zap.Uint64("bucketsVer", task.bucketsVer),
+		// TODO: add bucket version in log
+		//zap.Uint64("latestBucketsVer", batchResp.GetLatestBucketsVersion()),
+		zap.Int("rangeNums", task.ranges.Len()),
+		zap.ByteString("firstRangeStartKey", firstRangeStartKey),
+		zap.ByteString("lastRangeEndKey", lastRangeEndKey),
+		zap.String("storeAddr", task.storeAddr),
+		zap.Error(err))
+	if strings.Contains(err.Error(), "write conflict") {
+		return kv.ErrWriteConflict.FastGen("%s", otherErr)
+	}
+	return errors.Trace(err)
+}
+
+//go:noinline
+func (worker *copIteratorWorker) rebuildBatchTasksForFollowerFallback(bo *Backoffer, remainTasks []*copTask) ([]*copTask, error) {
+	handler := newBatchTaskBuilder(bo, worker.req, worker.store.GetRegionCache(), kv.ReplicaReadFollower)
+	for _, task := range remainTasks {
+		// do not set busy threshold again.
+		task.busyThreshold = 0
+		if err := handler.handle(task); err != nil {
+			return nil, err
+		}
+	}
+	return handler.build(), nil
 }
 
 func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockErr *kvrpcpb.LockInfo, task *copTask) error {
