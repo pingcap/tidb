@@ -151,10 +151,12 @@ type wkbGen struct {
 	// big is the chance that a geometry below the root is big-endian.
 	big float64
 
-	// What the generator knows about the last root geometry, for ParseColumnValue:
-	// canon is its canonical form (little-endian, POINT EMPTY as quietNaN), env bounds
-	// its positions, and short says it has a linestring of 1 point or a ring of 1 to 3.
+	// What the generator knows about the last root geometry, for ParseColumnValue and
+	// Force2D: canon is its canonical form (little-endian, POINT EMPTY as quietNaN), flat
+	// is canon without Z and M, env bounds its positions, and short says it has a
+	// linestring of 1 point or a ring of 1 to 3.
 	canon []byte
+	flat  []byte
 	env   Envelope
 	short bool
 }
@@ -169,7 +171,7 @@ func (g *wkbGen) position(x, y float64) {
 	g.env.MaxX, g.env.MaxY = max(g.env.MaxX, x), max(g.env.MaxY, y)
 }
 
-// float64s appends n random positions to b in order and to canon.
+// float64s appends n random positions to b in order, to canon and, X and Y only, to flat.
 func (g *wkbGen) float64s(b []byte, order binary.AppendByteOrder, n int) []byte {
 	dim := g.d.size() / 8
 	var x float64
@@ -183,6 +185,9 @@ func (g *wkbGen) float64s(b []byte, order binary.AppendByteOrder, n int) []byte 
 		}
 		b = order.AppendUint64(b, math.Float64bits(f))
 		g.canon = binary.LittleEndian.AppendUint64(g.canon, math.Float64bits(f))
+		if i%dim < 2 {
+			g.flat = binary.LittleEndian.AppendUint64(g.flat, math.Float64bits(f))
+		}
 	}
 	return b
 }
@@ -220,7 +225,7 @@ func (g *wkbGen) float() float64 {
 // is big-endian.
 func (g *wkbGen) geometry(typ GeomType, depth int) (b []byte, bigEndian bool) {
 	if depth == 1 {
-		g.canon, g.env, g.short = nil, Envelope{}, false
+		g.canon, g.flat, g.env, g.short = nil, nil, Envelope{}, false
 	}
 	var order binary.AppendByteOrder = binary.LittleEndian
 	orderByte := byteOrderLittle
@@ -228,13 +233,18 @@ func (g *wkbGen) geometry(typ GeomType, depth int) (b []byte, bigEndian bool) {
 		order, orderByte = binary.BigEndian, byteOrderBig
 		bigEndian = true
 	}
-	uint32s := func(v uint32) {
+	word := func(v uint32) {
 		b = order.AppendUint32(b, v)
 		g.canon = binary.LittleEndian.AppendUint32(g.canon, v)
 	}
+	uint32s := func(v uint32) {
+		word(v)
+		g.flat = binary.LittleEndian.AppendUint32(g.flat, v)
+	}
 	b = append(b, orderByte)
 	g.canon = append(g.canon, byteOrderLittle)
-	uint32s(uint32(typ) | flagsOf(g.d))
+	word(uint32(typ) | flagsOf(g.d))
+	g.flat = binary.LittleEndian.AppendUint32(append(g.flat, byteOrderLittle), uint32(typ))
 	isEmpty := typ != TypeGeometryCollection && g.rnd.Float64() < g.empty
 	// positions writes n positions, of which a linestring or ring needs least.
 	positions := func(n, least int) {
@@ -245,9 +255,12 @@ func (g *wkbGen) geometry(typ GeomType, depth int) (b []byte, bigEndian bool) {
 	switch typ {
 	case TypePoint:
 		if isEmpty {
-			for range g.d.size() / 8 {
+			for i := range g.d.size() / 8 {
 				b = order.AppendUint64(b, nanBits[g.rnd.IntN(len(nanBits))])
 				g.canon = binary.LittleEndian.AppendUint64(g.canon, quietNaN)
+				if i < 2 {
+					g.flat = binary.LittleEndian.AppendUint64(g.flat, quietNaN)
+				}
 			}
 		} else {
 			b = g.float64s(b, order, 1)
