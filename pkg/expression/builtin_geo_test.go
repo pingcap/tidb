@@ -31,15 +31,31 @@ func TestGeometryFunctionCorruptStoredValue(t *testing.T) {
 	tp := types.NewFieldType(mysql.TypeGeometry)
 	tp.SetCharset(charset.CharsetBin)
 	tp.SetCollate(charset.CollationBin)
-	for _, fn := range []string{ast.StAsBinary, ast.StAsEWKB} {
+	for _, fn := range []string{ast.StAsText, ast.StAsBinary, ast.StAsEWKB} {
 		f, err := geometryFuncs[fn].getFunction(ctx, []Expression{&Column{RetType: tp, Index: 0}})
 		require.NoError(t, err)
-		// No version byte, an unknown one, and a root header cut short.
-		for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}, {0x01}, {0x01, 0xE6, 0x10, 0, 0, 0x01}} {
+		eval := func(stored []byte) error {
 			input := chunk.NewChunkWithCapacity([]*types.FieldType{tp}, 1)
 			input.AppendBytes(0, stored)
 			_, _, err := f.evalString(ctx, input.GetRow(0))
+			return err
+		}
+		// No version byte, an unknown one, and a root header cut short.
+		for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}, {0x01}, {0x01, 0xE6, 0x10, 0, 0, 0x01}} {
+			err := eval(stored)
 			require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%s %x: %v", fn, stored, err)
+		}
+		// A body cut short, or with a count past its end; ST_AsEWKB copies the body unread.
+		if fn == ast.StAsEWKB {
+			continue
+		}
+		for _, stored := range [][]byte{
+			{0x01, 0, 0, 0, 0, 0x01, 0x01, 0, 0, 0},
+			{0x01, 0, 0, 0, 0, 0x01, 0x02, 0, 0, 0, 5, 0, 0, 0},
+			{0x01, 0, 0, 0, 0, 0x01, 0x07, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F},
+		} {
+			err := eval(stored)
+			require.True(t, ErrGISInvalidData.Equal(err), "%s %x: %v", fn, stored, err)
 		}
 	}
 }

@@ -175,7 +175,7 @@ func TestParseWKT(t *testing.T) {
 
 func TestWriteWKT(t *testing.T) {
 	// A double is the shortest form that reads back, in exponent notation from 1e15 and
-	// below 1e-15 in magnitude, as MySQL 9.7.2 writes it.
+	// below 1e-15 in magnitude or past 25 characters, as MySQL 9.7.2 writes it.
 	for _, c := range []struct {
 		x, y float64
 		want string
@@ -192,6 +192,9 @@ func TestWriteWKT(t *testing.T) {
 		{999999999999999.9, 99999999999999.99, "POINT(999999999999999.9 99999999999999.98)"},
 		{1.5e300, -2.5e-300, "POINT(1.5e300 -2.5e-300)"},
 		{100000, 0.0001, "POINT(100000 0.0001)"},
+		{1.234567890123456e-8, -8.61761802021e-11, "POINT(0.00000001234567890123456 -0.0000000000861761802021)"},
+		{9.999999999999999e-9, -9.69343247558e-12, "POINT(9.999999999999999e-9 -9.69343247558e-12)"},
+		{-3.2831897972425263e-7, 2.018213608446e-12, "POINT(-3.2831897972425263e-7 2.018213608446e-12)"},
 	} {
 		out, err := ToWKT(bareOf(0, le(TypePoint, dimsXY, coords(c.x, c.y))), false)
 		require.NoError(t, err)

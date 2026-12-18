@@ -376,53 +376,48 @@ func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 	return nil
 }
 
-// ToWKT writes a bare value that ParseColumnValue accepted as ST_AsText returns it: MySQL's
-// WKT with PostGIS's Z, M and ZM markers, X and Y swapped if swapXY. An empty geometry other
-// than GEOMETRYCOLLECTION EMPTY is ErrInvalid.
+// ToWKT writes a bare value as ST_AsText returns it: MySQL's WKT with PostGIS's Z, M and ZM
+// markers, X and Y swapped if swapXY. A malformed value, or an empty geometry other than
+// GEOMETRYCOLLECTION EMPTY, is ErrInvalid.
 func ToWKT(bare []byte, swapXY bool) (string, error) {
-	w := wktWriter{b: bare[sridSize:], swap: swapXY, buf: make([]byte, 0, 2*len(bare))}
-	if err := w.geometry(); err != nil {
+	if len(bare) < sridSize {
+		return "", ErrInvalid
+	}
+	w := wktWriter{c: cursor{buf: bare[sridSize:]}, swap: swapXY, buf: make([]byte, 0, 2*len(bare))}
+	if err := w.geometry(1, anyType, dimsXY); err != nil {
 		return "", err
+	}
+	if w.c.pos != len(w.c.buf) {
+		return "", ErrInvalid
 	}
 	return string(w.buf), nil
 }
 
+// wktWriter reads with the validator's checks, so a corrupt stored value is an error.
 type wktWriter struct {
-	b    []byte
-	pos  int
+	c    cursor
 	swap bool
 	buf  []byte
 }
 
-func (w *wktWriter) count() int {
-	n := int(binary.LittleEndian.Uint32(w.b[w.pos:]))
-	w.pos += 4
-	return n
-}
-
-func (w *wktWriter) header() (GeomType, dims) {
-	typ, d, _, _ := splitType(binary.LittleEndian.Uint32(w.b[w.pos+1:]))
-	w.pos += 5
-	return typ, d
-}
-
 // float writes the shortest decimal that reads back, in exponent notation from 1e15 and below
-// 1e-15 in magnitude.
+// 1e-15 in magnitude, or where the fixed form would pass 25 characters.
 func (w *wktWriter) float(f float64) {
-	if a := math.Abs(f); a >= 1e15 || (a != 0 && a < 1e-15) {
-		start := len(w.buf)
-		w.buf = strconv.AppendFloat(w.buf, f, 'e', -1, 64)
-		// Go writes a positive exponent with a plus sign, MySQL without.
-		if i := bytes.IndexByte(w.buf[start:], '+'); i >= 0 {
-			w.buf = append(w.buf[:start+i], w.buf[start+i+1:]...)
+	start := len(w.buf)
+	if a := math.Abs(f); a < 1e15 && (a == 0 || a >= 1e-15) {
+		if w.buf = strconv.AppendFloat(w.buf, f, 'f', -1, 64); len(w.buf)-start <= 25 {
+			return
 		}
-		return
 	}
-	w.buf = strconv.AppendFloat(w.buf, f, 'f', -1, 64)
+	w.buf = strconv.AppendFloat(w.buf[:start], f, 'e', -1, 64)
+	// Go writes the exponent with a sign and two digits or more, MySQL with neither.
+	e := start + bytes.IndexByte(w.buf[start:], 'e') + 1
+	exp, _ := strconv.Atoi(string(w.buf[e:]))
+	w.buf = strconv.AppendInt(w.buf[:e], int64(exp), 10)
 }
 
-func (w *wktWriter) position(d dims) {
-	at := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(w.b[w.pos+8*i:])) }
+func (w *wktWriter) position(p []byte) {
+	at := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(p[8*i:])) }
 	x, y := at(0), at(1)
 	if w.swap {
 		x, y = y, x
@@ -430,11 +425,10 @@ func (w *wktWriter) position(d dims) {
 	w.float(x)
 	w.buf = append(w.buf, ' ')
 	w.float(y)
-	for i := 2; i < d.size()/8; i++ {
+	for i := 2; i < len(p)/8; i++ {
 		w.buf = append(w.buf, ' ')
 		w.float(at(i))
 	}
-	w.pos += d.size()
 }
 
 // keyword writes name, and for Z or M PostGIS's spelling: "POINT Z (".
@@ -444,11 +438,12 @@ func (w *wktWriter) keyword(name string, d dims) {
 }
 
 func (w *wktWriter) point(d dims) error {
-	if !finite(w.b[w.pos : w.pos+d.size()]) {
+	p, err := w.c.next(d.size())
+	if err != nil || !finite(p) {
 		return ErrInvalid
 	}
 	w.buf = append(w.buf, '(')
-	w.position(d)
+	w.position(p)
 	w.buf = append(w.buf, ')')
 	return nil
 }
@@ -472,14 +467,25 @@ func (w *wktWriter) list(n int, item func() error) error {
 }
 
 func (w *wktWriter) line(d dims) error {
-	return w.list(w.count(), func() error {
-		w.position(d)
-		return nil
+	n, err := w.c.count(d.size())
+	if err != nil {
+		return err
+	}
+	return w.list(n, func() error {
+		p, err := w.c.next(d.size())
+		if err == nil {
+			w.position(p)
+		}
+		return err
 	})
 }
 
 func (w *wktWriter) polygon(d dims) error {
-	return w.list(w.count(), func() error { return w.line(d) })
+	n, err := w.c.count(4)
+	if err != nil {
+		return err
+	}
+	return w.list(n, func() error { return w.line(d) })
 }
 
 var wktNames = [...]string{
@@ -488,9 +494,26 @@ var wktNames = [...]string{
 	TypeMultiPolygon: "MULTIPOLYGON", TypeGeometryCollection: "GEOMETRYCOLLECTION",
 }
 
-func (w *wktWriter) geometry() error {
-	typ, d := w.header()
-	w.keyword(wktNames[typ], d)
+// geometry writes one geometry; want and parentDims are what its parent requires. A MULTI
+// type's members are written without their keyword.
+func (w *wktWriter) geometry(depth int, want GeomType, parentDims dims) error {
+	if depth > MaxDepth {
+		return ErrInvalid
+	}
+	if err := w.c.littleEndian(); err != nil {
+		return err
+	}
+	word, err := w.c.uint32()
+	if err != nil {
+		return err
+	}
+	typ, d, hasSRID, ok := splitType(word)
+	if !ok || hasSRID || depth > 1 && (d != parentDims || want != anyType && typ != want) {
+		return ErrInvalid
+	}
+	if want == anyType {
+		w.keyword(wktNames[typ], d)
+	}
 	switch typ {
 	case TypePoint:
 		return w.point(d)
@@ -499,7 +522,10 @@ func (w *wktWriter) geometry() error {
 	case TypePolygon:
 		return w.polygon(d)
 	}
-	n := w.count()
+	n, err := w.c.count(5)
+	if err != nil {
+		return err
+	}
 	if typ == TypeGeometryCollection && n == 0 {
 		// The Z and M markers end in a space.
 		if d == dimsXY {
@@ -508,18 +534,5 @@ func (w *wktWriter) geometry() error {
 		w.buf = append(w.buf, "EMPTY"...)
 		return nil
 	}
-	return w.list(n, func() error {
-		switch typ {
-		case TypeMultiPoint:
-			w.header()
-			return w.point(d)
-		case TypeMultiLineString:
-			w.header()
-			return w.line(d)
-		case TypeMultiPolygon:
-			w.header()
-			return w.polygon(d)
-		}
-		return w.geometry()
-	})
+	return w.list(n, func() error { return w.geometry(depth+1, memberTypeOf(typ), d) })
 }
