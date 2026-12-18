@@ -96,7 +96,8 @@ func TestConvertColumnInfo(t *testing.T) {
 	colInfo = column.ConvertColumnInfo(&resultField)
 	require.Equal(t, uint32(4), colInfo.ColumnLength)
 
-	// A geometry column has the BLOB flag besides BINARY, as MySQL 9.7.2 sends it.
+	// A geometry column has the BLOB flag besides BINARY, and an expression BINARY alone, as
+	// MySQL 9.7.2 sends them.
 	ftg := types.NewFieldTypeBuilder()
 	ftg.SetType(mysql.TypeGeometry).SetFlag(mysql.BinaryFlag).SetCharset(charset.CharsetBin).SetCollate(charset.CollationBin)
 	resultField = resolve.ResultField{
@@ -107,6 +108,9 @@ func TestConvertColumnInfo(t *testing.T) {
 	}
 	colInfo = column.ConvertColumnInfo(&resultField)
 	require.Equal(t, uint16(mysql.BlobFlag|mysql.BinaryFlag), colInfo.Flag)
+	resultField.EmptyOrgName = true
+	colInfo = column.ConvertColumnInfo(&resultField)
+	require.Equal(t, uint16(mysql.BinaryFlag), colInfo.Flag)
 
 	// Test unspecified length
 	for _, tp := range []byte{
