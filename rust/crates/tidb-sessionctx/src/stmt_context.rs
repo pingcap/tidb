@@ -1057,6 +1057,7 @@ struct ReusableStmtCells {
     has_physical_table_reader: Arc<AtomicBool>,
     chunk_alloc_valid: Arc<AtomicBool>,
     cop_warnings: WarningCollector,
+    paging_size_bytes: Arc<OnceLock<u64>>,
     cop_lite_worker: Arc<AtomicBool>,
 }
 
@@ -1104,6 +1105,7 @@ impl ReusableStmtCells {
             chunk_alloc_valid: Arc::default(),
             cop_warnings: WarningCollector::new(),
             cop_lite_worker: Arc::default(),
+            paging_size_bytes: Arc::default(),
         }
     }
 }
@@ -1388,6 +1390,10 @@ pub struct StmtContextSessionState {
     /// The session-lifetime cells and callbacks every statement context of
     /// the session shares ([`StmtSessionHandles`]).
     pub handles: Arc<StmtSessionHandles>,
+    /// Go `StmtCtx.KvExecCounter`: the statement's Top SQL KV-execution
+    /// counter, owned by its observation (a context outside a session gets
+    /// its own).
+    pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// The current statement's MPP owner, also retained across execution retries.
     pub mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     /// Current domain/server-info identity used when building MPP executors.
@@ -1473,6 +1479,7 @@ impl Default for StmtContextSessionState {
     fn default() -> Self {
         Self {
             handles: Arc::default(),
+            kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_query_info: Arc::default(),
             mpp_server_id: 0,
             tiflash_compute_dispatch_policy: "consistent_hash".into(),
@@ -3089,6 +3096,7 @@ impl StmtContextData {
             chunk_alloc_valid: reuse_atomic_bool(&mut self.chunk_alloc_valid),
             cop_warnings: self.cop_warnings.reuse_or_new(),
             cop_lite_worker: reuse_atomic_bool(&mut self.cop_lite_worker),
+            paging_size_bytes: reuse_arc(&mut self.paging_size_bytes, |cell| *cell = OnceLock::new()),
         }
     }
 
@@ -3170,7 +3178,9 @@ impl StmtContextData {
         self.table_delta = None;
         self.chunk_allocator = None;
         self.result_write_chunk = None;
-        self.kv_exec_counter = Default::default();
+        // The statement's KV-execution counter is left for the next
+        // statement's to replace (`build_data`): a new default here would
+        // allocate one only to discard it, and nothing runs on its drop.
         self.rpc_interceptor = Default::default();
         self.explain_table_hints.clear();
         self.ddl_trace_id.clear();
@@ -4849,7 +4859,7 @@ impl StmtContext {
             statement_timestamp: None,
             time_zone: None,
             resource_group_name: session.resource_group_name,
-            paging_size_bytes: Arc::default(),
+            paging_size_bytes: cells.paging_size_bytes,
             request_source: tidb_kv::RequestSource::default(),
             replica_read: ReplicaReadType::Leader,
             read_replica_scope: None,
@@ -4952,7 +4962,7 @@ impl StmtContext {
             statement_hooks: None,
             is_tiflash: cells.is_tiflash,
             fts_function_is_used: cells.fts_function_is_used,
-            kv_exec_counter: Default::default(),
+            kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
             keys_read: KeysReadBudget::default(),
             cop_response_sink: None,

@@ -1717,17 +1717,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // An internal statement (`InRestrictedSQL`) runs in Go in a session
         // of its own that no connection installs an allocator into.
         let allocator = (!self.session_vars().restricted_sql)
-            .then(|| self.chunk_allocator())
-            .flatten()
-            .map(|allocator| {
-                let allocator = tidb_chunk::alloc::new_sync_allocator(allocator);
-                match self.use_chunk_alloc_flag() {
-                    Some(flag) => Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(allocator, move || {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    })) as Arc<dyn tidb_chunk::alloc::Allocator>,
-                    None => Arc::new(allocator) as Arc<dyn tidb_chunk::alloc::Allocator>,
-                }
-            });
+            .then(|| self.statement_chunk_pool_allocator())
+            .flatten();
         ctx = match self.chunk_pool_valid().filter(|_| !self.session_vars().restricted_sql) {
             Some(valid) => ctx.with_session_chunk_alloc(valid, allocator),
             None => ctx.with_statement_chunk_alloc(reuse_chunk, allocator),
@@ -1906,6 +1897,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tiflash_compute_dispatch_policy: snapshot.extra.tiflash_compute_dispatch_policy.clone(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
+            kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
             breakpoint_notify_func: self.breakpoint_notify_func(),
             current_tso: self.current_tso(),
@@ -2588,11 +2580,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
 
     /// Go `domain.GetDomain(ctx).StatsHandle()`.
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle>;
-    /// Go `clientConn.chunkAlloc` as `SetAlloc` installs it: the session's
-    /// reusable chunk allocator, or none for a session without one.
-    fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
-        None
-    }
     /// Go `SessionVars.chunkPool`'s validity for the running statement, set
     /// at the statement's `SetAlloc` and cleared by its planning.
     fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -2603,9 +2590,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<StatementChunkPool>>>> {
         None
     }
-    /// Go `StmtCtx.useChunkAlloc`, which the hook `SetAlloc` wraps the
-    /// allocator in sets (`SetUseChunkAlloc`).
-    fn use_chunk_alloc_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    /// Go `SessionVars.SetAlloc`'s pool for the statement starting now:
+    /// `NewReuseHookAllocator(NewSyncAllocator(alloc), SetUseChunkAlloc)`
+    /// over the connection's chunk allocator, or none for a session without
+    /// one. Go builds it per statement; a session may keep one and re-arm
+    /// its hook instead.
+    fn statement_chunk_pool_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
         None
     }
     /// The slot the session's writer takes a result's write chunk from when

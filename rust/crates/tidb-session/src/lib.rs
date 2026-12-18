@@ -4568,6 +4568,10 @@ pub(crate) struct StatementHandles {
     /// of the session handles they were built from.
     pub(crate) session_handles:
         std::cell::RefCell<Option<([usize; 21], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+    /// The statement chunk pool composed over the session's `chunk_alloc` (Go
+    /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
+    /// the allocator it wraps.
+    pub(crate) statement_chunk_pool_allocator: std::cell::RefCell<Option<(usize, std::sync::Arc<tidb_chunk::alloc::ReuseHookAllocator>)>>,
 }
 
 impl Default for StatementHandles {
@@ -4588,6 +4592,7 @@ impl Default for StatementHandles {
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
+            statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),

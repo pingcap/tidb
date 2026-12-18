@@ -28,7 +28,7 @@ use crate::column_slot::ColumnSlot;
 use parking_lot::Mutex as StateMutex;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use tidb_goruntime::sync::Mutex;
 use tidb_datatype::FieldType;
 
@@ -484,6 +484,12 @@ pub struct ChunkAllocator {
 }
 
 impl ChunkAllocator {
+    /// Identifies the allocator's shared pools: equal for its clones.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.state) as *const () as usize
+    }
+
     /// Go `NewAllocator`.
     pub fn new() -> Self {
         let free_chunk_limit = MAX_FREE_CHUNKS.load(Ordering::Relaxed);
@@ -616,7 +622,12 @@ pub fn new_sync_allocator(allocator: impl Allocator + 'static) -> SyncAllocator 
 
 /// Go `reuseHookAllocator`.
 pub struct ReuseHookAllocator {
-    hook_called: Once,
+    /// Go's `sync.Once` over the hook: `hook_done` is its done flag, set when
+    /// the hook returns or panics, and `hook_lock` holds concurrent callers
+    /// until then. [`Self::rearm`] makes one allocator serve statement after
+    /// statement where Go builds a new one per statement (`SetAlloc`).
+    hook_done: std::sync::atomic::AtomicBool,
+    hook_lock: std::sync::Mutex<()>,
     hook: Box<dyn Fn() + Send + Sync>,
     allocator: Box<dyn Allocator>,
 }
@@ -628,7 +639,8 @@ impl ReuseHookAllocator {
         hook: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         Self {
-            hook_called: Once::new(),
+            hook_done: std::sync::atomic::AtomicBool::new(false),
+            hook_lock: std::sync::Mutex::new(()),
             hook: Box::new(hook),
             allocator: Box::new(allocator),
         }
@@ -643,13 +655,22 @@ impl Allocator for ReuseHookAllocator {
         max_chunk_size: usize,
     ) -> AllocatedChunk {
         if self.allocator.check_reuse_alloc_size() {
-            // Go's sync.Once treats a panicking hook as completed. A later
-            // caller clears the poison without running the hook again.
-            self.hook_called.call_once_force(|state| {
-                if !state.is_poisoned() {
+            if !self.hook_done.load(Ordering::Acquire) {
+                // Go `sync.Once.doSlow`: one caller runs the hook while the
+                // others wait, and it is done once the hook returns or
+                // panics (Go's deferred store).
+                let _running = self.hook_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if !self.hook_done.load(Ordering::Acquire) {
+                    struct MarkDone<'a>(&'a std::sync::atomic::AtomicBool);
+                    impl Drop for MarkDone<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::Release);
+                        }
+                    }
+                    let _done = MarkDone(&self.hook_done);
                     (self.hook)();
                 }
-            });
+            }
         }
         self.allocator.alloc(fields, capacity, max_chunk_size)
     }
@@ -660,6 +681,15 @@ impl Allocator for ReuseHookAllocator {
 
     fn reset(&self) {
         self.allocator.reset();
+    }
+}
+
+impl ReuseHookAllocator {
+    /// The state of a new allocator for the next statement: its hook runs
+    /// again on that statement's first reused chunk, as it does for the
+    /// allocator Go's `SetAlloc` builds per statement.
+    pub fn rearm(&self) {
+        self.hook_done.store(false, Ordering::Release);
     }
 }
 
@@ -1107,6 +1137,26 @@ mod tests {
         let chunk = allocator.alloc(&fields(), 1, 1);
         assert_eq!(chunk.num_cols(), fields().len());
         restore_defaults();
+    }
+
+    /// One allocator serves many statements: its hook runs on the first
+    /// reused chunk of each, after [`ReuseHookAllocator::rearm`].
+    #[test]
+    fn a_rearmed_reuse_hook_runs_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let allocator = new_reuse_hook_allocator(new_allocator(), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        if !allocator.check_reuse_alloc_size() {
+            return;
+        }
+        drop(allocator.alloc(&fields(), 1, 1));
+        drop(allocator.alloc(&fields(), 1, 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        allocator.rearm();
+        drop(allocator.alloc(&fields(), 1, 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[derive(Clone)]

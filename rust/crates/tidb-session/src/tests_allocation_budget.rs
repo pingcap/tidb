@@ -198,11 +198,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((318, 43_800), (325, 43_900))),
-        ("select * from t where id = 3", budget((371, 61_000), (378, 61_100))),
-        ("select c1 from t where c2 = 3", budget((1071, 246_600), (1094, 247_200))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1704, 402_100), (1748, 404_100))),
-        ("select * from w where id = 1", budget((834, 216_200), (841, 216_300))),
+        ("select c1 from t where id = 3", budget((310, 43_300), (317, 43_400))),
+        ("select * from t where id = 3", budget((363, 60_500), (370, 60_600))),
+        ("select c1 from t where c2 = 3", budget((1063, 246_000), (1086, 246_600))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1694, 397_000), (1738, 398_800))),
+        ("select * from w where id = 1", budget((826, 215_700), (833, 215_800))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -219,12 +219,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             tidb_param::PreparedValue::SignedLongLong(3),
-            budget((208, 29_800), (215, 29_900)),
+            budget((201, 29_500), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((592, 124_500), (775, 172_900)),
+            budget((581, 118_000), (768, 171_600)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {
