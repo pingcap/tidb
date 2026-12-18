@@ -1517,11 +1517,9 @@ func (b *executorBuilder) buildPlanReplayer(v *plannercore.PlanReplayer) exec.Ex
 	e := &PlanReplayerExec{
 		BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()),
 		DumpInfo: &PlanReplayerDumpInfo{
-			Analyze:           v.Analyze,
-			Path:              v.File,
-			PreparedCharset:   v.PreparedCharset,
-			PreparedCollation: v.PreparedCollation,
-			ctx:               b.sctx,
+			Analyze: v.Analyze,
+			Path:    v.File,
+			ctx:     b.sctx,
 		},
 	}
 	if len(v.StmtList) > 0 {
@@ -1538,6 +1536,9 @@ func (b *executorBuilder) buildPlanReplayer(v *plannercore.PlanReplayer) exec.Ex
 		}
 	} else if v.ExecStmt != nil {
 		e.DumpInfo.ExecStmts = []ast.StmtNode{v.ExecStmt}
+		if v.ExplainExecStmt != nil {
+			e.DumpInfo.ExplainExecStmts = []ast.StmtNode{v.ExplainExecStmt}
+		}
 	} else {
 		e.BaseExecutor = exec.NewBaseExecutor(b.sctx, nil, v.ID())
 	}

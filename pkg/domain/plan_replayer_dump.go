@@ -330,7 +330,7 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	}
 
 	// Dump variables
-	if err = dumpVariablesWithOverrides(sctx, sessionVars, zw, task.PreparedCharset, task.PreparedCollation); err != nil {
+	if err = dumpVariables(sctx, sessionVars, zw); err != nil {
 		return err
 	}
 
@@ -591,10 +591,6 @@ func dumpSQLs(execStmts []ast.StmtNode, zw *zip.Writer) error {
 }
 
 func dumpVariables(sctx sessionctx.Context, sessionVars *variable.SessionVars, zw *zip.Writer) error {
-	return dumpVariablesWithOverrides(sctx, sessionVars, zw, "", "")
-}
-
-func dumpVariablesWithOverrides(sctx sessionctx.Context, sessionVars *variable.SessionVars, zw *zip.Writer, preparedCharset, preparedCollation string) error {
 	varMap := make(map[string]string)
 	for _, v := range variable.GetSysVars() {
 		if v.IsNoop && !vardef.EnableNoopVariables.Load() {
@@ -608,12 +604,6 @@ func dumpVariablesWithOverrides(sctx sessionctx.Context, sessionVars *variable.S
 			return errors.Trace(err)
 		}
 		varMap[v.Name] = value
-	}
-	if preparedCharset != "" {
-		varMap[vardef.CharacterSetConnection] = preparedCharset
-	}
-	if preparedCollation != "" {
-		varMap[vardef.CollationConnection] = preparedCollation
 	}
 	vf, err := zw.Create(PlanReplayerVariablesFile)
 	if err != nil {
@@ -727,24 +717,51 @@ func dumpEncodedPlan(ctx sessionctx.Context, zw *zip.Writer, encodedPlan string)
 }
 
 func dumpExplain(ctx sessionctx.Context, zw *zip.Writer, isAnalyze bool, sqls []string, emptyAsNil bool) (debugTraces []any, err error) {
+	return dumpExplainWith(ctx, zw, len(sqls), emptyAsNil, func(i int) ([]sqlexec.RecordSet, error) {
+		if isAnalyze {
+			return ctx.GetSQLExecutor().Execute(context.Background(), fmt.Sprintf("explain analyze %s", sqls[i]))
+		}
+		return ctx.GetSQLExecutor().Execute(context.Background(), fmt.Sprintf("explain %s", sqls[i]))
+	})
+}
+
+func dumpExplainStmts(ctx sessionctx.Context, zw *zip.Writer, isAnalyze bool, stmts []ast.StmtNode, emptyAsNil bool) (debugTraces []any, err error) {
+	return dumpExplainWith(ctx, zw, len(stmts), emptyAsNil, func(i int) ([]sqlexec.RecordSet, error) {
+		explainStmt := &ast.ExplainStmt{
+			Stmt:    stmts[i],
+			Format:  "row",
+			Analyze: isAnalyze,
+		}
+		rs, execErr := ctx.GetSQLExecutor().ExecuteStmt(context.Background(), explainStmt)
+		if execErr != nil {
+			return nil, execErr
+		}
+		if rs == nil {
+			return nil, nil
+		}
+		return []sqlexec.RecordSet{rs}, nil
+	})
+}
+
+func dumpExplainWith(ctx sessionctx.Context, zw *zip.Writer, count int, emptyAsNil bool, execFn func(int) ([]sqlexec.RecordSet, error)) (debugTraces []any, err error) {
 	ctx.GetSessionVars().InPlanReplayer = true
 	defer func() {
 		ctx.GetSessionVars().InPlanReplayer = false
 	}()
 
 	// If there are multiple SQLs, write separate explain files
-	useSeparateFiles := len(sqls) > 1
+	useSeparateFiles := count > 1
 
 	// For single SQL, create explain.txt once before the loop
 	var fw io.Writer
-	if !useSeparateFiles && len(sqls) > 0 {
+	if !useSeparateFiles && count > 0 {
 		fw, err = zw.Create("explain.txt")
 		if err != nil {
 			return nil, errors.AddStack(err)
 		}
 	}
 
-	for i, sql := range sqls {
+	for i := range count {
 		// For multiple SQLs, create a separate file for each
 		if useSeparateFiles {
 			fw, err = zw.Create(fmt.Sprintf("explain/explain%v.txt", i))
@@ -753,35 +770,26 @@ func dumpExplain(ctx sessionctx.Context, zw *zip.Writer, isAnalyze bool, sqls []
 			}
 		}
 
-		var recordSets []sqlexec.RecordSet
-		if isAnalyze {
-			// Explain analyze
-			recordSets, err = ctx.GetSQLExecutor().Execute(context.Background(), fmt.Sprintf("explain analyze %s", sql))
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			// Explain
-			recordSets, err = ctx.GetSQLExecutor().Execute(context.Background(), fmt.Sprintf("explain %s", sql))
-			if err != nil {
-				return nil, err
-			}
+		recordSets, execErr := execFn(i)
+		if execErr != nil {
+			return nil, execErr
 		}
-		sRows, err := resultSetToStringSlice(context.Background(), recordSets[0], emptyAsNil)
-		if err != nil {
-			return nil, err
+		if len(recordSets) == 0 {
+			continue
+		}
+		sRows, convErr := resultSetToStringSlice(context.Background(), recordSets[0], emptyAsNil)
+		if convErr != nil {
+			return nil, convErr
 		}
 		for _, row := range sRows {
 			fmt.Fprintf(fw, "%s\n", strings.Join(row, "\t"))
 		}
-		if len(recordSets) > 0 {
-			if err := recordSets[0].Close(); err != nil {
-				return nil, err
-			}
+		if err := recordSets[0].Close(); err != nil {
+			return nil, err
 		}
 
 		// For single SQL, add separator between multiple explains in the same file
-		if !useSeparateFiles && i < len(sqls)-1 {
+		if !useSeparateFiles && i < count-1 {
 			fmt.Fprintf(fw, "<--------->\n")
 		}
 	}
@@ -790,29 +798,7 @@ func dumpExplain(ctx sessionctx.Context, zw *zip.Writer, isAnalyze bool, sqls []
 
 func dumpPlanReplayerExplain(ctx context.Context, sctx sessionctx.Context, zw *zip.Writer, task *PlanReplayerDumpTask, records *[]PlanReplayerStatusRecord) error {
 	setTaskPresignedURL(ctx, task)
-	if task.PreparedCharset != "" || task.PreparedCollation != "" {
-		sessVars := sctx.GetSessionVars()
-		origCharset, origCollation := sessVars.GetCharsetInfo()
-		defer func() {
-			if origCharset != "" {
-				_ = sessVars.SetSystemVar(vardef.CharacterSetConnection, origCharset)
-			}
-			if origCollation != "" {
-				_ = sessVars.SetSystemVar(vardef.CollationConnection, origCollation)
-			}
-		}()
-		if task.PreparedCharset != "" {
-			if err := sessVars.SetSystemVar(vardef.CharacterSetConnection, task.PreparedCharset); err != nil {
-				return err
-			}
-		}
-		if task.PreparedCollation != "" {
-			if err := sessVars.SetSystemVar(vardef.CollationConnection, task.PreparedCollation); err != nil {
-				return err
-			}
-		}
-	}
-	sqls := make([]string, 0)
+	sqls := make([]string, 0, len(task.ExecStmts))
 	for _, execStmt := range task.ExecStmts {
 		sql := execStmt.Text()
 		sqls = append(sqls, sql)
@@ -821,7 +807,15 @@ func dumpPlanReplayerExplain(ctx context.Context, sctx sessionctx.Context, zw *z
 			Token:     task.FileName,
 		})
 	}
-	debugTraces, err := dumpExplain(sctx, zw, task.Analyze, sqls, false)
+	var (
+		debugTraces []any
+		err         error
+	)
+	if len(task.ExplainExecStmts) > 0 {
+		debugTraces, err = dumpExplainStmts(sctx, zw, task.Analyze, task.ExplainExecStmts, false)
+	} else {
+		debugTraces, err = dumpExplain(sctx, zw, task.Analyze, sqls, false)
+	}
 	task.DebugTrace = debugTraces
 	return err
 }

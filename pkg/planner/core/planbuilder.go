@@ -6784,20 +6784,18 @@ func (b *PlanBuilder) buildPlanReplayer(ctx context.Context, pc *ast.PlanReplaye
 			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
 		}
 	}
-	var preparedCharset, preparedCollation string
 	execStmtNode := pc.Stmt
+	var explainExecStmt ast.StmtNode
 	if execStmt, ok := pc.Stmt.(*ast.ExecuteStmt); ok {
-		resolvedStmt, cs, coll, err := b.resolvePlanReplayerExecuteStmt(ctx, execStmt)
+		resolvedStmt, resolvedExplainStmt, err := b.resolvePlanReplayerExecuteStmt(ctx, execStmt)
 		if err != nil {
 			return nil, err
 		}
 		execStmtNode = resolvedStmt
-		preparedCharset = cs
-		preparedCollation = coll
+		explainExecStmt = resolvedExplainStmt
 	}
-	p := &PlanReplayer{ExecStmt: execStmtNode, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
-		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest,
-		PreparedCharset: preparedCharset, PreparedCollation: preparedCollation}
+	p := &PlanReplayer{ExecStmt: execStmtNode, ExplainExecStmt: explainExecStmt, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
+		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest}
 
 	schema := newColumnsWithNames(2)
 	schema.Append(buildColumnWithName("", "Item", mysql.TypeVarchar, 32))
@@ -6808,22 +6806,23 @@ func (b *PlanBuilder) buildPlanReplayer(ctx context.Context, pc *ast.PlanReplaye
 }
 
 // resolvePlanReplayerExecuteStmt resolves a prepared EXECUTE statement and binds
-// its parameter values into a fresh AST so Plan Replayer extracts tables from
-// the underlying query and writes standalone replayable SQL.
-func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execStmt *ast.ExecuteStmt) (ast.StmtNode, string, string, error) {
+// its parameter values into fresh ASTs: one wrapped for standalone SQL restore
+// and one raw AST for direct EXPLAIN [ANALYZE] execution without overriding
+// runtime connection variables.
+func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execStmt *ast.ExecuteStmt) (ast.StmtNode, ast.StmtNode, error) {
 	prepStmt, err := GetPreparedStmt(execStmt, b.ctx.GetSessionVars())
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, err
 	}
 	if !isExplainablePreparedStmt(prepStmt.PreparedAst.Stmt) {
-		return nil, "", "", plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", prepStmt.PreparedAst.Stmt)
+		return nil, nil, plannererrors.ErrUnsupportedType.GenWithStack("Unsupported type %T", prepStmt.PreparedAst.Stmt)
 	}
 
 	vars := make([]expression.Expression, 0, len(execStmt.UsingVars))
 	for _, expr := range execStmt.UsingVars {
 		newExpr, _, err := b.rewrite(ctx, expr, nil, nil, true)
 		if err != nil {
-			return nil, "", "", err
+			return nil, nil, err
 		}
 		vars = append(vars, newExpr)
 	}
@@ -6831,7 +6830,7 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 		vars = execStmt.BinaryArgs.([]expression.Expression)
 	}
 	if len(prepStmt.Params) != len(vars) {
-		return nil, "", "", errors.Trace(plannererrors.ErrWrongParamCount)
+		return nil, nil, errors.Trace(plannererrors.ErrWrongParamCount)
 	}
 
 	paramValues := make([]types.Datum, len(vars))
@@ -6839,12 +6838,12 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 	for i, usingParam := range vars {
 		val, err := usingParam.Eval(evalCtx, chunk.Row{})
 		if err != nil {
-			return nil, "", "", err
+			return nil, nil, err
 		}
 		if isGetVarBinaryLiteral(b.ctx, usingParam) {
 			binVal, convErr := val.ToBytes()
 			if convErr != nil {
-				return nil, "", "", convErr
+				return nil, nil, convErr
 			}
 			val.SetBinaryLiteral(binVal)
 		}
@@ -6862,7 +6861,7 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 			prepRestoreCtx := format.NewRestoreCtx(restoreFlags, &prepSQL)
 			prepRestoreCtx.DefaultDB = prepStmt.StmtDB
 			if err := prepStmt.PreparedAst.Stmt.Restore(prepRestoreCtx); err != nil {
-				return nil, "", "", err
+				return nil, nil, err
 			}
 			sqlText = prepSQL.String()
 			parseMode = sessVars.SQLMode &^ (mysql.ModeNoBackslashEscapes | mysql.ModeANSIQuotes | mysql.ModePipesAsConcat | mysql.ModeHighNotPrecedence)
@@ -6879,68 +6878,101 @@ func (b *PlanBuilder) resolvePlanReplayerExecuteStmt(ctx context.Context, execSt
 	defer utilparser.DestroyParser(p)
 	p.SetSQLMode(parseMode)
 	p.SetParserConfig(sessVars.BuildParserConfig())
-	// StmtText and AST Restore always hold UTF-8 SQL text, so force UTF-8 client
-	// decoding even if the session later switched character_set_client (e.g. ascii).
-	stmts, _, err := p.ParseSQL(
-		sqlText,
-		parser.CharsetConnection(parseCharset),
-		parser.CollationConnection(parseCollation),
-		parser.CharsetClient(mysql.DefaultCharset),
-	)
+
+	parsePreparedAST := func() (ast.StmtNode, error) {
+		// StmtText and AST Restore always hold UTF-8 SQL text, so force UTF-8 client
+		// decoding even if the session later switched character_set_client (e.g. ascii).
+		stmts, _, parseErr := p.ParseSQL(
+			sqlText,
+			parser.CharsetConnection(parseCharset),
+			parser.CollationConnection(parseCollation),
+			parser.CharsetClient(mysql.DefaultCharset),
+		)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if len(stmts) != 1 {
+			return nil, errors.Errorf("plan replayer: expected single prepared statement, got %d", len(stmts))
+		}
+		stmt := stmts[0]
+		if sctx, sctxErr := AsSctx(b.ctx); sctxErr == nil {
+			origDB := sessVars.CurrentDB
+			sessVars.CurrentDB = prepStmt.StmtDB
+			prepErr := Preprocess(ctx, sctx, resolve.NewNodeW(stmt), InPrepare, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: b.is}))
+			sessVars.CurrentDB = origDB
+			if prepErr != nil {
+				return nil, prepErr
+			}
+		}
+		return stmt, nil
+	}
+
+	clonedStmt, err := parsePreparedAST()
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, err
 	}
-	if len(stmts) != 1 {
-		return nil, "", "", errors.Errorf("plan replayer: expected single prepared statement, got %d", len(stmts))
-	}
-	clonedStmt := stmts[0]
-
-	if sctx, sctxErr := AsSctx(b.ctx); sctxErr == nil {
-		origDB := sessVars.CurrentDB
-		sessVars.CurrentDB = prepStmt.StmtDB
-		prepErr := Preprocess(ctx, sctx, resolve.NewNodeW(clonedStmt), InPrepare, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: b.is}))
-		sessVars.CurrentDB = origDB
-		if prepErr != nil {
-			return nil, "", "", prepErr
-		}
+	explainAST, err := parsePreparedAST()
+	if err != nil {
+		return nil, nil, err
 	}
 
-	if len(paramValues) > 0 {
-		markers := ExtractAndSortParamMarkers(clonedStmt)
-		if len(markers) != len(paramValues) {
-			return nil, "", "", errors.Trace(plannererrors.ErrWrongParamCount)
+	bindParams := func(stmt ast.StmtNode) (ast.StmtNode, error) {
+		if len(paramValues) > 0 {
+			markers := ExtractAndSortParamMarkers(stmt)
+			if len(markers) != len(paramValues) {
+				return nil, errors.Trace(plannererrors.ErrWrongParamCount)
+			}
 		}
+		replacer := &executeParamValueReplacer{values: paramValues}
+		replaced, _ := stmt.Accept(replacer)
+		if replacer.err != nil {
+			return nil, replacer.err
+		}
+		return replaced.(ast.StmtNode), nil
 	}
+
+	explainAST, err = bindParams(explainAST)
+	if err != nil {
+		return nil, nil, err
+	}
+	clonedStmt, err = bindParams(clonedStmt)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	noBackslashEscapes := sessVars.SQLMode.HasNoBackslashEscapesMode()
 	clientCharset, clientErr := sessVars.GetSessionOrGlobalSystemVar(ctx, vardef.CharacterSetClient)
 	hexNonASCII := clientErr == nil && clientCharset != "" && !mysql.IsUTF8Charset(clientCharset)
-	replacer := &executeParamValueReplacer{
-		values:             paramValues,
+	_, currCollation := sessVars.GetCharsetInfo()
+	unsafeCollate := make(map[*driver.ValueExpr]struct{})
+	collectUnsafeCollateValueExprs(clonedStmt, unsafeCollate)
+	wrapper := &planReplayerStringValueWrapper{
 		noBackslashEscapes: noBackslashEscapes,
 		hexNonASCII:        hexNonASCII,
+		currCollation:      currCollation,
+		unsafeCollate:      unsafeCollate,
 	}
-	replacedNode, _ := clonedStmt.Accept(replacer)
-	if replacer.err != nil {
-		return nil, "", "", replacer.err
-	}
-	clonedStmt = replacedNode.(ast.StmtNode)
+	wrappedNode, _ := clonedStmt.Accept(wrapper)
+	clonedStmt = wrappedNode.(ast.StmtNode)
+
 	var sb strings.Builder
 	restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
 	restoreCtx.DefaultDB = prepStmt.StmtDB
 	if err := clonedStmt.Restore(restoreCtx); err != nil {
-		return nil, "", "", err
+		return nil, nil, err
 	}
 	clonedStmt.SetText(nil, sb.String())
-	return clonedStmt, parseCharset, parseCollation, nil
+	return clonedStmt, explainAST, nil
 }
 
-// planReplayerStringValueExpr wraps driver.ValueExpr for KindString when
-// NO_BACKSLASH_ESCAPES or non-UTF-8 client charset is active so Restore emits
-// SQL that reparses identically in the current session.
+// planReplayerStringValueExpr wraps driver.ValueExpr for KindString so Restore
+// emits SQL that preserves backslashes, non-UTF-8 client literals, and safe
+// non-default collations when reparsed in the current session.
 type planReplayerStringValueExpr struct {
 	driver.ValueExpr
 	noBackslashEscapes bool
 	hexNonASCII        bool
+	explicitCollate    string
 }
 
 func hasNonASCIIBytes(s string) bool {
@@ -6962,11 +6994,16 @@ func (n *planReplayerStringValueExpr) Restore(ctx *format.RestoreCtx) error {
 		ctx.WritePlain("_")
 		ctx.WriteKeyWord(cs)
 		ctx.WritePlainf(" x'%x'", str)
+		if n.explicitCollate != "" {
+			ctx.WriteKeyWord(" COLLATE ")
+			ctx.WritePlain(n.explicitCollate)
+		}
 		return nil
 	}
 	if n.Type.GetCharset() != "" &&
 		!ctx.Flags.HasStringWithoutCharset() &&
-		(!ctx.Flags.HasStringWithoutDefaultCharset() ||
+		(n.explicitCollate != "" ||
+			!ctx.Flags.HasStringWithoutDefaultCharset() ||
 			n.Type.GetCharset() != mysql.DefaultCharset ||
 			n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0) {
 		ctx.WritePlain("_")
@@ -6976,6 +7013,10 @@ func (n *planReplayerStringValueExpr) Restore(ctx *format.RestoreCtx) error {
 		str = strings.ReplaceAll(str, "\\", "\\\\")
 	}
 	ctx.WriteString(str)
+	if n.explicitCollate != "" {
+		ctx.WriteKeyWord(" COLLATE ")
+		ctx.WritePlain(n.explicitCollate)
+	}
 	return nil
 }
 
@@ -7008,45 +7049,196 @@ func wrapPlanReplayerStringExpr(expr ast.ValueExpr, noBackslashEscapes, hexNonAS
 }
 
 type executeParamValueReplacer struct {
-	values             []types.Datum
-	noBackslashEscapes bool
-	hexNonASCII        bool
-	err                error
+	values []types.Datum
+	err    error
 }
 
 func (r *executeParamValueReplacer) Enter(in ast.Node) (ast.Node, bool) {
 	if r.err != nil {
 		return in, true
 	}
-	switch n := in.(type) {
-	case *driver.ParamMarkerExpr:
+	if n, ok := in.(*driver.ParamMarkerExpr); ok {
 		if n.Order < 0 || n.Order >= len(r.values) {
 			r.err = errors.Trace(plannererrors.ErrWrongParamCount)
 			return in, true
 		}
-		expr, err := datumToASTExpr(r.values[n.Order], r.noBackslashEscapes, r.hexNonASCII)
+		expr, err := datumToASTExpr(r.values[n.Order], false, false)
 		if err != nil {
 			r.err = err
 			return in, true
 		}
 		return expr, true
-	case *driver.ValueExpr:
-		if n.Kind() == types.KindString &&
-			(r.noBackslashEscapes ||
-				(r.hexNonASCII && hasNonASCIIBytes(n.GetString())) ||
-				(n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 && n.Type.GetCharset() == mysql.DefaultCharset)) {
-			return &planReplayerStringValueExpr{
-				ValueExpr:          *n,
-				noBackslashEscapes: r.noBackslashEscapes,
-				hexNonASCII:        r.hexNonASCII,
-			}, true
-		}
 	}
 	return in, false
 }
 
 func (*executeParamValueReplacer) Leave(in ast.Node) (ast.Node, bool) {
 	return in, true
+}
+
+type planReplayerStringValueWrapper struct {
+	noBackslashEscapes bool
+	hexNonASCII        bool
+	currCollation      string
+	unsafeCollate      map[*driver.ValueExpr]struct{}
+}
+
+func (w *planReplayerStringValueWrapper) Enter(in ast.Node) (ast.Node, bool) {
+	if n, ok := in.(*driver.ValueExpr); ok && n.Kind() == types.KindString {
+		var explicitCollate string
+		if _, unsafe := w.unsafeCollate[n]; !unsafe && n.Type.GetFlag()&mysql.UnderScoreCharsetFlag == 0 {
+			if coll := n.Type.GetCollate(); coll != "" && coll != w.currCollation {
+				explicitCollate = coll
+			}
+		}
+		if w.noBackslashEscapes ||
+			(w.hexNonASCII && hasNonASCIIBytes(n.GetString())) ||
+			(n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 && n.Type.GetCharset() == mysql.DefaultCharset) ||
+			explicitCollate != "" {
+			return &planReplayerStringValueExpr{
+				ValueExpr:          *n,
+				noBackslashEscapes: w.noBackslashEscapes,
+				hexNonASCII:        w.hexNonASCII,
+				explicitCollate:    explicitCollate,
+			}, true
+		}
+	}
+	return in, false
+}
+
+func (*planReplayerStringValueWrapper) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
+}
+
+// collectUnsafeCollateValueExprs marks string ValueExpr nodes where emitting an
+// explicit COLLATE clause would promote coercibility from CoercibilityCoercible
+// to CoercibilityExplicit and change how columns, variables, casts, or
+// introducers derive collation.
+func collectUnsafeCollateValueExprs(node ast.Node, unsafe map[*driver.ValueExpr]struct{}) {
+	if node == nil {
+		return
+	}
+	w := &collateContextWalker{unsafe: unsafe}
+	node.Accept(w)
+}
+
+type collateContextWalker struct {
+	unsafe map[*driver.ValueExpr]struct{}
+}
+
+func (w *collateContextWalker) Enter(in ast.Node) (ast.Node, bool) {
+	switch n := in.(type) {
+	case *ast.Assignment:
+		if ve, ok := n.Expr.(*driver.ValueExpr); ok {
+			w.unsafe[ve] = struct{}{}
+		}
+	case *ast.InsertStmt:
+		for _, row := range n.Lists {
+			for _, expr := range row {
+				if ve, ok := expr.(*driver.ValueExpr); ok {
+					w.unsafe[ve] = struct{}{}
+				}
+			}
+		}
+	case ast.ExprNode:
+		analyzeCollateExpr(n, w.unsafe)
+		return in, true
+	}
+	return in, false
+}
+
+func (*collateContextWalker) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
+}
+
+func analyzeCollateExpr(expr ast.ExprNode, unsafe map[*driver.ValueExpr]struct{}) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.ParenthesesExpr:
+		analyzeCollateExpr(e.Expr, unsafe)
+		return
+	case *ast.BinaryOperationExpr:
+		if e.Op == opcode.LogicAnd || e.Op == opcode.LogicOr || e.Op == opcode.LogicXor {
+			analyzeCollateExpr(e.L, unsafe)
+			analyzeCollateExpr(e.R, unsafe)
+			return
+		}
+	case *ast.UnaryOperationExpr:
+		if e.Op == opcode.Not {
+			analyzeCollateExpr(e.V, unsafe)
+			return
+		}
+	case *ast.SubqueryExpr:
+		collectUnsafeCollateValueExprs(e.Query, unsafe)
+		return
+	case *ast.ExistsSubqueryExpr:
+		analyzeCollateExpr(e.Sel, unsafe)
+		return
+	}
+	if hasCollationConflictSource(expr) {
+		markAllValueExprsUnsafe(expr, unsafe)
+	}
+}
+
+type collationConflictDetector struct {
+	found bool
+}
+
+func (d *collationConflictDetector) Enter(in ast.Node) (ast.Node, bool) {
+	if d.found {
+		return in, true
+	}
+	switch n := in.(type) {
+	case *ast.ColumnNameExpr, *ast.ColumnName, *ast.VariableExpr, *ast.SetCollationExpr,
+		*ast.SubqueryExpr, *ast.CompareSubqueryExpr, *ast.ExistsSubqueryExpr,
+		*ast.DefaultExpr, *ast.ValuesExpr, *ast.FuncCastExpr:
+		d.found = true
+		return in, true
+	case *driver.ValueExpr:
+		if n.Type.GetFlag()&mysql.UnderScoreCharsetFlag != 0 {
+			d.found = true
+			return in, true
+		}
+	case *ast.FuncCallExpr:
+		switch n.FnName.L {
+		case ast.Database, ast.Schema, ast.User, ast.CurrentUser, ast.SystemUser,
+			ast.Version, ast.CurrentRole, ast.TiDBVersion, ast.CurrentResourceGroup:
+			d.found = true
+			return in, true
+		}
+	}
+	return in, false
+}
+
+func (*collationConflictDetector) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
+}
+
+func hasCollationConflictSource(node ast.Node) bool {
+	d := &collationConflictDetector{}
+	node.Accept(d)
+	return d.found
+}
+
+type valueExprMarker struct {
+	unsafe map[*driver.ValueExpr]struct{}
+}
+
+func (m *valueExprMarker) Enter(in ast.Node) (ast.Node, bool) {
+	if ve, ok := in.(*driver.ValueExpr); ok {
+		m.unsafe[ve] = struct{}{}
+	}
+	return in, false
+}
+
+func (*valueExprMarker) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
+}
+
+func markAllValueExprsUnsafe(node ast.Node, unsafe map[*driver.ValueExpr]struct{}) {
+	node.Accept(&valueExprMarker{unsafe: unsafe})
 }
 
 func datumToASTExpr(val types.Datum, noBackslashEscapes, hexNonASCII bool) (ast.ExprNode, error) {

@@ -713,18 +713,17 @@ type UnlockStats struct {
 // PlanReplayer represents a plan replayer plan.
 type PlanReplayer struct {
 	physicalop.SimpleSchemaProducer
-	ExecStmt ast.StmtNode
-	StmtList []string // For PLAN REPLAYER DUMP EXPLAIN ( "sql1", "sql2", ... )
-	Analyze  bool
-	Load     bool
-	File     string
+	ExecStmt        ast.StmtNode
+	ExplainExecStmt ast.StmtNode
+	StmtList        []string // For PLAN REPLAYER DUMP EXPLAIN ( "sql1", "sql2", ... )
+	Analyze         bool
+	Load            bool
+	File            string
 
-	Capture           bool
-	Remove            bool
-	SQLDigest         string
-	PlanDigest        string
-	PreparedCharset   string
-	PreparedCollation string
+	Capture    bool
+	Remove     bool
+	SQLDigest  string
+	PlanDigest string
 }
 
 // Traffic represents a traffic plan.

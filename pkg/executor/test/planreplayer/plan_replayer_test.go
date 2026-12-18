@@ -791,6 +791,7 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 
 	dbUpdContent, _ := readDumpZip("plan replayer dump explain analyze execute stmt_db_upd using @upd_v, @id1")
 	dbUpdFiles := readZipFiles(dbUpdContent)
+	require.NotContains(t, dbUpdFiles, "errors.txt")
 	require.Contains(t, dbUpdFiles, "schema/replayer_db1.t_switch.schema.txt")
 	require.NotContains(t, dbUpdFiles, "schema/replayer_db2.t_switch.schema.txt")
 	tk.MustQuery("select v from replayer_db1.t_switch where id = 1").Check(testkit.Rows("updated_db1"))
@@ -809,6 +810,7 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
 	tk.MustExec(`prepare stmt_coll_upd from "update t_coll_replayer set v = v + 1 where 'a' = 'A'"`)
 	tk.MustExec(`prepare stmt_coll_col from "select id from t_coll_replayer where s = 'a' and 'a' = 'A'"`)
+	tk.MustExec(`prepare stmt_coll_only_col from "select id from t_coll_replayer where s = 'a'"`)
 	tk.MustExec("set session collation_connection = 'utf8mb4_general_ci'")
 
 	collUpdContent, collUpdPath := readDumpZip("plan replayer dump explain analyze execute stmt_coll_upd")
@@ -816,11 +818,11 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	require.NotContains(t, collUpdFiles, "errors.txt")
 	// Prepared under utf8mb4_bin: 'a' = 'A' is false, so ANALYZE must not update the row.
 	tk.MustQuery("select v from t_coll_replayer where id = 1").Check(testkit.Rows("10"))
-	// Session collation_connection must remain restored after dump.
+	// Session collation_connection must remain runtime utf8mb4_general_ci in both session and variables.toml.
 	tk.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_general_ci"))
-	require.Contains(t, collUpdFiles["variables.toml"], `collation_connection = "utf8mb4_bin"`)
+	require.Contains(t, collUpdFiles["variables.toml"], `collation_connection = "utf8mb4_general_ci"`)
 
-	// Replay in a fresh cluster must also load utf8mb4_bin and keep 'a' = 'A' false.
+	// Replay in a fresh cluster keeps runtime collation_connection and preserves 'a' = 'A' as false via dumped SQL.
 	collLoadStore := testkit.CreateMockStore(t)
 	collLoadTK := testkit.NewTestKit(t, collLoadStore)
 	collReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, collUpdPath), "'", "''")
@@ -829,15 +831,21 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	require.True(t, ok)
 	defer collLoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
 	require.NoError(t, collLoadInfo.Update(collUpdContent))
-	collLoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_bin"))
-	collLoadTK.MustQuery("select 'a' = 'A'").Check(testkit.Rows("0"))
+	collLoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_general_ci"))
+	collLoadTK.MustExec("insert into test.t_coll_replayer values (1, 'A', 10)")
+	collLoadTK.MustExec(collUpdFiles["sql/sql0.sql"])
+	collLoadTK.MustQuery("select v from test.t_coll_replayer where id = 1").Check(testkit.Rows("10"))
 
 	// Coercibility relative to utf8mb4_general_ci column must remain coercible (column collation wins, idx_s usable).
 	collColContent, _ := readDumpZip("plan replayer dump explain execute stmt_coll_col")
 	collColFiles := readZipFiles(collColContent)
 	require.NotContains(t, collColFiles, "errors.txt")
-	require.NotContains(t, strings.ToUpper(collColFiles["sql/sql0.sql"]), "COLLATE")
 	require.Contains(t, collColFiles["explain.txt"], "TableDual")
+	collOnlyColContent, _ := readDumpZip("plan replayer dump explain execute stmt_coll_only_col")
+	collOnlyColFiles := readZipFiles(collOnlyColContent)
+	require.NotContains(t, collOnlyColFiles, "errors.txt")
+	require.NotContains(t, strings.ToUpper(collOnlyColFiles["sql/sql0.sql"]), "COLLATE")
+	require.Contains(t, collOnlyColFiles["explain.txt"], "idx_s")
 
 	// Also verify switching from utf8mb4_general_ci (at PREPARE) to utf8mb4_bin (at DUMP):
 	// column index idx_s must still be used and explicit _utf8mb4 introducer preserved.
@@ -848,8 +856,8 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	collCIFiles := readZipFiles(collCIContent)
 	require.NotContains(t, collCIFiles, "errors.txt")
 	require.Contains(t, collCIFiles["explain.txt"], "idx_s")
-	require.Contains(t, collCIFiles["variables.toml"], `collation_connection = "utf8mb4_general_ci"`)
-	// Replay must keep utf8mb4_general_ci (not clobbered by character_set_connection) and evaluate predicates identically.
+	require.Contains(t, collCIFiles["variables.toml"], `collation_connection = "utf8mb4_bin"`)
+	// Replay keeps runtime collation_connection and evaluates dumped SQL identically.
 	collCILoadStore := testkit.CreateMockStore(t)
 	collCILoadTK := testkit.NewTestKit(t, collCILoadStore)
 	collCIReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, collCIPath), "'", "''")
@@ -858,8 +866,58 @@ func TestPlanReplayerDumpExplainExecute(t *testing.T) {
 	require.True(t, ok)
 	defer collCILoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
 	require.NoError(t, collCILoadInfo.Update(collCIContent))
-	collCILoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_general_ci"))
-	collCILoadTK.MustQuery("select 'a' = 'A', _utf8mb4 'a' != 'A'").Check(testkit.Rows("1 1"))
+	collCILoadTK.MustQuery("select @@session.collation_connection").Check(testkit.Rows("utf8mb4_bin"))
+	collCILoadTK.MustExec("insert into test.t_coll_replayer values (1, 'A', 10)")
+	collCILoadTK.MustQuery(collCIFiles["sql/sql0.sql"]).Check(testkit.Rows("1"))
+
+	tk.MustExec("set session character_set_connection = ?", origConnCharset)
+	tk.MustExec("set session collation_connection = ?", origConnCollation)
+
+	// 5b-2. Runtime @@session.collation_connection must not be overridden during dump,
+	// while prepared literal collations still hold in both dump and replay.
+	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
+	tk.MustExec(`prepare stmt_sysvar_coll from "update t_coll_replayer set v = v + 1 where @@session.collation_connection = 'utf8mb4_bin'"`)
+	tk.MustExec(`prepare stmt_sysvar_sel from "select @@session.collation_connection, 'a' = 'A'"`)
+	tk.MustExec("set session collation_connection = 'utf8mb4_general_ci'")
+	sysVarUpdContent, _ := readDumpZip("plan replayer dump explain analyze execute stmt_sysvar_coll")
+	sysVarUpdFiles := readZipFiles(sysVarUpdContent)
+	require.NotContains(t, sysVarUpdFiles, "errors.txt")
+	tk.MustQuery("select v from t_coll_replayer where id = 1").Check(testkit.Rows("10"))
+	require.Contains(t, sysVarUpdFiles["variables.toml"], `collation_connection = "utf8mb4_general_ci"`)
+	sysVarSelContent, sysVarSelPath := readDumpZip("plan replayer dump explain execute stmt_sysvar_sel")
+	sysVarSelFiles := readZipFiles(sysVarSelContent)
+	require.NotContains(t, sysVarSelFiles, "errors.txt")
+	tk.MustQuery("execute stmt_sysvar_sel").Check(testkit.Rows("utf8mb4_general_ci 0"))
+	tk.MustQuery(sysVarSelFiles["sql/sql0.sql"]).Check(testkit.Rows("utf8mb4_general_ci 0"))
+	sysVarLoadStore := testkit.CreateMockStore(t)
+	sysVarLoadTK := testkit.NewTestKit(t, sysVarLoadStore)
+	sysVarReplayerPath := strings.ReplaceAll(filepath.Join(tempDir, sysVarSelPath), "'", "''")
+	sysVarLoadTK.MustExec(fmt.Sprintf("plan replayer load '%s'", sysVarReplayerPath))
+	sysVarLoadInfo, ok := sysVarLoadTK.Session().Value(executor.PlanReplayerLoadVarKey).(*executor.PlanReplayerLoadInfo)
+	require.True(t, ok)
+	defer sysVarLoadTK.Session().ClearValue(executor.PlanReplayerLoadVarKey)
+	require.NoError(t, sysVarLoadInfo.Update(sysVarSelContent))
+	sysVarLoadTK.MustQuery(sysVarSelFiles["sql/sql0.sql"]).Check(testkit.Rows("utf8mb4_general_ci 0"))
+
+	// 5b-3. Preserve USING parameter collation in non-column expressions without promoting coercibility on column comparisons.
+	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
+	tk.MustExec(`prepare stmt_param_coll_only from "select collation(?)"`)
+	tk.MustExec(`prepare stmt_param_coll_mixed from "select collation(?), id from t_coll_replayer where s = ?"`)
+	tk.MustExec("set session collation_connection = 'utf8mb4_general_ci'")
+	tk.MustExec("set @p_ci = 'a'")
+	tk.MustExec("set session collation_connection = 'utf8mb4_bin'")
+	tk.MustExec("set @p_bin = 'a'")
+	tk.MustQuery("execute stmt_param_coll_only using @p_ci").Check(testkit.Rows("utf8mb4_general_ci"))
+	paramOnlyContent, _ := readDumpZip("plan replayer dump explain execute stmt_param_coll_only using @p_ci")
+	paramOnlyFiles := readZipFiles(paramOnlyContent)
+	require.NotContains(t, paramOnlyFiles, "errors.txt")
+	tk.MustQuery(paramOnlyFiles["sql/sql0.sql"]).Check(testkit.Rows("utf8mb4_general_ci"))
+	paramMixedContent, _ := readDumpZip("plan replayer dump explain execute stmt_param_coll_mixed using @p_ci, @p_bin")
+	paramMixedFiles := readZipFiles(paramMixedContent)
+	require.NotContains(t, paramMixedFiles, "errors.txt")
+	require.Contains(t, paramMixedFiles["explain.txt"], "idx_s")
+	tk.MustQuery("execute stmt_param_coll_mixed using @p_ci, @p_bin").Check(testkit.Rows("utf8mb4_general_ci 1"))
+	tk.MustQuery(paramMixedFiles["sql/sql0.sql"]).Check(testkit.Rows("utf8mb4_general_ci 1"))
 
 	tk.MustExec("set session character_set_connection = ?", origConnCharset)
 	tk.MustExec("set session collation_connection = ?", origConnCollation)

@@ -69,15 +69,14 @@ type PlanReplayerCaptureInfo struct {
 
 // PlanReplayerDumpInfo indicates dump info
 type PlanReplayerDumpInfo struct {
-	ExecStmts         []ast.StmtNode
-	Analyze           bool
-	StartTS           uint64
-	Path              string
-	File              io.WriteCloser
-	FileName          string
-	PreparedCharset   string
-	PreparedCollation string
-	ctx               sessionctx.Context
+	ExecStmts        []ast.StmtNode
+	ExplainExecStmts []ast.StmtNode
+	Analyze          bool
+	StartTS          uint64
+	Path             string
+	File             io.WriteCloser
+	FileName         string
+	ctx              sessionctx.Context
 }
 
 // Next implements the Executor Next interface.
@@ -225,15 +224,14 @@ func (e *PlanReplayerDumpInfo) dump(ctx context.Context) (err error) {
 	fileName := e.FileName
 	zf := e.File
 	task := &domain.PlanReplayerDumpTask{
-		StartTS:           e.StartTS,
-		FileName:          fileName,
-		Zf:                zf,
-		SessionVars:       e.ctx.GetSessionVars(),
-		TblStats:          nil,
-		ExecStmts:         e.ExecStmts,
-		Analyze:           e.Analyze,
-		PreparedCharset:   e.PreparedCharset,
-		PreparedCollation: e.PreparedCollation,
+		StartTS:          e.StartTS,
+		FileName:         fileName,
+		Zf:               zf,
+		SessionVars:      e.ctx.GetSessionVars(),
+		TblStats:         nil,
+		ExecStmts:        e.ExecStmts,
+		ExplainExecStmts: e.ExplainExecStmts,
+		Analyze:          e.Analyze,
 	}
 	err = domain.DumpPlanReplayerInfo(ctx, e.ctx, task)
 	if err != nil {

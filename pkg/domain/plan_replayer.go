@@ -574,15 +574,14 @@ type PlanReplayerDumpTask struct {
 	TblStats map[int64]any
 
 	// variables used to dump the plan
-	StartTS           uint64
-	SessionBindings   [][]*bindinfo.Binding
-	EncodedPlan       string
-	SessionVars       *variable.SessionVars
-	ExecStmts         []ast.StmtNode
-	Analyze           bool
-	DebugTrace        []any
-	PreparedCharset   string
-	PreparedCollation string
+	StartTS          uint64
+	SessionBindings  [][]*bindinfo.Binding
+	EncodedPlan      string
+	SessionVars      *variable.SessionVars
+	ExecStmts        []ast.StmtNode
+	ExplainExecStmts []ast.StmtNode
+	Analyze          bool
+	DebugTrace       []any
 
 	FileName     string
 	PresignedURL string
