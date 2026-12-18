@@ -34,6 +34,9 @@ var (
 	_ functionClass = &pointFunctionClass{}
 	_ functionClass = &stSRIDFunctionClass{}
 	_ functionClass = &stPointCoordinateFunctionClass{}
+	_ functionClass = &stPointConstructorFunctionClass{}
+	_ functionClass = &stPointOrdinateFunctionClass{}
+	_ functionClass = &stDimensionsFunctionClass{}
 )
 
 var (
@@ -48,6 +51,13 @@ var (
 	_ builtinFunc = &builtinStLatitudeSetSig{}
 	_ builtinFunc = &builtinStLongitudeSig{}
 	_ builtinFunc = &builtinStLongitudeSetSig{}
+	_ builtinFunc = &builtinStMakePointSig{}
+	_ builtinFunc = &builtinStPointSig{}
+	_ builtinFunc = &builtinStZSig{}
+	_ builtinFunc = &builtinStMSig{}
+	_ builtinFunc = &builtinStHasZSig{}
+	_ builtinFunc = &builtinStHasMSig{}
+	_ builtinFunc = &builtinStCoordDimSig{}
 )
 
 // sridFlen is MySQL's display width for ST_SRID(g), a 32-bit unsigned integer.
@@ -96,19 +106,25 @@ func (b *builtinPointSig) Clone() builtinFunc {
 }
 
 func (b *builtinPointSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
-	x, isNull, err := b.args[0].EvalReal(ctx, row)
-	if isNull || err != nil {
-		return "", isNull, err
+	stored, isNull, err := buildPoint(ctx, ast.GeomPoint, b.args, row)
+	return string(hack.String(stored)), isNull, err
+}
+
+// buildPoint writes a point at SRID 0 from X, Y and then Z and M if given; NULL if any is.
+func buildPoint(ctx EvalContext, fn string, args []Expression, row chunk.Row) ([]byte, bool, error) {
+	var coords [4]float64
+	for i, arg := range args {
+		v, isNull, err := arg.EvalReal(ctx, row)
+		if isNull || err != nil {
+			return nil, isNull, err
+		}
+		coords[i] = v
 	}
-	y, isNull, err := b.args[1].EvalReal(ctx, row)
-	if isNull || err != nil {
-		return "", isNull, err
-	}
-	stored, err := geocodec.Point(geosrs.SRID0, x, y)
+	stored, err := geocodec.Point(geosrs.SRID0, coords[0], coords[1], coords[2:len(args)]...)
 	if err != nil {
-		return "", false, errGeometryData(ast.GeomPoint)
+		return nil, false, errGeometryData(fn)
 	}
-	return string(hack.String(stored)), false, nil
+	return stored, false, nil
 }
 
 type stSRIDFunctionClass struct {
@@ -181,6 +197,7 @@ func (b *builtinStSRIDSetSig) Clone() builtinFunc {
 
 // evalString writes only the SRID, keeping Z and M. MySQL checks the SRID before the geometry.
 // An SRID outside the catalog is accepted, since no axis order applies, and not range-checked.
+// ST_SetSRID shares it, so its errors name st_srid.
 func (b *builtinStSRIDSetSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StSRID
 	val, isNull, err := b.args[0].EvalString(ctx, row)
@@ -310,40 +327,36 @@ var geometryTypeNames = [...]string{
 }
 
 // readPoint keeps MySQL's check order; the SRID of bytes is looked up before they are read.
-// Z is 3037, and so is M but for a getter, which reads a point with M as 2D.
-func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression, val string, getter bool) (srid uint32, x, y float64, err error) {
+func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression, val string) (bare []byte, srid uint32, x, y float64, err error) {
 	if b := hack.Slice(val); !IsGeometry(ctx, arg) && len(b) >= 4 {
 		if srid := binary.LittleEndian.Uint32(b); !geosrs.Supported(srid) {
-			return 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
+			return nil, 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 		}
 	}
-	bare, err := readBare(ctx, fn, arg, val)
+	bare, err = readBare(ctx, fn, arg, val)
 	if err != nil {
-		return 0, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	srid, typ, err := geocodec.Header(bare)
 	if err != nil {
-		return 0, 0, 0, errGeometryData(fn)
+		return nil, 0, 0, 0, errGeometryData(fn)
 	}
 	if !geosrs.Supported(srid) {
-		return 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
-	}
-	if z, m, _ := geocodec.HasZM(bare); z || (m && !getter) {
-		return 0, 0, 0, errGeometryData(fn)
+		return nil, 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 	}
 	if err := checkGeometryRange(fn, srid, bare); err != nil {
-		return 0, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	if typ != geocodec.TypePoint {
-		return 0, 0, 0, ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeNames[typ], fn)
+		return nil, 0, 0, 0, ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeNames[typ], fn)
 	}
 	if x, y, err = geocodec.PointXY(bare); err != nil {
-		return 0, 0, 0, errGeometryData(fn)
+		return nil, 0, 0, 0, errGeometryData(fn)
 	}
 	if (coord == coordLatitude || coord == coordLongitude) && !geosrs.Geographic(srid) {
-		return 0, 0, 0, ErrSRSNotGeographic.GenWithStackByArgs(fn, srid)
+		return nil, 0, 0, 0, ErrSRSNotGeographic.GenWithStackByArgs(fn, srid)
 	}
-	return srid, x, y, nil
+	return bare, srid, x, y, nil
 }
 
 func evalPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, arg Expression, row chunk.Row) (float64, bool, error) {
@@ -351,7 +364,7 @@ func evalPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, arg 
 	if isNull || err != nil {
 		return 0, isNull, err
 	}
-	srid, x, y, err := readPoint(ctx, fn, coord, arg, val, true)
+	_, srid, x, y, err := readPoint(ctx, fn, coord, arg, val)
 	if err != nil {
 		return 0, false, err
 	}
@@ -372,7 +385,7 @@ func evalSetPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, a
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	srid, x, y, err := readPoint(ctx, fn, coord, args[0], val, false)
+	bare, srid, x, y, err := readPoint(ctx, fn, coord, args[0], val)
 	if err != nil {
 		return "", false, err
 	}
@@ -381,7 +394,7 @@ func evalSetPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, a
 	} else {
 		x = v
 	}
-	stored, err := geocodec.Point(srid, x, y)
+	stored, err := geocodec.SetPointXY(bare, x, y)
 	if err != nil {
 		return "", false, errGeometryData(fn)
 	}
@@ -501,4 +514,248 @@ func (b *builtinStLongitudeSetSig) Clone() builtinFunc {
 
 func (b *builtinStLongitudeSetSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	return evalSetPointCoordinate(ctx, ast.StLongitude, coordLongitude, b.args, row)
+}
+
+type stPointConstructorFunctionClass struct {
+	baseFunctionClass
+}
+
+// getFunction: ST_MakePoint's third and fourth arguments are Z and M, ST_Point's third the SRID.
+func (c *stPointConstructorFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	if err := refuseGeometry(ctx.GetEvalCtx(), c.funcName, args); err != nil {
+		return nil, err
+	}
+	argTps := make([]types.EvalType, len(args))
+	for i := range argTps {
+		argTps[i] = types.ETReal
+	}
+	if c.funcName == ast.StPoint && len(args) == 3 {
+		argTps[2] = types.ETInt
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, argTps...)
+	if err != nil {
+		return nil, err
+	}
+	setGeometryResultType(bf)
+	bf.tp.SetGeometryType(parsertypes.GeomPoint)
+	if c.funcName == ast.StPoint {
+		return &builtinStPointSig{bf}, nil
+	}
+	return &builtinStMakePointSig{bf}, nil
+}
+
+type builtinStMakePointSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStMakePointSig) Clone() builtinFunc {
+	newSig := &builtinStMakePointSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStMakePointSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	stored, isNull, err := buildPoint(ctx, ast.StMakePoint, b.args, row)
+	return string(hack.String(stored)), isNull, err
+}
+
+type builtinStPointSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStPointSig) Clone() builtinFunc {
+	newSig := &builtinStPointSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalString: ST_Point(x, y, srid) is ST_SRID(Point(x, y), srid).
+func (b *builtinStPointSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StPoint
+	stored, isNull, err := buildPoint(ctx, fn, b.args[:2], row)
+	if isNull || err != nil || len(b.args) == 2 {
+		return string(hack.String(stored)), isNull, err
+	}
+	srid, isNull, err := evalSRID(ctx, fn, b.args[2], row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	if err := checkGeometryRange(fn, srid, stored[1:]); err != nil {
+		return "", false, err
+	}
+	binary.LittleEndian.PutUint32(stored[1:], srid)
+	return string(hack.String(stored)), false, nil
+}
+
+// readCheckedBare is readBare with bytes range-checked on 4326, as a GEOMETRY already is.
+func readCheckedBare(ctx EvalContext, fn string, arg Expression, val string) ([]byte, error) {
+	bare, err := readBare(ctx, fn, arg, val)
+	if err != nil || IsGeometry(ctx, arg) {
+		return bare, err
+	}
+	srid, _, err := geocodec.Header(bare)
+	if err != nil {
+		return nil, errGeometryData(fn)
+	}
+	if err := checkGeometryRange(fn, srid, bare); err != nil {
+		return nil, err
+	}
+	return bare, nil
+}
+
+type stPointOrdinateFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stPointOrdinateFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETReal, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	if c.funcName == ast.StZ {
+		return &builtinStZSig{bf}, nil
+	}
+	return &builtinStMSig{bf}, nil
+}
+
+// evalPointOrdinate is NULL for a point without the ordinate. An SRID outside the catalog is
+// accepted, since no axis order applies.
+func evalPointOrdinate(ctx EvalContext, fn string, read func([]byte) (float64, bool, error), arg Expression, row chunk.Row) (float64, bool, error) {
+	val, isNull, err := arg.EvalString(ctx, row)
+	if isNull || err != nil {
+		return 0, isNull, err
+	}
+	bare, err := readCheckedBare(ctx, fn, arg, val)
+	if err != nil {
+		return 0, false, err
+	}
+	_, typ, err := geocodec.Header(bare)
+	if err != nil {
+		return 0, false, errGeometryData(fn)
+	}
+	if typ != geocodec.TypePoint {
+		return 0, false, ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeNames[typ], fn)
+	}
+	v, ok, err := read(bare)
+	if err != nil {
+		return 0, false, errGeometryData(fn)
+	}
+	return v, !ok, nil
+}
+
+type builtinStZSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStZSig) Clone() builtinFunc {
+	newSig := &builtinStZSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStZSig) evalReal(ctx EvalContext, row chunk.Row) (float64, bool, error) {
+	return evalPointOrdinate(ctx, ast.StZ, geocodec.PointZ, b.args[0], row)
+}
+
+type builtinStMSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStMSig) Clone() builtinFunc {
+	newSig := &builtinStMSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStMSig) evalReal(ctx EvalContext, row chunk.Row) (float64, bool, error) {
+	return evalPointOrdinate(ctx, ast.StM, geocodec.PointM, b.args[0], row)
+}
+
+type stDimensionsFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stDimensionsFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETInt, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	bf.tp.SetFlen(1)
+	switch c.funcName {
+	case ast.StHasZ:
+		return &builtinStHasZSig{bf}, nil
+	case ast.StHasM:
+		return &builtinStHasMSig{bf}, nil
+	}
+	return &builtinStCoordDimSig{bf}, nil
+}
+
+// evalHasZM reads the root header of any geometry.
+func evalHasZM(ctx EvalContext, fn string, arg Expression, row chunk.Row) (z, m, isNull bool, err error) {
+	val, isNull, err := arg.EvalString(ctx, row)
+	if isNull || err != nil {
+		return false, false, isNull, err
+	}
+	bare, err := readCheckedBare(ctx, fn, arg, val)
+	if err != nil {
+		return false, false, false, err
+	}
+	if z, m, err = geocodec.HasZM(bare); err != nil {
+		return false, false, false, errGeometryData(fn)
+	}
+	return z, m, false, nil
+}
+
+type builtinStHasZSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStHasZSig) Clone() builtinFunc {
+	newSig := &builtinStHasZSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStHasZSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	z, _, isNull, err := evalHasZM(ctx, ast.StHasZ, b.args[0], row)
+	return boolToInt64(z), isNull, err
+}
+
+type builtinStHasMSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStHasMSig) Clone() builtinFunc {
+	newSig := &builtinStHasMSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStHasMSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	_, m, isNull, err := evalHasZM(ctx, ast.StHasM, b.args[0], row)
+	return boolToInt64(m), isNull, err
+}
+
+type builtinStCoordDimSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStCoordDimSig) Clone() builtinFunc {
+	newSig := &builtinStCoordDimSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStCoordDimSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	z, m, isNull, err := evalHasZM(ctx, ast.StCoordDim, b.args[0], row)
+	return 2 + boolToInt64(z) + boolToInt64(m), isNull, err
 }
