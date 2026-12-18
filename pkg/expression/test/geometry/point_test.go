@@ -338,13 +338,18 @@ func TestGeometryPointSetters(t *testing.T) {
 		"SELECT ST_X(0xE6100000010200, 100)":                   invalid,
 		"SELECT ST_X(Point(1, 2), 3, 4)":                       {code: errno.ErrWrongParamcountToNativeFct, state: "42000"},
 		// TiDB only, as for the getters: MySQL sets the coordinate on SRID 3857.
-		"SELECT ST_X(ST_SRID(Point(1, 2), 3857), 9)": noSRS,
-		// TiDB only: a setter returns a point, which keeps refusing Z and M.
-		"SELECT ST_X(ST_GeomFromEWKB(0x0101000080000000000000F03F00000000000000400000000000000840), 1)": invalid,
-		"SELECT ST_X(ST_GeomFromEWKB(0x0101000040000000000000F03F00000000000000400000000000001040), 1)": invalid,
+		"SELECT ST_X(ST_SRID(Point(1, 2), 3857), 9)":               noSRS,
+		"SELECT ST_X(ST_GeomFromEWKB(" + ewkbPointZEmpty + "), 9)": invalid,
+		"SELECT ST_X(ST_SRID(ST_MakePoint(1, 2, 3), 4326), 100)":   latitude,
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
+
+	// TiDB only, as SQL/MM: a setter keeps Z and M.
+	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_X(ST_MakePoint(1, 2, 3), 9))), ST_Y(ST_Y(ST_MakePoint(1, 2, 3, 4), 9)), ST_Z(ST_Y(ST_MakePoint(1, 2, 3, 4), 9)),
+		ST_M(ST_Y(ST_MakePoint(1, 2, 3, 4), 9)), ST_M(ST_X(ST_GeomFromEWKB(` + ewkbPointM + `), 9)), ST_HasZ(ST_X(ST_GeomFromEWKB(` + ewkbPointM + `), 9)),
+		ST_Latitude(ST_Latitude(ST_SRID(ST_MakePoint(1, 2, 3), 4326), 9)), ST_Z(ST_Longitude(ST_SRID(ST_MakePoint(1, 2, 3), 4326), 9)),
+		ST_Z(ST_X(` + bareZ4326 + `, 9))`).Check(testkit.Rows("01010000A000000000000000000000224000000000000000400000000000000840 9 3 4 4 0 9 3 3"))
 }
 
 func TestGeometryPointColumns(t *testing.T) {

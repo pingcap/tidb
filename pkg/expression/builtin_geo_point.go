@@ -389,16 +389,12 @@ func evalSetPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, a
 	if err != nil {
 		return "", false, err
 	}
-	// The point written is 2D, so Z and M are refused rather than dropped.
-	if z, m, _ := geocodec.HasZM(bare); z || m {
-		return "", false, errGeometryData(fn)
-	}
 	if coord.storedY(geosrs.Geographic(srid)) {
 		y = v
 	} else {
 		x = v
 	}
-	stored, err := geocodec.Point(srid, x, y)
+	stored, err := geocodec.SetPointXY(bare, x, y)
 	if err != nil {
 		return "", false, errGeometryData(fn)
 	}

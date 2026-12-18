@@ -113,6 +113,22 @@ func WithSRID(bare []byte, srid uint32) []byte {
 	return stored
 }
 
+// SetPointXY writes a point from a bare one with X and Y replaced, keeping its SRID, Z and M.
+// NaN and infinities are ErrInvalid.
+func SetPointXY(bare []byte, x, y float64) ([]byte, error) {
+	if _, typ, err := Header(bare); err != nil || typ != TypePoint || len(bare) < pointSize {
+		return nil, ErrInvalid
+	}
+	stored := BareToStored(bare)
+	xy := stored[1+pointSize-16:]
+	binary.LittleEndian.PutUint64(xy, math.Float64bits(x))
+	binary.LittleEndian.PutUint64(xy[8:], math.Float64bits(y))
+	if !finite(xy[:16]) {
+		return nil, ErrInvalid
+	}
+	return stored, nil
+}
+
 // VisitXY gives each position's X and Y to visit, in order, and returns visit's first error;
 // a value CheckBare refuses is its error instead.
 func VisitXY(bare []byte, visit func(x, y float64) error) error {

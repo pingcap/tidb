@@ -100,6 +100,21 @@ func TestPointXY(t *testing.T) {
 	}
 }
 
+func TestSetPointXY(t *testing.T) {
+	// POINT ZM (1 2 3 4) at 4326 keeps its SRID, Z and M; the input is not changed.
+	bare := mustHex(t, "E610000001010000C0000000000000F03F000000000000004000000000000008400000000000001040")
+	got, err := SetPointXY(bare, 9, -0.5)
+	require.NoError(t, err)
+	require.Equal(t, mustHex(t, "01E610000001010000C00000000000002240000000000000E0BF00000000000008400000000000001040"), got)
+	require.Equal(t, mustHex(t, "E610000001010000C0000000000000F03F000000000000004000000000000008400000000000001040"), bare)
+	for _, xy := range [][2]float64{{math.NaN(), 1}, {1, math.Inf(-1)}} {
+		_, err = SetPointXY(bare, xy[0], xy[1])
+		require.ErrorIs(t, err, ErrInvalid)
+	}
+	_, err = SetPointXY(mustHex(t, "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"), 1, 2)
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
 func TestHasZM(t *testing.T) {
 	for b, want := range map[string][2]bool{
 		"00000000010100000000000000000000F03F0000000000000040":                                 {false, false},
