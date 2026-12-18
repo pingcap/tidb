@@ -1506,11 +1506,21 @@ const IO_STEAL_AFTER_NS: u64 = 10_000;
 /// take it early (256 threads: 6,863 TPS, 6,632 with the short wait).
 fn io_steal_after_ns() -> u64 {
     static AFTER: OnceLock<u64> = OnceLock::new();
+    let pinned = IO_STEAL_AFTER.load(Ordering::Relaxed);
+    if pinned != 0 {
+        return pinned;
+    }
     if saturated() {
         return STEAL_AFTER_NS;
     }
     *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", IO_STEAL_AFTER_NS))
 }
+
+/// [`io_steal_after_ns`] for tests that check what a worker does with its
+/// own transport tasks (an idle worker would otherwise take them, as
+/// designed); zero leaves the rule above. Like [`STEAL_AFTER`] for
+/// goroutines.
+static IO_STEAL_AFTER: AtomicU64 = AtomicU64::new(0);
 
 /// How often a worker that is running goroutines polls its own sockets
 /// ([`RUN_SLICE_NS`] unless `TIDB_GOROUTINE_NET_SLICE_US` says otherwise).
