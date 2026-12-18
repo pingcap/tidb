@@ -104,6 +104,7 @@ lightning	lightning_issue_282
 lightning	lightning_issue_40657
 lightning	lightning_issue_410
 lightning	lightning_issue_519
+lightning	lightning_local_backend
 lightning	lightning_max_incr
 lightning	lightning_new_collation
 lightning	lightning_no_schema
