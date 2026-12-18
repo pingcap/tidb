@@ -1677,6 +1677,17 @@ pub(crate) struct FirstAttempt<T> {
     pub(crate) started_at: Instant,
 }
 
+/// What a shard's direct first send made of it
+/// ([`RetryableMultiRegion::send_shard_first`]).
+enum ShardFirst<T> {
+    /// What the sender would have returned.
+    Done(Result<Vec<Result<T>>>),
+    /// Sent; the sender goes on from this answer.
+    Answered(FirstAttempt<T>),
+    /// Not sent; the sender starts it.
+    NotSent,
+}
+
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
@@ -1785,6 +1796,11 @@ where
             }
             // Get, one-region BatchGet, and scanner refills use their owning
             // backoffer directly in client-go. Forking is fanout-only.
+            let first = match Self::send_shard_first(pd_client, plan, &region, backoff, permits.map(Arc::as_ref), relocated_from.is_none()).await {
+                ShardFirst::Done(result) => return result,
+                ShardFirst::Answered(first) => Some(first),
+                ShardFirst::NotSent => None,
+            };
             return Self::traced_single_shard_handler(
                 pd_client,
                 plan,
@@ -1795,7 +1811,7 @@ where
                 preserve_region_results,
                 one_region,
                 false,
-                None,
+                first,
             )
             .await;
         }
@@ -1809,6 +1825,7 @@ where
         };
         let (forked_backoff, cancel) = backoff.fork();
         let mut forked_backoff = Some(forked_backoff);
+        let first_pass = relocated_from.is_none();
         let mut join_set = GoSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
@@ -1844,6 +1861,11 @@ where
                 crate::async_util::inherit_background_rpc_context(
                     crate::trace::inherit_client_spans(async move {
                         let mut backoff = backoff;
+                        let first = match Self::send_shard_first(&pd_client, &mut clone, &region, &backoff, Some(&permits), first_pass).await {
+                            ShardFirst::Done(result) => return (idx, (result, backoff)),
+                            ShardFirst::Answered(first) => Some(first),
+                            ShardFirst::NotSent => None,
+                        };
                         let result = Self::traced_single_shard_handler(
                             &pd_client,
                             &mut clone,
@@ -1854,7 +1876,7 @@ where
                             preserve_region_results,
                             one_region,
                             record_async_batch_get_metric,
-                            None,
+                            first,
                         )
                         .await;
                         (idx, (result, backoff))
@@ -1956,6 +1978,85 @@ where
                 )
             }),
         }
+    }
+
+    /// client-go `RegionRequestSender.SendReqCtx` as its loop runs when
+    /// nothing goes wrong: the region's replica, one send, the answer. The
+    /// shard's first send goes out here, without the sender's handlers and
+    /// their futures around it (the batch trace, the span slot, the
+    /// per-attempt loop), which cost more than the send; a clean answer, or
+    /// one with key errors, is what the sender would have returned. Any other
+    /// answer goes on in the sender from that same send
+    /// ([`ShardFirst::Answered`]): nothing is sent twice. Not where those
+    /// handlers have work: a re-split (its region retry carries backoffs and
+    /// marks), a client span or the 2PC batch trace, a cancelled Backoffer,
+    /// a forwarded store. The plan's replica bookkeeping (attempts, their
+    /// times) only steers a retry, so a clean answer leaves it be, and the
+    /// sender records it when it goes on.
+    async fn send_shard_first(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        region: &RegionWithLeader,
+        backoff: &R,
+        permits: Option<&Semaphore>,
+        first_pass: bool,
+    ) -> ShardFirst<P::Result> {
+        if !first_pass
+            || crate::trace::current_client_span_context().is_some()
+            || plan.client_span_context().is_some()
+            || crate::trace::is_category_enabled(crate::trace::Category::TransactionTwoPhaseCommit)
+            || backoff.is_cancelled()
+        {
+            return ShardFirst::NotSent;
+        }
+        // client-go `sendReqState.next`: an interruptible request stops
+        // before each attempt once its query is killed.
+        if plan.is_interruptible() {
+            if let Err(error) = backoff.check_killed().await {
+                return ShardFirst::Done(Err(error));
+            }
+        }
+        let Ok(region_store) = pd_client
+            .map_region_to_store_with_replica(
+                region.clone(),
+                plan.replica_read_config(),
+                plan.replica_selector_state(),
+                plan.is_read_request(),
+            )
+            .await
+        else {
+            return ShardFirst::NotSent;
+        };
+        // Every route names its physical store; a forwarded one (a proxy in
+        // front of the target) has a forwarded host.
+        if !region_store.forwarded_host.is_empty() || plan.apply_store(&region_store).is_err() {
+            return ShardFirst::NotSent;
+        }
+        let permit = match permits {
+            Some(permits) => Some(permits.acquire().await.unwrap()),
+            None => None,
+        };
+        let started_at = Instant::now();
+        let attempt = plan.execute_attempt();
+        let result = match backoff.request_cancellation() {
+            Some(cancellation) => crate::async_util::with_rpc_cancellation(cancellation, attempt).await,
+            None => attempt.await,
+        };
+        drop(permit);
+        let mut response = match result {
+            Ok(response) if !response.has_region_error() => response,
+            result => {
+                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at });
+            }
+        };
+        if let Some(errors) = response.key_errors() {
+            return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+        }
+        // client-go `replicaSelector.onSendSuccess`.
+        if let Some(leader) = region_store.successful_forced_leader_peer() {
+            let _ = pd_client.update_leader(region_store.region_with_leader.ver_id(), leader).await;
+        }
+        ShardFirst::Done(Ok(vec![Ok(response)]))
     }
 
     #[allow(clippy::too_many_arguments)]
