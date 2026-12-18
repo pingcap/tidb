@@ -88,7 +88,7 @@ Each milestone is one commit or a short series that compiles and passes on its o
 - [ ] Milestone 1: shared block, reuse-if-unique, stale-writer test. Handed off 2026-12-18 to Part E1 of `rust/docs/go-shaped-hot-path-execplan.md` (prepared statements reuse executor and statement state).
 - [ ] Milestone 2: session-owned record stack; phases without `Arc<Mutex>`. Handed off with Milestone 1.
 - [ ] Milestone 3: `StatementFacts`; `ProcessPlanInfo` shared fields.
-- [ ] Milestone 4: typed session variables on the publish path.
+- [x] Milestone 4: the statement context already reads its variables from `StatementVarSnapshot` (`rust/crates/tidb-executor/src/stmt_ctx_build.rs`), rebuilt only when the variable table's generation changes; the two per-statement lookups left on the publish path (`tidb_enable_shared_lock_upgrade` in `publish_kv_context`, the summary's `character_set_connection`/`collation_connection`) now read it too. Test: `the_statement_kv_context_follows_the_shared_lock_upgrade_switch` (NextGen-only variable; a mutant forcing the value off failed it on NextGen).
 - [ ] Milestone 5: one testbed measurement and profile.
 
 

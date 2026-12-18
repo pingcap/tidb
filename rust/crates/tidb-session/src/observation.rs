@@ -454,6 +454,8 @@ impl Session {
         // activation.
         let source_type = &self.vars.request_source_type;
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
+        let allow_shared_lock_upgrade =
+            tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(self).allow_shared_lock_upgrade();
         self.statement_kv_context.update(|context| {
             let request_source_type = user_source.then(|| source_type.clone());
             *context = tidb_kv::StatementKvContext {
@@ -473,10 +475,7 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
-                allow_shared_lock_upgrade: self
-                    .vars
-                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
+                allow_shared_lock_upgrade,
             };
         });
     }
@@ -1391,6 +1390,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn prepared_params(&self) -> Option<&[Datum]> {
         self.prepared_params.as_deref()
+    }
+
+    fn statement_vars(&self) -> Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot> {
+        tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(self)
     }
 
     fn previous_summary_statement(

@@ -72,6 +72,9 @@ pub struct StatementPrivilegeChecks {
 pub struct StatementVarSnapshot {
     generation: u64,
     time_zone: crate::SessionTimeZone,
+    /// `tidb_enable_shared_lock_upgrade`, which every statement's KV context
+    /// carries.
+    allow_shared_lock_upgrade: bool,
     connection_charset: std::sync::Arc<str>,
     connection_collation: std::sync::Arc<str>,
     default_collation_for_utf8mb4: std::sync::Arc<str>,
@@ -193,6 +196,24 @@ pub struct StatementVarSnapshot {
 }
 
 impl StatementVarSnapshot {
+    /// `character_set_connection`.
+    #[must_use]
+    pub fn connection_charset(&self) -> &str {
+        &self.connection_charset
+    }
+
+    /// `collation_connection`.
+    #[must_use]
+    pub fn connection_collation(&self) -> &str {
+        &self.connection_collation
+    }
+
+    /// `tidb_enable_shared_lock_upgrade`.
+    #[must_use]
+    pub fn allow_shared_lock_upgrade(&self) -> bool {
+        self.allow_shared_lock_upgrade
+    }
+
     /// Go `SessionVars.BatchCommit`, `BatchDelete` and `DMLBatchSize`, as
     /// parsed for this variable-table generation.
     #[must_use]
@@ -1175,6 +1196,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             };
         let snapshot = Arc::new(StatementVarSnapshot {
             generation,
+            allow_shared_lock_upgrade: self
+                .session_vars()
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
             string_type_flags: tidb_datatype::ConversionFlags::default()
                 .with_skip_ascii_check(self.session_vars().skip_ascii_check())
                 .with_skip_utf8_check(self.session_vars().skip_utf8_check()),

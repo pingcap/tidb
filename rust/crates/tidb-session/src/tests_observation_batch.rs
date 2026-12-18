@@ -1646,3 +1646,28 @@ fn transaction_metrics_label_commit_and_rollback_like_go() {
         "(commit, rollback, abort) durations and (ok, error) statement counts"
     );
 }
+
+/// Go `newLockCtx`'s `AllowSharedLockUpgrade` from the session's
+/// `tidb_enable_shared_lock_upgrade`: each statement's KV context carries the
+/// value the variable holds when the statement starts. The variable is
+/// NextGen-only (its validation refuses `ON` on the classic kernel).
+#[test]
+fn the_statement_kv_context_follows_the_shared_lock_upgrade_switch() {
+    let mut session = Session::new();
+    let flag = |session: &Session| session.statement_kv_context.with(|context| context.allow_shared_lock_upgrade);
+    session.run("select 1").unwrap();
+    assert!(!flag(&session));
+    let set_on = session.run("set tidb_enable_shared_lock_upgrade = on");
+    if !tidb_config_kerneltype::is_next_gen() {
+        assert!(set_on.is_err(), "classic refuses ON");
+        session.run("select 1").unwrap();
+        assert!(!flag(&session));
+        return;
+    }
+    set_on.unwrap();
+    session.run("select 1").unwrap();
+    assert!(flag(&session));
+    session.run("set tidb_enable_shared_lock_upgrade = off").unwrap();
+    session.run("select 1").unwrap();
+    assert!(!flag(&session));
+}

@@ -259,6 +259,9 @@ impl StmtExecLazyInfo for LazyStatement {
 /// `sctx` as `FinishExecuteStmt`, `LogSlowQuery`, `SummaryStmt`,
 /// `updatePrevStmt` and `recordLastQueryInfo` read it.
 pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
+    /// The session's variables as parsed for the current variable-table
+    /// generation ([`crate::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot`]).
+    fn statement_vars(&self) -> Arc<crate::stmt_ctx_build::StatementVarSnapshot>;
     /// Go `ExecStmt.FinishExecuteStmt`: the codec ID when keyspace settings are nonempty.
     fn observed_keyspace_id(&self) -> u32;
     /// The connection the statement runs on.
@@ -951,20 +954,15 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let exec_detail = observation.cop_stats.exec_details();
         let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
         let config = tidb_config::config_tree::config::get_global_config();
+        // The variables as parsed for this variable-table generation, not a
+        // lookup by name per statement.
+        let statement_vars = self.statement_vars();
         tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
             // The record borrows the statement's text; a summary entry
             // copies what it keeps only when its digest is first seen.
             schema_name: tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
-            charset: self
-                .session_vars()
-                .system_value("character_set_connection")
-                .unwrap_or_default()
-                .into(),
-            collation: self
-                .session_vars()
-                .system_value("collation_connection")
-                .unwrap_or_default()
-                .into(),
+            charset: statement_vars.connection_charset().into(),
+            collation: statement_vars.connection_collation().into(),
             normalized_sql: (&*observation.normalized).into(),
             sensitive_stmt: observation.secure_text.as_deref().map(Into::into),
             sample_params,
