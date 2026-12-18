@@ -221,6 +221,7 @@ type Domain struct {
 
 	serverID             uint64
 	serverIDSession      *concurrency.Session
+	lastServerIDSuccess  atomicutil.Time  // Survives keeper restarts; only successful acquires and refreshes extend the grace period.
 	isLostConnectionToPD atomicutil.Int32 // !0: true, 0: false.
 	connIDAllocator      globalconn.Allocator
 
@@ -2874,6 +2875,7 @@ func (do *Domain) acquireServerID(ctx context.Context) error {
 			continue
 		}
 
+		do.lastServerIDSuccess.Store(time.Now())
 		atomic.StoreUint64(&do.serverID, proposeServerID)
 		logutil.BgLogger().Info("acquireServerID", zap.Uint64("serverID", do.ServerID()),
 			zap.String("lease id", strconv.FormatInt(int64(session.Lease()), 16)))
@@ -2958,6 +2960,7 @@ func (do *Domain) refreshServerIDTTL(ctx context.Context) error {
 	if err != nil {
 		logutil.BgLogger().Error("refreshServerIDTTL fail", zap.Uint64("serverID", do.ServerID()), zap.Error(err))
 	} else {
+		do.lastServerIDSuccess.Store(time.Now())
 		logutil.BgLogger().Info("refreshServerIDTTL succeed", zap.Uint64("serverID", do.ServerID()),
 			zap.String("lease id", strconv.FormatInt(int64(session.Lease()), 16)))
 	}
@@ -2991,12 +2994,9 @@ func (do *Domain) serverIDKeeper() {
 		return do.serverIDSession.Done()
 	}
 
-	var lastSucceedTimestamp time.Time
-
 	onConnectionToPDRestored := func() {
 		logutil.BgLogger().Info("restored connection to PD")
 		do.isLostConnectionToPD.Store(0)
-		lastSucceedTimestamp = time.Now()
 
 		if err := do.info.ServerInfoSyncer().StoreServerInfo(context.Background()); err != nil {
 			logutil.BgLogger().Error("StoreServerInfo failed", zap.Error(err))
@@ -3017,12 +3017,9 @@ func (do *Domain) serverIDKeeper() {
 		select {
 		case <-tickerKeepAlive.C:
 			if !do.IsLostConnectionToPD() {
-				if err := do.refreshServerIDTTL(context.Background()); err == nil {
-					lastSucceedTimestamp = time.Now()
-				} else {
-					if lostConnectionToPDTimeout > 0 && time.Since(lastSucceedTimestamp) > lostConnectionToPDTimeout {
-						onConnectionToPDLost()
-					}
+				if err := do.refreshServerIDTTL(context.Background()); err != nil &&
+					lostConnectionToPDTimeout > 0 && time.Since(do.lastServerIDSuccess.Load()) > lostConnectionToPDTimeout {
+					onConnectionToPDLost()
 				}
 			}
 		case <-tickerCheckRestored.C:
