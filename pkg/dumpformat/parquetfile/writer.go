@@ -35,6 +35,7 @@ const (
 	// by accounted in-memory bytes.
 	DefaultRowGroupMemoryLimitBytes = 120 * units.MiB
 	definitionLevelMemoryBytes      = int64(2)
+	maxByteArrayChunkSize           = 64 * units.KiB
 )
 
 // ColumnInfo describes a SQL result column to be written into Parquet.
@@ -112,6 +113,10 @@ type Writer struct {
 	bufferedRows             int
 	bufferedMemoryBytes      int64
 	closed                   bool
+	// byteArrayChunk is the current allocation chunk for borrowed byte values.
+	// Earlier chunks remain alive through buffers until the row group is flushed.
+	byteArrayChunk     []byte
+	byteArrayChunkSize int
 }
 
 type writerOptions struct {
@@ -199,6 +204,7 @@ func NewWriter(w io.Writer, columns []*ColumnInfo, options ...WriterOption) (*Wr
 		output:                   output,
 		columns:                  parsedColumns,
 		buffers:                  buffers,
+		byteArrayChunkSize:       int(min(maxByteArrayChunkSize, localOptions.rowGroupMemoryLimitBytes)),
 		rowGroupMemoryLimitBytes: localOptions.rowGroupMemoryLimitBytes,
 	}, nil
 }
@@ -263,11 +269,7 @@ func (pw *Writer) parseAndAppendRow(rawRow []sql.RawBytes) error {
 	}
 
 	for i, rawValue := range rawRow {
-		parsedValue, err := pw.parseColumnValue(i, rawValue)
-		if err != nil {
-			return fmt.Errorf("convert parquet column %s: %w", pw.columns[i].Name, err)
-		}
-		if err := pw.appendParsedColumnValue(i, parsedValue); err != nil {
+		if err := pw.appendRawColumnValue(i, rawValue); err != nil {
 			return fmt.Errorf("convert parquet column %s: %w", pw.columns[i].Name, err)
 		}
 	}
@@ -303,6 +305,7 @@ func (pw *Writer) flushRows() error {
 	for i := range pw.buffers {
 		pw.buffers[i].reset()
 	}
+	pw.byteArrayChunk = nil
 	return nil
 }
 

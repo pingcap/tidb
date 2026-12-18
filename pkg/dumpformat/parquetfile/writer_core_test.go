@@ -17,6 +17,7 @@ package parquetfile
 import (
 	"bytes"
 	"database/sql"
+	"math"
 	"testing"
 	"time"
 
@@ -87,6 +88,73 @@ func TestParquetWriterWritesArrowReadableRows(t *testing.T) {
 	readInt64Column(t, rowGroup, 2, 2, []int64{12345, -50}, []int16{0, 0}, 2)
 	readInt64Column(t, rowGroup, 3, 2, []int64{time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC).UnixMicro()}, []int16{1, 0}, 1)
 	readByteArrayColumn(t, rowGroup, 4, 2, []string{"true", "false"}, []int16{1, 1}, 2)
+
+	t.Run("plain int64 values preserve nulls and boundaries", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw, err := NewWriter(&buf, []*ColumnInfo{{Name: "value", DatabaseTypeName: "BIGINT", Nullable: true}})
+		require.NoError(t, err)
+		for _, raw := range []sql.RawBytes{
+			sql.RawBytes("9223372036854775807"), sql.RawBytes("-9223372036854775808"),
+			nil, sql.RawBytes("000123"), sql.RawBytes("-0"),
+		} {
+			require.NoError(t, pw.Write([]sql.RawBytes{raw}))
+		}
+		require.NoError(t, pw.Close())
+		reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		defer reader.Close()
+		readInt64Column(t, reader.RowGroup(0), 0, 5,
+			[]int64{9223372036854775807, -9223372036854775808, 123, 0}, []int16{1, 1, 0, 1, 1}, 4)
+	})
+
+	t.Run("plain int32 values preserve nulls and boundaries", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw, err := NewWriter(&buf, []*ColumnInfo{{Name: "value", DatabaseTypeName: "INT", Nullable: true}})
+		require.NoError(t, err)
+		for _, raw := range []sql.RawBytes{
+			sql.RawBytes("2147483647"), sql.RawBytes("-2147483648"), nil, sql.RawBytes("000123"), sql.RawBytes("-0"),
+		} {
+			require.NoError(t, pw.Write([]sql.RawBytes{raw}))
+		}
+		require.NoError(t, pw.Close())
+		reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		defer reader.Close()
+		readInt32Column(t, reader.RowGroup(0), 0, 5,
+			[]int32{2147483647, -2147483648, 123, 0}, []int16{1, 1, 0, 1, 1}, 4)
+	})
+
+	t.Run("plain double values preserve IEEE values and nulls", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw, err := NewWriter(&buf, []*ColumnInfo{{Name: "value", DatabaseTypeName: "DOUBLE", Nullable: true}})
+		require.NoError(t, err)
+		for _, raw := range []sql.RawBytes{
+			sql.RawBytes("0"), sql.RawBytes("-0"), sql.RawBytes("1.25"), sql.RawBytes("1e100"),
+			nil, sql.RawBytes("NaN"), sql.RawBytes("+Inf"), sql.RawBytes("-Inf"),
+		} {
+			require.NoError(t, pw.Write([]sql.RawBytes{raw}))
+		}
+		require.NoError(t, pw.Close())
+		reader, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		defer reader.Close()
+		chunk, err := reader.RowGroup(0).Column(0)
+		require.NoError(t, err)
+		values := make([]float64, 8)
+		levels := make([]int16, 8)
+		total, valuesRead, err := chunk.(*file.Float64ColumnChunkReader).ReadBatch(8, values, levels, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 8, total)
+		require.Equal(t, 7, valuesRead)
+		require.Equal(t, []int16{1, 1, 1, 1, 0, 1, 1, 1}, levels)
+		for i, expected := range []float64{0, math.Copysign(0, -1), 1.25, 1e100, math.NaN(), math.Inf(1), math.Inf(-1)} {
+			if math.IsNaN(expected) {
+				require.True(t, math.IsNaN(values[i]))
+			} else {
+				require.Equal(t, math.Float64bits(expected), math.Float64bits(values[i]))
+			}
+		}
+	})
 
 	t.Run("validates writer constructor inputs", func(t *testing.T) {
 		_, err := NewWriter(nil, columns)
