@@ -247,13 +247,19 @@ func convertDecimalStrToUint(str string, upperBound uint64, tp byte) (uint64, er
 	if intStr == "" {
 		intStr = "0"
 	}
-	if intStr[0] == '-' {
-		return 0, overflow(str, tp)
-	}
-
 	var round uint64
 	if fracStr != "" && fracStr[0] >= '5' {
 		round++
+	}
+
+	if intStr[0] == '-' {
+		// A negative fraction that rounds to zero fits in an unsigned integer.
+		// intStr may be a bare "-" for inputs like "-.4" (from "-4e-1").
+		if round == 0 && strings.TrimLeft(intStr[1:], "0") == "" &&
+			(len(intStr) > 1 || fracStr != "") {
+			return 0, nil
+		}
+		return 0, overflow(str, tp)
 	}
 
 	upperStr := strconv.FormatUint(upperBound-round, 10)
