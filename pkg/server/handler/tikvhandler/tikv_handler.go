@@ -2352,8 +2352,12 @@ func (h IngestConcurrencyHandler) ServeHTTP(w http.ResponseWriter, req *http.Req
 			return
 		}
 		newValue := payload.Value
-		if newValue < 0 {
+		if math.IsNaN(newValue) || newValue < 0 {
 			handler.WriteError(w, errors.New("value must be >= 0"))
+			return
+		}
+		if newValue >= float64(math.MaxInt) {
+			handler.WriteError(w, errors.New("value must fit in int"))
 			return
 		}
 		err := kv.RunInNewTxn(context.Background(), h.Store.(kv.Storage), true, func(_ context.Context, txn kv.Transaction) error {
