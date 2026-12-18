@@ -3726,6 +3726,13 @@ def go_deps():
         version = "v0.2.1",
     )
     go_repository(
+        name = "com_github_mschoch_smat",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mschoch/smat",
+        sum = "h1:8imxQsjDm8yFEAVBe7azKmKSgzSkZXDuKkSq9374khM=",
+        version = "v0.2.0",
+    )
+    go_repository(
         name = "com_github_muesli_cancelreader",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/muesli/cancelreader",
@@ -4368,6 +4375,13 @@ def go_deps():
         importpath = "github.com/rivo/uniseg",
         sum = "h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=",
         version = "v0.4.7",
+    )
+    go_repository(
+        name = "com_github_roaringbitmap_roaring",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/RoaringBitmap/roaring",
+        sum = "h1:yhEIoH4YezLYT04s1nHehNO64EKFTop/wBhxv2QzDdQ=",
+        version = "v1.9.4",
     )
     go_repository(
         name = "com_github_robfig_cron_v3",

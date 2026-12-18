@@ -804,6 +804,10 @@ replace
 reverse
 right
 rightshift
+roaring64_cardinality
+roaring64_contains
+roaring_cardinality
+roaring_contains
 round
 row_count
 rpad

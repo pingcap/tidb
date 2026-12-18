@@ -911,6 +911,12 @@ var funcs = map[string]functionClass{
 	ast.TiDBRowChecksum: &tidbRowChecksumFunctionClass{baseFunctionClass{ast.TiDBRowChecksum, 0, 0}},
 	ast.Grouping:        &groupingImplFunctionClass{baseFunctionClass{ast.Grouping, 1, 1}},
 
+	// roaring bitmap functions
+	ast.Roaring64Contains:    &roaring64ContainsFunctionClass{baseFunctionClass{ast.Roaring64Contains, 2, 2}},
+	ast.Roaring64Cardinality: &roaring64CardinalityFunctionClass{baseFunctionClass{ast.Roaring64Cardinality, 1, 1}},
+	ast.RoaringContains:      &roaringContainsFunctionClass{baseFunctionClass{ast.RoaringContains, 2, 2}},
+	ast.RoaringCardinality:   &roaringCardinalityFunctionClass{baseFunctionClass{ast.RoaringCardinality, 1, 1}},
+
 	ast.GetLock:     &lockFunctionClass{baseFunctionClass{ast.GetLock, 2, 2}},
 	ast.ReleaseLock: &releaseLockFunctionClass{baseFunctionClass{ast.ReleaseLock, 1, 1}},
 
