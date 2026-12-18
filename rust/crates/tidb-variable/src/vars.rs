@@ -490,6 +490,9 @@ pub struct SessionVars {
     /// Go `SessionVars.DMLMaxExecutionTime`: the timeout for transactional
     /// DML statements and COMMIT, in milliseconds; zero disables it.
     dml_max_execution_time: u64,
+    /// Go `SessionVars.EnableSharedLockUpgrade`, maintained by
+    /// `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    enable_shared_lock_upgrade: bool,
     /// Go `SessionVars.InNonTransactionalDML`: a non-transactional DML and
     /// its internal statements are running.
     pub in_non_transactional_dml: bool,
@@ -1196,6 +1199,7 @@ impl Default for SessionVars {
             max_keys_read: 0,
             max_execution_time: 0,
             dml_max_execution_time: 0,
+            enable_shared_lock_upgrade: tidb_vardef::defaults::DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE,
             in_non_transactional_dml: false,
             time_zone: resolve_session_time_zone_value("SYSTEM"),
             snapshot_ts: 0,
@@ -1660,6 +1664,13 @@ impl SessionVars {
     #[must_use]
     pub const fn dml_max_execution_time(&self) -> u64 {
         self.dml_max_execution_time
+    }
+
+    /// Go `SessionVars.EnableSharedLockUpgrade`: whether a statement's
+    /// shared locks may be upgraded to exclusive ones (`newLockCtx`).
+    #[must_use]
+    pub const fn enable_shared_lock_upgrade(&self) -> bool {
+        self.enable_shared_lock_upgrade
     }
 
     /// Go `SessionVars.TimeZone`, resolved from `SET time_zone` and retained
@@ -3043,6 +3054,12 @@ impl SessionVars {
     pub(crate) fn set_session_tidb_dml_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
         let timeout_ms = crate::varsutil::tidb_opt_positive_int32(value, tidb_vardef::defaults::DEF_TIDB_DML_MAX_EXECUTION_TIME);
         self.dml_max_execution_time = u64::try_from(timeout_ms).unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_shared_lock_upgrade(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_shared_lock_upgrade = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
     }
 

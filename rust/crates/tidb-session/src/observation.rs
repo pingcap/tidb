@@ -454,8 +454,8 @@ impl Session {
         // activation.
         let source_type = &self.vars.request_source_type;
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
-        let allow_shared_lock_upgrade =
-            tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(self).allow_shared_lock_upgrade();
+        // Go `newLockCtx`: `seVars.EnableSharedLockUpgrade`.
+        let allow_shared_lock_upgrade = self.vars.enable_shared_lock_upgrade();
         self.statement_kv_context.update(|context| {
             let request_source_type = user_source.then(|| source_type.clone());
             *context = tidb_kv::StatementKvContext {
