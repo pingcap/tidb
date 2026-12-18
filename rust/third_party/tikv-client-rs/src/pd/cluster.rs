@@ -506,7 +506,7 @@ impl Cluster {
                     Ok(response)
                 }
             };
-            tokio::time::timeout_at(deadline, request)
+            crate::go::transport::timeout_at(deadline, request)
                 .await
                 .map_err(|_| {
                     Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -2210,7 +2210,7 @@ impl Connection {
         // Go's membership RPC context bounds dialing and the response. A
         // stalled probe must return so the retry owner can make progress.
         let deadline = tokio::time::Instant::now() + timeout;
-        tokio::time::timeout_at(deadline, self.connect_member(addr, deadline))
+        crate::go::transport::timeout_at(deadline, self.connect_member(addr, deadline))
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(

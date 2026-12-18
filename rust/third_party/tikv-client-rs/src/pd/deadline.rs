@@ -109,7 +109,7 @@ impl Watcher {
             log::info!(source:% = source; "[pd] start the deadline watcher");
             while let Some(deadline) = worker_queue.receive(&worker_cancellation).await {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(deadline.at) => {
+                    _ = crate::go::transport::sleep_until(deadline.at) => {
                         log::error!(source:% = source; "[pd] the deadline is reached");
                         (deadline.cancel)();
                     }
@@ -216,7 +216,7 @@ mod tests {
             })
             .await;
         assert!(done.is_some());
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        crate::go::transport::sleep(Duration::from_millis(5)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let count = calls.clone();
@@ -227,7 +227,7 @@ mod tests {
             .await
             .unwrap()
             .complete();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        crate::go::transport::sleep(Duration::from_secs(1)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let dead = parent.child();
@@ -238,7 +238,7 @@ mod tests {
             ))
             .await
             .is_none());
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        crate::go::transport::sleep(Duration::from_millis(5)).await;
         watcher.close().await;
         assert!(watcher
             .start(&parent, Duration::ZERO, || panic!("closed watcher"))
@@ -265,7 +265,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        crate::go::transport::sleep(Duration::from_millis(20)).await;
         assert!(
             !expired.is_cancelled(),
             "the watcher must finish the first deadline before processing the queue"
@@ -327,7 +327,7 @@ mod tests {
             .await
             .unwrap();
         caller.cancel();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        crate::go::transport::sleep(Duration::from_millis(20)).await;
         assert!(expired.is_cancelled());
         watcher.close().await;
     }
@@ -369,7 +369,7 @@ mod tests {
             .await
             .unwrap();
         drop(watcher);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        crate::go::transport::timeout(Duration::from_secs(1), async {
             while Arc::strong_count(&retained) != 1 {
                 tokio::task::yield_now().await;
             }
@@ -398,7 +398,7 @@ mod tests {
         });
         tokio::pin!(third);
         assert!(futures::poll!(third.as_mut()).is_pending());
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        crate::go::transport::sleep(Duration::from_millis(20)).await;
         first.complete();
         let _third_done = third.await.unwrap();
         second.complete();

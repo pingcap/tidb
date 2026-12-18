@@ -320,7 +320,7 @@ fn new_ticker(period: Duration) -> tokio::time::Interval {
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        Some(deadline) => crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => std::future::pending::<()>().await,
     }
 }

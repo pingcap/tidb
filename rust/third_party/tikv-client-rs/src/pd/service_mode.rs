@@ -47,7 +47,7 @@ impl ServiceModeDiscovery {
         F: Fn(String) -> Fut,
         Fut: Future<Output = Result<Channel, Status>>,
     {
-        tokio::time::timeout(timeout, async {
+        crate::go::transport::timeout(timeout, async {
             let _observation = self.observation.lock().await;
             let channel = dial(leader.to_owned()).await?;
             let mut request = Request::new(pdpb::GetClusterInfoRequest::default());

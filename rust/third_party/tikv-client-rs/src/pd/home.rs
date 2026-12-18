@@ -148,7 +148,7 @@ mod tests {
                 drop(tokio::spawn(job));
             },
             gosched: || {},
-            sleep: |wait| Box::pin(tokio::time::sleep(wait)),
+            sleep: |wait| Box::pin(crate::go::transport::sleep(wait)),
         });
         let handle = tokio::runtime::Handle::current();
         let before = LOCAL_SPAWNS.load(Ordering::SeqCst);

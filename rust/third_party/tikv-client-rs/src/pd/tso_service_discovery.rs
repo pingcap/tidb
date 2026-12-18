@@ -621,7 +621,7 @@ impl TsoServiceDiscovery {
         request.set_timeout(timeout);
         let mut client = tsopb::tso_client::TsoClient::new(channel);
         let response = tokio::select! {
-            response = tokio::time::timeout(
+            response = crate::go::transport::timeout(
                 timeout,
                 client.find_group_by_keyspace_id(request),
             ) => response,
@@ -726,7 +726,7 @@ impl TsoServiceDiscovery {
         let channel = self.connection.get_or_create_channel(url).await?;
         let mut request = tonic::Request::new(pdpb::GetClusterInfoRequest::default());
         request.set_timeout(timeout);
-        let response = tokio::time::timeout(
+        let response = crate::go::transport::timeout(
             timeout,
             pdpb::pd_client::PdClient::new(channel).get_cluster_info(request),
         )

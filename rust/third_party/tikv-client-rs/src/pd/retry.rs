@@ -2319,7 +2319,7 @@ mod test {
             cancellation.clone(),
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), receiver.recv())
+            crate::go::transport::timeout(Duration::from_millis(50), receiver.recv())
                 .await
                 .is_err(),
             "nothing arrives while the stream is opening"
@@ -2343,7 +2343,7 @@ mod test {
         );
         cancellation.cancel();
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            crate::go::transport::timeout(Duration::from_secs(5), receiver.recv())
                 .await
                 .expect("cancellation ends the watch")
                 .is_none()

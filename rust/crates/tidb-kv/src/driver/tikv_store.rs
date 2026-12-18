@@ -223,13 +223,40 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 gosched: tidb_goruntime::proc::yield_now,
                 sleep: tidb_goruntime::proc::sleep_on_worker,
             });
+            // pd-client's goroutines (its TSO dispatcher and streams, the
+            // router, its gRPC connections) are transport tasks of the
+            // workers, as Go's goroutines share the Ps with everything
+            // else: a request readies the dispatcher on the caller's own
+            // worker and a reply is handled where its socket is polled. On
+            // tokio's threads each request and each reply woke a sleeping
+            // thread (3-5 of a write transaction's voluntary context
+            // switches came from those two threads). They keep the store
+            // runtime's context for their timers.
             tikv_client::pd_home::set_home(|job| {
-                drop(tidb_goruntime::proc::background_runtime().expect("PD runtime").spawn(job));
+                let handle = tidb_goruntime::proc::background_runtime().expect("PD runtime").handle().clone();
+                tidb_goruntime::proc::spawn_io_shared(InRuntime { handle, job });
             });
             tidb_goruntime::proc::background_runtime()
                 .map_err(|error| error.to_string())
         })
         .clone()
+}
+
+/// A PD client goroutine polled in the store runtime's context, where its
+/// timers register.
+struct InRuntime {
+    handle: tokio::runtime::Handle,
+    job: tikv_client::pd_home::Job,
+}
+
+impl std::future::Future for InRuntime {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let this = &mut *self;
+        let _context = this.handle.enter();
+        this.job.as_mut().poll(cx)
+    }
 }
 
 impl TikvStore {

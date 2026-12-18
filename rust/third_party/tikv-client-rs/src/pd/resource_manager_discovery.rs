@@ -247,7 +247,7 @@ impl ResourceManagerDiscovery {
                                     log::info!("[resource-manager] exit update service URL loop due to context canceled");
                                     return;
                                 }
-                                _ = tokio::time::sleep(wait) => {}
+                                _ = crate::go::transport::sleep(wait) => {}
                             }
                         }
                     }
@@ -355,7 +355,7 @@ mod tests {
             if !discovery.get_service_url().is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            crate::go::transport::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(discovery.get_service_url(), "http://127.0.0.1:3");
         assert!(discovery.get_conn().is_some());

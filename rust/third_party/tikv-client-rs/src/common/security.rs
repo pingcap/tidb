@@ -206,7 +206,11 @@ impl SecurityManager {
             channel = channel.connect_timeout(connect_timeout);
         }
         let channel = channel.executor(crate::go::LocalExecutor);
-        Ok(factory(channel.connect().await?))
+        let channel = match crate::go::transport::dial() {
+            Some(dial) => channel.connect_with_connector(dial).await?,
+            None => channel.connect().await?,
+        };
+        Ok(factory(channel))
     }
 
     /// Build the same verified transport settings without initiating I/O.

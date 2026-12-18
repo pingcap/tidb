@@ -467,7 +467,7 @@ impl GroupCostController {
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            _ = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                 let cancel_ch = {
                     let mut notify = lock(&counter.notify);
                     let same_cancel = notify
@@ -759,7 +759,7 @@ impl GroupCostController {
                     return (d, Err(error.into()));
                 }
                 _ = reconfigured_ch.cancelled() => {}
-                _ = tokio::time::sleep(self.main_cfg.wait_retry_interval) => {}
+                _ = crate::go::transport::sleep(self.main_cfg.wait_retry_interval) => {}
             }
             *wait_duration += wait_start.elapsed();
         }

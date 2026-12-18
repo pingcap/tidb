@@ -17745,6 +17745,7 @@ dependencies = [
  "futures",
  "h2",
  "hyper",
+ "hyper-util",
  "iana-time-zone",
  "lazy_static",
  "log",

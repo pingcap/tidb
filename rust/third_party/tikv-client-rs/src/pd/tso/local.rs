@@ -132,7 +132,7 @@ pub(crate) async fn get_timestamp(client: &Arc<Cli>) -> Option<Timestamp> {
     if sent.is_err() {
         return fail();
     }
-    let Ok(Ok((result, None, monotonic))) = tokio::time::timeout(timeout, answer).await else {
+    let Ok(Ok((result, None, monotonic))) = crate::go::transport::timeout(timeout, answer).await else {
         return fail();
     };
     if super::dispatcher::check_batch(&result).is_err() || !monotonic {

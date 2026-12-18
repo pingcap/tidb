@@ -1346,7 +1346,7 @@ async fn probe_store_liveness(
         }
         liveness
     };
-    match tokio::time::timeout(timeout, request).await {
+    match crate::go::transport::timeout(timeout, request).await {
         Ok(liveness) => liveness,
         Err(_) => {
             log::info!(
@@ -1582,7 +1582,7 @@ where
                         }
                         return;
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = crate::go::transport::sleep(Duration::from_secs(1)) => {}
                 }
                 let Some(client) = client.upgrade() else {
                     return;
@@ -3259,7 +3259,7 @@ pub mod test {
         let target = "singleflight-store-address".to_owned();
         let first = request_store_liveness_singleflight(target.clone(), move || async move {
             first_probes.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            crate::go::transport::sleep(Duration::from_millis(10)).await;
             StoreLiveness::Reachable
         });
         let second = request_store_liveness_singleflight(target, move || async move {
@@ -3275,7 +3275,7 @@ pub mod test {
     #[tokio::test]
     async fn low_level_store_health_check_awaits_channel_readiness() {
         let channel = tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy();
-        let result = tokio::time::timeout(
+        let result = crate::go::transport::timeout(
             Duration::from_secs(2),
             crate::pd::service_discovery::health_check(channel, Duration::from_secs(1)),
         )
@@ -3709,7 +3709,7 @@ pub mod test {
 
             async fn connect(&self, address: &str) -> Result<Self::KvClient> {
                 self.connects.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                crate::go::transport::sleep(Duration::from_millis(20)).await;
                 let mut client = MockKvClient::default();
                 client.addr = address.to_owned();
                 Ok(client)

@@ -121,7 +121,7 @@ impl TsoStreamBuilder {
         };
         let cancelled = tonic::Status::cancelled("context canceled");
         tokio::select! {
-            result = tokio::time::timeout(timeout, transport_ready) => match result {
+            result = crate::go::transport::timeout(timeout, transport_ready) => match result {
                 Ok(Ok(())) => {}
                 Ok(Err(Some(status))) => return Err(Error::GrpcAPI(status)),
                 Ok(Err(None)) | Err(_) => {

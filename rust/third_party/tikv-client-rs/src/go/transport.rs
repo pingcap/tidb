@@ -31,8 +31,21 @@ pub struct Tls {
     pub identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
+/// A connected byte stream of the embedder's.
+pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
+
+/// Opens a TCP connection to an origin's host and port.
+pub type DialFn = fn(http::Uri) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
+
 pub struct Transport {
     pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
+    /// The embedder's sockets for the channels tonic still drives itself
+    /// (the PD client's): their readiness comes from the embedder's poller,
+    /// on the threads that run the client, not from a tokio reactor on
+    /// threads of its own. tonic adds TLS over the stream when the endpoint
+    /// asks for it.
+    pub dial: DialFn,
     pub spawn: fn(Job),
     /// Only for blocking file reads when loading a TLS identity.
     pub background: fn() -> crate::Result<tokio::runtime::Handle>,
@@ -48,6 +61,30 @@ pub fn install(transport: Transport) {
 
 pub(crate) fn shared() -> Option<&'static Transport> {
     TRANSPORT.get()
+}
+
+/// tonic's connector over the embedder's [`Transport::dial`].
+#[derive(Clone, Copy)]
+pub(crate) struct Dial(DialFn);
+
+/// The connector for a tonic channel, when an embedder supplies sockets.
+pub(crate) fn dial() -> Option<Dial> {
+    shared().map(|transport| Dial(transport.dial))
+}
+
+impl Service<http::Uri> for Dial {
+    type Response = hyper_util::rt::TokioIo<Box<dyn Io>>;
+    type Error = std::io::Error;
+    type Future = BoxFuture<'static, std::io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, origin: http::Uri) -> Self::Future {
+        let dial = self.0;
+        Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
+    }
 }
 
 pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -123,6 +160,25 @@ pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
             (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
         }
         None => Box::pin(tokio::time::sleep_until(at)),
+    }
+}
+
+/// `tokio::time::sleep` on the embedder's timers when there are any.
+pub(crate) fn sleep(duration: Duration) -> Job {
+    match shared() {
+        Some(transport) => (transport.sleep)(duration),
+        None => Box::pin(tokio::time::sleep(duration)),
+    }
+}
+
+/// `tokio::time::timeout_at` on the embedder's timers when there are any.
+pub(crate) async fn timeout_at<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    future: F,
+) -> Result<F::Output, ()> {
+    match shared() {
+        Some(_) => timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), future).await,
+        None => tokio::time::timeout_at(deadline, future).await.map_err(|_| ()),
     }
 }
 

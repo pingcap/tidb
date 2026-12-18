@@ -76,7 +76,7 @@ where
             _ = ctx.cancelled() => {
                 return RetryOutcome { result: Err(Error::ContextCanceled), retry_count, canceled: true };
             }
-            _ = tokio::time::sleep(interval) => {}
+            _ = crate::go::transport::sleep(interval) => {}
         }
         if retry_count == max_retries {
             break;
