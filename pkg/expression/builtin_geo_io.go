@@ -34,6 +34,8 @@ var (
 	_ functionClass = &stAsTextFunctionClass{}
 	_ functionClass = &stAsBinaryFunctionClass{}
 	_ functionClass = &stAsEWKBFunctionClass{}
+	_ functionClass = &stAsEWKTFunctionClass{}
+	_ functionClass = &stGeomFromEWKTFunctionClass{}
 )
 
 var (
@@ -43,6 +45,8 @@ var (
 	_ builtinFunc = &builtinStAsTextSig{}
 	_ builtinFunc = &builtinStAsBinarySig{}
 	_ builtinFunc = &builtinStAsEWKBSig{}
+	_ builtinFunc = &builtinStAsEWKTSig{}
+	_ builtinFunc = &builtinStGeomFromEWKTSig{}
 )
 
 type axisOrder uint8
@@ -429,6 +433,11 @@ func (b *builtinStGeomFromEWKBSig) evalString(ctx EvalContext, row chunk.Row) (s
 		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
 	}
 	stored, srid, env, err := geocodec.FromEWKB(hack.Slice(val))
+	return extendedResult(fn, stored, srid, env, err)
+}
+
+// extendedResult range-checks EWKB's and EWKT's input at the SRID it carries.
+func extendedResult(fn string, stored []byte, srid uint32, env geocodec.Envelope, err error) (string, bool, error) {
 	if err != nil {
 		return "", false, errGeometryData(fn)
 	}
@@ -438,4 +447,79 @@ func (b *builtinStGeomFromEWKBSig) evalString(ctx EvalContext, row chunk.Row) (s
 		}
 	}
 	return string(hack.String(stored)), false, nil
+}
+
+type stAsEWKTFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stAsEWKTFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	setLongStringResultType(bf, false)
+	return &builtinStAsEWKTSig{bf}, nil
+}
+
+type builtinStAsEWKTSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStAsEWKTSig) Clone() builtinFunc {
+	newSig := &builtinStAsEWKTSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStAsEWKTSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StAsEWKT
+	bare, isNull, err := evalBare(ctx, fn, b.args[0], row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	ewkt, err := geocodec.ToEWKT(bare)
+	if err != nil {
+		return "", false, errGeometryData(fn)
+	}
+	return ewkt, false, nil
+}
+
+type stGeomFromEWKTFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stGeomFromEWKTFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, types.ETString)
+	if err != nil {
+		return nil, err
+	}
+	setGeometryResultType(bf)
+	return &builtinStGeomFromEWKTSig{bf}, nil
+}
+
+type builtinStGeomFromEWKTSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStGeomFromEWKTSig) Clone() builtinFunc {
+	newSig := &builtinStGeomFromEWKTSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinStGeomFromEWKTSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StGeomFromEWKT
+	ewkt, isNull, err := b.args[0].EvalString(ctx, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	stored, srid, env, err := geocodec.FromEWKT(ewkt)
+	return extendedResult(fn, stored, srid, env, err)
 }
