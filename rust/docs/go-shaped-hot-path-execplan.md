@@ -780,12 +780,15 @@ Review of this plan (2026-12-18):
   - Write runs are not repeatable to better than 4-7%: the same g4 binary
     at 16 threads gave 2,130 and 2,282 TPS (the Commit statement 4.45 and
     3.95 ms, the difference in TiKV's reply time), and at 64 threads 5,384
-    to 5,795 over five runs (Go 5,473 to 5,924 over five). The means agree
-    at every load: write_only is at parity, not behind. A write-path change
-    worth less than ~5% needs several alternated runs to show.
+    to 5,795 over five runs. Three alternated pairs in one harness settle
+    it (Go repeats within 1% there): write_only 35.2k against 36.6k QPS at
+    64 threads (-3.6%) and 44.0k against 45.2k at 256 (-2.6%; p95 52 ms
+    against 45; CPU 317 us a statement against 305); read_write 40.7k
+    against 40.4k and 45.8k against 46.7k. A write-path change worth less
+    than ~5% needs alternated runs to show.
   - At 256 threads the server is CPU-bound (13.84 of 14 workers busy), and
     throughput is cores over CPU per transaction: 1,585 us user + 298 us
-    system (the pushed tree: 1,758 + 355; Go about the same total). Rust
+    system (the pushed tree: 1,758 + 355; Go 4% less in total). Rust
     spends 9.5 ms per transaction between statements against Go's 5.0 while
     its statements total 25.4 ms against 31.1: that is where the queue of a
     saturated server stands (each connection waits for its own worker), not
