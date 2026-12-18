@@ -127,6 +127,12 @@ fn allocation_sites_of_a_statement() {
         session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    // `TRACE_SETUP='stmt;stmt'`: statements run first, such as the TiKV
+    // store's bootstrap settings (`set tidb_enable_1pc = 1`), which a
+    // unistore session does not have.
+    for setup in std::env::var("TRACE_SETUP").unwrap_or_default().split(';').filter(|stmt| !stmt.trim().is_empty()) {
+        session.run(setup).unwrap();
+    }
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
     // its `?` bound to 3.
     let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
@@ -161,8 +167,8 @@ fn allocation_sites_of_a_statement() {
         let site = site.rsplit_once("::h").filter(|(_, hash)| hash.len() == 16).map_or(site, |(name, _)| name);
         if std::env::var("TRACE_SITE").is_ok_and(|want| site.contains(&want)) {
             // The frames from the allocator up to the site: what is allocated.
-            let upto = frames.iter().position(|frame| *frame == site).map_or(frames.len(), |index| index + 1);
-            let chain: Vec<&str> = frames[..upto].iter().filter(|frame| !frame.contains("tidb_jemalloc")).copied().collect();
+            let at = frames.iter().position(|frame| frame.contains(site)).unwrap_or(0);
+            let chain: Vec<&str> = frames[at..].iter().filter(|frame| first_party(frame)).take(12).copied().collect();
             eprintln!("CHAIN {}", chain.join("\n    <- "));
         }
         *by_site.entry(site.to_owned()).or_default() += 1;
