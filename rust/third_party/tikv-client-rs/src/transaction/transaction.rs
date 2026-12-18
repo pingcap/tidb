@@ -4280,18 +4280,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
-    async fn lock_keys_with_context_and_callback_in_statement(
-        &mut self,
-        context: &mut LockContext,
+    /// Not an `async fn`, for the reason
+    /// [`Self::pessimistic_lock_with_context_options`] gives.
+    fn lock_keys_with_context_and_callback_in_statement<'a, F: FnOnce() + 'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-        callback: impl FnOnce(),
-    ) -> Result<()> {
+        callback: F,
+    ) -> impl std::future::Future<Output = Result<()>> + 'a {
         self.lock_keys_with_context_inner(
             context,
             keys.into_iter().map(Into::into).collect(),
             callback,
         )
-        .await
     }
 
     async fn lock_keys_with_context_inner<F: FnOnce()>(
@@ -6085,13 +6086,17 @@ impl<PdC: PdClient> Transaction<PdC> {
         .await
     }
 
-    async fn pessimistic_lock_with_context_options(
-        &mut self,
+    /// Not an `async fn`: it only builds `pessimistic_lock_impl`'s
+    /// arguments, and as a future of its own it held that (large) future and
+    /// copied it in whole when awaiting it. client-go's `LockKeys` passes its
+    /// `*kv.LockCtx` down; here the caller awaits the lock's future directly.
+    fn pessimistic_lock_with_context_options<'a>(
+        &'a mut self,
         keys: Vec<Key>,
         lock_type: kvrpcpb::Op,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
-        context: &mut LockContext,
-    ) -> Result<Vec<KvPair>> {
+        context: &'a mut LockContext,
+    ) -> impl std::future::Future<Output = Result<Vec<KvPair>>> + 'a {
         let need_value = context.return_values;
         let locks = keys
             .into_iter()
@@ -6106,7 +6111,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             false,
             Some(context),
         )
-        .await
     }
 
     async fn pessimistic_lock_upgrade_with_context_options(
@@ -6338,29 +6342,45 @@ impl<PdC: PdClient> Transaction<PdC> {
                     ..Default::default()
                 }))
             });
-        let lock = self.pessimistic_lock_impl_with_retry_owner(
-            locks,
-            need_value,
-            lock_type,
-            wait_timeout,
-            wake_up_mode,
-            is_shared_lock_upgrade,
-            context.as_deref_mut(),
-            source_retry_owner.clone(),
-        );
-        // Use a single `Either` future so `pessimistic_lock_impl` embeds only
-        // one copy of `pessimistic_lock_impl_with_retry_owner` instead of three.
+        // The lock's future is built where it is awaited: built first and
+        // then wrapped (the trace scope, an `Either`) it was copied in whole
+        // at each step. The two arms' futures are never live together, so
+        // they share their place in this future.
         let result = match &rpc_details {
             Some(details) => {
                 let trace_context = crate::util::context_with_lock_keys_details(
                     &crate::trace::current_trace_context(),
                     Arc::clone(details),
                 );
-                futures::future::Either::Left(crate::trace::with_trace_context(trace_context, lock))
+                crate::trace::with_trace_context(
+                    trace_context,
+                    self.pessimistic_lock_impl_with_retry_owner(
+                        locks,
+                        need_value,
+                        lock_type,
+                        wait_timeout,
+                        wake_up_mode,
+                        is_shared_lock_upgrade,
+                        context.as_deref_mut(),
+                        source_retry_owner.clone(),
+                    ),
+                )
+                .await
             }
-            None => futures::future::Either::Right(lock),
-        }
-        .await;
+            None => {
+                self.pessimistic_lock_impl_with_retry_owner(
+                    locks,
+                    need_value,
+                    lock_type,
+                    wait_timeout,
+                    wake_up_mode,
+                    is_shared_lock_upgrade,
+                    context.as_deref_mut(),
+                    source_retry_owner.clone(),
+                )
+                .await
+            }
+        };
         let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
             return result;
         };
