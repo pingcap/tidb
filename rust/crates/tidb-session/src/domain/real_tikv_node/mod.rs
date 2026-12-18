@@ -22,7 +22,7 @@ use crate::GlobalSysvars;
 use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, Syncer, InfoCache};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
 use tidb_stats_handle_syncload::stats_watch::{
     AsyncStatsLoader, SharedStats, StatsReloadError, StatsReloadReadResult, StatsReloader,
@@ -157,7 +157,7 @@ fn load_cluster_sysvars_with_read(
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
 /// [`tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn`]).
 pub fn init_startup_variables_from_cluster<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
 ) -> Result<(), RunConfiguredNodeError>
 where
@@ -193,7 +193,7 @@ where
 ///
 /// The read failed.
 pub fn init_global_var_from_system_db<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
 ) -> Result<(), RunConfiguredNodeError>
 where
     S: StoreClient,
@@ -225,7 +225,7 @@ where
 /// `mysql.global_variables` row; a missing key is turned on and stored. The
 /// process flag follows.
 pub fn init_mdl_variable<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<(), RunConfiguredNodeError>
 where

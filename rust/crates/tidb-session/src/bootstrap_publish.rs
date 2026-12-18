@@ -25,7 +25,7 @@ use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_datatype::current_time::utc_now_timestamp;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_timeutil::infer_system_tz;
 
 thread_local! {
@@ -70,7 +70,7 @@ fn layout_from_test_environment() -> Option<BootstrapLayout> {
 
 /// Go `session.bootstrap`: execute DDL jobs, then commit bootstrap DML.
 pub fn publish_bootstrap<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<(u64, i64), String> {
     publish_bootstrap_with_splits(opener, timeout).map(|(commit_ts, version, _)| (commit_ts, version))
@@ -80,7 +80,7 @@ pub fn publish_bootstrap<S: StoreClient>(
 /// (`tidb_ddl::pre_split::split_bootstrap_tables`), whose ids are the ones
 /// the bootstrap actually gave them.
 pub fn publish_bootstrap_with_splits<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<(u64, i64, BootstrapSplits), String> {
     publish_bootstrap_with_effects(opener, timeout)
@@ -105,7 +105,7 @@ pub struct PublishedBootstrap {
 /// [`publish_bootstrap_with_splits`], also returning the resource manager
 /// write it made.
 pub fn publish_bootstrap_with_effects<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<PublishedBootstrap, String> {
     publish(opener, timeout, None)
@@ -118,7 +118,7 @@ pub fn publish_bootstrap_with_effects<S: StoreClient>(
 /// ([`crate::mysql_bootstrap::init_ddl_tables`]).
 pub fn publish_bootstrap_on<S: StoreClient>(
     domain: &tidb_domain_core::domain::Domain,
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<PublishedBootstrap, String> {
     publish(opener, timeout, Some(domain))
@@ -128,7 +128,7 @@ pub fn publish_bootstrap_on<S: StoreClient>(
 /// `InitDDLTables` under this build's layout, before the bootstrap domain
 /// starts. Returns the id batches whose regions they owe a split.
 pub fn init_system_tables<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<BootstrapSplits, String> {
     let layout = layout();
@@ -144,7 +144,7 @@ pub fn init_system_tables<S: StoreClient>(
 }
 
 fn publish<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
     domain: Option<&tidb_domain_core::domain::Domain>,
 ) -> Result<PublishedBootstrap, String> {

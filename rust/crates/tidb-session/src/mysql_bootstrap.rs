@@ -352,7 +352,7 @@ pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaT
 ///
 /// A table does not build, or the transaction failed.
 pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
@@ -472,7 +472,7 @@ const VERSION280: i64 = 280;
 ///
 /// The table does not build, or the transaction failed.
 pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
     ver: i64,
 ) -> Result<Vec<Vec<i64>>, String> {
@@ -531,7 +531,7 @@ fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
 ///
 /// A table does not build, or the transaction failed.
 pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
     layout: BootstrapLayout,
 ) -> Result<Vec<Vec<i64>>, String> {

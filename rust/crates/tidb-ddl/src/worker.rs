@@ -52,7 +52,7 @@ use crate::real_tikv_ddl::{
     DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
 };
 
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
@@ -1077,7 +1077,7 @@ struct ClusterSchemaSync<S>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     catalog: Arc<InfoCache>,
     /// The node's schema validator, renewed by this reload like the reload
     /// thread's own passes renew it.
@@ -1102,7 +1102,7 @@ struct PersistedDdlScheduler<S>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     notifier: Option<Arc<EtcdClient>>,
     schema_sync: Arc<ClusterSchemaSync<S>>,
@@ -1192,7 +1192,7 @@ where
     }
 
     fn run_loop(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
         schema_sync: Arc<ClusterSchemaSync<S>>,
@@ -1623,7 +1623,7 @@ pub struct RealClusterDdl<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// The etcd client this node announces its catalog changes through, so
@@ -1720,7 +1720,7 @@ where
     /// Binds the writer to an already-connected authority and the catalog slot
     /// the reload thread publishes into.
     pub fn new(
-        opener: RealOptimisticTransactionOpener<S>,
+        opener: TikvStorage<S>,
         catalog: Arc<InfoCache>,
         timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
@@ -1751,7 +1751,7 @@ where
     /// loop. Go's domain owns one `MinJobIDRefresher`; both the scheduler and
     /// `refreshMDLCheckTableInfo` read that same monotonic lower bound.
     pub fn new_with_min_job_id_refresher(
-        opener: RealOptimisticTransactionOpener<S>,
+        opener: TikvStorage<S>,
         catalog: Arc<InfoCache>,
         timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
@@ -2160,7 +2160,7 @@ mod schema_sync_tests {
     /// A pooled session on the test's store (Go `testkit.CreateSession` /
     /// `w.sessPool`), for Go's own statements on the DDL tables.
     fn sql_pool<S: StoreClient>(
-        opener: &RealOptimisticTransactionOpener<S>,
+        opener: &TikvStorage<S>,
         timeout: Duration,
     ) -> Arc<tidb_session::ddl_session_pool::NodeDdlSessionPool> {
         tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
@@ -2175,7 +2175,7 @@ mod schema_sync_tests {
 
     /// Go `tk.MustQuery` / `tk.MustExec` on the test's store.
     fn sql<S: StoreClient>(
-        opener: &RealOptimisticTransactionOpener<S>,
+        opener: &TikvStorage<S>,
         timeout: Duration,
         sql: &str,
     ) -> Vec<Vec<tidb_datatype::Datum>> {
@@ -2185,7 +2185,7 @@ mod schema_sync_tests {
 
     /// Go `insertDDLJobs2Table` for one test job.
     fn insert_job_row<S: StoreClient>(
-        opener: &RealOptimisticTransactionOpener<S>,
+        opener: &TikvStorage<S>,
         timeout: Duration,
         job: &mut tidb_model::Job,
         reorg: bool,
@@ -2210,7 +2210,7 @@ mod schema_sync_tests {
 
     /// Go `updateDDLJob2Table` of the queued job `job_id` in `state`.
     fn set_job_row_state<S: StoreClient>(
-        opener: &RealOptimisticTransactionOpener<S>,
+        opener: &TikvStorage<S>,
         timeout: Duration,
         job_id: i64,
         state: tidb_model::JobState,
@@ -2231,7 +2231,7 @@ mod schema_sync_tests {
     }
 
     fn run_persisted_ddl_job<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         job_id: i64,
         timeout: Duration,
         job_done: Option<&crate::real_tikv_ddl::JobDoneCh>,
@@ -2322,7 +2322,7 @@ mod schema_sync_tests {
 
     /// Go `GetAllDDLJobs` in the store-level worker harness.
     fn load_active_persisted_ddl_jobs<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>, _timeout: Duration, min_job_id: i64,
+        opener: Arc<TikvStorage<S>>, _timeout: Duration, min_job_id: i64,
     ) -> Result<Vec<tidb_model::Job>, crate::real_tikv_ddl::ClusterDdlError> {
         let backfiller = test_backfiller(&opener);
         let pool = backfiller.session_pool().unwrap();
@@ -2333,7 +2333,7 @@ mod schema_sync_tests {
     }
 
     /// The backfiller the node builds, using real system-session SQL.
-    fn test_backfiller<S: StoreClient>(opener: &Arc<RealOptimisticTransactionOpener<S>>) -> KvTableIndexBackfiller {
+    fn test_backfiller<S: StoreClient>(opener: &Arc<TikvStorage<S>>) -> KvTableIndexBackfiller {
         let row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> =
             Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
         let pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> =
@@ -3650,7 +3650,7 @@ mod schema_sync_tests {
             .unwrap();
         }
         let reorg_rows = move |opener: &Arc<
-            tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<
+            tidb_store_driver_txn::transaction::TikvStorage<
                 tidb_unistore::mock::StorePdClient,
             >,
         >| {

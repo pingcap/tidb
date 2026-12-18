@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use tidb_stats_util::JsonTable;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use tidb_infoschema::cluster_catalog::load_info_schema;
 use crate::cluster_load_stats::{
@@ -77,7 +77,7 @@ impl std::error::Error for ClusterLoadStatsCommitError {}
 
 /// Commits the storage half of pinned Go `LoadStatsFromJSON`.
 pub fn commit_cluster_load_stats<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     stats_pool: &dyn StatsSessionPool,
     json: &JsonTable,
     timeout: Duration,
@@ -240,7 +240,7 @@ fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn resolve_tables<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     json: &JsonTable,
     timeout: Duration,
 ) -> Result<ResolvedClusterLoadStats, ClusterLoadStatsCommitError> {

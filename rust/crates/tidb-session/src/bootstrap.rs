@@ -25,7 +25,7 @@ use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
 use crate::upgrade_def::{get_string, is_null, CURRENT_BOOTSTRAP_VERSION};
@@ -93,13 +93,13 @@ pub trait UpgradeStore {
 
 /// Go `kv.Storage` over this node's transaction opener.
 pub struct TxnUpgradeStore<'opener, S: StoreClient> {
-    opener: &'opener RealOptimisticTransactionOpener<S>,
+    opener: &'opener TikvStorage<S>,
     timeout: Duration,
 }
 
 impl<'opener, S: StoreClient> TxnUpgradeStore<'opener, S> {
     /// The store every meta transaction of the upgrade runs on.
-    pub fn new(opener: &'opener RealOptimisticTransactionOpener<S>, timeout: Duration) -> Self {
+    pub fn new(opener: &'opener TikvStorage<S>, timeout: Duration) -> Self {
         Self { opener, timeout }
     }
 

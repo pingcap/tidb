@@ -59,7 +59,7 @@ pub struct ClusterSequenceCounter {
     timeout: Duration,
 }
 
-/// The concrete transaction type [`RealOptimisticTransactionOpener::begin`]
+/// The concrete transaction type [`TikvStorage::begin`]
 /// hands back.
 type CounterTransaction = Box<dyn Transaction>;
 

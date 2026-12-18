@@ -778,7 +778,7 @@ impl Drop for SamplingCancellation {
 }
 
 pub(crate) fn analyze_table<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     table: &TableInfo,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
@@ -890,7 +890,7 @@ where
 /// count and FM sketch from its keys.
 #[allow(clippy::too_many_arguments)]
 fn handle_ndv_for_special_indexes<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     table: &TableInfo,
     physical_id: i64,
     special_indexes: &[(usize, &crate::analyze::AnalyzedIndex)],
@@ -1084,7 +1084,7 @@ fn set_analyze_store_batch(
 /// Uses the process-owned region cache and lock recovery; only sampled
 /// collector responses cross the TiKV boundary.
 pub(super) fn collect_regions<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
     request: EncodedColumnRequest,
@@ -1605,7 +1605,7 @@ mod tests {
 /// coprocessor client (`copr.CopClient` over the `KVStore`): here the node's
 /// client-rust store, which the opener carries.
 pub(crate) fn native_transport<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
 ) -> Result<
     tidb_copr::cop_paging::NativeCopTransport<dyn tidb_copr::cop_store::NativeCopStore>,

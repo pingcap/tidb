@@ -27,12 +27,15 @@ use tidb_kv::driver::tikv_store::TikvStore;
 
 use super::{CommitProtocol, TikvTxn};
 
-/// Process-level opener for TiDB transactions: Go `tikvStore.Begin`.
+/// Go `tikvStore` as the node's `kv.Storage`: `Begin`, `GetSnapshot` and the
+/// coprocessor store over one `KVStore`. Every transaction, optimistic or
+/// pessimistic, starts here; the session makes it pessimistic afterwards
+/// (Go `txn.SetOption(kv.Pessimistic, true)`).
 ///
 /// It holds the node's client-rust store, whose region cache, sender, lock
 /// resolver, oracle, PD client and txn safe point every transaction it opens
 /// shares.
-pub struct RealOptimisticTransactionOpener<S: tikv_client::PdClient = PdRpcClient> {
+pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
     store: TikvStore<S>,
     timeout: Duration,
     protocol: CommitProtocol,
@@ -45,7 +48,7 @@ pub struct RealOptimisticTransactionOpener<S: tikv_client::PdClient = PdRpcClien
     cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore>,
 }
 
-impl<S: tikv_client::PdClient> Clone for RealOptimisticTransactionOpener<S> {
+impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
@@ -57,7 +60,7 @@ impl<S: tikv_client::PdClient> Clone for RealOptimisticTransactionOpener<S> {
     }
 }
 
-impl<S: tikv_client::PdClient> RealOptimisticTransactionOpener<S> {
+impl<S: tikv_client::PdClient> TikvStorage<S> {
     /// The node's store for coprocessor reads.
     #[must_use]
     pub fn cop_store(&self) -> Option<&Arc<dyn tidb_copr::cop_store::NativeCopStore>> {
@@ -71,7 +74,7 @@ impl<S: tikv_client::PdClient> RealOptimisticTransactionOpener<S> {
     }
 }
 
-impl RealOptimisticTransactionOpener {
+impl TikvStorage {
     /// The production opener over the node's store.
     pub fn from_process_capabilities(
         store: TikvStore,
@@ -86,7 +89,7 @@ impl RealOptimisticTransactionOpener {
 pub trait StoreClient: tikv_client::PdClient {}
 impl<T: tikv_client::PdClient> StoreClient for T {}
 
-impl<S> RealOptimisticTransactionOpener<S>
+impl<S> TikvStorage<S>
 where
     S: StoreClient,
 {
@@ -159,7 +162,7 @@ where
 
     /// Opens a transaction.
     pub fn begin(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open(false)
+        self.begin_with_options(None, false, None)
     }
 
     /// [`Self::begin`] at a start timestamp from the oracle Go's
@@ -177,7 +180,7 @@ where
             .get_low_resolution_timestamp_async()
             .wait()
             .map_err(tidb_kv::Error::from)?;
-        self.open_at(Some(start_ts), false)
+        self.begin_with_options(Some(start_ts), false, None)
     }
 
     /// Opens a writable transaction at a timestamp that has ALREADY been spent
@@ -212,7 +215,7 @@ where
                     .to_owned(),
             ));
         }
-        self.open_at(Some(start_ts), false)
+        self.begin_with_options(Some(start_ts), false, None)
     }
 
     /// Go `txnFuture.wait` with `tikv.WithPipelinedTxn`: [`Self::begin_at`]
@@ -222,14 +225,14 @@ where
         start_ts: u64,
         pipelined: tikv_client::PipelinedTxnOptions,
     ) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open_at_with(Some(start_ts), false, Some(pipelined))
+        self.begin_with_options(Some(start_ts), false, Some(pipelined))
     }
 
     /// Opens a transaction that may only read.
     ///
     /// The native snapshot option enforces read-only access.
     pub fn begin_read_only(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open(true)
+        self.begin_with_options(None, true, None)
     }
 
     /// Dispatches an ordinary autocommit transaction's timestamp request
@@ -261,7 +264,7 @@ where
         &self,
         start_ts: u64,
     ) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open_at(Some(start_ts), true)
+        self.begin_with_options(Some(start_ts), true, None)
     }
 
     /// Reads one point key at `u64::MAX` without activating a transaction.
@@ -305,22 +308,11 @@ where
         TikvTxn::max_ts_snapshot(&self.store, options, self.resource_group_name.as_deref())
     }
 
-    fn open(&self, read_only: bool) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open_at(None, read_only)
-    }
-
-    /// `start_ts` of `None` spends one timestamp from the store's oracle, as
-    /// Go's `tikvStore.Begin` does; `Some` uses the supplied one and spends
-    /// none.
-    fn open_at(
-        &self,
-        start_ts: Option<u64>,
-        read_only: bool,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        self.open_at_with(start_ts, read_only, None)
-    }
-
-    fn open_at_with(
+    /// Go `tikvStore.Begin(opts...)`: `KVStore.Begin` under its options
+    /// (`tikv.WithStartTS`, a pipelined transaction), then `NewTiKVTxn`. A
+    /// `start_ts` of `None` spends one timestamp from the store's oracle;
+    /// `Some` uses the supplied one and spends none.
+    fn begin_with_options(
         &self,
         start_ts: Option<u64>,
         read_only: bool,
@@ -354,7 +346,7 @@ where
 }
 
 /// Go `tikvStore` as `helper.Storage`.
-impl<S> tidb_kv::kv_storage::HelperStorage for RealOptimisticTransactionOpener<S>
+impl<S> tidb_kv::kv_storage::HelperStorage for TikvStorage<S>
 where
     S: StoreClient + 'static,
 {
@@ -369,7 +361,7 @@ where
 }
 
 /// Go `tikvStore` as `kv.Storage`.
-impl<S> tidb_kv::kv_storage::Storage for RealOptimisticTransactionOpener<S>
+impl<S> tidb_kv::kv_storage::Storage for TikvStorage<S>
 where
     S: StoreClient + 'static,
 {
@@ -380,13 +372,13 @@ where
     fn begin(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(RealOptimisticTransactionOpener::begin(self)?))
+        Ok(Box::new(TikvStorage::begin(self)?))
     }
 
     fn begin_read_only(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(RealOptimisticTransactionOpener::begin_read_only(
+        Ok(Box::new(TikvStorage::begin_read_only(
             self,
         )?))
     }

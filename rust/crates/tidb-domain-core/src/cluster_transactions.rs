@@ -72,7 +72,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
@@ -702,7 +702,7 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 /// takes a fresh timestamp and is correct doing so.
 ///
 /// A statement that read at the max-ts shortcut records `u64::MAX`, which is
-/// not a timestamp; [`RealOptimisticTransactionOpener::begin_at`] refuses it,
+/// not a timestamp; [`TikvStorage::begin_at`] refuses it,
 /// so such a statement fails closed instead of publishing anywhere.
 #[derive(Clone, Debug, Default)]
 pub struct StatementReadTs {
@@ -783,7 +783,7 @@ pub struct RealClusterTransactions<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     /// The opener stamped with each resource group already seen. Go keeps
     /// the group name on the request context; the Rust opener carries it,
@@ -794,7 +794,7 @@ where
 }
 
 /// One resource group's stamped opener; see `RealClusterTransactions::group_openers`.
-type GroupOpener<S> = (Arc<str>, Arc<RealOptimisticTransactionOpener<S>>);
+type GroupOpener<S> = (Arc<str>, Arc<TikvStorage<S>>);
 
 struct RealPendingSnapshot<S>(PreparedStatementSnapshot<S>)
 where
@@ -818,7 +818,7 @@ where
 {
     /// Binds the tier to an already-connected authority's write capability.
     #[must_use]
-    pub fn new(opener: RealOptimisticTransactionOpener<S>, timeout: Duration) -> Self {
+    pub fn new(opener: TikvStorage<S>, timeout: Duration) -> Self {
         Self {
             opener: Arc::new(opener),
             timeout,
@@ -829,7 +829,7 @@ where
     fn opener_for_resource_group(
         &self,
         resource_group: &str,
-    ) -> Arc<RealOptimisticTransactionOpener<S>> {
+    ) -> Arc<TikvStorage<S>> {
         let mut cached = self
             .group_openers
             .lock()
@@ -859,7 +859,7 @@ struct PendingSessionTransaction<S>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     start_ts: StartTsFuture,
     timeout: Duration,
     pessimistic: bool,
@@ -1830,7 +1830,7 @@ mod cluster_new_txn_tests {
 /// Go `kv.Storage` (a `tikv.KVStore` with PD) as the DXF owner's daemons
 /// read it.
 struct RealDaemonStore<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     keyspace: String,
 }
 
@@ -1850,7 +1850,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonStore for RealDaemonStore<S> {
 
 /// Go `StorageWithPD.GetPDClient()` as the DXF owner's daemons call it.
 struct RealDaemonPdClient<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
 }
 
 impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S> {

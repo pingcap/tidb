@@ -27,7 +27,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_kv::transaction::BufferMutation;
-use tidb_store_driver_txn::transaction::{CommitProtocol, RealOptimisticTransactionOpener};
+use tidb_store_driver_txn::transaction::{CommitProtocol, TikvStorage};
 
 /// Records the label of every RPC the transaction sends (client-go's
 /// `kv.RPCInterceptor`), retries included.
@@ -61,14 +61,14 @@ const ASYNC_PRIMARY_KEY: &[u8] = b"async-commit-proof-a";
 const ASYNC_SECONDARY_KEY: &[u8] = b"async-commit-proof-b";
 const ONE_PC_KEY: &[u8] = b"one-pc-proof-a";
 
-fn opener(protocol: CommitProtocol) -> (RealOptimisticTransactionOpener, u64) {
+fn opener(protocol: CommitProtocol) -> (TikvStorage, u64) {
     let pd_address =
         std::env::var("ASYNC_COMMIT_PD_ADDR").expect("runner must provide ASYNC_COMMIT_PD_ADDR");
     let store = crate::realtikv_fixture::connect(&pd_address);
     let cluster_id = store.cluster_id();
     assert_ne!(cluster_id, 0);
     let opener =
-        RealOptimisticTransactionOpener::from_process_capabilities(store.clone(), RPC_TIMEOUT)
+        TikvStorage::from_process_capabilities(store.clone(), RPC_TIMEOUT)
             .expect("derive transaction opener without starting another authority")
             .with_commit_protocol(protocol);
     (opener, cluster_id)

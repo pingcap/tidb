@@ -37,7 +37,7 @@ use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{MutationBuffer, SwappableSnapshot};
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
 use crate::cluster_ddl::{plan_persisted_ddl_job_step, DdlWrite, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
@@ -998,7 +998,7 @@ fn refresh_delivered_job(
 /// it through systable.Manager between steps until final state or ErrNotFound.
 #[allow(clippy::too_many_arguments)]
 pub fn run_persisted_ddl_job<S: StoreClient>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
     timeout: Duration,
     job_done: Option<&JobDoneCh>,
@@ -1122,7 +1122,7 @@ fn mock_down_before_update_global_version(report: &ClusterDdlReport) -> Result<(
 /// version barrier, execute the delivered object, and wait for this step.
 #[allow(clippy::too_many_arguments)]
 fn transit_one_job_step_and_wait_sync<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     job_w: &mut tidb_model::JobW,
     schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
     timeout: Duration,
@@ -1336,7 +1336,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
 /// every action-owned ID, run the caller's registration callback, encode all
 /// rows, and commit the allocation and inserts atomically.
 pub fn gen_gid_and_insert_jobs_with_retry<S, F, Cleanup>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     specs: &mut [tidb_ddl_jobsubmit::JobSpec],
     timeout: Duration,
@@ -1470,7 +1470,7 @@ where
 
 /// Go `executor.AlterTableCache` and `genPlacementPolicyID` before submission.
 pub(crate) fn prepare_executor_job<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     spec: &tidb_ddl_jobsubmit::JobSpec,
@@ -1531,7 +1531,7 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
 /// Go `dom.GetSnapshotMeta(ts)`: a meta reader over the store's snapshot at
 /// `ts` (`store.GetSnapshot(kv.NewVersion(ts))`), outside any transaction.
 pub(crate) struct StoreSnapshotMeta<S: StoreClient> {
-    pub(crate) opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub(crate) opener: Arc<TikvStorage<S>>,
 }
 
 impl<S: StoreClient> StoreSnapshotMeta<S> {
@@ -1645,7 +1645,7 @@ pub fn check_flashback_cluster_job(
 
 /// Reads one terminal DDL job from Go's authoritative meta history.
 pub fn load_history_persisted_ddl_job<S: StoreClient>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     ddl_job_id: i64,
     timeout: Duration,
 ) -> Result<Option<Job>, ClusterDdlError> {
@@ -1679,7 +1679,7 @@ pub fn load_history_persisted_ddl_job<S: StoreClient>(
 
 #[allow(clippy::too_many_arguments)]
 fn commit_cluster_ddl_phase<S: StoreClient>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     phase: DdlPhase<'_>,
     timeout: Duration,
     notifier: Option<&dyn SchemaVersionNotifier>,

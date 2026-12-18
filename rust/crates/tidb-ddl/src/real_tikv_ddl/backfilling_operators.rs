@@ -39,7 +39,7 @@ fn operator_error(error: PipelineError) -> OperatorError {
 /// job.
 pub struct ScanContext<S: StoreClient> {
     /// Go `store`.
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     /// The scan transactions' RPC deadline.
     pub timeout: Duration,
     /// Go `sessPool` and the table codecs.
@@ -57,7 +57,7 @@ impl<S: StoreClient> ScanContext<S> {
     /// of `job`'s table for the indexes `index_ids`, through `backfiller`.
     #[must_use]
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         backfiller: Arc<dyn IndexBackfiller + Send>,
         job: &tidb_model::Job,
@@ -1268,7 +1268,7 @@ impl Operator for TempIndexScanTaskSource {
 /// the reorganization and the index being merged.
 pub struct MergeContext<S: StoreClient> {
     /// Go `store`.
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     /// The merge transactions' RPC deadline.
     pub timeout: Duration,
     /// The table codecs that merge a batch.

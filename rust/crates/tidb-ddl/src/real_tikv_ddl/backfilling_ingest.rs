@@ -100,7 +100,7 @@ pub(super) fn expected_ingest_worker_cnt(
 /// physical table. The caller retains Go's temporary-index merge afterwards.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_index_with_local_ingest<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,

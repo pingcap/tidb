@@ -39,7 +39,7 @@ use tidb_table::sequence::SequenceDef;
 use tidb_table::tables::TableAutoId;
 use tidb_table::sequence::SequenceAllocator;
 use tidb_model::TableInfo;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_table::table_from_meta::{AutoIdKind, TableAutoIds};
 
@@ -54,7 +54,7 @@ pub struct ClusterTableAutoIds<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: RealOptimisticTransactionOpener<S>,
+    opener: TikvStorage<S>,
     timeout: Duration,
     service: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     allocators: Mutex<HashMap<(i64, AutoIdKind), (AllocatorMark, TableAutoId)>>,
@@ -87,7 +87,7 @@ where
     /// `store.Begin()`, a two-phase commit: a session's async commit and 1PC
     /// are its own transactions' options.
     #[must_use]
-    pub fn new(opener: RealOptimisticTransactionOpener<S>, timeout: Duration) -> Self {
+    pub fn new(opener: TikvStorage<S>, timeout: Duration) -> Self {
         ClusterTableAutoIds {
             opener: opener.with_commit_protocol(
                 tidb_store_driver_txn::transaction::CommitProtocol::two_phase_only(),

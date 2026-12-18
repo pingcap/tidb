@@ -46,7 +46,7 @@ use tidb_meta::transaction::MetaTransaction;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_meta::MetaError;
 use tidb_kv::transaction::BufferMutation;
-use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
+use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
 
@@ -334,13 +334,13 @@ where
 /// Go `kv.Storage.Begin` for [`tidb_kv::run_in_new_txn`]: one fresh live
 /// transaction per attempt.
 pub struct MetaTxnStorage<'opener, S: StoreClient> {
-    opener: &'opener RealOptimisticTransactionOpener<S>,
+    opener: &'opener TikvStorage<S>,
     timeout: Duration,
 }
 
 impl<'opener, S: StoreClient> MetaTxnStorage<'opener, S> {
     /// Binds the opener and the per-request deadline each attempt stamps.
-    pub fn new(opener: &'opener RealOptimisticTransactionOpener<S>, timeout: Duration) -> Self {
+    pub fn new(opener: &'opener TikvStorage<S>, timeout: Duration) -> Self {
         Self { opener, timeout }
     }
 }
@@ -362,13 +362,13 @@ where
 
 /// Go `kv.Storage` for metadata transactions, retaining the opened store.
 pub struct MetaStore<S: StoreClient> {
-    opener: std::sync::Arc<RealOptimisticTransactionOpener<S>>,
+    opener: std::sync::Arc<TikvStorage<S>>,
     timeout: Duration,
 }
 
 impl<S: StoreClient> MetaStore<S> {
     /// Go `kv.Storage`'s metadata transaction adapter.
-    pub fn new(opener: std::sync::Arc<RealOptimisticTransactionOpener<S>>, timeout: Duration) -> Self {
+    pub fn new(opener: std::sync::Arc<TikvStorage<S>>, timeout: Duration) -> Self {
         Self { opener, timeout }
     }
 }

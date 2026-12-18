@@ -64,7 +64,7 @@ use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::{BufferMutation, SchemaLease, SchemaLeaseChecker};
-use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
+use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::Key;
 
 use tidb_store_driver_error::pessimistic_lock_error::{
@@ -270,7 +270,7 @@ pub struct PreparedStatementSnapshot<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     start_ts: tidb_kv::driver::tikv_store::StoreTimestampFuture,
 }
 
@@ -307,7 +307,7 @@ impl<S: StoreClient> fmt::Debug for StatementSnapshot<S> {
 impl StatementSnapshot {
     /// Opens a validated historical read through the ordinary snapshot owner.
     pub fn open_at<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         start_ts: u64,
     ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
         let transaction = opener.begin_read_only_at(start_ts)?;
@@ -322,7 +322,7 @@ impl StatementSnapshot {
     /// Starts fetching one ordinary read-only transaction's PD timestamp
     /// without opening the transaction itself.
     pub fn prepare<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         low_resolution: bool,
     ) -> Result<PreparedStatementSnapshot<S>, tidb_kv::Error> {
         let start_ts = opener.prepare_read_only_start_ts(low_resolution)?;
@@ -335,7 +335,7 @@ impl StatementSnapshot {
     /// Opens one read-only transaction on the CALLING thread, spending
     /// exactly one PD timestamp.
     pub fn open<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
     ) -> Result<StatementSnapshot<S>, tidb_kv::Error> {
         StatementSnapshot::prepare(opener, false)?.wait()
     }
@@ -483,7 +483,7 @@ pub struct MaxTsSnapshot<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     /// Reused for the one direct read (and retained for the defensive scan
     /// path) so MaxTS does not allocate a cancellation channel per operation.
     cancellation: tidb_gocontext::Context,
@@ -504,7 +504,7 @@ struct MaxTsSettings {
 impl<S: StoreClient> MaxTsSnapshot<S> {
     /// Binds the direct read to the process transaction/read authority.
     #[must_use]
-    pub fn new(opener: Arc<RealOptimisticTransactionOpener<S>>) -> Self {
+    pub fn new(opener: Arc<TikvStorage<S>>) -> Self {
         Self {
             opener,
             cancellation: tidb_gocontext::Context::background(),
@@ -862,7 +862,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     ///
     /// The native buffer validates actual writes against configured byte limits.
     pub fn begin(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
@@ -883,12 +883,12 @@ impl<S: StoreClient> SessionTransaction<S> {
     }
 
     /// [`Self::begin`] at a timestamp already obtained by
-    /// [`RealOptimisticTransactionOpener::prepare_read_only_start_ts`], so the
+    /// [`TikvStorage::prepare_read_only_start_ts`], so the
     /// PD round trip can overlap the statement's own planning (Go's
     /// `txnFuture`: the timestamp request is dispatched at warm-up and waited
     /// for at first use).
     pub fn begin_at(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
@@ -899,7 +899,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// [`Self::begin_at`] as Go's pipelined transaction (`txnFuture.wait`
     /// with `tikv.WithPipelinedTxn`): its MemDB flushes while it runs.
     pub fn begin_pipelined_at(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
@@ -931,7 +931,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// native transaction is read-only (Go's optimistic `KVTxn` that never
     /// writes), so ending it sends nothing.
     pub fn begin_read_only_at(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
@@ -951,9 +951,9 @@ impl<S: StoreClient> SessionTransaction<S> {
     }
 
     /// [`Self::begin_pessimistic`] at a timestamp already obtained by
-    /// [`RealOptimisticTransactionOpener::prepare_read_only_start_ts`].
+    /// [`TikvStorage::prepare_read_only_start_ts`].
     pub fn begin_pessimistic_at(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
@@ -980,7 +980,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// which additionally serves the statement-lock protocol
     /// ([`Self::lock_keys`]) and commits with pessimistic constraints.
     pub fn begin_pessimistic(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {

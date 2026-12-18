@@ -1608,7 +1608,7 @@ impl Domain {
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
         pd: tidb_kv::driver::tikv_store::TikvStore,
-        opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>>,
+        opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
         timeout: Duration,
     ) where
         S: tidb_store_driver_txn::transaction::StoreClient + 'static,
@@ -1632,7 +1632,7 @@ impl Domain {
     /// from it.
     pub fn install_bdr_role_store<S>(
         &self,
-        opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>>,
+        opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
         timeout: Duration,
         ddl_session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) where

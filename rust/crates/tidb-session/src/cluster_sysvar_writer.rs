@@ -27,7 +27,7 @@ use tidb_pd_client::EtcdClient;
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_sqlescape::SqlArg;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 pub struct RealClusterSysvarWriter<S = tikv_client::PdRpcClient>
 where
@@ -54,7 +54,7 @@ where
     /// `SetGlobal` hook.
     #[must_use]
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         live: GlobalSysvars,
         timeout: Duration,
         notifier: Option<Arc<EtcdClient>>,
@@ -85,7 +85,7 @@ where
 /// Go `ddl.SwitchMDL`: refused while a DDL job is queued; otherwise the
 /// process flag flips and the meta key follows.
 fn switch_mdl<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     enable: bool,

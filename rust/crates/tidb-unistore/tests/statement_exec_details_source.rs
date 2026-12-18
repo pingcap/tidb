@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use tidb_copr::cop_store::NativeCopStore;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_kv::{StatementKvContext, StatementKvContextCell};
 
 fn unistore_store() -> TikvStore<tidb_unistore::mock::StorePdClient> {
@@ -51,7 +51,7 @@ fn statement_context(exec_details: &Arc<tikv_client::util::ExecDetails>) -> Stat
 /// charges the statement's KV wait and its request traffic.
 #[test]
 fn transaction_reads_charge_the_statement_exec_details() {
-    let opener = RealOptimisticTransactionOpener::from_capabilities(
+    let opener = TikvStorage::from_capabilities(
         unistore_store(),
         Duration::from_secs(10),
     )

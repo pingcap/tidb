@@ -61,7 +61,7 @@ use tidb_stats_handle_storage::real_tikv_load_stats::{
 };
 use tidb_stats_handle_syncload::real_tikv_stats::{update_stats_cache, StatsTarget};
 use tidb_stats_handle_syncload::stats_watch::SharedStats;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_sqlkiller::SqlKiller;
 
 use crate::real_tikv_analyze::cluster_analyze_error;
@@ -127,7 +127,7 @@ pub struct RealClusterAnalyze<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     /// This node's LIVE statistics -- the snapshot every session's estimator
     /// reads. Republished only after a commit.
     stats: Arc<SharedStats>,
@@ -143,7 +143,7 @@ where
     /// statistics a successful analysis republishes into.
     #[must_use]
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         stats: Arc<SharedStats>,
         timeout: Duration,
         stats_lease: Duration,
