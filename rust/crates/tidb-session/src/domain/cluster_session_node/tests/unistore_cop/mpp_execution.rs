@@ -2664,7 +2664,7 @@ fn test_inverted_index() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .normalized_plan
             .clone();
-        let decoded = String::from_utf8(tidb_plancodec::decode_normalized_plan(normalized).unwrap()).unwrap();
+        let decoded = String::from_utf8(tidb_plancodec::decode_normalized_plan(normalized.as_bytes()).unwrap()).unwrap();
         // Go `getPlanRows`.
         let got: Vec<String> = decoded.replace('\t', " ").split('\n').map(str::to_owned).collect();
         let want: Vec<String> =

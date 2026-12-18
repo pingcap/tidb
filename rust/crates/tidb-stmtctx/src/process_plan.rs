@@ -76,6 +76,14 @@ pub trait PlanRenderer: Send + Sync {
 }
 
 impl PlanSource {
+    /// Go `GenHintsFromFlatPlan` over the plan, for the statement summary's
+    /// `PLAN_HINT` (Go `getEncodedPlan` through `LazyInfo`): rendered when
+    /// the summary samples the plan, not as every statement starts.
+    #[must_use]
+    pub fn hints(&self) -> Vec<tidb_ast::Hint> {
+        self.0.hints()
+    }
+
     /// The `(encoded, binary)` plans, empty when the plan cannot be rendered.
     #[must_use]
     pub fn render(&self) -> (String, String) {
@@ -242,32 +250,6 @@ impl PartialEq<&str> for BriefPlan {
     }
 }
 
-/// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
-/// statement summary samples the plan (Go `getEncodedPlan` through
-/// `LazyInfo`), not as every statement starts.
-#[derive(Clone)]
-pub struct PlanHintsSource(pub Arc<dyn PlanRenderer>);
-
-impl PlanHintsSource {
-    /// The plan's hints.
-    #[must_use]
-    pub fn hints(&self) -> Vec<tidb_ast::Hint> {
-        self.0.hints()
-    }
-}
-
-impl std::fmt::Debug for PlanHintsSource {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PlanHintsSource")
-    }
-}
-
-impl PartialEq for PlanHintsSource {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
 /// Go `StatementContext.GetUsedStatsInfo(false)` as the slow log reads it
 /// after the statement ran: the statement's own map, shared rather than
 /// copied when the process info is published (only a slow statement's log
@@ -344,13 +326,10 @@ pub struct ProcessPlanInfo {
 
     /// Go `StatementContext.GetPlanDigest` normalized text: the select plan with
     /// constants and statistics removed (empty without a physical select plan).
-    pub normalized_plan: String,
+    pub normalized_plan: Arc<str>,
     /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
     /// in lowercase hex, empty when there is no normalized plan.
-    pub plan_digest: String,
-    /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
-    /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Option<PlanHintsSource>,
+    pub plan_digest: Arc<str>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
     /// Go `StmtCtx.TableIDs`.

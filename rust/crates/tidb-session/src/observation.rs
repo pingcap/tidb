@@ -674,8 +674,8 @@ impl Session {
                     phases.sql_registered,
                     &tidb_executor::exec_stmt_observation::TopProfilingPlan {
                         is_fast_plan: fast,
-                        normalized_plan: String::new(),
-                        plan_digest: String::new(),
+                        normalized_plan: Arc::default(),
+                        plan_digest: Arc::default(),
                     },
                     &observation.ru_details,
                     user.as_deref().unwrap_or_default(),
@@ -694,10 +694,7 @@ impl Session {
                 }
                 observation.binding = match retained {
                     Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => {
-                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred {
-                            stmt: Arc::clone(retained),
-                            current_db: self.vars.current_db.clone(),
-                        }
+                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt: Arc::clone(retained) }
                     }
                     _ => {
                         let (sql, digest) =
@@ -1543,8 +1540,8 @@ where
             }
             tidb_executor::exec_stmt_observation::TopProfilingPlan {
                 is_fast_plan: plan.is_fast_plan,
-                normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
-                plan_digest: plan.plan_digest.clone(),
+                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { Arc::default() },
+                plan_digest: Arc::clone(&plan.plan_digest),
             }
         };
         tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(

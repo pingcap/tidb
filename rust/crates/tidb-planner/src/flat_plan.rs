@@ -3366,7 +3366,7 @@ pub fn normalize_flat_plan(
     statement_context: &StmtContext,
     physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
-) -> (String, String) {
+) -> (std::sync::Arc<str>, std::sync::Arc<str>) {
     struct Walk<'a> {
         statement_context: &'a StmtContext,
         catalog: &'a SessionExtendedInfoSchema,
@@ -3457,8 +3457,10 @@ pub fn normalize_flat_plan(
         PhysicalPlan::Dml(root) => root.select_plan.as_deref(),
         other => Some(other),
     };
+    // Shared texts, as Go's strings are: the process row, the summary and
+    // Top SQL take references, and a cached plan's digest is computed once.
     let Some(select_plan) = select_plan else {
-        return (String::new(), String::new());
+        return (std::sync::Arc::from(""), std::sync::Arc::from(""));
     };
     let mut walk = Walk {
         statement_context,
@@ -3467,12 +3469,10 @@ pub fn normalize_flat_plan(
     };
     walk.node(select_plan, true, 2, 0, false);
     if walk.output.is_empty() {
-        return (String::new(), String::new());
+        return (std::sync::Arc::from(""), std::sync::Arc::from(""));
     }
-    let digest = tidb_parser::digest_normalized(&walk.output)
-        .as_str()
-        .to_owned();
-    (walk.output, digest)
+    let digest = tidb_parser::digest_normalized(&walk.output).shared_str();
+    (walk.output.into(), digest)
 }
 
 /// The table facts Go's hint generation reads off a plan's `TableInfo`.

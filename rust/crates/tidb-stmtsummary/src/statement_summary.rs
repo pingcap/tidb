@@ -283,8 +283,9 @@ pub struct StmtExecInfo<'a> {
     pub cpu_usages: CpuUsages,
     /// Go `StmtExecInfo.PlanCacheUnqualified`.
     pub plan_cache_unqualified: Cow<'a, str>,
-    /// Go `StmtExecInfo.LazyInfo`.
-    pub lazy_info: Arc<dyn StmtExecLazyInfo>,
+    /// Go `StmtExecInfo.LazyInfo`: read only while the summary records the
+    /// statement, so it borrows the statement's state.
+    pub lazy_info: &'a (dyn StmtExecLazyInfo + 'a),
 }
 
 /// Borrowed fast-path payload for updating an existing summary bucket without

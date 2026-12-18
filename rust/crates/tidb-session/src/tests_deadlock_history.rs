@@ -110,7 +110,7 @@ fn add_statement_summary(digest: &str, normalized_sql: &str) {
         ru_detail: None,
         cpu_usages: tidb_ppcpuusage::CpuUsages::default(),
         plan_cache_unqualified: String::new().into(),
-        lazy_info: Arc::new(LazyInfo),
+        lazy_info: &LazyInfo,
     });
 }
 

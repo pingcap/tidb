@@ -1547,7 +1547,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
             tikv_cpu_time: 10000,
         },
         plan_cache_unqualified: String::new().into(),
-        lazy_info: Arc::new(MockLazyInfo),
+        lazy_info: &MockLazyInfo,
     }
 }
 

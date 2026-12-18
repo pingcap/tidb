@@ -147,20 +147,19 @@ pub enum StatementBinding {
     None,
     /// Normalized when the statement was observed.
     Normalized { sql: String, digest: String },
-    /// A retained statement and the database current when it ran.
-    Deferred { stmt: Arc<tidb_ast::Stmt>, current_db: String },
+    /// A retained statement, normalized when the summary asks.
+    Deferred { stmt: Arc<tidb_ast::Stmt> },
 }
 
 impl StatementBinding {
-    /// The binding text and digest.
+    /// The binding text and digest. Go `GetBindingSQLAndDigest` restores
+    /// the database the session has when the summary asks, `current_db`.
     #[must_use]
-    pub fn sql_and_digest(&self) -> (String, String) {
+    pub fn sql_and_digest(&self, current_db: &str) -> (String, String) {
         match self {
             Self::None => (String::new(), String::new()),
             Self::Normalized { sql, digest } => (sql.clone(), digest.clone()),
-            Self::Deferred { stmt, current_db } => {
-                tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, current_db)
-            }
+            Self::Deferred { stmt } => tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, current_db),
         }
     }
 }
@@ -203,39 +202,43 @@ fn plan_cache_params_string(params: &[tidb_datatype::Datum]) -> String {
     format!(" [arguments: {}]", tidb_datatype::datums_to_str_no_err_smart(params))
 }
 
-struct LazyStatement {
-    sql: Arc<StatementLogText>,
+struct LazyStatement<'a> {
+    sql: &'a StatementLogText,
     /// The plan's encodings, rendered here once, when the summary first asks
     /// (Go `LazyInfo.GetEncodedPlan` / `GetBinaryPlan`).
     plan_source: Option<crate::PlanSource>,
     rendered_plan: std::sync::OnceLock<(String, String)>,
     /// `tidb_generate_binary_plan` as the statement finished.
     binary_plan_enabled: bool,
-    plan_digest: String,
-    /// Go `getEncodedPlan`'s hints: the plan's, then the statement's own
-    /// hints of the kinds it keeps; rendered when the summary first asks.
-    /// `None`: a routed or internal statement, which records no hints.
-    plan_hints: Option<Option<tidb_stmtctx::PlanHintsSource>>,
+    plan_digest: Arc<str>,
+    /// Go `getEncodedPlan`'s hints: the plan's (from `plan_source`), then
+    /// the statement's own hints of the kinds it keeps; rendered when the
+    /// summary first asks. False: a routed or internal statement, which
+    /// records no hints.
+    records_hints: bool,
     statement_hints: Vec<tidb_ast::Hint>,
     rendered_plan_hint: std::sync::OnceLock<String>,
-    binding: StatementBinding,
+    binding: &'a StatementBinding,
+    /// The session's current database as the summary records the
+    /// statement (Go `GetBindingSQLAndDigest` reads `CurrentDB` then).
+    current_db: &'a str,
 }
-impl LazyStatement {
+impl LazyStatement<'_> {
     fn rendered(&self) -> &(String, String) {
         self.rendered_plan
             .get_or_init(|| self.plan_source.as_ref().map(crate::PlanSource::render).unwrap_or_default())
     }
 }
-impl StmtExecLazyInfo for LazyStatement {
+impl StmtExecLazyInfo for LazyStatement<'_> {
     fn original_sql(&self) -> String {
-        tidb_variable::vars::StatementText::text(&*self.sql).to_owned()
+        tidb_variable::vars::StatementText::text(self.sql).to_owned()
     }
     fn encoded_plan(&self) -> Result<(String, String), EncodedPlanError> {
         let plan_hint = self.rendered_plan_hint.get_or_init(|| {
-            let Some(plan_hints) = &self.plan_hints else {
+            if !self.records_hints {
                 return String::new();
-            };
-            let mut hints = plan_hints.as_ref().map(tidb_stmtctx::PlanHintsSource::hints).unwrap_or_default();
+            }
+            let mut hints = self.plan_source.as_ref().map(crate::PlanSource::hints).unwrap_or_default();
             hints.extend(self.statement_hints.iter().cloned());
             tidb_hint::restore_optimizer_hints(&hints)
         });
@@ -248,10 +251,10 @@ impl StmtExecLazyInfo for LazyStatement {
         self.rendered().1.clone()
     }
     fn plan_digest(&self) -> String {
-        self.plan_digest.clone()
+        self.plan_digest.to_string()
     }
     fn binding_sql_and_digest(&self) -> (String, String) {
-        self.binding.sql_and_digest()
+        self.binding.sql_and_digest(self.current_db)
     }
 }
 
@@ -466,7 +469,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         let plan_digest = if observation.routed {
             String::new()
         } else {
-            plan.plan_digest.clone()
+            plan.plan_digest.to_string()
         };
         let mem_max = self.statement_mem_max();
         let disk_max = self.statement_disk_max();
@@ -929,15 +932,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             .prepared_params_shared()
             .filter(|params| !params.is_empty())
             .map(|params| Arc::new(PlanCacheParams(params)) as Arc<dyn std::fmt::Display + Send + Sync>);
-        // The four plan facts the summary keeps, not a copy of the whole
+        // The three plan facts the summary keeps, not a copy of the whole
         // process-row plan (its rendered texts and stats among them).
-        let (index_names, plan_hints, plan_digest, plan_source) = {
+        let (index_names, plan_digest, plan_source) = {
             let cell = self.process_plan_info_cell();
             let plan = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 if observation.routed { Vec::new() } else { plan.index_names.clone() },
-                if observation.routed { None } else { plan.plan_hints.clone() },
-                if observation.routed { String::new() } else { plan.plan_digest.clone() },
+                if observation.routed { Arc::default() } else { Arc::clone(&plan.plan_digest) },
                 if observation.routed { None } else { plan.plan_source.clone() },
             )
         };
@@ -969,7 +971,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             digest: observation.digest.as_str().into(),
             prev_sql: prev_sql.into(),
             prev_sql_digest: prev_sql_digest.into(),
-            plan_digest: plan_digest.as_str().into(),
+            plan_digest: (&*plan_digest).into(),
             user: self.summary_user_str(),
             total_latency: elapsed,
             parse_latency: phases.parse,
@@ -1006,8 +1008,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
             plan_cache_unqualified: self.plan_cache_unqualified().into(),
-            lazy_info: Arc::new(LazyStatement {
-                plan_hints: (!observation.routed && !internal).then_some(plan_hints),
+            lazy_info: &LazyStatement {
+                records_hints: !observation.routed && !internal,
                 // Go `getEncodedPlan`: the statement's own hints of these kinds.
                 statement_hints: if observation.routed || internal {
                     Vec::new()
@@ -1033,13 +1035,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                         .collect()
                 },
                 rendered_plan_hint: std::sync::OnceLock::new(),
-                binding: observation.binding.clone(),
-                sql: Arc::clone(log_text),
+                binding: &observation.binding,
+                current_db: &self.session_vars().current_db,
+                sql: log_text,
                 plan_digest: plan_digest.clone(),
                 binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
                 plan_source,
                 rendered_plan: std::sync::OnceLock::new(),
-            }),
+            },
         });
     }
 }
@@ -1139,7 +1142,7 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         }
         let key = tidb_replayer::PlanReplayerTaskKey {
             sql_digest: observation.digest.as_str().to_owned(),
-            plan_digest: plan.plan_digest.clone(),
+            plan_digest: plan.plan_digest.to_string(),
         };
         if continues {
             // Go `checkPlanReplayerContinuesCapture`.
@@ -1473,8 +1476,8 @@ fn ru_details_for_statement_log(
 /// hex text (empty until the plan is published).
 pub struct TopProfilingPlan {
     pub is_fast_plan: bool,
-    pub normalized_plan: String,
-    pub plan_digest: String,
+    pub normalized_plan: Arc<str>,
+    pub plan_digest: Arc<str>,
 }
 
 /// Go `ExecStmt.observeStmtBeginForTopProfiling`, run once the executor is

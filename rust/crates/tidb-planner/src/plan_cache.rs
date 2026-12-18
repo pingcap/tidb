@@ -478,7 +478,7 @@ pub struct CachedPlan {
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
-    digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    digest: std::sync::Arc<std::sync::OnceLock<(std::sync::Arc<str>, std::sync::Arc<str>)>>,
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`: the result's column
     /// descriptions as the connection writes them, kept by the first
     /// execution and reused by every later one of this entry. A new plan
@@ -591,7 +591,7 @@ impl CachedPlan {
     }
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
-    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(std::sync::Arc<str>, std::sync::Arc<str>)>> {
         std::sync::Arc::clone(&self.digest)
     }
 
@@ -2161,7 +2161,7 @@ impl PlanCacheExecution {
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
     #[must_use]
-    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(std::sync::Arc<str>, std::sync::Arc<str>)>> {
         self.cached_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

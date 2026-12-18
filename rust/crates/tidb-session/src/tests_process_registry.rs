@@ -168,6 +168,34 @@ fn running_statement_becomes_info_and_is_cleared_again() {
     assert_eq!(registry.snapshot()[0].info, None);
 }
 
+/// A finished statement leaves the process row showing the database it
+/// started in, whether that was the row's already or another, and with
+/// nested holds the last release decides.
+#[test]
+fn a_finished_statement_shows_the_database_it_started_in() {
+    let registry = ProcessRegistry::default();
+    let guard = registry.register(1, String::new(), String::new(), "x".to_owned(), None);
+    let db = |registry: &ProcessRegistry| registry.snapshot()[0].db.clone();
+    guard.statement_started("select 1", "x", "autocommit").finish();
+    assert_eq!(db(&registry), "x");
+    guard.statement_started("select 1", "a", "autocommit").finish();
+    assert_eq!(db(&registry), "a");
+    // Nested: the outer statement started in `b`, the inner in the row's `a`.
+    let outer = guard.statement_started("select 2", "b", "autocommit");
+    let inner = guard.statement_started("select 3", "a", "autocommit");
+    drop(inner);
+    assert_eq!(db(&registry), "a", "an inner release does not finish the row");
+    drop(outer);
+    assert_eq!(db(&registry), "b");
+    // Released the other way round: the inner one, last, started in `b`.
+    let outer = guard.statement_started("select 2", "c", "autocommit");
+    let inner = guard.statement_started("select 3", "b", "autocommit");
+    drop(outer);
+    assert_eq!(db(&registry), "b");
+    drop(inner);
+    assert_eq!(db(&registry), "b");
+}
+
 #[test]
 fn prepared_statement_publishes_its_prepare_time_digest() {
     let registry = ProcessRegistry::default();

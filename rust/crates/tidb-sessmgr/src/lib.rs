@@ -387,7 +387,8 @@ impl ProcessEntry {
         }
     }
 
-    fn statement_finished(&mut self, db: &str, state: &str) {
+    /// `db`: the database the entry shows from now on; `None` keeps it.
+    fn statement_finished(&mut self, db: Option<&str>, state: &str) {
         if self.statement_holds > 0 {
             return;
         }
@@ -396,7 +397,7 @@ impl ProcessEntry {
         let now = Instant::now();
         self.since = now;
         self.started_at = fast_utc_now(now);
-        if self.db != db {
+        if let Some(db) = db.filter(|db| self.db != *db) {
             self.db.clear();
             self.db.push_str(db);
         }
@@ -445,7 +446,9 @@ impl ProcessEntry {
         self.cur_txn_start_ts = 0;
     }
 
-    fn release_statement(&mut self, db: &str, state: &str) {
+    /// `db`: the database the statement started in, `None` when it was the
+    /// entry's already (see [`ProcessStatementGuard`]).
+    fn release_statement(&mut self, db: Option<&str>, state: &str) {
         self.statement_holds = self.statement_holds.saturating_sub(1);
         self.statement_finished(db, state);
     }
@@ -794,7 +797,7 @@ impl ProcessRegistry {
     /// The connection's statement ended: its process row goes back to
     /// idle under `db` and `state`.
     pub fn statement_finished(&self, id: u64, db: &str, state: &str) {
-        self.with_entry(id, |entry| entry.statement_finished(db, state));
+        self.with_entry(id, |entry| entry.statement_finished(Some(db), state));
     }
 
     /// Publishes a newly activated transaction for `TIDB_TRX`.
@@ -1325,7 +1328,11 @@ impl ProcessTransactionObserver {
 /// Keeps one process-list statement active until its result set is finished.
 pub struct ProcessStatementGuard {
     entry: SharedProcessEntry,
-    db: String,
+    /// The database the statement started in, which the entry shows once
+    /// the statement ends. `None` when the entry shows it already: while a
+    /// statement holds the entry nothing else writes its database (only the
+    /// last release does), so a copy is kept only of a name that differs.
+    db: Option<String>,
     state: std::borrow::Cow<'static, str>,
     finished: bool,
 }
@@ -1336,7 +1343,7 @@ impl ProcessStatementGuard {
         self.entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release_statement(&self.db, &self.state);
+            .release_statement(self.db.as_deref(), &self.state);
         self.finished = true;
     }
 }
@@ -1347,7 +1354,7 @@ impl Drop for ProcessStatementGuard {
             self.entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_statement(&self.db, &self.state);
+                .release_statement(self.db.as_deref(), &self.state);
         }
     }
 }
@@ -1452,7 +1459,7 @@ impl ProcessGuard {
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entry.statement_finished(db, state);
+        entry.statement_finished(Some(db), state);
     }
 
     /// Combines `statement_affected_rows` + `statement_finished` under one
@@ -1468,7 +1475,7 @@ impl ProcessGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.affected_rows = affected_rows;
-        entry.statement_finished(db, state);
+        entry.statement_finished(Some(db), state);
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::statement_affected_rows`].
@@ -1626,7 +1633,7 @@ impl ProcessGuard {
     pub fn statement_started(
         &self,
         sql: &str,
-        db: impl Into<String>,
+        db: &str,
         state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         self.statement_started_with_digest(sql, None, db, state)
@@ -1639,19 +1646,19 @@ impl ProcessGuard {
         &self,
         sql: &str,
         digest: Option<&str>,
-        db: impl Into<String>,
+        db: &str,
         state: impl Into<std::borrow::Cow<'static, str>>,
     ) -> ProcessStatementGuard {
         let state = state.into();
-        let db = db.into();
-        {
+        let db = {
             let mut entry = self
                 .entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             entry.publish_statement_with_digest(sql, digest, &state);
             entry.statement_holds = entry.statement_holds.saturating_add(1);
-        }
+            (entry.db != db).then(|| db.to_owned())
+        };
         ProcessStatementGuard {
             entry: Arc::clone(&self.entry),
             db,

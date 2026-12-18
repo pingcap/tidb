@@ -304,35 +304,16 @@ impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
         self.brief.get().cloned()
     }
 
+    /// The summary reads the hints while the statement publishes, and the
+    /// session drops the process row's source right after (see
+    /// `publish_statement_observation`), so the context this renderer holds
+    /// is released before the next statement takes its pooled one.
     fn hints(&self) -> Vec<tidb_ast::Hint> {
-        Vec::new()
-    }
-}
-
-/// A plan's hints (Go `GenHintsFromFlatPlan`) for the statement summary. It
-/// holds no statement context: the summary keeps it with its record, and a
-/// held context would keep the session from reusing its pooled one.
-struct PlanHintsRenderer {
-    plan: std::sync::Arc<PhysicalPlan>,
-    catalog: SessionExtendedInfoSchema,
-    block_as_names: Vec<(String, String)>,
-}
-
-impl tidb_stmtctx::PlanRenderer for PlanHintsRenderer {
-    fn encodings(&self) -> Option<(String, String)> {
-        None
-    }
-
-    fn brief(&self, _: bool) -> std::sync::Arc<str> {
-        std::sync::Arc::from("")
-    }
-
-    fn brief_rendered(&self, _: bool) -> Option<std::sync::Arc<str>> {
-        None
-    }
-
-    fn hints(&self) -> Vec<tidb_ast::Hint> {
-        tidb_planner::plan_hint::gen_hints_from_physical_plan(&self.plan, &CatalogHints(&self.catalog), &self.block_as_names)
+        tidb_planner::plan_hint::gen_hints_from_physical_plan(
+            &self.plan,
+            &CatalogHints(&self.catalog),
+            &self.ctx.block_as_names(),
+        )
     }
 }
 
@@ -397,11 +378,6 @@ fn process_plan_info_over(
             .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
         normalized_plan,
         plan_digest,
-        plan_hints: Some(tidb_stmtctx::PlanHintsSource(std::sync::Arc::new(PlanHintsRenderer {
-            plan: std::sync::Arc::clone(&stored),
-            catalog: catalog.clone(),
-            block_as_names: statement_context.block_as_names(),
-        }))),
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)

@@ -1318,7 +1318,7 @@ impl Session {
     pub fn retain_process_statement(&self, sql: &str) -> Option<process::ProcessStatementGuard> {
         let text = self.statement_text(sql);
         self.process.as_ref().map(|guard| {
-            guard.statement_started(&text, self.vars.current_db.clone(), self.server_status_2_str())
+            guard.statement_started(&text, &self.vars.current_db, self.server_status_2_str_static())
         })
     }
 
@@ -1343,8 +1343,8 @@ impl Session {
             guard.statement_started_with_digest(
                 &text,
                 Some(digest),
-                self.vars.current_db.clone(),
-                self.server_status_2_str(),
+                &self.vars.current_db,
+                self.server_status_2_str_static(),
             )
         })
     }
