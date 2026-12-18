@@ -115,4 +115,6 @@ Each milestone is one commit or a short series that compiles and passes on its o
 
 ## Outcomes & Retrospective
 
-(none yet)
+2026-12-18, after Milestones 0, 1a and 1b (commits `7e072e42dd`, `3ac7d88ac5`, `33fef658d4`, `0c7e59e7b2`; client-rust `e2e4b1f`): point select 337 to 328 allocations (44.1 to 43.6 KB), prepared point select 228 to 222, prepared update 643 to about 629 (it varies 628 to 630 run to run, so its budget keeps 2 of headroom). Earlier the same day `b8679e6fe6` removed the contended metric lookups, the global-config reference-count write and three SQL-text copies per statement, which the allocation count does not show.
+
+What is left is a flat tail: no TiDB-side site of the prepared point select is above 6 allocations. The remaining observability items are each 1 or 2 allocations (the door's tagger and SQL copy, the interceptor chain's `Arc<Vec>`, the Milestone 1 shared block for about 8 more). The largest remaining sites are elsewhere and need the same reuse-if-unique design and its lifetime care: the MaxTS point read builds a full snapshot graph per read (`TikvTxn::max_ts_snapshot` 6, `TxnManager::enter_new_txn` 5, `ClusterTableStorage::clone_box` 4), and client-rust copies each request once to apply the resource-control patch (`clone_request` 5), because the plan keeps the request for retries while the batch transport needs its own; client-go mutates the request in place. Milestones 1, 2, 3 and 4 stay open; take them up when the CPU they save is worth more than the remaining scheduler and transport work.
