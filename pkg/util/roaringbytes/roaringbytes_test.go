@@ -154,8 +154,8 @@ func TestStructuralValidation(t *testing.T) {
 	crafted32 := []byte{
 		0x3A, 0x30, 0x00, 0x00, // cookie = 12346
 		0x01, 0x00, 0x00, 0x00, // D = 1 container
-		0x00, 0x00,             // key[0] = 0
-		0x02, 0x00,             // cardinality[0]-1 = 2 (3 values)
+		0x00, 0x00, // key[0] = 0
+		0x02, 0x00, // cardinality[0]-1 = 2 (3 values)
 		0x10, 0x00, 0x00, 0x00, // offset[0] = 16 (data starts at byte 16)
 		0x01, 0x00, // value 1
 		0x01, 0x00, // value 1 (duplicate → not strictly increasing)
