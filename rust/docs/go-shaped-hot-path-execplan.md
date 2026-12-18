@@ -483,6 +483,41 @@ Review of this plan (2026-12-18):
   before its context wrappers (`single_plan_handler` 39 KB -> 21 KB of
   slots). Open: `commit_txn`, `execute_commit`, `commit_mutations`, the
   pessimistic lock layers (17-31 KB each), the 128-byte `Error`.
+- [x] D11 an idle worker serves a busy one's I/O (2026-12-18, build g1 with
+  the settings; default in g2). A transport task is stealable after 10 us
+  instead of 100, and an idle worker polls the sockets of a worker that is
+  running a goroutine; both only while the workers are not saturated (forced
+  on at 256 threads write_only fell from 6,863 to 6,588-6,632 TPS, because a
+  transport task taken early breaks the requests' shared batch; point select
+  at 256 rose instead, so the rule under saturation stays open). write_only
+  at 64 threads: 4,982 -> 5,270-5,338 TPS (Go 5,620), the PessimisticLock
+  request 781 -> 626-650 us (Go 553), queue wait 77 -> 44-60 us (Go 32);
+  read_write at 64: 1,840 -> 1,963 TPS (Go ~1,970). Cost at 16 threads:
+  3,990 us of CPU per transaction against 3,370 (idle workers spin and poll
+  more), for +1-3% TPS.
+- [x] D12 the PD client's gRPC and the transaction heartbeat on the workers
+  (2026-12-18, build g1; heartbeat in g2). PD's connections use the
+  embedder's sockets (`go::transport` dial; tonic keeps TLS, HTTP/2 and the
+  codec), its goroutines are shared transport tasks
+  (`proc::spawn_io_shared`: each wake runs on the waking worker), its sleeps
+  and timeouts use the embedder's timers. The background tokio threads went
+  from 64-105 us and 3.0-4.9 voluntary switches per write transaction to
+  23-26 us and 2.3; what was left was `start_auto_heartbeat`'s
+  `tokio::spawn` per pessimistic transaction, now a goroutine (client-go
+  `go tm.keepAlive`). Throughput: neutral at 64 threads (KV requests get
+  faster, TSO wait rises 403 -> 540 us, Go 619), +2% write_only and +4% point
+  select at 256, read_write at 256 within noise.
+- [ ] D13 the client's request path (2026-12-18, an Opus worker's eight
+  commits, merged; measured in g2): routing borrows the replica settings and
+  selector state, `ReplicaRouting` without boxed futures, the lock request
+  prepared in place, lock/commit details charged without copying the trace
+  context, one clock read per send for the counter and timer, no
+  `Arc<dyn KvClient>` clone on the intercepted send, the resource group name
+  borrowed, a pool's first store's metrics observers borrowed. Allocations
+  per statement: prepared point select 208 -> 203, prepared update 586 ->
+  571. Not done: the lock call's request clone per attempt, the route held
+  twice (plan and sender), `PdClient` still `#[async_trait]`, the global
+  resource-control handle cloned per send.
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus
