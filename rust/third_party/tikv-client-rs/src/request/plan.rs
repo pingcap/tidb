@@ -628,7 +628,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             Some(controller) => Some(controller),
             None => {
                 global_rc = crate::resource_control::global_controller();
-                global_rc.as_ref()
+                global_rc.as_deref()
             }
         };
         let selected_resource_control = resource_control.and_then(|controller| {

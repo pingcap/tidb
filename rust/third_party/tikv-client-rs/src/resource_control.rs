@@ -409,8 +409,14 @@ fn publish_global_controller_cache(guard: &GlobalResourceControl) {
         .flatten();
     let is_active = active.is_some();
     global_controller_cache().store(active);
+    GLOBAL_CONTROLLER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     GLOBAL_RESOURCE_CONTROL_ACTIVE.store(is_active, std::sync::atomic::Ordering::Release);
 }
+
+/// Bumped by every publication of the process-wide controller, so a thread
+/// knows when its own handle to it is stale.
+static GLOBAL_CONTROLLER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Enables the process-wide source-compatible resource-control dispatch path.
 pub fn enable_resource_control() {
@@ -440,14 +446,42 @@ pub fn unset_resource_control_interceptor() {
     publish_global_controller_cache(&guard);
 }
 
-pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
+/// client-go's `ResourceControlInterceptor.Load()`, read by every send.
+///
+/// Go loads a pointer. Cloning the published `Arc` instead wrote one
+/// reference count from every sender on every core; each thread now holds
+/// its own handle to the published controller (one allocation per thread per
+/// publication), so a send's clone and drop stay on the sending thread's
+/// cache line. A publication is seen as soon as before: the generation is
+/// bumped after the controller is stored.
+pub(crate) fn global_controller() -> Option<Arc<ResourceGroupControllerHandle>> {
     if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    global_controller_cache()
-        .load()
-        .as_ref()
-        .map(|boxed| boxed.0.clone())
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Option<(u64, Option<Arc<ResourceGroupControllerHandle>>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let load = || {
+        global_controller_cache()
+            .load()
+            .as_ref()
+            .map(|boxed| Arc::new(boxed.0.clone()))
+    };
+    let generation = GLOBAL_CONTROLLER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    LOCAL
+        .try_with(|local| {
+            let mut local = local.borrow_mut();
+            if let Some((seen, handle)) = local.as_ref() {
+                if *seen == generation {
+                    return handle.clone();
+                }
+            }
+            let handle = load();
+            *local = Some((generation, handle.clone()));
+            handle
+        })
+        .unwrap_or_else(|_| load())
 }
 
 /// The resource group a request is charged to and its controller. The group

@@ -9648,7 +9648,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let Some(controller) = self
             .resource_control
             .clone()
-            .or_else(crate::resource_control::global_controller)
+            .or_else(|| crate::resource_control::global_controller().map(|handle| (*handle).clone()))
         else {
             return Ok(None);
         };
@@ -19325,6 +19325,46 @@ mod tests {
         assert!(txn.get("key".to_owned()).await.is_err());
         assert_eq!(*events.lock().unwrap(), ["request"]);
         txn.set_status(TransactionStatus::Rolledback);
+    }
+
+    /// A send's handle to the process-wide controller is its thread's own
+    /// (no shared reference count), and a publication replaces it at once.
+    #[test]
+    fn global_resource_controller_handle_follows_each_publication() {
+        let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
+        disable_resource_control();
+        unset_resource_control_interceptor();
+        let address = |handle: &crate::ResourceGroupControllerHandle| Arc::as_ptr(handle) as *const ();
+        let first: crate::ResourceGroupControllerHandle = Arc::new(RecordingResourceController {
+            events: Arc::new(Mutex::new(Vec::new())),
+        });
+        set_resource_control_interceptor(Arc::clone(&first));
+        assert!(crate::resource_control::global_controller().is_none());
+
+        enable_resource_control();
+        let seen = crate::resource_control::global_controller().unwrap();
+        let again = crate::resource_control::global_controller().unwrap();
+        assert!(Arc::ptr_eq(&seen, &again), "a thread reuses its own handle");
+        assert_eq!(address(&*seen), address(&first));
+
+        let second: crate::ResourceGroupControllerHandle = Arc::new(RecordingResourceController {
+            events: Arc::new(Mutex::new(Vec::new())),
+        });
+        set_resource_control_interceptor(Arc::clone(&second));
+        assert_eq!(
+            address(&*crate::resource_control::global_controller().unwrap()),
+            address(&second)
+        );
+        let other_thread = std::thread::spawn(|| {
+            crate::resource_control::global_controller().map(|handle| Arc::as_ptr(&*handle) as *const () as usize)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other_thread, Some(address(&second) as usize));
+
+        disable_resource_control();
+        assert!(crate::resource_control::global_controller().is_none());
+        unset_resource_control_interceptor();
     }
 
     #[tokio::test]
