@@ -621,7 +621,6 @@ fn uuid_body_is_hex(body: &[u8]) -> bool {
         && uuid_hex(body[24..].as_array::<12>().unwrap())
 }
 
-#[inline]
 fn uuid_hex<const N: usize>(bytes: &[u8; N]) -> bool {
     // A fixed-size reduction lets the compiler check the bytes in parallel.
     bytes.iter().fold(true, |valid, byte| valid & byte.is_ascii_hexdigit())

@@ -71,13 +71,13 @@ fn mock_lazy_info(
     original_sql: &str,
     binding_sql: &str,
     binding_digest: &str,
-) -> Arc<MockLazyInfo> {
-    Arc::new(MockLazyInfo {
+) -> &'static MockLazyInfo {
+    Box::leak(Box::new(MockLazyInfo {
         original_sql: original_sql.to_owned(),
         binding_sql: binding_sql.to_owned(),
         binding_digest: binding_digest.to_owned(),
         ..MockLazyInfo::default()
-    })
+    }))
 }
 
 /// Go `time.Date(2019, 1, 1, h, m, s, 10, time.UTC)`.
@@ -108,7 +108,7 @@ pub(crate) fn generate_any_exec_info() -> StmtExecInfo<'static> {
                 table: "tb2".to_owned(),
             },
         ],
-        index_names: vec!["a".to_owned()],
+        index_names: vec!["a".to_owned()].into(),
         ..StmtSummaryStmtCtx::default()
     };
     sc.is_tikv.store(true, Ordering::SeqCst);
@@ -351,7 +351,7 @@ fn test_add_statement() {
                 table: "tb2".to_owned(),
             },
         ],
-        index_names: vec!["a".to_owned(), "b".to_owned()],
+        index_names: vec!["a".to_owned(), "b".to_owned()].into(),
         ..StmtSummaryStmtCtx::default()
     });
 
@@ -392,7 +392,7 @@ fn test_add_statement() {
         stats: StmtSummaryStats {
             sample_sql: info1.lazy_info.original_sql(),
             sample_plan,
-            index_names: info1.stmt_ctx.index_names.clone(),
+            index_names: info1.stmt_ctx.index_names.to_vec(),
             exec_count: 1,
             sum_latency: info1.total_latency,
             max_latency: info1.total_latency,
@@ -876,12 +876,12 @@ fn test_add_statement() {
     info1.plan_digest = "plan_digest7".to_owned().into();
     let buf = "a".repeat(MAX_ENCODED_PLAN_SIZE_IN_BYTES.load(Ordering::SeqCst) + 1);
     let original_sql = info1.lazy_info.original_sql();
-    info1.lazy_info = Arc::new(MockLazyInfo {
+    info1.lazy_info = Box::leak(Box::new(MockLazyInfo {
         original_sql: original_sql.clone(),
         plan: buf,
         binding_sql: original_sql,
         ..MockLazyInfo::default()
-    });
+    }));
     key.init(
         &info1.schema_name,
         &info1.digest,
@@ -971,11 +971,11 @@ fn test_add_statement_plan_encode_error_uses_discarded_marker() {
     ss_map.set_begin_time_for_cur_interval(unix_now() + 60);
 
     let mut info = generate_any_exec_info();
-    info.lazy_info = Arc::new(MockLazyInfo {
+    info.lazy_info = Box::leak(Box::new(MockLazyInfo {
         original_sql: "select 1".to_owned(),
         plan_error: true,
         ..MockLazyInfo::default()
-    });
+    }));
     ss_map.add_statement(&info);
 
     let mut key = StmtDigestKey::new();
@@ -1143,10 +1143,10 @@ fn test_max_sql_length() {
     let str = "a".repeat(length);
 
     let mut info = generate_any_exec_info();
-    info.lazy_info = Arc::new(MockLazyInfo {
+    info.lazy_info = Box::leak(Box::new(MockLazyInfo {
         original_sql: str.clone(),
         ..MockLazyInfo::default()
-    });
+    }));
     info.normalized_sql = str.to_string().into();
     ss_map.add_statement(&info);
 
@@ -1667,13 +1667,13 @@ fn test_point_get() {
 
     let mut info1 = generate_any_exec_info();
     info1.plan_digest = String::new().into();
-    info1.lazy_info = Arc::new(MockLazyInfo {
+    info1.lazy_info = Box::leak(Box::new(MockLazyInfo {
         original_sql: "original_sql1".to_owned(),
         plan: fake_plan_digest_generator(),
         binding_sql: "binding_sql1".to_owned(),
         binding_digest: "binding_digest1".to_owned(),
         ..MockLazyInfo::default()
-    });
+    }));
     ss_map.add_statement(&info1);
     let mut key = StmtDigestKey::new();
     key.init(

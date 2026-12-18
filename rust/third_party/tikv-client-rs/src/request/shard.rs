@@ -642,7 +642,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.physical_endpoint_type = store.physical_endpoint_type;
         self.resource_control_replica_number = store.resource_control_replica_number;
         self.resource_control_access_location = store.resource_control_access_location;
-        self.store_token_count = Some(store.store_token_count.clone());
+        self.store_token_count = store.store_token_count.clone();
         self.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
         self.logical_peer_id = store.target_peer.as_ref().map(|peer| peer.id);
         self.logical_store_id = store.target_peer.as_ref().map(|peer| peer.store_id);
@@ -1395,7 +1395,7 @@ mod test {
             request_timeout: None,
             retry_request_timeout: None,
             read_timestamp_validation: None,
-            target: String::new(),
+            target: crate::store::StoreAddr::default(),
             forwarded_host: String::new(),
             replica_read_config: ReplicaReadConfig {
                 read_type: ReplicaReadType::Mixed,
@@ -1458,7 +1458,7 @@ mod test {
             request_timeout: None,
             retry_request_timeout: None,
             read_timestamp_validation: None,
-            target: String::new(),
+            target: crate::store::StoreAddr::default(),
             forwarded_host: String::new(),
             replica_read_config: ReplicaReadConfig {
                 read_type: ReplicaReadType::Mixed,
@@ -1528,6 +1528,7 @@ mod test {
         let store = RegionStore::new(region, Arc::new(MockKvClient::default()))
             .with_target("proxy:20160")
             .with_forwarded_host("leader:20160")
+            .with_store_token_count(Arc::new(std::sync::atomic::AtomicI64::new(0)))
             .with_restored_suspect_leader();
         let mut dispatch = Dispatch {
             request: kvrpcpb::GetRequest::default(),
@@ -1539,7 +1540,7 @@ mod test {
             request_timeout: None,
             retry_request_timeout: None,
             read_timestamp_validation: None,
-            target: String::new(),
+            target: crate::store::StoreAddr::default(),
             forwarded_host: String::new(),
             replica_read_config: ReplicaReadConfig::default(),
             snapshot_replica_read_base_config: None,
@@ -1587,7 +1588,7 @@ mod test {
         assert_eq!(dispatch.store_token_store_id, 3);
         assert!(Arc::ptr_eq(
             dispatch.store_token_count.as_ref().expect("store_token_count set"),
-            &store.store_token_count
+            store.store_token_count.as_ref().expect("the route has its store's counter")
         ));
         assert!(dispatch.replica_selector_state.is_leader_selectable(2));
     }
@@ -1612,7 +1613,7 @@ mod test {
             request_timeout: None,
             retry_request_timeout: None,
             read_timestamp_validation: None,
-            target: String::new(),
+            target: crate::store::StoreAddr::default(),
             forwarded_host: String::new(),
             replica_read_config: ReplicaReadConfig::default(),
             snapshot_replica_read_base_config: None,

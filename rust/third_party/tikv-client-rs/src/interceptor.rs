@@ -129,13 +129,21 @@ where
     })
 }
 
-struct ConditionalRpcInterceptor<P> {
+struct ConditionalRpcInterceptor<P, F> {
     name: &'static str,
     is_passthrough: P,
-    function: Arc<RpcInterceptorFn>,
+    /// Held inline: the interceptor is already one allocation.
+    function: F,
 }
 
-impl<P: Fn() -> bool + Send + Sync + 'static> RpcInterceptor for ConditionalRpcInterceptor<P> {
+impl<P, F> RpcInterceptor for ConditionalRpcInterceptor<P, F>
+where
+    P: Fn() -> bool + Send + Sync + 'static,
+    F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
+        + Send
+        + Sync
+        + 'static,
+{
     fn name(&self) -> &str {
         self.name
     }
@@ -175,7 +183,7 @@ where
     Arc::new(ConditionalRpcInterceptor {
         name,
         is_passthrough,
-        function: Arc::new(function),
+        function,
     })
 }
 

@@ -72,7 +72,6 @@ pub enum GoSliceElementLayout {
     PointerBearing,
 }
 
-#[inline]
 fn go_64_round_allocation(bytes: usize, layout: GoSliceElementLayout) -> usize {
     const MALLOC_HEADER: usize = 8;
     const MIN_HEADER_SIZE: usize = 8 * 64;
@@ -405,7 +404,6 @@ impl<T> GoSharedSlice<T> {
         self.len = index + 1;
     }
 
-    #[inline]
     fn with_mut_backing<R>(&mut self, write: impl FnOnce(&mut [T]) -> R) -> R {
         let range = self.start..self.start + self.capacity;
         let backing = self

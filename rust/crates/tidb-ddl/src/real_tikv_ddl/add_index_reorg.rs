@@ -43,7 +43,7 @@ pub(crate) mod dist;
 /// (a duplicate entry, a bad value) is the outcome Go's
 /// `runReorgJobAndHandleErr` turns into a rollback.
 pub(super) fn run_add_index_reorg<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
@@ -237,7 +237,7 @@ pub(super) fn clean_ddl_reorg_handles(
 /// stages into the buffer and names extra mutations; the whole is committed
 /// at once and retried on a write conflict.
 pub(super) fn reorg_transaction<S, T>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     source: &tidb_kv::RequestSource,
     work: impl FnMut(
@@ -257,7 +257,7 @@ where
 /// timestamp of a transaction a pooled session opened (Go
 /// `wrapInBeginRollback`'s `txn.StartTS()`).
 pub(super) fn reorg_transaction_at<S, T>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
@@ -279,7 +279,7 @@ where
 /// the caller's (`ClusterDdlError::ConcurrentSchemaChange`, Go
 /// `kv.IsTxnRetryableError`).
 fn run_in_new_txn<S, T>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
@@ -424,7 +424,7 @@ fn table_range(
 /// Go `getReorgInfo` with `SnapshotVer == 0`, after
 /// `checkIfTableReorgWorkCanSkip` / `checkIfTempIndexReorgWorkCanSkip`.
 fn init_reorg<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
@@ -734,7 +734,7 @@ pub(crate) fn latest_job(
 /// entries, for each index in turn while merging).
 #[allow(clippy::too_many_arguments)]
 fn run_reorg<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool_arc: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
@@ -847,7 +847,7 @@ pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
 /// temp-index merge, `total` and `warnings` counting as it goes.
 #[allow(clippy::too_many_arguments)]
 fn run_local_reorg<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool_arc: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
@@ -1134,7 +1134,7 @@ fn after_update_partition_reorg_info(
 /// transaction, after Go's `isReorgRunnable`.
 #[allow(clippy::too_many_arguments)]
 fn run_batch<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
@@ -1240,7 +1240,7 @@ where
 /// lasts for this batch only (Go restores `batchCnt` on return).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_temp_index_batch<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,

@@ -153,7 +153,7 @@ mod tests {
                 tidb_config::config_tree::config::store_global_config(self.0.clone());
             }
         }
-        let _restore = Restore(previous);
+        let _restore = Restore(previous.into());
         tidb_config::config_tree::config::update_global(|cfg| {
             cfg.temp_dir = dir.path().to_string_lossy().into_owned();
             cfg.port = 5678;

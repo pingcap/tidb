@@ -107,7 +107,6 @@ impl Key {
     }
 
     /// Return whether the last byte of key is 0.
-    #[inline]
     pub(super) fn zero_terminated(&self) -> bool {
         self.0.last().map(|i| *i == 0).unwrap_or(false)
     }
@@ -127,7 +126,6 @@ impl Key {
     }
 
     /// Convert the key to a lower bound. The key is treated as inclusive.
-    #[inline]
     pub(super) fn into_lower_bound(mut self) -> Bound<Key> {
         if self.zero_terminated() {
             self.0.pop().unwrap();
@@ -138,7 +136,6 @@ impl Key {
     }
 
     /// Convert the key to an upper bound. The key is treated as exclusive.
-    #[inline]
     pub(super) fn into_upper_bound(mut self) -> Bound<Key> {
         if self.zero_terminated() {
             self.0.pop().unwrap();

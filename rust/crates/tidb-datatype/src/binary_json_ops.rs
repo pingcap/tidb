@@ -748,7 +748,6 @@ enum ObjectMerge {
     Preserve,
 }
 
-#[inline]
 fn sql_keys(
     root: BinaryJSONRef<'_>,
     path: Option<&JSONPathExpression>,
@@ -939,7 +938,6 @@ fn merge_preserve_refs(values: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, Binar
     encode_view_array(elements.iter().copied())
 }
 
-#[inline]
 fn count_elements(value: BinaryJSONRef<'_>) -> Result<usize, BinaryJSONError> {
     match value.type_code {
         JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT => Ok(value.container()?.count),
@@ -947,7 +945,6 @@ fn count_elements(value: BinaryJSONRef<'_>) -> Result<usize, BinaryJSONError> {
     }
 }
 
-#[inline]
 fn sql_length(
     root: BinaryJSONRef<'_>,
     path: Option<&JSONPathExpression>,
@@ -974,7 +971,6 @@ fn extract_exact<'a>(
     extract_exact_with(value, legs, |_, _| {})
 }
 
-#[inline]
 fn sql_path_exists(root: BinaryJSONRef<'_>, path: &JSONPathExpression) -> Result<bool, BinaryJSONError> {
     if path.requires_walk() {
         visit_path_matches(root, path.legs(), &mut |_| true)

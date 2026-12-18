@@ -47,7 +47,7 @@ pub(super) static ENTRIES: [SysVarDef; 4] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: Some(super::super::validation::tidb_enable_shared_lock_upgrade),
-        set_session: None,
+        set_session: Some(crate::vars::SessionVars::set_session_tidb_enable_shared_lock_upgrade),
         set_global: None,
         get_session: None,
         get_global: None,

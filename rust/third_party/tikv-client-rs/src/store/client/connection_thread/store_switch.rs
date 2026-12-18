@@ -84,7 +84,9 @@ fn alternating_stores_reuse_their_streams() {
             assert!(!a.is_idle());
             assert!(homed_client(&first, home).is_none());
             let request = kvrpcpb::GetRequest::default();
-            let pending = dispatch_connection_read(&a, &request, None, None, "").unwrap();
+            let HomedDispatch::Dial(pending) = resolve_connection_read(&a, &request, None, None, "") else {
+                panic!("a retired pool is dialed again");
+            };
             get(&b, 2).await;
             drop(pending);
             get(&a, 1).await;

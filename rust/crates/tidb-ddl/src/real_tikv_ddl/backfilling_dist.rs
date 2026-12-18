@@ -20,7 +20,7 @@ fn plain(message: impl Into<String>) -> Error {
 
 /// The `ddl` fields reached by Go's backfill scheduler and executor.
 pub(crate) struct BackfillDdl<S: StoreClient> {
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     pub timeout: Duration,
     pub backfiller: Arc<dyn Fn() -> Arc<dyn IndexBackfiller> + Send + Sync>,
     pub etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
@@ -1327,7 +1327,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
 /// Go `checkDuplicateForUniqueIndex`: after the DXF read step, each unique
 /// index's remote duplicates through a duplicate-check backend.
 fn check_duplicate_for_unique_index<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     reorg: &AddIndexReorg,
     job: &Job,
     vardef: &tidb_vardef::VardefSnapshot,
@@ -2105,7 +2105,7 @@ pub(crate) fn resolve_cloud_storage_uri(
 
 /// Go `worker.executeDistTask`, waiting on DXF while forwarding job controls.
 pub(super) fn execute_dist_task<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
@@ -2227,7 +2227,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
 /// loop, while [`crate::index::modify_task_param_loop`] runs beside it.
 #[allow(clippy::too_many_arguments)]
 fn wait_dist_task<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
     job: &Job,

@@ -2060,7 +2060,6 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    #[inline]
     fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
         if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
             std::borrow::Cow::Borrowed(s)

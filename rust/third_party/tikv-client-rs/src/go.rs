@@ -9,6 +9,7 @@
 //! the embedder's callbacks take park a goroutine, not a thread.
 
 pub mod timer;
+pub mod grpc_stream;
 pub mod transport;
 
 use std::future::Future;

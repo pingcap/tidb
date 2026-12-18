@@ -1368,7 +1368,6 @@ fn marshal_args(
 
 const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group";
 
-#[inline]
 fn check_involving_table(
     database: &GoString,
     table: &GoString,
@@ -1384,7 +1383,6 @@ fn check_involving_table(
     }
 }
 
-#[inline]
 fn normalize_involving_name(name: &mut GoString) {
     // Short canonical names need neither UTF-8 decoding nor a new string.
     let bytes = name.as_bytes();

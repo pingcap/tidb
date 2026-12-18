@@ -454,7 +454,6 @@ fn take<'a>(input: &mut &'a [u8], needed: usize) -> &'a [u8] {
     taken
 }
 
-#[inline]
 fn parse_checksum(input: &mut &[u8]) -> Result<RowChecksum, RowCodecError> {
     let header = take(input, 1)[0];
     let version = header & CHECKSUM_VERSION_MASK;

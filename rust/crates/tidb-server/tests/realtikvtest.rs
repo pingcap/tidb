@@ -141,7 +141,7 @@ impl RealTiKV {
     /// Go `store` as the DDL's transactions open on it.
     pub(crate) fn transaction_opener(
         &self,
-    ) -> std::sync::Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener> {
+    ) -> std::sync::Arc<tidb_store_driver_txn::transaction::TikvStorage> {
         std::sync::Arc::new(self.authority.transaction_opener())
     }
 

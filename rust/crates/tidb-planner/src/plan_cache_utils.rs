@@ -131,12 +131,10 @@ impl CachedEnvHash {
         Self(std::sync::atomic::AtomicU64::new(0))
     }
 
-    #[inline]
     fn load(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[inline]
     fn store(&self, val: u64) {
         self.0.store(val, std::sync::atomic::Ordering::Relaxed);
     }
@@ -291,7 +289,6 @@ impl PreparedPlanCacheEnvironment {
         h.finish() | 1
     }
 
-    #[inline]
     fn env_hash(&self) -> u64 {
         let cached = self.cached_hash.load();
         if cached != 0 {

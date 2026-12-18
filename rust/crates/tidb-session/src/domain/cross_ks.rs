@@ -14,13 +14,13 @@ use tidb_infoschema_issyncer::real_tikv_catalog::{
     note_reload, ReloadedCatalogAt, TransactionMetaSnapshot,
 };
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `SessionManager` owns the target pool and all of its background loops.
 pub struct SessionManager<S: StoreClient> {
     resources: Arc<CrossKsSessionResources>,
     pool: Arc<tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>>,
-    opener: RealOptimisticTransactionOpener<S>,
+    opener: TikvStorage<S>,
     /// Go `SessionManager.ddlClient`.
     pub ddl_client: super::cross_ks_ddl::DdlClient<S>,
     workers: Mutex<Option<Workers>>,
@@ -58,7 +58,7 @@ impl Drop for Workers {
 
 /// Go `createSessionManager`'s failed-initialization cleanup.
 struct InitializationGuard<S: StoreClient> {
-    opener: RealOptimisticTransactionOpener<S>,
+    opener: TikvStorage<S>,
     server_info: Arc<ServerInfoSyncer>,
     etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
     registered: bool,
@@ -90,7 +90,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// supplies its scoped etcd handle and its store-owned KV/MPP clients.
     pub fn create_session_manager(
         current_keyspace: &str,
-        opener: RealOptimisticTransactionOpener<S>,
+        opener: TikvStorage<S>,
         etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
         info: tidb_domain_serverinfo::serverinfo::ServerInfo,
         schema_lease: Duration,
@@ -492,7 +492,7 @@ impl StoreFactory {
             )
             .map_err(|error| error.to_string())?;
             client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
-            let opener = RealOptimisticTransactionOpener::from_capabilities(
+            let opener = TikvStorage::from_capabilities(
                 store.clone(),
                 Duration::from_secs(60),
             )

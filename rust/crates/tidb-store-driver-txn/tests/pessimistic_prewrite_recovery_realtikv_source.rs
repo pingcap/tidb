@@ -30,7 +30,7 @@ use tidb_proto::{
 };
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::transaction::BufferMutation;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 use crate::realtikv_fixture::{route, send, timestamp};
 
@@ -57,7 +57,7 @@ const ORPHAN_PRIMARY_KEY: &[u8] = b"pessimistic-prewrite-recovery-orphan-primary
 /// under test uses.
 struct Cluster {
     store: TikvStore,
-    opener: RealOptimisticTransactionOpener,
+    opener: TikvStorage,
     key_prefix: Vec<u8>,
 }
 
@@ -77,7 +77,7 @@ fn connect() -> Cluster {
     let store = crate::realtikv_fixture::connect(&pd_address);
     assert_ne!(store.cluster_id(), 0);
     let opener =
-        RealOptimisticTransactionOpener::from_process_capabilities(store.clone(), RPC_TIMEOUT)
+        TikvStorage::from_process_capabilities(store.clone(), RPC_TIMEOUT)
             .expect("derive the transaction opener over the store");
     // A fresh timestamp isolates repeated runs without deleting earlier
     // fixtures or requiring a new cluster for each invocation.
@@ -176,7 +176,7 @@ fn commit_real_pessimistic_txn(
 
 /// Reads a key back through a transaction newer than every commit so far, so
 /// the value observed is what TiKV durably holds.
-fn read_back(opener: &RealOptimisticTransactionOpener, key: &[u8]) -> Option<Vec<u8>> {
+fn read_back(opener: &TikvStorage, key: &[u8]) -> Option<Vec<u8>> {
     let transaction = opener.begin().expect("allocate a readback snapshot");
     let observed = transaction
         .snapshot_get(key, &call())

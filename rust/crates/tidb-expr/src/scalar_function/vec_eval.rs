@@ -552,7 +552,6 @@ pub(super) struct ReadArgumentCells<'a> {
 }
 
 impl ReadArgumentCells<'_> {
-    #[inline]
     pub(super) fn is_null(&self, row: usize) -> bool {
         let row = self.selection.map_or(row, |selection| selection[row]);
         self.cells.is_null(row)
@@ -569,13 +568,11 @@ impl ReadArgumentCells<'_> {
         }
     }
 
-    #[inline]
     pub(super) fn bytes(&self, row: usize) -> Option<&[u8]> {
         let row = self.selection.map_or(row, |selection| selection[row]);
         (!self.cells.is_null(row)).then(|| self.cells.get(row))
     }
 
-    #[inline]
     pub(super) fn int64(&self, row: usize) -> Option<i64> {
         self.bytes(row)
             .map(|bytes| i64::from_ne_bytes(bytes.try_into().expect("Int64 cell width")))

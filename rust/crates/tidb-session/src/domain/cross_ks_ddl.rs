@@ -8,11 +8,11 @@ use tidb_domain_core::sys_session::DxfSessionPool;
 use tidb_gocontext::Context;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_model::{AlterTableModeTarget, Job, JobArgsValue};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `ddlClient` and its `jobsubmit.SubmitOptions` dependencies.
 pub struct DdlClient<S: StoreClient> {
-    pub(crate) opener: RealOptimisticTransactionOpener<S>,
+    pub(crate) opener: TikvStorage<S>,
     pub(crate) meta_store: Arc<dyn tidb_meta::MetaStore>,
     pub(crate) pool: Arc<DxfSessionPool>,
     pub(crate) server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,

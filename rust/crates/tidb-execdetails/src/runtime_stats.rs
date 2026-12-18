@@ -894,7 +894,6 @@ pub struct BasicRuntimeStats {
 impl BasicRuntimeStats {
     /// Resets all counters in place for reuse on the next statement when
     /// uniquely owned.
-    #[inline]
     pub(crate) fn reset_in_place(&self) {
         self.executor_count.store(0, Ordering::Relaxed);
         self.loops.store(0, Ordering::Relaxed);
@@ -1102,7 +1101,6 @@ pub(crate) struct RuntimeStatsCollInner {
 impl RuntimeStatsCollInner {
     const INLINE_ROOT_LIMIT: usize = 8;
 
-    #[inline]
     fn get_root(&self, plan_id: i64) -> Option<&Arc<Mutex<RootRuntimeStats>>> {
         for (id, stats) in &self.fast_roots {
             if *id == plan_id {
@@ -1116,13 +1114,11 @@ impl RuntimeStatsCollInner {
         }
     }
 
-    #[inline]
     fn contains_root(&self, plan_id: i64) -> bool {
         self.fast_roots.iter().any(|(id, _)| *id == plan_id)
             || (!self.root_stats.is_empty() && self.root_stats.contains_key(&plan_id))
     }
 
-    #[inline]
     fn get_or_insert_root(&mut self, plan_id: i64) -> Arc<Mutex<RootRuntimeStats>> {
         for (id, stats) in &self.fast_roots {
             if *id == plan_id {

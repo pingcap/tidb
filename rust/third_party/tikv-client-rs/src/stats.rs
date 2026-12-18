@@ -16,16 +16,40 @@ use prometheus::{Counter, CounterVec};
 
 use crate::Result;
 
+/// The hasher of a map whose keys are already hashes (the FNV-1a of a
+/// series' name and label values): the key is its own hash, where the
+/// default SipHash would hash it again on every observation.
+#[derive(Default)]
+struct KeyIsHash(u64);
+
+impl std::hash::Hasher for KeyIsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("the map's keys are u64 hashes");
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
+
 struct ResolvedSeries<T> {
     generation: u64,
-    by_hash: std::collections::HashMap<u64, Vec<(&'static str, Box<[String]>, T)>>,
+    by_hash: std::collections::HashMap<
+        u64,
+        Vec<(&'static str, Box<[String]>, T)>,
+        std::hash::BuildHasherDefault<KeyIsHash>,
+    >,
 }
 
 impl<T> Default for ResolvedSeries<T> {
     fn default() -> Self {
         Self {
             generation: 0,
-            by_hash: std::collections::HashMap::new(),
+            by_hash: std::collections::HashMap::default(),
         }
     }
 }
@@ -691,24 +715,18 @@ pub(crate) fn increment_write_conflict() {
 /// Observe one high-level RawKV operation. These labels are owned by
 /// client-go's `rawkv` package rather than by the physical RPC dispatcher.
 pub(crate) fn observe_rawkv_command(command: &str, duration: Duration) {
-    TIKV_RAWKV_CMD_DURATION
-        .with_label_values(&[command])
-        .observe(duration_to_sec(duration));
+    TIKV_RAWKV_CMD_DURATION.observe_with_label_values(&[command], duration_to_sec(duration));
 }
 
 /// Observe the key/value sizes recorded by client-go's `PutWithTTL` path.
 pub(crate) fn observe_rawkv_size(kind: &str, size: usize) {
-    TIKV_RAWKV_SIZE
-        .with_label_values(&[kind])
-        .observe(size as f64);
+    TIKV_RAWKV_SIZE.observe_with_label_values(&[kind], size as f64);
 }
 
 /// Preserve the pinned source's unusual checksum shortcut: it is registered
 /// against `TiKVRawkvSizeHistogram`, not `TiKVRawkvCmdHistogram`.
 pub(crate) fn observe_rawkv_checksum(duration: Duration) {
-    TIKV_RAWKV_SIZE
-        .with_label_values(&["raw_checksum"])
-        .observe(duration_to_sec(duration));
+    TIKV_RAWKV_SIZE.observe_with_label_values(&["raw_checksum"], duration_to_sec(duration));
 }
 
 pub(crate) fn increment_batch_receive_loop_panic() {
@@ -783,9 +801,10 @@ pub(crate) struct SnapshotCommandTimer {
 
 impl Drop for SnapshotCommandTimer {
     fn drop(&mut self) {
-        TIKV_TXN_CMD_DURATION
-            .with_label_values(&[self.command, self.scope])
-            .observe(duration_to_sec(self.started.elapsed()));
+        TIKV_TXN_CMD_DURATION.observe_with_label_values(
+            &[self.command, self.scope],
+            duration_to_sec(self.started.elapsed()),
+        );
     }
 }
 
@@ -805,15 +824,17 @@ pub(crate) fn observe_snapshot_command(
     internal: bool,
     elapsed: Duration,
 ) {
-    TIKV_TXN_CMD_DURATION
-        .with_label_values(&[command, if internal { "internal" } else { "general" }])
-        .observe(duration_to_sec(elapsed));
+    TIKV_TXN_CMD_DURATION.observe_with_label_values(
+        &[command, if internal { "internal" } else { "general" }],
+        duration_to_sec(elapsed),
+    );
 }
 
 pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
-    TIKV_TXN_REGIONS_NUM
-        .with_label_values(&["snapshot", if internal { "internal" } else { "general" }])
-        .observe(regions as f64);
+    TIKV_TXN_REGIONS_NUM.observe_with_label_values(
+        &["snapshot", if internal { "internal" } else { "general" }],
+        regions as f64,
+    );
 }
 
 pub(crate) fn increment_async_batch_get(result: &'static str) {
@@ -853,19 +874,13 @@ pub(crate) fn snapshot_read_sli_sample_counts() -> (u64, u64) {
 }
 
 pub(crate) fn observe_retry_backoff(kind: &'static str, duration: Duration) {
-    TIKV_BACKOFF_HISTOGRAM
-        .with_label_values(&[kind])
-        .observe(duration_to_sec(duration));
+    TIKV_BACKOFF_HISTOGRAM.observe_with_label_values(&[kind], duration_to_sec(duration));
 }
 
 pub(crate) fn observe_commit_ts_lag(duration: Duration, attempts: u64, succeeded: bool) {
     let result = if succeeded { "ok" } else { "err" };
-    TIKV_TXN_LAG_COMMIT_TS_WAIT
-        .with_label_values(&[result])
-        .observe(duration_to_sec(duration));
-    TIKV_TXN_LAG_COMMIT_TS_ATTEMPT
-        .with_label_values(&[result])
-        .observe(attempts as f64);
+    TIKV_TXN_LAG_COMMIT_TS_WAIT.observe_with_label_values(&[result], duration_to_sec(duration));
+    TIKV_TXN_LAG_COMMIT_TS_ATTEMPT.observe_with_label_values(&[result], attempts as f64);
 }
 
 #[cfg(test)]
@@ -905,18 +920,20 @@ pub(crate) fn add_range_task_stats(
 /// Records client-go's time spent waiting to enqueue a range subtask for a
 /// worker. This is deliberately the channel-send duration, not handler time.
 pub(crate) fn observe_range_task_push_duration(task_type: &str, duration: Duration) {
-    TIKV_RANGE_TASK_PUSH_DURATION
-        .with_label_values(&[task_type])
-        .observe(duration_to_sec(duration));
+    TIKV_RANGE_TASK_PUSH_DURATION.observe_with_label_values(
+        &[task_type],
+        duration_to_sec(duration),
+    );
 }
 
 /// Source `LoadRegionCacheHistogramWithRegions` plus the paired ScanRegions
 /// result counter. These observations belong to every PD range-scan attempt,
 /// including attempts that will be retried by the caller.
 pub(crate) fn observe_region_cache_scan(duration: Duration, succeeded: bool) {
-    TIKV_LOAD_REGION_CACHE_DURATION
-        .with_label_values(&["scan_regions"])
-        .observe(duration_to_sec(duration));
+    TIKV_LOAD_REGION_CACHE_DURATION.observe_with_label_values(
+        &["scan_regions"],
+        duration_to_sec(duration),
+    );
     TIKV_REGION_CACHE_OPERATIONS
         .with_label_values(&["scan_regions", if succeeded { "ok" } else { "err" }])
         .inc();
@@ -932,9 +949,10 @@ pub(crate) fn observe_region_cache_invalidate_region() {
 /// Source `LoadRegionCacheHistogramWithBatchScanRegions` and paired result
 /// counter for each PD BatchScanRegions attempt.
 pub(crate) fn observe_region_cache_batch_scan(duration: Duration, succeeded: bool) {
-    TIKV_LOAD_REGION_CACHE_DURATION
-        .with_label_values(&["batch_scan_regions"])
-        .observe(duration_to_sec(duration));
+    TIKV_LOAD_REGION_CACHE_DURATION.observe_with_label_values(
+        &["batch_scan_regions"],
+        duration_to_sec(duration),
+    );
     TIKV_REGION_CACHE_OPERATIONS
         .with_label_values(&["batch_scan_regions", if succeeded { "ok" } else { "err" }])
         .inc();
@@ -1055,9 +1073,10 @@ pub(crate) fn observe_read_request_bytes(
         crate::kv::AccessLocationType::CrossZone => "cross-zone",
         crate::kv::AccessLocationType::Unknown | crate::kv::AccessLocationType::Other(_) => return,
     };
-    TIKV_READ_REQUEST_BYTES
-        .with_label_values(&[if follower { "follower" } else { "leader" }, location])
-        .observe(size as f64);
+    TIKV_READ_REQUEST_BYTES.observe_with_label_values(
+        &[if follower { "follower" } else { "leader" }, location],
+        size as f64,
+    );
 }
 
 #[cfg(test)]
@@ -1305,6 +1324,10 @@ impl StoreRpcMetrics {
             let m = self
                 .source_external_oltp
                 .get_or_init(|| self.source_metrics("external_oltp"));
+            m.observe(command, stale, internal, seconds);
+        } else if let Some(m) = self.by_source.load().get(source) {
+            // client-go `rpcSrcLatSum.Load(source)`: a lookup, not a
+            // reference taken on the shared entry.
             m.observe(command, stale, internal, seconds);
         } else {
             self.source_metrics(source)
@@ -1730,7 +1753,6 @@ lazy_static::lazy_static! {
 }
 
 /// Convert Duration to seconds.
-#[inline]
 fn duration_to_sec(d: Duration) -> f64 {
     let nanos = f64::from(d.subsec_nanos());
     // In most cases, we can't have so large Duration, so here just panic if overflow now.

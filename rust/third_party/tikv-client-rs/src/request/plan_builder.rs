@@ -89,7 +89,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 request_timeout: None,
                 retry_request_timeout: None,
                 read_timestamp_validation: None,
-                target: String::new(),
+                target: crate::store::StoreAddr::default(),
                 forwarded_host: String::new(),
                 replica_read_config: ReplicaReadConfig::default(),
                 snapshot_replica_read_base_config: None,
@@ -527,6 +527,12 @@ impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {
 }
 
 impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
+    /// The plan as configured so far, for a caller that runs it itself
+    /// (client-go `KVSnapshot.get`'s own loop over its request).
+    pub(crate) fn plan_mut(&mut self) -> &mut P {
+        &mut self.plan
+    }
+
     /// Attaches this request tree to a shared source-compatible RPC
     /// canceller. `cancel_all` aborts current physical shards and makes later
     /// plans attached to the same owner fail immediately.
@@ -1353,7 +1359,7 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     plan.request_stale_read = store.stale_read;
     plan.request_replica_read = store.is_replica_read();
     plan.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
-    plan.store_token_count = Some(store.store_token_count);
+    plan.store_token_count = store.store_token_count;
     if store.busy_threshold_disabled {
         plan.replica_selector_state.disable_busy_threshold();
     }

@@ -33,6 +33,11 @@ fn runtime_exit_code<E: std::fmt::Display>(result: Result<(), E>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // First of all, while this is the only thread: the program's code moves
+    // onto huge pages (Linux). A failure leaves it as it was.
+    if let Err(reason) = tidb_goruntime::huge_text::back_text_with_huge_pages() {
+        eprintln!("the program's code stays on small pages: {reason}");
+    }
     // First, before any thread exists: Go's background work runs on growable
     // goroutine stacks, and this gives every thread the same headroom.
     tidb_worker_stack::install_as_default_thread_stack();

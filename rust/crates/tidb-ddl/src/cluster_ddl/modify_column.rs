@@ -353,9 +353,9 @@ fn get_modifiable_column_job(
         .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, col.id)
         .map_err(DdlPlanError::from_mysql_error)?
         .is_some();
-    if masked && is_masked_column_type_length_or_precision_changed(&col, &new_col) {
+    if masked && is_masked_column_type_or_charset_changed(&col, &new_col) {
         return Err(unsupported_modify_column(
-            "masked column type/length/precision change is forbidden",
+            "masked column type/length/precision/charset/collation change is forbidden",
         ));
     }
 
@@ -1196,14 +1196,17 @@ fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
 }
 
 /// Go `ErrUnsupportedModifyColumn` with its reason.
-/// Go `isMaskedColumnTypeLengthOrPrecisionChanged`.
-fn is_masked_column_type_length_or_precision_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
+/// Go `isMaskedColumnTypeOrCharsetChanged`.
+fn is_masked_column_type_or_charset_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
+    // Go: "The owner may read mixed-case names from stored metadata."
     old_col.field_type.code() != new_col.field_type.code()
         || old_col.field_type.flen() != new_col.field_type.flen()
         || old_col.field_type.decimal() != new_col.field_type.decimal()
+        || !old_col.field_type.charset_name().eq_ignore_ascii_case(new_col.field_type.charset_name())
+        || !old_col.field_type.collation_name().eq_ignore_ascii_case(new_col.field_type.collation_name())
 }
 
-fn unsupported_modify_column(reason: &str) -> DdlPlanError {
+pub(super) fn unsupported_modify_column(reason: &str) -> DdlPlanError {
     coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN,
         format!("Unsupported modify column: {reason}"),
@@ -1496,7 +1499,7 @@ fn plan_modify_column_step_with_args(
     // first step is enough.
     if active.job.schema_state == SchemaState::NONE
         && !active.job.is_rollingback()
-        && is_masked_column_type_length_or_precision_changed(&old, &new)
+        && is_masked_column_type_or_charset_changed(&old, &new)
     {
         let policy = super::masking_policy::get_masking_policy_by_table_column_from_sys_table(
             txn,
@@ -1507,7 +1510,7 @@ fn plan_modify_column_step_with_args(
         if policy.is_some() {
             return Err(cancel_ddl_job(
                 active,
-                unsupported_modify_column("masked column type/length/precision change is forbidden"),
+                unsupported_modify_column("masked column type/length/precision/charset/collation change is forbidden"),
             ));
         }
     }

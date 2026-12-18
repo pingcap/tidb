@@ -15,7 +15,10 @@ use crate::go::transport::Channel;
 use tonic::IntoRequest;
 use tonic::Request as TonicRequest;
 
-use super::batch::{BatchCommandsDispatcher, BatchCommandsWorker, BatchRequestStageMetrics};
+use super::batch::{
+    BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
+    BatchRequestStageMetrics,
+};
 use super::BatchCommandRequest;
 use super::Request;
 use super::ResourceControlPatch;
@@ -1764,7 +1767,6 @@ impl KvRpcClient {
             .unwrap_or_default()
     }
 
-    #[inline]
     pub(crate) fn batch_metric_target_eq(&self, expected: &str) -> bool {
         self.connection
             .load()
@@ -1901,6 +1903,58 @@ impl KvRpcClient {
         result
     }
 
+    /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
+    /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
+    /// channel opens them and requests go uncompressed: the batch loop then
+    /// writes and reads the stream itself. `None` keeps tonic's stream.
+    pub(crate) fn open_raw_batch_commands_on(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+    ) -> Option<
+        impl std::future::Future<
+                Output = Result<(
+                    crate::go::grpc_stream::GrpcWriter,
+                    crate::go::grpc_stream::GrpcReader<crate::proto::tikvpb::BatchCommandsResponse>,
+                )>,
+            > + Send
+            + 'static,
+    > {
+        let connector = self.read_connector.as_ref()?;
+        if connector.send_gzip_requests {
+            return None;
+        }
+        let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
+        let max_message_size = connector.grpc_max_decoding_message_size;
+        let request = Self::batch_commands_request((), forwarded_host, connection_index);
+        let client = self.clone();
+        Some(async move {
+            let mut request = request?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), client.open_tracing_enable);
+            let mut headers = request.into_parts().0.into_headers();
+            crate::go::grpc_stream::grpc_request_headers(&mut headers);
+            let mut http_request = tonic::codegen::http::Request::post("/tikvpb.Tikv/BatchCommands")
+                .body(())
+                .expect("a static path is a valid request");
+            *http_request.headers_mut() = headers;
+            client.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+            let opened = open(http_request).await;
+            client.set_connection_state(
+                connection_index,
+                if opened.is_ok() {
+                    GrpcConnectionState::Ready
+                } else {
+                    GrpcConnectionState::TransientFailure
+                },
+            );
+            let raw = opened.map_err(crate::Error::from)?;
+            Ok((
+                crate::go::grpc_stream::GrpcWriter::new(raw.send),
+                crate::go::grpc_stream::GrpcReader::new(raw.response, max_message_size),
+            ))
+        })
+    }
+
     /// Dispatches a source request through a forwarding store. This is the
     /// transport counterpart to client-go's `Request.ForwardedHost`; callers
     /// that own a request wrapper can select a forwarded target without
@@ -1956,25 +2010,46 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some((key, mut request)) = resolve_lock_collapse_request(request) {
-            if let Some(patch) = patch {
-                request.apply_resource_control_patch(patch);
+        // Only a ResolveLock request can collapse; its copy and its future
+        // stay out of every other request's frame.
+        if request.as_any().is::<kvrpcpb::ResolveLockRequest>() {
+            if let Some(collapsed) = self.collapsed_resolve_lock(request, patch, timeout, forwarded_host) {
+                return collapsed.await;
             }
-            return Box::pin(self.dispatch_collapsed_resolve_lock(
-                key,
-                request,
-                timeout.unwrap_or(self.timeout),
-                forwarded_host,
-            ))
-            .await;
         }
-        if let Some(send) =
-            connection_thread::dispatch_connection_read(self, request, patch, timeout, forwarded_host)
-        {
-            return send.await;
-        }
-        self.dispatch_uncollapsed(request, patch, timeout, forwarded_host)
+        let (homed, timeout) =
+            match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
+                connection_thread::HomedDispatch::Hit(client, timeout) => (Some(client), Some(timeout)),
+                connection_thread::HomedDispatch::Dial(send) => return send.await,
+                connection_thread::HomedDispatch::Bypass => (None, timeout),
+            };
+        homed
+            .as_deref()
+            .unwrap_or(self)
+            .dispatch_uncollapsed(request, patch, timeout, forwarded_host)
             .await
+    }
+
+    /// client-go `reqCollapse.tryCollapseRequest`: the shared flight of a
+    /// collapsible ResolveLock request, `None` for any other.
+    #[inline(never)]
+    fn collapsed_resolve_lock<'a>(
+        &'a self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &'a str,
+    ) -> Option<futures::future::BoxFuture<'a, Result<Box<dyn Any>>>> {
+        let (key, mut request) = resolve_lock_collapse_request(request)?;
+        if let Some(patch) = patch {
+            request.apply_resource_control_patch(patch);
+        }
+        Some(Box::pin(self.dispatch_collapsed_resolve_lock(
+            key,
+            request,
+            timeout.unwrap_or(self.timeout),
+            forwarded_host,
+        )))
     }
 
     async fn dispatch_collapsed_resolve_lock(
@@ -2165,6 +2240,12 @@ impl KvRpcClient {
         result
     }
 
+    // The hot path of every batched request: submit, wait for the reply,
+    // account. Everything else (a closed pool, a full queue, a timeout, a
+    // stopped worker, the unary transport) lives in functions of its own:
+    // inlined here, each such branch kept its temporaries (128-byte errors,
+    // 700-byte batch entries, whole inner futures) as separate slots of this
+    // poll function's stack frame, 22 KB that every KV request walked.
     async fn send_request(
         &self,
         request: &dyn Request,
@@ -2172,21 +2253,14 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(connection) = self.connection.load().as_deref() {
-            if connection.is_closed() {
-                return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
-                    tonic::Status::unavailable("TiKV connection pool is closed"),
-                )));
-            }
+        if self.connection_pool_is_closed() {
+            return Err(self.connection_pool_closed_error());
         }
         let store_metrics = self.store_metrics(request);
         let started_at = crate::util::monotonic::Instant::now();
-        if let Some(debug_req) = request
-            .as_any()
-            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
-        {
-            return Box::pin(self.send_debug_region_properties(
-                debug_req,
+        if request.as_any().is::<crate::proto::debugpb::GetRegionPropertiesRequest>() {
+            return Box::pin(self.send_debug_region_properties_request(
+                request,
                 timeout,
                 store_metrics,
                 started_at,
@@ -2195,93 +2269,187 @@ impl KvRpcClient {
         }
         // Submit synchronously before any `.await` so `BatchCommandRequest` is
         // never captured inside `send_request`'s async Future state machine.
-        let batch_submit = self.batch_worker.as_ref().and_then(|worker| {
-            BatchCommandRequest::from_store_request(request, patch).map(|batch_request| {
-                (
-                    worker,
-                    worker.try_submit_with_stage_metrics(
-                        batch_request,
-                        request.batch_priority(),
-                        forwarded_host,
-                        Arc::clone(&store_metrics.batch_stage),
-                    ),
-                )
-            })
-        });
-        if let Some((worker, submit_result)) = batch_submit {
-            let timeout = timeout.unwrap_or(self.timeout);
-            // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
-            // timer, not the runtime's wheel (see `go::timer`).
-            let deadline = started_at + timeout;
-            let mut submission = match submit_result {
-                Ok(submission) => submission,
-                Err((entry, submission)) => {
-                    let wait_until = tokio::time::Instant::now() + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
-                    match Box::pin(worker.submit_entry_until(entry, submission, wait_until)).await {
-                        Ok(submission) => submission,
-                        Err(error) => {
-                            store_metrics
-                                .rpc
-                                .observe(request, None, started_at.elapsed());
-                            return Err(self.wrap_connection_error(error));
-                        }
-                    }
+        let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+            return Box::pin(self.send_unpatched_unary_request(
+                request,
+                patch,
+                timeout,
+                forwarded_host,
+                store_metrics,
+                started_at,
+            ))
+            .await;
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
+        // timer, not the runtime's wheel (see `go::timer`).
+        let deadline = started_at + timeout;
+        let mut submission = match submit_result {
+            Ok(submission) => submission,
+            Err(waiting) => {
+                match Box::pin(self.submit_batch_when_room(waiting, deadline)).await {
+                    Ok(submission) => submission,
+                    Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
                 }
-            };
-            let response = match crate::go::timer::timeout_at(deadline, submission.recv()).await {
-                None => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
-                    ));
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Some(Err(_)) => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::StringError(
-                        "BatchCommands worker stopped before responding".to_owned(),
-                    );
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Some(Ok(result)) => result,
             }
-            .map_err(|error| self.wrap_connection_error(error));
-            return match response {
-                Ok(mut response) => {
-                    store_metrics.rpc.observe(
-                        request,
-                        Some(response.as_ref()),
-                        started_at.elapsed(),
-                    );
-                    crate::trace::trace_exec_details_response(started_at, response.as_ref());
-                    request.decode_transport_response(response.as_mut())?;
-                    Ok(response)
-                }
-                Err(error) => {
-                    store_metrics
-                        .rpc
-                        .observe(request, None, started_at.elapsed());
-                    Err(error)
-                }
-            };
+        };
+        let response = crate::go::timer::timeout_at(deadline, submission.recv()).await;
+        self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
+    }
+
+    fn connection_pool_is_closed(&self) -> bool {
+        self.connection.load().as_deref().is_some_and(ConnectionInfo::is_closed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn connection_pool_closed_error(&self) -> crate::Error {
+        self.wrap_connection_error(crate::Error::GrpcAPI(tonic::Status::unavailable(
+            "TiKV connection pool is closed",
+        )))
+    }
+
+    #[inline(never)]
+    async fn send_debug_region_properties_request(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        store_metrics: Arc<StoreMetrics>,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Result<Box<dyn Any>> {
+        let debug_req = request
+            .as_any()
+            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
+            .expect("the caller checked the request's type");
+        self.send_debug_region_properties(debug_req, timeout, store_metrics, started_at).await
+    }
+
+    /// client-go `sendBatchRequest`'s non-blocking send into `batchCommandsCh`:
+    /// the request's batch copy queued, when it is a batch command and the
+    /// store has a batch worker. `Err` carries the entry a full queue did not
+    /// take.
+    #[inline(never)]
+    fn submit_batch(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        forwarded_host: &str,
+        store_metrics: &Arc<StoreMetrics>,
+    ) -> Option<std::result::Result<BatchCommandSubmission, BatchSubmitWaiting>> {
+        let worker = self.batch_worker.as_ref()?;
+        let batch_request = BatchCommandRequest::from_store_request(request, patch)?;
+        Some(worker.try_submit_with_stage_metrics(
+            batch_request,
+            request.batch_priority(),
+            forwarded_host,
+            Arc::clone(&store_metrics.batch_stage),
+        ))
+    }
+
+    /// The queue was full: wait for room until the request's deadline.
+    #[inline(never)]
+    async fn submit_batch_when_room(
+        &self,
+        (entry, submission): BatchSubmitWaiting,
+        deadline: crate::util::monotonic::Instant,
+    ) -> Result<BatchCommandSubmission> {
+        let worker = self.batch_worker.as_ref().expect("the entry came from this client's batch worker");
+        let wait_until = tokio::time::Instant::now()
+            + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
+        worker.submit_entry_until(entry, submission, wait_until).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn batch_submit_failed(
+        &self,
+        request: &dyn Request,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        error: crate::Error,
+    ) -> crate::Error {
+        store_metrics.rpc.observe(request, None, started_at.elapsed());
+        self.wrap_connection_error(error)
+    }
+
+    /// What the wait for a batched request's reply ended with: its metrics,
+    /// its execution-detail trace and its decoded response, or the timeout
+    /// or stopped-worker error.
+    #[inline(never)]
+    fn finish_batch_response(
+        &self,
+        request: &dyn Request,
+        response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
+        submission: &mut BatchCommandSubmission,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        match response {
+            Some(Ok(Ok(mut response))) => {
+                store_metrics.rpc.observe(request, Some(response.as_ref()), started_at.elapsed());
+                crate::trace::trace_exec_details_response(started_at, response.as_ref());
+                request.decode_transport_response(response.as_mut())?;
+                Ok(response)
+            }
+            failed => Err(self.batch_response_failed(request, failed, submission, store_metrics, started_at, timeout)),
         }
-        // The unary transport sends the request as given: its patched copy.
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn batch_response_failed(
+        &self,
+        request: &dyn Request,
+        response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
+        submission: &mut BatchCommandSubmission,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        timeout: Duration,
+    ) -> crate::Error {
+        let error = match response {
+            None => {
+                submission.cancellation.cancel();
+                let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                    submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
+                ));
+                submission.complete_with_error(&error);
+                error
+            }
+            Some(Err(_)) => {
+                submission.cancellation.cancel();
+                let error = crate::Error::StringError(
+                    "BatchCommands worker stopped before responding".to_owned(),
+                );
+                submission.complete_with_error(&error);
+                error
+            }
+            Some(Ok(Err(error))) => error,
+            Some(Ok(Ok(_))) => unreachable!("a response is not a failure"),
+        };
+        let error = self.wrap_connection_error(error);
+        store_metrics.rpc.observe(request, None, started_at.elapsed());
+        error
+    }
+
+    /// The unary transport sends the request as given: its patched copy.
+    #[inline(never)]
+    async fn send_unpatched_unary_request(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        store_metrics: Arc<StoreMetrics>,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {
             let mut owned = request.clone_request()?;
             owned.apply_resource_control_patch(patch);
             Some(owned)
         });
         let request = patched.as_deref().unwrap_or(request);
-        Box::pin(self.send_unary_request(
-            request,
-            timeout,
-            forwarded_host,
-            store_metrics,
-            started_at,
-        ))
-        .await
+        self.send_unary_request(request, timeout, forwarded_host, store_metrics, started_at).await
     }
 
     fn set_connection_state(&self, index: usize, state: GrpcConnectionState) {
@@ -2328,6 +2496,11 @@ impl KvRpcClient {
         }
     }
 }
+
+/// A batch entry a full queue did not take, with its submission.
+type BatchSubmitWaiting = (Box<BatchCommandEntry>, BatchCommandSubmission);
+/// The batch worker dropped the reply's sender.
+type BatchReplyDropped = tokio::sync::oneshot::error::RecvError;
 
 #[async_trait]
 impl KvClient for KvRpcClient {

@@ -18,26 +18,58 @@
 /// `Status.RecordDBLabel` (`record_db_label`, read by the caller): the
 /// distinct databases of the statement's tables (Go `StmtCtx.Tables`), else
 /// the lowercased current database; one empty label when the record is off.
+/// The labels are borrowed from the statement: one label, the common case,
+/// allocates nothing.
 #[must_use]
 pub fn get_db_names<'a>(
     record_db_label: bool,
     table_dbs: impl IntoIterator<Item = &'a str>,
-    current_db: &str,
-) -> Vec<String> {
+    current_db: &'a str,
+) -> DbNames<'a> {
     if !record_db_label {
-        return vec![String::new()];
+        return DbNames::One(Some(Cow::Borrowed("")));
     }
-    let mut names: Vec<String> = Vec::new();
+    let mut first: Option<&'a str> = None;
+    let mut more: Vec<&'a str> = Vec::new();
     for db in table_dbs {
-        if !names.iter().any(|name| name == db) {
-            names.push(db.to_owned());
+        match first {
+            None => first = Some(db),
+            Some(first) if first == db || more.contains(&db) => {}
+            Some(_) => more.push(db),
         }
     }
-    if names.is_empty() {
-        names.push(current_db.to_lowercase());
+    match first {
+        None if current_db.chars().any(char::is_uppercase) => DbNames::One(Some(Cow::Owned(current_db.to_lowercase()))),
+        None => DbNames::One(Some(Cow::Borrowed(current_db))),
+        Some(first) if more.is_empty() => DbNames::One(Some(Cow::Borrowed(first))),
+        Some(first) => {
+            more.insert(0, first);
+            DbNames::Many(more.into_iter())
+        }
     }
-    names
 }
+
+/// The labels [`get_db_names`] answers.
+#[derive(Debug)]
+pub enum DbNames<'a> {
+    /// One label.
+    One(Option<Cow<'a, str>>),
+    /// Several distinct databases, in the order the statement names them.
+    Many(std::vec::IntoIter<&'a str>),
+}
+
+impl<'a> Iterator for DbNames<'a> {
+    type Item = Cow<'a, str>;
+
+    fn next(&mut self) -> Option<Cow<'a, str>> {
+        match self {
+            Self::One(label) => label.take(),
+            Self::Many(names) => names.next().map(Cow::Borrowed),
+        }
+    }
+}
+
+use std::borrow::Cow;
 
 #[cfg(test)]
 mod tests {
@@ -46,7 +78,8 @@ mod tests {
     /// Go `TestGetDBNamesLabels`.
     #[test]
     fn test_get_db_names_labels() {
-        let sorted = |mut names: Vec<String>| {
+        let sorted = |names: super::DbNames<'_>| {
+            let mut names: Vec<String> = names.map(std::borrow::Cow::into_owned).collect();
             names.sort();
             names
         };

@@ -29,11 +29,15 @@ pub mod go_pdqsort;
 pub mod worker_pool;
 pub mod wait_group;
 pub mod goroutine;
+// Maps memory and moves the program's code mapping.
+#[allow(unsafe_code)]
+pub mod huge_text;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
 pub mod deferred_drop;
 mod block_profile;
+mod cgroup;
 mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;

@@ -15,7 +15,6 @@ pub fn enable_failpoints() {
     FAILPOINTS_ENABLED.store(true, Ordering::Release);
 }
 
-#[inline]
 pub(crate) fn failpoints_enabled() -> bool {
     cfg!(test) || FAILPOINTS_ENABLED.load(Ordering::Relaxed)
 }

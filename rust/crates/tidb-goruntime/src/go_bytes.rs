@@ -47,7 +47,6 @@ pub fn equal(left: &[u8], right: &[u8]) -> bool {
     equal_blocks(left, right)
 }
 
-#[inline]
 fn ends_equal<const N: usize>(left: &[u8], right: &[u8]) -> bool {
     left.first_chunk::<N>() == right.first_chunk::<N>()
         && left.last_chunk::<N>() == right.last_chunk::<N>()
@@ -143,7 +142,6 @@ impl Buffer {
     }
 
     /// Go `tryGrowByReslice`.
-    #[inline]
     fn try_grow_by_reslice(&self, n: usize) -> bool {
         n <= self.cap - self.buf.len()
     }

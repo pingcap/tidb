@@ -531,7 +531,7 @@ impl ClusterTransactions for MockTransactions {
             cluster: Arc::clone(&self.0),
             // The shortcut's marker, not a timestamp. A statement that took it
             // and then tried to write must fail closed, exactly as
-            // `RealOptimisticTransactionOpener::begin_at` makes it.
+            // `TikvStorage::begin_at` makes it.
             start_ts: u64::MAX,
         }))
     }

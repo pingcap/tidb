@@ -13,11 +13,11 @@ use tidb_gocontext::Context;
 use tidb_store_driver_txn::{
     cluster_storage::MutationBuffer,
     cluster_table_storage::SessionTransaction,
-    transaction::{RealOptimisticTransactionOpener, StoreClient},
+    transaction::{TikvStorage, StoreClient},
 };
 /// Go `MockBackendCtx`.
 pub struct MockBackendCtx<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     transaction: Mutex<Option<SessionTransaction<S>>>,
     buffer: MutationBuffer,
@@ -26,7 +26,7 @@ pub struct MockBackendCtx<S: StoreClient> {
 impl<S: StoreClient> MockBackendCtx<S> {
     /// Go `NewMockBackendCtx`, bound to the test session's native transaction tier.
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         checkpoint: Option<Arc<CheckpointManager>>,
     ) -> Self {

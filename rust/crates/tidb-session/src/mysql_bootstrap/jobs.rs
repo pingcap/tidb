@@ -390,7 +390,7 @@ pub(super) fn plan<S: MetaSnapshot>(
 /// returned write holds only the schema-cache initialization, never active
 /// job rows or seed rows.
 pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
     environment: &BootstrapEnvironment,
     layout: BootstrapLayout,

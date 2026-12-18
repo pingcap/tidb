@@ -113,6 +113,10 @@ pub const TIDB_BATCH_COMMIT: &str = "tidb_batch_commit";
 /// User could change it to a smaller one to avoid breaking the transaction size limitation.
 /// Go `TiDBDMLBatchSize`.
 pub const TIDB_DML_BATCH_SIZE: &str = "tidb_dml_batch_size";
+/// TiDBDMLMaxExecutionTime is the maximum execution time for transactional
+/// DML statements and COMMIT, in milliseconds.
+/// Go `TiDBDMLMaxExecutionTime`.
+pub const TIDB_DML_MAX_EXECUTION_TIME: &str = "tidb_dml_max_execution_time";
 /// Go `TiDBMLogAutoAnalyzeRatio`: automatic analysis of materialized view logs.
 pub const TIDB_MLOG_AUTO_ANALYZE_RATIO: &str = "tidb_mlog_auto_analyze_ratio";
 /// Go `TiDBMLogPurgeBatchSize`: the delete batches of PURGE MATERIALIZED VIEW LOG.

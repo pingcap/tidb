@@ -157,7 +157,6 @@ impl ColumnSlot {
         }
     }
 
-    #[inline]
     pub(crate) fn read(&self) -> ColumnRead<'_> {
         let inner = match self {
             Self::Owned(column) => ColumnReadInner::Owned(column),
@@ -194,7 +193,6 @@ impl ColumnSlot {
         ColumnWrite { inner }
     }
 
-    #[inline]
     pub(crate) fn with_write(&mut self, write: impl FnOnce(&mut Column)) {
         let column = match self {
             Self::Owned(column) => column,
@@ -361,12 +359,10 @@ impl ColumnSlot {
         Self::new(self.read().clone_exact())
     }
 
-    #[inline]
     pub(crate) fn try_borrow_cell_bytes(&self, row: usize) -> Option<&[u8]> {
         self.owned_column()?.try_borrow_cell_bytes(row)
     }
 
-    #[inline]
     pub(crate) fn owned_column(&self) -> Option<&Column> {
         match self {
             Self::Owned(column) => Some(column),

@@ -174,7 +174,6 @@ fn read_word(b: &[u8], size: usize) -> i32 {
     }
 }
 
-#[inline]
 fn read_bin_word(bin: &[u8], offset: usize, size: usize, mask: i32) -> i32 {
     // Restoring the first byte's high bit also changes that word's sign
     // extension when it occupies fewer than four bytes.
@@ -198,7 +197,6 @@ fn count_leading_zeroes(mut i: usize, word: i32) -> usize {
 }
 
 /// Writes all nine digits of a packed word, including leading zeros.
-#[inline]
 fn write_word_digits(word: u32, output: &mut [u8; DIGITS_PER_WORD]) {
     let head = word / 1_000_000;
     let middle = word / 1000 % 1000;
@@ -210,7 +208,6 @@ fn write_word_digits(word: u32, output: &mut [u8; DIGITS_PER_WORD]) {
 
 /// All coefficients with at most nineteen digits fit in one u64. Combine the
 /// validated words first, then format a single integer with the required scale.
-#[inline]
 fn decode_small_coefficient(
     bin: &[u8],
     leading_digits: usize,
@@ -752,7 +749,6 @@ impl Decimal {
 
     // The cursor is the only additional information needed to return Go's
     // failure state, which always has the zero value.
-    #[inline]
     fn decode_bin(
         bin: &[u8],
         precision: i32,

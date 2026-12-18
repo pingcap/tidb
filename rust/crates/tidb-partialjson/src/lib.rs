@@ -237,7 +237,6 @@ fn skip_member_value(input: &[u8]) -> Result<usize, serde_json::Error> {
     Ok(values.byte_offset())
 }
 
-#[inline]
 fn skip_json_space(input: &[u8]) -> &[u8] {
     match input {
         [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] => skip_json_space_run(rest),
@@ -252,12 +251,10 @@ fn skip_json_space_run(mut input: &[u8]) -> &[u8] {
     // In each byte, adding 0x7f to its low seven bits sets the high bit
     // unless those low bits were zero. Mask off input bytes with a high bit
     // set as well. None of these additions can carry between bytes.
-    #[inline]
     fn zero_byte_mask(word: u64) -> u64 {
         !(((word & LOW_BITS) + LOW_BITS) | word | LOW_BITS)
     }
 
-    #[inline]
     fn non_space_mask(word: u64) -> u64 {
         let space = zero_byte_mask(word ^ u64::from_le_bytes([b' '; 8]));
         let newline = zero_byte_mask(word ^ u64::from_le_bytes([b'\n'; 8]));
@@ -515,7 +512,6 @@ fn tokenize_bytes(
     Ok(parser.tokens)
 }
 
-#[inline]
 fn next_string_delimiter(input: &[u8]) -> Option<usize> {
     let head_len = input.len().min(8);
     let (head, tail) = input.split_at(head_len);

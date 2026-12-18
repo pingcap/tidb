@@ -400,7 +400,6 @@ impl PlannerSchemaView {
         if let Some(lazy) = &self.lazy { lazy.get(key).map_err(|e| e.to_mysql_error())?; }
         Ok(())
     }
-    #[inline]
     fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
         if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
             std::borrow::Cow::Borrowed(s)

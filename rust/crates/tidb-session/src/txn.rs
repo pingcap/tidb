@@ -127,6 +127,9 @@ pub trait TxnManagerOps {
     ) -> Result<Option<BufferCheckpoint>, DriverError>;
     /// Go `RollbackMemDBToCheckpoint`.
     fn rollback_to_checkpoint(&mut self, checkpoint: &BufferCheckpoint);
+    /// Go `txn.Valid()` in `executeRollback`: whether the open transaction
+    /// is active, whether it is pessimistic and when it was created.
+    fn valid_txn(&self) -> Option<(bool, std::time::Instant)>;
 }
 
 /// The driver error `error` was rendered from, when its client-visible code
@@ -1387,6 +1390,15 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     fn rollback_txn(&mut self, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
         self.leave_txn_ctx_for_rollback();
+        // Go `executeRollback`: a valid transaction's duration under the
+        // `rollback` label (`RollbackTxn` itself observes nothing).
+        if let Some((pessimistic, created)) = txn.valid_txn() {
+            let mode = if pessimistic { "pessimistic" } else { "optimistic" };
+            let scope = if self.vars().restricted_sql { "internal" } else { "general" };
+            tidb_metrics::session::TRANSACTION_DURATION
+                .with_label_values(&[mode, "rollback", scope])
+                .observe(created.elapsed().as_secs_f64());
+        }
         txn.rollback_txn(self)
     }
 

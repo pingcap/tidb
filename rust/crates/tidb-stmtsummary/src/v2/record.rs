@@ -557,7 +557,7 @@ pub fn new_stmt_record(info: &StmtExecInfo) -> StmtRecord {
         sample_plan,
         sample_binary_plan: bin_plan,
         plan_hint,
-        index_names: info.stmt_ctx.index_names.clone(),
+        index_names: info.stmt_ctx.index_names.to_vec(),
         min_latency: info.total_latency,
         min_result_rows: i64::MAX,
         prepared: info.prepared,
@@ -1446,7 +1446,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
     let mut sc = StmtSummaryStmtCtx::new();
     sc.stmt_type = "Select".into();
     sc.tables = tables;
-    sc.index_names = indexes;
+    sc.index_names = indexes.into();
     sc.add_affected_rows(10000);
 
     StmtExecInfo {
@@ -1547,7 +1547,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
             tikv_cpu_time: 10000,
         },
         plan_cache_unqualified: String::new().into(),
-        lazy_info: Arc::new(MockLazyInfo),
+        lazy_info: &MockLazyInfo,
     }
 }
 
@@ -1555,7 +1555,7 @@ pub fn generate_stmt_exec_info_4_test(digest: &str) -> StmtExecInfo<'static> {
 mod tests {
     use std::collections::HashMap as StdHashMap;
 
-    use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
+    use tidb_config::config_tree::config::{store_global_config, update_global};
     use tidb_config::keyspace_observability::{KeyspaceObservability, KeyspaceObservabilityField};
 
     use super::*;
@@ -1600,7 +1600,7 @@ mod tests {
         assert_eq!(record1.charset, info.charset);
         assert_eq!(record1.collation, info.collation);
         assert_eq!(record1.prev_sql, info.prev_sql);
-        assert_eq!(record1.index_names, info.stmt_ctx.index_names);
+        assert_eq!(record1.index_names, &*info.stmt_ctx.index_names);
         assert_eq!(record1.min_latency, info.total_latency);
         assert_eq!(record1.prepared, info.prepared);
         assert_eq!(record1.first_seen, info.start_time);
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(record2.sum_ia_remote_read_segment_count, 6);
         assert_eq!(record2.max_ia_remote_read_segment_count, 3);
 
-        let restore = get_global_config();
+        let restore = tidb_config::config_tree::config::retain_global_config();
         update_global(|conf| {
             conf.keyspace_observability = KeyspaceObservability {
                 fields: vec![KeyspaceObservabilityField {

@@ -27,7 +27,7 @@ use tidb_ddl_jobsubmit::JobSpec;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_model::engine_attribute::{STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD};
 use tidb_model::{ActionType, GoField, GoShared, JobArgsValue, StorageClassTransitRule, TableInfo};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_terror::MysqlError;
 
 use crate::job_submitter::JobSubmitter;
@@ -159,7 +159,7 @@ pub(crate) struct StorageClassIntervalRecalculator<S: StoreClient> {
     pub(crate) info_cache: Arc<InfoCache>,
     pub(crate) submitter: JobSubmitter,
     pub(crate) ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
-    pub(crate) opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub(crate) opener: Arc<TikvStorage<S>>,
     pub(crate) timeout: Duration,
     /// Go `executor.ctx`: ends with the DDL, not with this owner term.
     pub(crate) executor_ctx: tidb_gocontext::Context,
@@ -188,7 +188,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         info_cache: Arc<InfoCache>,
         submitter: JobSubmitter,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         executor_ctx: tidb_gocontext::Context,
     ) -> Self {

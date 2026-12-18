@@ -510,17 +510,13 @@ impl Session {
             BatchDml::Delete(delete) => {
                 check_read_clauses(delete.limit.is_some(), !delete.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalDeleteCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["delete"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_DELETE_COUNT.inc();
                 Ok(())
             }
             BatchDml::Update(update) => {
                 check_read_clauses(update.limit.is_some(), !update.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalUpdateCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["update"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_UPDATE_COUNT.inc();
                 Ok(())
             }
             BatchDml::Insert(insert) => {
@@ -539,9 +535,7 @@ impl Session {
                 }
                 check_read_clauses(select.limit.is_some(), !select.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalInsertCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["insert"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_INSERT_COUNT.inc();
                 Ok(())
             }
         }

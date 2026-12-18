@@ -1150,11 +1150,7 @@ impl TxnManager {
         // (`session.go:897`): the transaction's wall-clock duration since
         // `BEGIN` and its statement count, labeled by pessimistic/optimistic
         // mode and the commit's outcome.
-        let txn_mode = if transaction.is_pessimistic() {
-            "pessimistic"
-        } else {
-            "optimistic"
-        };
+        let pessimistic = transaction.is_pessimistic();
         let txn_opened_at = transaction.opened_at();
         let txn_statement_count = transaction.statement_count() as f64;
         // Go `CommitTxn` -> `setLastTxnInfoBeforeTxnEnd`: the start-only
@@ -1184,20 +1180,18 @@ impl TxnManager {
         if let Some(observer) = session.transaction_observer() {
             observer.finished();
         }
-        let (duration_label, num_label) = if commit_result.is_ok() {
-            ("commit", "ok")
-        } else {
-            ("abort", "error")
-        };
         // A pending transaction no statement activated has no commit to
         // observe (`doCommitWithRetry` returns for an invalid transaction).
         if start_ts.is_some() {
-            tidb_metrics::session::TRANSACTION_DURATION
-                .with_label_values(&[txn_mode, duration_label, "general"])
-                .observe(txn_opened_at.elapsed().as_secs_f64());
-            tidb_metrics::session::STATEMENT_PER_TRANSACTION
-                .with_label_values(&[txn_mode, num_label, "general"])
-                .observe(txn_statement_count);
+            // Go `isInternalTxn`: the `RequestSourceInternal` option, which
+            // the provider sets for a restricted-SQL session.
+            record_on_transaction_execution(
+                commit_result.is_err(),
+                txn_statement_count,
+                txn_opened_at.elapsed().as_secs_f64(),
+                pessimistic,
+                session.vars().restricted_sql,
+            );
         }
         match commit_result {
             Ok(committed) => match Self::record_commit_ts(session, committed) {
@@ -1237,16 +1231,9 @@ impl TxnManager {
         self.pin = None;
         let result = match self.take_explicit() {
             Some(transaction) => {
-                // Go `pkg/session/metrics`: a rolled-back transaction counts
-                // as an abort, and its statement count is observed under the
-                // error result label.
-                let txn_mode = if transaction.is_pessimistic() {
-                    "pessimistic"
-                } else {
-                    "optimistic"
-                };
-                let txn_opened_at = transaction.opened_at();
-                let txn_statement_count = transaction.statement_count() as f64;
+                // Go `RollbackTxn` observes no transaction metric; an
+                // explicit `ROLLBACK` observes its own (`executeRollback`,
+                // `Session::observe_rollback_statement`).
                 // Go `RollbackTxn` -> `setLastTxnInfoBeforeTxnEnd`.
                 let start_ts = transaction.start_ts_if_active();
                 if let Some(start_ts) = start_ts {
@@ -1261,16 +1248,6 @@ impl TxnManager {
                 let result = transaction.rollback();
                 if let Some(observer) = session.transaction_observer() {
                     observer.finished();
-                }
-                // A pending transaction no statement activated was never a
-                // transaction to abort.
-                if start_ts.is_some() {
-                    tidb_metrics::session::TRANSACTION_DURATION
-                        .with_label_values(&[txn_mode, "abort", "general"])
-                        .observe(txn_opened_at.elapsed().as_secs_f64());
-                    tidb_metrics::session::STATEMENT_PER_TRANSACTION
-                        .with_label_values(&[txn_mode, "error", "general"])
-                        .observe(txn_statement_count);
                 }
                 result.map_err(SqlQueryError::unknown)
             }
@@ -1420,7 +1397,7 @@ pub(crate) struct TxnEvents {
 /// Go `event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnEvent {
-    event: String,
+    event: std::borrow::Cow<'static, str>,
     duration: std::time::Duration,
     /// Go `redactMode`: the `tidb_redact_log` mode the event's SQL is
     /// normalized with when logged; empty when it is already final.
@@ -1463,7 +1440,7 @@ impl TxnEvent {
     /// The `event` field Go's `MarshalLogObject` writes.
     pub(crate) fn logged_event(&self) -> String {
         if self.redact_mode.is_empty() {
-            self.event.clone()
+            self.event.clone().into_owned()
         } else {
             normalize_for_redact(&self.event, &self.redact_mode)
         }
@@ -1490,7 +1467,7 @@ impl TxnEvents {
     }
 
     /// Go `recordEvent`.
-    fn record_event(&mut self, name: String) -> &mut TxnEvent {
+    fn record_event(&mut self, name: std::borrow::Cow<'static, str>) -> &mut TxnEvent {
         if self.enter_txn_instant.is_none() {
             self.reset_events();
         }
@@ -1509,7 +1486,7 @@ impl TxnEvents {
     /// Go `EnterNewTxn`'s events.
     pub(crate) fn on_enter_txn(&mut self) {
         self.reset_events();
-        self.record_event("enter txn".to_owned());
+        self.record_event("enter txn".into());
     }
 
     /// Go `OnStmtStart`'s event: the statement's original text, whose
@@ -1520,14 +1497,14 @@ impl TxnEvents {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
-        let event = self.record_event(sql.to_owned());
+        let event = self.record_event(sql.to_owned().into());
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
             return;
         }
         if sql.len() > MAX_DEFERRED_SQL_BYTES - deferred_sql_bytes {
             // Normalized eagerly once the budget cannot fit the statement;
             // an empty mode keeps MARKER output from being normalized again.
-            event.event = normalize_for_redact(sql, mode);
+            event.event = normalize_for_redact(sql, mode).into();
         } else {
             event.redact_mode = mode.to_owned();
             self.deferred_sql_bytes += sql.len();
@@ -1541,17 +1518,17 @@ impl TxnEvents {
 
     /// Go `OnStmtEnd`.
     pub(crate) fn on_stmt_end(&mut self) {
-        self.record_event("stmt end".to_owned());
+        self.record_event("stmt end".into());
     }
 
     /// Go `OnStmtCommit`'s event.
     pub(crate) fn on_stmt_commit(&mut self) {
-        self.record_event("stmt commit".to_owned());
+        self.record_event("stmt commit".into());
     }
 
     /// Go `OnStmtRollback`'s event.
     pub(crate) fn on_stmt_rollback(&mut self) {
-        self.record_event("stmt rollback".to_owned());
+        self.record_event("stmt rollback".into());
     }
 
     /// Go `OnTxnEnd`'s events: a transaction that took at least
@@ -1559,7 +1536,7 @@ impl TxnEvents {
     /// for redaction is released.
     pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) {
         self.events.push(TxnEvent {
-            event: "txn end".to_owned(),
+            event: "txn end".into(),
             duration: since(self.last_instant),
             redact_mode: String::new(),
         });
@@ -1586,4 +1563,22 @@ impl TxnEvents {
         self.deferred_sql_bytes = 0;
         self.last_instant = Some(tidb_goruntime::time::Instant::now());
     }
+}
+
+/// Go `session.recordOnTransactionExecution`: a committed (or failed)
+/// transaction's duration and statement count, on Go's bound series.
+fn record_on_transaction_execution(failed: bool, counter: f64, duration: f64, pessimistic: bool, internal: bool) {
+    use crate::session_metrics as m;
+    let (duration_series, counter_series) = match (pessimistic, failed, internal) {
+        (true, true, true) => (&m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_INTERNAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_ERROR_INTERNAL),
+        (true, true, false) => (&m::TRANSACTION_DURATION_PESSIMISTIC_ABORT_GENERAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_ERROR_GENERAL),
+        (true, false, true) => (&m::TRANSACTION_DURATION_PESSIMISTIC_COMMIT_INTERNAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_OK_INTERNAL),
+        (true, false, false) => (&m::TRANSACTION_DURATION_PESSIMISTIC_COMMIT_GENERAL, &m::STATEMENT_PER_TRANSACTION_PESSIMISTIC_OK_GENERAL),
+        (false, true, true) => (&m::TRANSACTION_DURATION_OPTIMISTIC_ABORT_INTERNAL, &m::STATEMENT_PER_TRANSACTION_OPTIMISTIC_ERROR_INTERNAL),
+        (false, true, false) => (&m::TRANSACTION_DURATION_OPTIMISTIC_ABORT_GENERAL, &m::STATEMENT_PER_TRANSACTION_OPTIMISTIC_ERROR_GENERAL),
+        (false, false, true) => (&m::TRANSACTION_DURATION_OPTIMISTIC_COMMIT_INTERNAL, &m::STATEMENT_PER_TRANSACTION_OPTIMISTIC_OK_INTERNAL),
+        (false, false, false) => (&m::TRANSACTION_DURATION_OPTIMISTIC_COMMIT_GENERAL, &m::STATEMENT_PER_TRANSACTION_OPTIMISTIC_OK_GENERAL),
+    };
+    duration_series.observe(duration);
+    counter_series.observe(counter);
 }

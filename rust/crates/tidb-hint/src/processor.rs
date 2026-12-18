@@ -287,7 +287,6 @@ pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> boo
 
 // Go compares HintName.L to the search key exactly. Fold only the written
 // name, keeping Go's simple Unicode mappings for non-ASCII spellings.
-#[inline]
 fn matches_lower_name(written: &str, key: &str) -> bool {
     let (Some((&first, rest)), Some((&expected, key_rest))) =
         (written.as_bytes().split_first(), key.as_bytes().split_first())

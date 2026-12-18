@@ -67,7 +67,6 @@ pub fn string_column(arg: &Expression) -> Option<(usize, &FieldType)> {
     Some((usize::try_from(column.index).ok()?, field))
 }
 
-#[inline]
 fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     let Expression::Column(column) = arg else {
         return None;
@@ -83,14 +82,12 @@ fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     (index < row.len()).then_some(index)
 }
 
-#[inline]
 fn binary_substring_slice(bytes: &[u8], pos: i64, length: Option<i64>) -> StringSlice {
     let size = bytes.len();
     let range = crate::string_fn::substring_range(pos, length, || size);
     StringSlice::Input(range.start.min(size)..range.end.min(size))
 }
 
-#[inline]
 fn binary_substring_columns(
     bytes: &[u8],
     row: Row<'_>,

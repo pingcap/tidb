@@ -10,6 +10,14 @@ jobs = 12
 # machine that is often also running a TiUP cluster and a sysbench workload.
 rustflags = ["-Zthreads=8"]
 
+# Frame pointers on Linux (macOS arm64 keeps them by ABI): the CPU profiler
+# walks them from its signal handler, validating every frame as Go's
+# profiler does. libgcc's DWARF unwinder, the alternative, faulted on a
+# goroutine's stack switch and took the server down. A `target` rustflags
+# entry replaces `build.rustflags`, so the frontend flag is repeated.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Zthreads=8", "-Cforce-frame-pointers=yes"]
+
 [env]
 # The test harness runs each test on a thread with a 2 MiB default stack.
 # The vendored `tikv-client-rs` mock's async lock-resolution future chain

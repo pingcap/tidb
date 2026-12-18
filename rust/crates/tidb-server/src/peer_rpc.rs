@@ -523,7 +523,7 @@ mod tests {
         use tidb_stmtsummary::v2::stmtsummary::{
             global_stmt_summary, set_global_stmt_summary, StmtSummary,
         };
-        let config = tidb_config::config_tree::config::get_global_config();
+        let config = tidb_config::config_tree::config::retain_global_config();
         let previous = global_stmt_summary();
         let summary = StmtSummary::new_stmt_summary_4_test(64);
         set_global_stmt_summary(Some(summary.clone()));
@@ -2045,7 +2045,7 @@ mod tests {
         // publishes tidb_stmt_summary_max_stmt_count's default into the
         // process-global summary, as a new Go domain does.
         let mut session = Session::new();
-        let config = tidb_config::config_tree::config::get_global_config();
+        let config = tidb_config::config_tree::config::retain_global_config();
         let previous = global_stmt_summary();
         let summary = StmtSummary::new_stmt_summary_4_test(1);
         set_global_stmt_summary(Some(summary.clone()));

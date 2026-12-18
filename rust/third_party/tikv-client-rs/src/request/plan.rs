@@ -84,11 +84,24 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         self.execute()
     }
 
+    /// [`Self::execute_attempt`] from the point where the request's own
+    /// first send has answered with `first`: what the plan's layers do with
+    /// a response (resolve the locks it reports and send again). `hints` are
+    /// the lock hints that send carried.
+    #[doc(hidden)]
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        _hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move { first })
+    }
+
     /// Returns and clears the TiKV target address that the most recent physical
     /// dispatch attempt actually reached (after admission and caller
     /// interceptors), matching client-go `RegionRequestSender.SendReqCtx`.
     #[doc(hidden)]
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         None
     }
 
@@ -204,7 +217,7 @@ pub struct Dispatch<Req: KvRequest> {
     /// dispatch, including sender retries.
     pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
     /// Address of the current TiKV target, set when the request is assigned to a store.
-    pub target: String,
+    pub target: crate::store::StoreAddr,
     /// Logical TiKV target used only when this request is physically sent to
     /// a proxy store. Empty means direct transport.
     pub forwarded_host: String,
@@ -270,7 +283,7 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) store_resource_control: Option<crate::resource_control::StoreResourceControl>,
     pub response_codec: Option<super::keyspace::ApiV2Codec>,
     pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
-    pub(crate) last_dispatched_target: Option<String>,
+    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
 }
 
 #[derive(Clone)]
@@ -454,13 +467,11 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
                     self.send_physical(Cow::Borrowed(&self.request), Some(&mut dispatched_target))
                         .await
                 } else if self.request.tikv_context_mut().is_some() {
-                    let context = self.dispatch_context(&self.request);
-                    let original = self.request.tikv_context_mut().and_then(Option::take);
-                    let attempt = DispatchContextAttempt {
-                        dispatch: self,
-                        original,
-                    };
-                    attempt.dispatch.request.attach_context(context);
+                    // The attempt's context differs from the request's own
+                    // only in the fields `dispatch_context` sets: they are
+                    // set in place for this send and restored after it,
+                    // rather than the whole context copied.
+                    let attempt = DispatchContextAttempt::begin(self, trace_flags);
                     attempt
                         .dispatch
                         .send_physical(
@@ -483,7 +494,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.last_dispatched_target.take()
     }
 
@@ -494,15 +505,63 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 }
 
 /// Restores the logical context after each attempt, including cancellation.
+/// One send of a plan's own request under the attempt's dispatch context
+/// ([`Dispatch::dispatch_context`]): its trace id, trace control flags and
+/// default request origin are written into the request's context, and the
+/// request's own values come back when the attempt ends.
 struct DispatchContextAttempt<'a, Req: KvRequest> {
     dispatch: &'a mut Dispatch<Req>,
-    original: Option<kvrpcpb::Context>,
+    /// The request had no context of its own.
+    had_none: bool,
+    trace_id: Option<Vec<u8>>,
+    trace_control_flags: u64,
+    request_origin: i32,
+}
+
+impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
+    fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
+        let trace_id = dispatch
+            .trace_context
+            .trace_id()
+            .filter(|id| !id.is_empty())
+            .map(<[u8]>::to_vec);
+        let slot = dispatch
+            .request
+            .tikv_context_mut()
+            .expect("an attempt begins only on a request that carries a context");
+        let had_none = slot.is_none();
+        let context = slot.get_or_insert_with(kvrpcpb::Context::default);
+        let trace_id = trace_id.map(|id| std::mem::replace(&mut context.trace_id, id));
+        let trace_control_flags = std::mem::replace(&mut context.trace_control_flags, trace_flags);
+        let request_origin = context.request_origin;
+        if request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
+            context.request_origin = crate::store::get_default_request_origin() as i32;
+        }
+        Self {
+            dispatch,
+            had_none,
+            trace_id,
+            trace_control_flags,
+            request_origin,
+        }
+    }
 }
 
 impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
     fn drop(&mut self) {
-        if let Some(slot) = self.dispatch.request.tikv_context_mut() {
-            *slot = self.original.take();
+        let Some(slot) = self.dispatch.request.tikv_context_mut() else {
+            return;
+        };
+        if self.had_none {
+            *slot = None;
+            return;
+        }
+        if let Some(context) = slot.as_mut() {
+            if let Some(trace_id) = self.trace_id.take() {
+                context.trace_id = trace_id;
+            }
+            context.trace_control_flags = self.trace_control_flags;
+            context.request_origin = self.request_origin;
         }
     }
 }
@@ -554,18 +613,23 @@ impl<Req: KvRequest> Dispatch<Req> {
     async fn send_physical(
         &self,
         request: Cow<'_, Req>,
-        mut dispatched_target: Option<&mut Option<String>>,
+        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
     ) -> Result<Req::Response> {
-        let resource_control = self
-            .resource_control
-            .clone()
-            .or_else(|| {
-                self.store_resource_control
+        // The request's own controller, else its store's (multi-keyspace:
+        // each keyspace's store has its own slot), else the process-wide one.
+        let fallback_rc;
+        let resource_control = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => {
+                fallback_rc = self
+                    .store_resource_control
                     .as_ref()
                     .and_then(crate::resource_control::StoreResourceControl::controller)
-            })
-            .or_else(crate::resource_control::global_controller);
-        let selected_resource_control = resource_control.as_ref().and_then(|controller| {
+                    .or_else(crate::resource_control::global_controller);
+                fallback_rc.as_ref()
+            }
+        };
+        let selected_resource_control = resource_control.and_then(|controller| {
             crate::resource_control::select(
                 controller,
                 request.as_ref(),
@@ -607,11 +671,20 @@ impl<Req: KvRequest> Dispatch<Req> {
         // the one copy it makes, so the plan's request is not copied here.
         let mut patch = None;
         let admission_result = match &selected_resource_control {
-            Some(selected) => selected
-                .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await
-                .map(|result| {
+            Some(selected) => {
+                let wait_result = match selected
+                    .controller
+                    .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+                {
+                    Some(res) => res,
+                    None => {
+                        selected
+                            .controller
+                            .on_request_wait(&selected.resource_group_name, selected.request)
+                            .await
+                    }
+                };
+                wait_result.map(|result| {
                     if let Some(ru_details) = self.ru_details() {
                         ru_details.update(&result.consumption, result.wait_duration);
                     }
@@ -619,7 +692,8 @@ impl<Req: KvRequest> Dispatch<Req> {
                         penalty: result.penalty,
                         priority: result.priority,
                     });
-                }),
+                })
+            }
             None => Ok(()),
         };
         let patch = patch.as_ref();
@@ -762,20 +836,35 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .or_else(crate::traffic::current_network_traffic_details),
         };
         // The size of what was sent: the request with its patch applied.
-        let request_size = match patch {
-            Some(patch) => network_collector
-                .on_request_with_size(request.as_ref(), Some(request.network_request_size_with_patch(patch))),
-            None => network_collector.on_request(request.as_ref()),
+        // Measured only when something accounts for traffic; an unpatched
+        // request's size is the one resource control already took
+        // (`RequestInfo::request_size` is `network_request_size`).
+        let base_request_size = selected_resource_control
+            .as_ref()
+            .map(|selected| selected.request.request_size);
+        let request_size = if network_collector.observes_traffic() {
+            match patch {
+                Some(patch) => network_collector.on_request_with_size(
+                    request.as_ref(),
+                    Some(request.network_request_size_with_patch(patch)),
+                ),
+                None => network_collector.on_request_with_size(request.as_ref(), base_request_size),
+            }
+        } else {
+            None
         };
-        if let Ok(response) = &result {
-            network_collector.on_response(request.as_ref(), response.as_ref(), request_size);
-        }
+        let response_size = if let Ok(response) = &result {
+            network_collector.on_response(request.as_ref(), response.as_ref(), request_size)
+        } else {
+            None
+        };
         let result = match result {
             Ok(response) => match selected_resource_control {
                 Some(selected) => {
                     let response_info =
-                        crate::resource_control::ResponseInfo::from_dispatch_response(
+                        crate::resource_control::ResponseInfo::from_dispatch_response_with_size(
                             response.as_ref(),
+                            response_size,
                         );
                     let settlement = selected.controller.on_response_wait(
                         &selected.resource_group_name,
@@ -910,10 +999,11 @@ fn request_route_trace_fields<Req: KvRequest>(
 ) -> Vec<crate::trace::TraceField> {
     let region = dispatch.region_with_leader.as_ref();
     let region_id = region.map(RegionWithLeader::ver_id).unwrap_or_default();
+    // Trace fields carry `String` values (handlers downcast to it).
     let store_addr = if dispatch.forwarded_host.is_empty() {
-        dispatch.target.clone()
+        dispatch.target.to_string()
     } else {
-        dispatch.forwarded_host.clone()
+        dispatch.forwarded_host.to_string()
     };
     vec![
         crate::trace::TraceField::new("region_id", region_id.id),
@@ -958,7 +1048,7 @@ fn request_trace_fields<Req: KvRequest>(
 impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
     fn apply_store(&mut self, store: &Store) {
         self.kv_client = Some(store.client.clone());
-        self.target = store.target.clone();
+        self.target = (&store.target).into();
         self.forwarded_host.clear();
         self.store_health = None;
         self.record_client_side_slow_score = false;
@@ -1587,6 +1677,28 @@ enum SendReqOutcome<T> {
 }
 
 #[allow(private_bounds)]
+/// A request's first send, made by its caller before any retry state
+/// existed (client-go `KVSnapshot.get`'s loop on its first pass): the
+/// replica it was sent to and what came back. The sender takes it up where
+/// that send answered instead of sending again.
+pub(crate) struct FirstAttempt<T> {
+    pub(crate) region_store: RegionStore,
+    pub(crate) result: Result<T>,
+    pub(crate) hints: Option<ReadLockHintsInRequest>,
+    pub(crate) started_at: Instant,
+}
+
+/// What a shard's direct first send made of it
+/// ([`RetryableMultiRegion::send_shard_first`]).
+enum ShardFirst<T> {
+    /// What the sender would have returned.
+    Done(Result<Vec<Result<T>>>),
+    /// Sent; the sender goes on from this answer.
+    Answered(FirstAttempt<T>),
+    /// Not sent; the sender starts it.
+    NotSent,
+}
+
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
@@ -1695,6 +1807,11 @@ where
             }
             // Get, one-region BatchGet, and scanner refills use their owning
             // backoffer directly in client-go. Forking is fanout-only.
+            let first = match Self::send_shard_first(pd_client, plan, &region, backoff, permits.map(Arc::as_ref), relocated_from.is_none()).await {
+                ShardFirst::Done(result) => return result,
+                ShardFirst::Answered(first) => Some(first),
+                ShardFirst::NotSent => None,
+            };
             return Self::traced_single_shard_handler(
                 pd_client,
                 plan,
@@ -1705,6 +1822,7 @@ where
                 preserve_region_results,
                 one_region,
                 false,
+                first,
             )
             .await;
         }
@@ -1718,6 +1836,7 @@ where
         };
         let (forked_backoff, cancel) = backoff.fork();
         let mut forked_backoff = Some(forked_backoff);
+        let first_pass = relocated_from.is_none();
         let mut join_set = GoSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
@@ -1749,10 +1868,19 @@ where
                 clone.set_snapshot_retry_owner(owner);
             }
             let permits = permits.clone();
+            // The shard's work goes to the heap once, before the context
+            // wrappers and the spawn: each of them moves what it is given,
+            // and by value that was this ~5 KB future four more times per
+            // shard.
             join_set.spawn(crate::trace::inherit_trace_context(
                 crate::async_util::inherit_background_rpc_context(
-                    crate::trace::inherit_client_spans(async move {
+                    crate::trace::inherit_client_spans(Box::pin(async move {
                         let mut backoff = backoff;
+                        let first = match Self::send_shard_first(&pd_client, &mut clone, &region, &backoff, Some(&permits), first_pass).await {
+                            ShardFirst::Done(result) => return (idx, (result, backoff)),
+                            ShardFirst::Answered(first) => Some(first),
+                            ShardFirst::NotSent => None,
+                        };
                         let result = Self::traced_single_shard_handler(
                             &pd_client,
                             &mut clone,
@@ -1763,10 +1891,11 @@ where
                             preserve_region_results,
                             one_region,
                             record_async_batch_get_metric,
+                            first,
                         )
                         .await;
                         (idx, (result, backoff))
-                    }),
+                    })),
                 ),
             ));
         }
@@ -1866,6 +1995,85 @@ where
         }
     }
 
+    /// client-go `RegionRequestSender.SendReqCtx` as its loop runs when
+    /// nothing goes wrong: the region's replica, one send, the answer. The
+    /// shard's first send goes out here, without the sender's handlers and
+    /// their futures around it (the batch trace, the span slot, the
+    /// per-attempt loop), which cost more than the send; a clean answer, or
+    /// one with key errors, is what the sender would have returned. Any other
+    /// answer goes on in the sender from that same send
+    /// ([`ShardFirst::Answered`]): nothing is sent twice. Not where those
+    /// handlers have work: a re-split (its region retry carries backoffs and
+    /// marks), a client span or the 2PC batch trace, a cancelled Backoffer,
+    /// a forwarded store. The plan's replica bookkeeping (attempts, their
+    /// times) only steers a retry, so a clean answer leaves it be, and the
+    /// sender records it when it goes on.
+    async fn send_shard_first(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        region: &RegionWithLeader,
+        backoff: &R,
+        permits: Option<&Semaphore>,
+        first_pass: bool,
+    ) -> ShardFirst<P::Result> {
+        if !first_pass
+            || crate::trace::current_client_span_context().is_some()
+            || plan.client_span_context().is_some()
+            || crate::trace::is_category_enabled(crate::trace::Category::TransactionTwoPhaseCommit)
+            || backoff.is_cancelled()
+        {
+            return ShardFirst::NotSent;
+        }
+        // client-go `sendReqState.next`: an interruptible request stops
+        // before each attempt once its query is killed.
+        if plan.is_interruptible() {
+            if let Err(error) = backoff.check_killed().await {
+                return ShardFirst::Done(Err(error));
+            }
+        }
+        let Ok(region_store) = pd_client
+            .map_region_to_store_with_replica(
+                region.clone(),
+                plan.replica_read_config(),
+                plan.replica_selector_state(),
+                plan.is_read_request(),
+            )
+            .await
+        else {
+            return ShardFirst::NotSent;
+        };
+        // Every route names its physical store; a forwarded one (a proxy in
+        // front of the target) has a forwarded host.
+        if !region_store.forwarded_host.is_empty() || plan.apply_store(&region_store).is_err() {
+            return ShardFirst::NotSent;
+        }
+        let permit = match permits {
+            Some(permits) => Some(permits.acquire().await.unwrap()),
+            None => None,
+        };
+        let started_at = Instant::now();
+        let attempt = plan.execute_attempt();
+        let result = match backoff.request_cancellation() {
+            Some(cancellation) => crate::async_util::with_rpc_cancellation(cancellation, attempt).await,
+            None => attempt.await,
+        };
+        drop(permit);
+        let mut response = match result {
+            Ok(response) if !response.has_region_error() => response,
+            result => {
+                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at });
+            }
+        };
+        if let Some(errors) = response.key_errors() {
+            return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+        }
+        // client-go `replicaSelector.onSendSuccess`.
+        if let Some(leader) = region_store.successful_forced_leader_peer() {
+            let _ = pd_client.update_leader(region_store.region_with_leader.ver_id(), leader).await;
+        }
+        ShardFirst::Done(Ok(vec![Ok(response)]))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn traced_single_shard_handler(
         pd_client: &Arc<PdC>,
@@ -1877,6 +2085,7 @@ where
         preserve_region_results: bool,
         one_region: Option<bool>,
         async_send: bool,
+        first: Option<FirstAttempt<P::Result>>,
     ) -> Result<<Self as Plan>::Result> {
         let trace = plan.transaction_batch_trace(region.id());
         if let Some(trace) = &trace {
@@ -1894,6 +2103,7 @@ where
             region,
             backoff,
             permits.map(Arc::as_ref),
+            first,
         );
         let outcome = if async_send {
             crate::trace::send_req_ctx(
@@ -1994,11 +2204,12 @@ where
         mut region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Semaphore>,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> SendReqOutcome<<Self as Plan>::Result> {
         loop {
             // Boxed: its state (about 4 KiB) would otherwise be part of, and
             // copied with, every future that awaits this handler.
-            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits)).await {
+            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits, first.take())).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
                 ControlFlow::Break(outcome) => return outcome,
             }
@@ -2013,8 +2224,11 @@ where
         region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Semaphore>,
+        mut first: Option<FirstAttempt<P::Result>>,
     ) -> ControlFlow<SendReqOutcome<<Self as Plan>::Result>, RegionWithLeader> {
-        if backoff.is_cancelled() {
+        // A first attempt its caller already sent passed these checks there.
+        if first.is_some() {
+        } else if backoff.is_cancelled() {
             // client-go: the context's own error (canceled or past its deadline).
             let error = backoff
                 .request_cancellation()
@@ -2024,7 +2238,7 @@ where
         }
         // client-go `sendReqState.next`: an interruptible request stops
         // before each attempt once its query is killed.
-        if plan.is_interruptible() {
+        if first.is_none() && plan.is_interruptible() {
             if let Err(error) = backoff.check_killed().await {
                 return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
             }
@@ -2034,18 +2248,23 @@ where
         let replica_read_config = plan.replica_read_config();
         let replica_selector_state = plan.replica_selector_state();
         let is_read_request = plan.is_read_request();
-        let region_store = match pd_client
-            .map_region_to_store_with_replica(
-                region,
-                replica_read_config,
-                replica_selector_state,
-                is_read_request,
-            )
-            .await
-            .and_then(|region_store| {
-                plan.apply_store(&region_store)?;
-                Ok(region_store)
-            }) {
+        let routed = match first.as_ref() {
+            // Routed, and applied to the request, by the caller.
+            Some(first) => Ok(first.region_store.clone()),
+            None => pd_client
+                .map_region_to_store_with_replica(
+                    region,
+                    replica_read_config,
+                    replica_selector_state,
+                    is_read_request,
+                )
+                .await
+                .and_then(|region_store| {
+                    plan.apply_store(&region_store)?;
+                    Ok(region_store)
+                }),
+        };
+        let region_store = match routed {
             Ok(region_store) => region_store,
             Err(Error::EntryNotFoundInRegionCache) => {
                 // Source `SendReqCtx` with `rpcCtx == nil`: the region left the
@@ -2171,13 +2390,14 @@ where
             Some(permits) => Some(permits.acquire().await.unwrap()),
             None => None,
         };
-        let rpc_started_at = Instant::now();
+        let (rpc_started_at, attempt) = match first.take() {
+            Some(first) => (first.started_at, plan.resume_attempt(first.result, first.hints)),
+            None => (Instant::now(), plan.execute_attempt()),
+        };
         // client-go `s.client.SendRequest(bo.GetCtx(), ...)`.
         let res = match backoff.request_cancellation() {
-            Some(cancellation) => {
-                crate::async_util::with_rpc_cancellation(cancellation, plan.execute_attempt()).await
-            }
-            None => plan.execute_attempt().await,
+            Some(cancellation) => crate::async_util::with_rpc_cancellation(cancellation, attempt).await,
+            None => attempt.await,
         };
         let rpc_duration = rpc_started_at.elapsed();
         drop(permit);
@@ -2898,7 +3118,7 @@ pub(crate) async fn handle_region_error_in<PdC: PdClient>(
         // `RegionRequestSender.onRegionError` closes `RPCContext.Addr`, which
         // is the logical destination. A forwarding proxy has a separate
         // transport address and must not be retired for this error.
-        let store_address = if region_store.forwarded_host.is_empty() {
+        let store_address: &str = if region_store.forwarded_host.is_empty() {
             &region_store.target
         } else {
             &region_store.forwarded_host
@@ -3093,9 +3313,46 @@ where
             .map(|result| result.map(|(responses, _)| responses))
     }
 
+    /// [`Self::execute_once`] for a point request whose first send its
+    /// caller made: the sender loop takes `first` up where that send
+    /// answered (client-go's `SendReqCtx` handling its response, then
+    /// `KVSnapshot.get`'s loop going on).
+    pub(crate) fn resume_once(
+        mut self,
+        first: FirstAttempt<P::Result>,
+    ) -> impl Future<Output = Result<Vec<Result<P::Result>>>> + Send {
+        async move {
+            let concurrency = self.concurrency.max(1);
+            let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
+            let result = crate::trace::with_bo_span_slot(slot, async {
+                self.inner.set_async_batch_get_metrics(false);
+                if let Some(owner) = self.backoff.snapshot_retry_owner() {
+                    self.inner.set_snapshot_retry_owner(owner);
+                }
+                let region = first.region_store.region_with_leader.clone();
+                Self::traced_single_shard_handler(
+                    &self.pd_client,
+                    &mut self.inner,
+                    region,
+                    &mut self.backoff,
+                    None,
+                    concurrency,
+                    self.preserve_region_results,
+                    self.one_region,
+                    false,
+                    Some(first),
+                )
+                .await
+            })
+            .await;
+            self.backoff.record_stats().await;
+            result
+        }
+    }
+
     pub(crate) fn execute_once_with_target(
         mut self,
-    ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<String>)>> + Send {
+    ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)>> + Send {
         // An `async move` block, not an `async fn`: the future keeps the
         // one `self` it captured and lends its plan and backoff below,
         // where an `async fn` would also hold a moved copy of its argument.
@@ -3132,6 +3389,7 @@ where
                             self.preserve_region_results,
                             self.one_region,
                             false,
+                            None,
                         )
                         .await
                     })
@@ -3711,7 +3969,34 @@ where
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        request_lock_hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move {
+            let mut result = match first {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.record_async_batch_get_metric {
+                        crate::stats::increment_async_batch_get("other_error");
+                    }
+                    return Err(error);
+                }
+            };
+            if self.record_async_batch_get_metric {
+                record_async_batch_get_result(&result);
+            }
+            let locks = self.take_result_locks(&mut result);
+            if locks.is_empty() {
+                return Ok(result);
+            }
+            Box::pin(self.resolve_locks_and_resend(self.clone(), result, locks, request_lock_hints))
+                .await
+        })
+    }
+
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
 }
@@ -4367,7 +4652,23 @@ where
         })
     }
 
-    fn take_last_dispatched_target(&mut self) -> Option<String> {
+    fn resume_attempt(
+        &mut self,
+        first: Result<Self::Result>,
+        hints: Option<ReadLockHintsInRequest>,
+    ) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
+        Box::pin(async move {
+            let res = self.inner.resume_attempt(first.map(|response| response.0), hints).await?;
+            let shard = self
+                .shard
+                .as_ref()
+                .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
+                .clone();
+            Ok(ResponseWithShard(res, shard))
+        })
+    }
+
+    fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
         self.inner.take_last_dispatched_target()
     }
 }
@@ -5191,6 +5492,78 @@ mod test {
                 "kv.request.result".to_owned(),
             ]
         );
+    }
+
+    /// An admission the controller can grant without waiting (a burstable
+    /// group, which is every request of a default cluster) is taken from its
+    /// synchronous answer: the waiting path, a boxed future per request, is
+    /// for admissions that may wait.
+    #[tokio::test]
+    async fn an_admission_that_does_not_wait_skips_the_waiting_path() {
+        struct ImmediateController {
+            settled: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for ImmediateController {
+            fn try_on_request_wait_sync(
+                &self,
+                resource_group_name: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Option<Result<crate::resource_control::RequestWaitResult>> {
+                assert_eq!(resource_group_name, "immediate-group");
+                Some(Ok(crate::resource_control::RequestWaitResult {
+                    consumption: Default::default(),
+                    penalty: None,
+                    wait_duration: Duration::ZERO,
+                    priority: 0,
+                }))
+            }
+
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                panic!("an admission answered synchronously must not wait")
+            }
+
+            fn on_response_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                self.settled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Default::default())
+            }
+        }
+
+        let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let controller = Arc::new(ImmediateController {
+            settled: Arc::clone(&settled),
+        });
+        let client = MockKvClient::with_dispatch_hook(|_| {
+            Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
+        });
+        PlanBuilder::new(
+            Arc::new(MockPdClient::default()),
+            Keyspace::Disable,
+            kvrpcpb::GetRequest::default(),
+        )
+        .resource_group("immediate-group")
+        .resource_control(controller)
+        .single_region_with_store(RegionStore::new(
+            MockPdClient::region1(),
+            Arc::new(client),
+        ))
+        .await
+        .unwrap()
+        .plan()
+        .execute()
+        .await
+        .unwrap();
+        assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

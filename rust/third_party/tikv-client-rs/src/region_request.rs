@@ -39,11 +39,11 @@ pub(crate) struct RpcContext {
     pub(crate) meta: Option<metapb::Region>,
     pub(crate) peer: Option<metapb::Peer>,
     pub(crate) access_index: usize,
-    pub(crate) address: String,
+    pub(crate) address: crate::store::StoreAddr,
     pub(crate) access_mode: AccessMode,
     pub(crate) endpoint_type: Option<EndpointType>,
     pub(crate) proxy_store_id: Option<u64>,
-    pub(crate) proxy_address: Option<String>,
+    pub(crate) proxy_address: Option<crate::store::StoreAddr>,
 }
 
 impl RpcContext {
@@ -65,7 +65,7 @@ impl RpcContext {
             peer: store.target_peer.clone(),
             access_index: store.access_index,
             address: if forwarded {
-                store.forwarded_host.clone()
+                store.forwarded_host.as_str().into()
             } else {
                 store.target.clone()
             },
@@ -795,7 +795,7 @@ mod tests {
 
         let wrapped = Error::Connection {
             source: Box::new(Error::StringError("root cause".to_owned())),
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             version: 7,
         };
         assert_eq!(request_error_message(Some(&wrapped)), "root cause");
@@ -822,7 +822,7 @@ mod tests {
                 ..Default::default()
             }),
             access_index: 4,
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             access_mode: AccessMode::TiKvOnly,
             endpoint_type: Some(EndpointType::TiKv),
             proxy_store_id: None,
@@ -868,11 +868,11 @@ mod tests {
             meta: None,
             peer: None,
             access_index: 0,
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             access_mode: AccessMode::TiKvOnly,
             endpoint_type: Some(EndpointType::TiKv),
             proxy_store_id: Some(2),
-            proxy_address: Some("tikv-2".to_owned()),
+            proxy_address: Some("tikv-2".into()),
         };
         let suffix = ", proxy store id: 2, proxy addr: tikv-2";
         assert!(with_proxy.to_string().ends_with(suffix));
@@ -1152,7 +1152,7 @@ pub async fn send_req_ctx<PdC, Req>(
     request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
-) -> crate::Result<(Req::Response, Option<String>)>
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
@@ -1171,7 +1171,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
-) -> crate::Result<(Req::Response, Option<String>)>
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,

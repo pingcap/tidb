@@ -13,7 +13,9 @@ workspace = true
 chrono = { workspace = true }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-model = { path = "../tidb-model" }
+tidb-terror = { path = "../tidb-terror" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

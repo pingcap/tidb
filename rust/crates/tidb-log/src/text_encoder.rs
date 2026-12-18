@@ -269,7 +269,6 @@ pub fn short_caller_encoder(file: &str, line: u32) -> String {
 }
 
 // Check whole blocks so the compiler can compare several bytes at once.
-#[inline]
 fn first_matching_block(s: &[u8], predicate: impl Fn(u8) -> bool) -> usize {
     let (blocks, _) = s.as_chunks::<16>();
     blocks

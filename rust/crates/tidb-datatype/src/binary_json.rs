@@ -267,7 +267,6 @@ struct CheckedChildLastKey {
 }
 
 impl CheckedChildLayout {
-    #[inline]
     fn matches(&mut self, value: &[u8]) -> bool {
         (!self.last_key_changed && value.starts_with(&self.prefix))
             || self.matches_changed_key(value)
@@ -376,7 +375,6 @@ impl CheckedChildRun {
         }
     }
 
-    #[inline]
     fn validate_with_reuse<const REUSE_TEXT: bool>(
         &self,
         parent: JSONContainer<'_>,
@@ -394,7 +392,6 @@ impl CheckedChildRun {
         self.validate_children::<REUSE_TEXT>(parent, |child| child.starts_with(prefix))
     }
 
-    #[inline]
     fn validate_children<const REUSE_TEXT: bool>(
         &self,
         parent: JSONContainer<'_>,
@@ -532,7 +529,6 @@ impl PayloadCheck {
 }
 
 impl CheckedChildValues {
-    #[inline]
     fn validate_values(&self, value: &[u8]) -> Result<(), BinaryJSONError> {
         // The matching parent directory and child header prove this range.
         let value = &value[..self.size];
@@ -754,7 +750,6 @@ impl PackedWideStringLengths {
     }
 
     #[cfg(target_arch = "aarch64")]
-    #[inline]
     fn validate_distinct_mixed_width<const FOUR_FIRST: bool, const BATCHED: bool>(
         &self,
         encoded: &[u8],
@@ -779,12 +774,10 @@ impl PackedWideStringLengths {
     }
 }
 
-#[inline]
 fn is_valid_wide_json_text(text: &[u8]) -> bool {
     is_wide_ascii(text) || simdutf8::basic::from_utf8(text).is_ok()
 }
 
-#[inline]
 fn is_wide_ascii(text: &[u8]) -> bool {
     // Two-byte string lengths always encode at least 128 bytes of text.
     let (blocks, tail) = text.as_chunks::<128>();
@@ -836,7 +829,6 @@ impl WideStringLengths {
     }
 }
 
-#[inline]
 fn three_byte_mismatch(lead: u8, first: u8, second: u8) -> u8 {
     let lead_class = (lead & 0xf0) ^ 0xe0;
     let continuations = ((first ^ 0x80) | (second ^ 0x80)) & 0xc0;
@@ -847,7 +839,6 @@ fn three_byte_mismatch(lead: u8, first: u8, second: u8) -> u8 {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn after_three_byte_prefix(mut text: &[u8]) -> &[u8] {
     if text.first().is_some_and(|b| b & 0xf0 == 0xe0) {
         while let Some((group, rest)) = text.split_first_chunk::<48>() {
@@ -873,7 +864,6 @@ fn after_three_byte_prefix(mut text: &[u8]) -> &[u8] {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn validate_mixed_text<const RESUME: bool>(text: &[u8], peel_pairs: impl Fn(&[u8]) -> &[u8]) -> bool {
     let tail = if text[0] & 0xf0 == 0xe0 {
         after_three_byte_prefix(text)
@@ -894,7 +884,6 @@ fn validate_mixed_text<const RESUME: bool>(text: &[u8], peel_pairs: impl Fn(&[u8
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> [u8; 6] {
     if FOUR_FIRST {
         [pair[4], pair[5], pair[0], pair[1], pair[2], pair[3]]
@@ -904,7 +893,6 @@ fn mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> [u8; 6] {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn valid_mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> bool {
     let [a, b, c, d, e, f] = mixed_pair::<FOUR_FIRST>(pair);
     let continuations = ((b ^ 0x80) | (d ^ 0x80) | (e ^ 0x80) | (f ^ 0x80)) & 0xc0;
@@ -913,7 +901,6 @@ fn valid_mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn mixed_pair_mismatch(words: &[[u8; 2]], start: usize) -> u16 {
     let two = u16::from_be_bytes(words[start]);
     let four = u16::from_be_bytes(words[start + 1]);
@@ -928,7 +915,6 @@ fn mixed_pair_mismatch(words: &[[u8; 2]], start: usize) -> u16 {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn after_mixed_pairs<const FOUR_FIRST: bool, const BATCHED: bool>(mut text: &[u8]) -> &[u8] {
     if FOUR_FIRST {
         let Some(pair) = text.first_chunk::<6>() else { return text };
@@ -976,7 +962,6 @@ fn after_mixed_pairs<const FOUR_FIRST: bool, const BATCHED: bool>(mut text: &[u8
 const MIXED_PAIR_BATCH_BYTES: usize = 192;
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn after_mixed_pair_batches(text: &[u8]) -> &[u8] {
     use zerocopy::FromBytes;
 
@@ -1056,7 +1041,6 @@ fn after_shifted_mixed_pair_batches(text: &[u8]) -> &[u8] {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
 fn after_repeated_pair<const FOUR_FIRST: bool>(mut text: &[u8]) -> &[u8] {
     let Some(sample @ &[a, b, c, d, e, f]) = text.first_chunk::<6>() else {
         return text;
@@ -1246,7 +1230,6 @@ impl PackedStringRun {
         })
     }
 
-    #[inline]
     fn count(&self) -> usize {
         match &self.lengths {
             PackedStringLengths::Fixed(length) => (self.end - self.start) / (usize::from(*length) + 1),
@@ -2233,12 +2216,10 @@ fn check_short_ascii_keys(
     }
 }
 
-#[inline]
 fn is_valid_json_text(text: &[u8]) -> bool {
     (text.len() <= 16 && text.is_ascii()) || simdutf8::basic::from_utf8(text).is_ok()
 }
 
-#[inline]
 fn is_valid_child_json_text(text: &[u8]) -> bool {
     if text.len() <= 16 {
         text.is_ascii() || is_valid_short_json_unicode(text)
@@ -2339,7 +2320,6 @@ fn check_flat_values(value: &[u8], entries: &[[u8; VALUE_ENTRY_SIZE]]) -> Option
     Some(integer_only)
 }
 
-#[inline]
 fn validate_string_payload<const CHECK_WIDE_ASCII: bool>(payload: &[u8]) -> Result<(), BinaryJSONError> {
     if let [length @ 0..=127, text @ ..] = payload {
         let text = text.get(..usize::from(*length)).ok_or(BinaryJSONError::InvalidBinary)?;
@@ -2392,7 +2372,6 @@ impl JSONTypeName {
 }
 
 impl BinaryJSONRef<'_> {
-    #[inline]
     fn type_name(self) -> Result<&'static JSONTypeName, BinaryJSONError> {
         Ok(match self.type_code {
             JSON_TYPE_CODE_OBJECT => &const { JSONTypeName::new("OBJECT") },
@@ -2570,7 +2549,6 @@ impl JSONKeyArray<'_> {
 }
 
 impl<'a> BinaryJSONRef<'a> {
-    #[inline]
     fn depth_from_framing(self, known_layout: Option<BinaryLayout>) -> Result<usize, BinaryJSONError> {
         match known_layout {
             Some(BinaryLayout::Canonical) => self.container_depth(),
@@ -2580,7 +2558,6 @@ impl<'a> BinaryJSONRef<'a> {
         }
     }
 
-    #[inline]
     fn framed_container_depth(
         mut self,
         mut container: JSONContainer<'a>,
@@ -2633,7 +2610,6 @@ impl<'a> BinaryJSONRef<'a> {
         Ok(1 + deepest_child)
     }
 
-    #[inline]
     pub(crate) fn string_bytes(self) -> Option<&'a [u8]> {
         if self.type_code != JSON_TYPE_CODE_STRING {
             return None;
@@ -2642,12 +2618,10 @@ impl<'a> BinaryJSONRef<'a> {
         self.value.get(prefix..prefix.checked_add(length)?)
     }
 
-    #[inline]
     pub(crate) fn container(self) -> Result<JSONContainer<'a>, BinaryJSONError> {
         self.container_payload(true)
     }
 
-    #[inline]
     fn container_payload(self, exact: bool) -> Result<JSONContainer<'a>, BinaryJSONError> {
         let key_width = match self.type_code {
             JSON_TYPE_CODE_ARRAY => 0,
@@ -2685,7 +2659,6 @@ impl<'a> BinaryJSONRef<'a> {
         self.validate_container_layout::<CHECK_TEXT>(self.container_payload(exact)?, depth, false)
     }
 
-    #[inline]
     fn validate_container_layout<const CHECK_TEXT: bool>(
         self,
         container: JSONContainer<'a>,
@@ -3128,7 +3101,6 @@ impl<'a> JSONContainer<'a> {
         self.value.len()
     }
 
-    #[inline]
     fn validate_scalar_entry<const CHECK_TEXT: bool>(
         self,
         entry: &'a [u8; VALUE_ENTRY_SIZE],
@@ -3915,7 +3887,6 @@ fn write_json_string_content(text: &str, output: &mut impl fmt::Write) -> fmt::R
     Ok(())
 }
 
-#[inline]
 fn may_contain_escape(block: [u8; 16]) -> bool {
     // Check every byte lane at once. Borrow across lanes may flag an extra
     // byte, which the exact byte scan below handles.
@@ -5082,7 +5053,6 @@ pub(crate) fn fixed_payload_len(type_code: u8) -> Option<usize> {
     }
 }
 
-#[inline]
 fn read_header(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
     let header = bytes
         .get(..HEADER_SIZE)
@@ -5104,7 +5074,6 @@ pub(crate) fn encode_uvarint(mut value: usize, output: &mut Vec<u8>) {
     output.push(value as u8);
 }
 
-#[inline]
 fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
     let (&first, rest) = bytes.split_first().ok_or(BinaryJSONError::InvalidBinary)?;
     if first < 0x80 {

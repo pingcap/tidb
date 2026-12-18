@@ -1426,7 +1426,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         mut request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1453,7 +1453,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1548,22 +1548,30 @@ impl<PdC: PdClient> KvStore<PdC> {
                 .await?;
         let trace_context = crate::trace::current_trace_context();
         let ru_details = crate::util::ru_details_from_context(&trace_context).cloned();
-        let selected = PdClient::resource_control(self.pd_client().as_ref())
-            .or_else(crate::resource_control::global_controller)
-            .and_then(|controller| {
-                crate::resource_control::select(
-                    &controller,
-                    &*request,
-                    0,
-                    crate::kv::AccessLocationType::Unknown,
-                    0,
-                )
-            });
+        let controller = PdClient::resource_control(self.pd_client().as_ref())
+            .or_else(crate::resource_control::global_controller);
+        let selected = controller.as_ref().and_then(|controller| {
+            crate::resource_control::select(
+                controller,
+                &*request,
+                0,
+                crate::kv::AccessLocationType::Unknown,
+                0,
+            )
+        });
         if let Some(selected) = &selected {
-            let admitted = selected
+            let admitted = match selected
                 .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await?;
+                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+            {
+                Some(res) => res?,
+                None => {
+                    selected
+                        .controller
+                        .on_request_wait(&selected.resource_group_name, selected.request)
+                        .await?
+                }
+            };
             request.set_resource_control_penalty(admitted.penalty);
             request.set_resource_control_priority_if_unset(admitted.priority);
             if let Some(ru_details) = &ru_details {

@@ -1,3 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index edb09c0..04616c2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -48,6 +48,9 @@ derive-new = "0.7"
+ either = "1.6"
+ fail = "0.5"
+ futures = { version = "0.3" }
++bytes = "1"
++flate2 = "1"
++h2 = "0.4"
+ lazy_static = "1"
+ log = { version = "0.4", features = ["kv_std", "kv_serde"] }
+ openssl = "0.10"
 diff --git a/src/common/security.rs b/src/common/security.rs
 index 9c053f1..492d955 100644
 --- a/src/common/security.rs
@@ -5,7 +19,7 @@ index 9c053f1..492d955 100644
 @@ -95,6 +95,22 @@ impl SecurityManager {
          )
      }
-
+ 
 +    pub(crate) async fn store_origin(
 +        &self,
 +        address: &str,
@@ -28,7 +42,7 @@ index 9c053f1..492d955 100644
 @@ -262,7 +278,11 @@ impl SecurityManager {
          let cert_path = self.cert_path.clone();
          let key_path = self.key_path.clone();
-
+ 
 -        let materials = tokio::task::spawn_blocking(move || -> Result<_> {
 +        let runtime = match crate::go::transport::shared() {
 +            Some(transport) => (transport.background)()?,
@@ -39,18 +53,19 @@ index 9c053f1..492d955 100644
                  (Some(cert), Some(key)) => Some((
                      load_pem_file("certificate", &cert)?,
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..bd421df 100644
+index 5be9b58..f0d519e 100644
 --- a/src/go.rs
 +++ b/src/go.rs
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
  //! the embedder's callbacks take park a goroutine, not a thread.
-
+ 
  pub mod timer;
++pub mod grpc_stream;
 +pub mod transport;
-
+ 
  use std::future::Future;
  use std::pin::Pin;
-@@ -72,13 +73,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +74,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -85,7 +100,7 @@ index 5be9b58..bd421df 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +120,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +121,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -95,6 +110,308 @@ index 5be9b58..bd421df 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
+diff --git a/src/go/grpc_stream.rs b/src/go/grpc_stream.rs
+new file mode 100644
+index 0000000..5c50299
+--- /dev/null
++++ b/src/go/grpc_stream.rs
+@@ -0,0 +1,296 @@
++//! A bidirectional gRPC stream on the embedder's own HTTP/2 connection:
++//! grpc-go's `clientStream` over its `http2Client`. The caller writes and
++//! reads length-prefixed messages on the `h2` stream itself, with no request
++//! encoder, body pipe or response decoder task between it and the
++//! connection. client-go's `batchSendLoop` writes each `BatchCommandsRequest`
++//! to its stream the same way, and its `batchRecvLoop` reads the responses.
++
++use std::future::Future;
++use std::marker::PhantomData;
++use std::pin::Pin;
++use std::task::{Context, Poll};
++
++use bytes::{Buf, BufMut, Bytes, BytesMut};
++use futures::future::{poll_fn, BoxFuture};
++use futures::Stream;
++use tonic::codegen::http;
++use tonic::Status;
++
++/// A stream an embedder's channel opened: the request's send half, and its
++/// response (headers, then the body) to come.
++pub struct RawStream {
++    pub send: h2::SendStream<Bytes>,
++    pub response: h2::client::ResponseFuture,
++}
++
++/// Opens a [`RawStream`] for a request whose URI carries only the method's
++/// path; the embedder adds its connection's scheme and authority.
++pub type RawOpen = BoxFuture<'static, Result<RawStream, Status>>;
++
++/// gRPC's message prefix: one compression flag byte, then the length (u32,
++/// big-endian).
++const PREFIX_LEN: usize = 5;
++
++/// The client's half that writes messages (grpc-go `clientStream.SendMsg`).
++pub(crate) struct GrpcWriter {
++    send: h2::SendStream<Bytes>,
++    buf: BytesMut,
++}
++
++impl GrpcWriter {
++    pub(crate) fn new(send: h2::SendStream<Bytes>) -> Self {
++        Self { send, buf: BytesMut::new() }
++    }
++
++    /// Encodes `message` with its gRPC prefix and hands it to the stream once
++    /// the stream has send capacity: a peer that stops reading holds the
++    /// writer here (HTTP/2 flow control), as grpc-go's writer waits on its
++    /// stream quota, instead of the frames piling up in memory.
++    pub(crate) async fn write<M: prost::Message>(&mut self, message: &M) -> Result<(), Status> {
++        let len = message.encoded_len();
++        let prefix_len = u32::try_from(len)
++            .map_err(|_| Status::resource_exhausted(format!("message of {len} bytes exceeds the gRPC limit")))?;
++        self.buf.reserve(PREFIX_LEN + len);
++        self.buf.put_u8(0);
++        self.buf.put_u32(prefix_len);
++        message
++            .encode(&mut self.buf)
++            .map_err(|error| Status::internal(error.to_string()))?;
++        let frame = self.buf.split().freeze();
++        if self.send.capacity() == 0 {
++            self.send.reserve_capacity(frame.len());
++            while self.send.capacity() == 0 {
++                match poll_fn(|cx| self.send.poll_capacity(cx)).await {
++                    Some(Ok(_)) => {}
++                    Some(Err(error)) => return Err(h2_status(error)),
++                    None => return Err(Status::unavailable("the stream closed while waiting to send")),
++                }
++            }
++        }
++        self.send.send_data(frame, false).map_err(h2_status)
++    }
++}
++
++enum ReaderState {
++    Headers(h2::client::ResponseFuture),
++    Body(h2::RecvStream),
++    Trailers(h2::RecvStream),
++    Done,
++}
++
++/// The headers a raw stream's request carries beside the caller's metadata
++/// (grpc-go's `http2Client.createHeaderFields`): a gRPC call, trailers
++/// expected, gzip accepted for responses as tonic's and grpc-go's clients
++/// accept it.
++pub(crate) fn grpc_request_headers(headers: &mut http::HeaderMap) {
++    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/grpc"));
++    headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
++    headers.insert("grpc-accept-encoding", http::HeaderValue::from_static("gzip"));
++}
++
++/// The client's half that reads messages (grpc-go `clientStream.RecvMsg`):
++/// the response's headers, its length-prefixed messages, then the gRPC
++/// status in its trailers (or in its headers, for a trailers-only answer).
++pub(crate) struct GrpcReader<M> {
++    state: ReaderState,
++    buf: BytesMut,
++    max_message_size: usize,
++    /// The response's `grpc-encoding` is gzip: its compressed messages are.
++    gzip: bool,
++    message: PhantomData<fn() -> M>,
++}
++
++impl<M> GrpcReader<M> {
++    pub(crate) fn new(response: h2::client::ResponseFuture, max_message_size: usize) -> Self {
++        Self { state: ReaderState::Headers(response), buf: BytesMut::new(), max_message_size, gzip: false, message: PhantomData }
++    }
++}
++
++/// The next whole message in `buf`, if one has arrived; a compressed one is
++/// gunzipped when the response's encoding is gzip.
++fn decode_buffered<M: prost::Message + Default>(
++    buf: &mut BytesMut,
++    max_message_size: usize,
++    gzip: bool,
++) -> Option<Result<M, Status>> {
++    if buf.len() < PREFIX_LEN {
++        return None;
++    }
++    let compressed = buf[0];
++    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
++    if len > max_message_size {
++        return Some(Err(Status::out_of_range(format!(
++            "decoded message length too large: found {len} bytes, the limit is: {max_message_size} bytes"
++        ))));
++    }
++    if buf.len() < PREFIX_LEN + len {
++        return None;
++    }
++    buf.advance(PREFIX_LEN);
++    let message = buf.split_to(len).freeze();
++    if compressed == 0 {
++        return Some(M::decode(message).map_err(|error| Status::internal(error.to_string())));
++    }
++    if !gzip {
++        return Some(Err(Status::internal("a compressed message on a stream without grpc-encoding")));
++    }
++    let mut plain = Vec::new();
++    let read = std::io::Read::read_to_end(
++        &mut std::io::Read::take(flate2::read::GzDecoder::new(&message[..]), (max_message_size as u64).saturating_add(1)),
++        &mut plain,
++    );
++    match read {
++        Err(error) => Some(Err(Status::internal(format!("gzip decompression failed: {error}")))),
++        Ok(len) if len > max_message_size => Some(Err(Status::out_of_range(format!(
++            "decompressed message length too large: the limit is {max_message_size} bytes"
++        )))),
++        Ok(_) => Some(M::decode(&plain[..]).map_err(|error| Status::internal(error.to_string()))),
++    }
++}
++
++impl<M: prost::Message + Default> Stream for GrpcReader<M> {
++    type Item = Result<M, Status>;
++
++    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
++        let this = self.get_mut();
++        loop {
++            match &mut this.state {
++                ReaderState::Headers(response) => match Pin::new(response).poll(cx) {
++                    Poll::Pending => return Poll::Pending,
++                    Poll::Ready(Err(error)) => {
++                        this.state = ReaderState::Done;
++                        return Poll::Ready(Some(Err(h2_status(error))));
++                    }
++                    Poll::Ready(Ok(response)) => {
++                        let (parts, body) = response.into_parts();
++                        if parts.status != http::StatusCode::OK {
++                            this.state = ReaderState::Done;
++                            return Poll::Ready(Some(Err(Status::unknown(format!(
++                                "grpc stream answered with HTTP status {}",
++                                parts.status
++                            )))));
++                        }
++                        // A trailers-only answer: the status is in the headers.
++                        if let Some(status) = Status::from_header_map(&parts.headers) {
++                            this.state = ReaderState::Done;
++                            return Poll::Ready((status.code() != tonic::Code::Ok).then_some(Err(status)));
++                        }
++                        this.gzip = parts.headers.get("grpc-encoding").is_some_and(|encoding| encoding == "gzip");
++                        this.state = ReaderState::Body(body);
++                    }
++                },
++                ReaderState::Body(body) => {
++                    if let Some(message) = decode_buffered(&mut this.buf, this.max_message_size, this.gzip) {
++                        if message.is_err() {
++                            this.state = ReaderState::Done;
++                        }
++                        return Poll::Ready(Some(message));
++                    }
++                    match body.poll_data(cx) {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(Some(Ok(chunk))) => {
++                            // Read: the peer may send as much again.
++                            let _ = body.flow_control().release_capacity(chunk.len());
++                            this.buf.extend_from_slice(&chunk);
++                        }
++                        Poll::Ready(Some(Err(error))) => {
++                            this.state = ReaderState::Done;
++                            return Poll::Ready(Some(Err(h2_status(error))));
++                        }
++                        Poll::Ready(None) => {
++                            let ReaderState::Body(body) = std::mem::replace(&mut this.state, ReaderState::Done) else {
++                                unreachable!("in the body state")
++                            };
++                            this.state = ReaderState::Trailers(body);
++                        }
++                    }
++                }
++                ReaderState::Trailers(body) => {
++                    let trailers = match body.poll_trailers(cx) {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(trailers) => trailers,
++                    };
++                    this.state = ReaderState::Done;
++                    let status = match trailers {
++                        Ok(Some(trailers)) => Status::from_header_map(&trailers)
++                            .unwrap_or_else(|| Status::internal("grpc stream trailers carry no grpc-status")),
++                        Ok(None) => Status::internal("grpc stream ended without trailers"),
++                        Err(error) => h2_status(error),
++                    };
++                    if status.code() == tonic::Code::Ok && !this.buf.is_empty() {
++                        return Poll::Ready(Some(Err(Status::internal("grpc stream ended inside a message"))));
++                    }
++                    return Poll::Ready((status.code() != tonic::Code::Ok).then_some(Err(status)));
++                }
++                ReaderState::Done => return Poll::Ready(None),
++            }
++        }
++    }
++}
++
++/// An `h2` error as the gRPC status tonic reports for it (a reset stream or
++/// a GOAWAY by its reason, a broken connection as unavailable).
++fn h2_status(error: h2::Error) -> Status {
++    Status::from_error(Box::new(error))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn frame(message: &[u8]) -> BytesMut {
++        let mut buf = BytesMut::new();
++        buf.put_u8(0);
++        buf.put_u32(message.len() as u32);
++        buf.extend_from_slice(message);
++        buf
++    }
++
++    type Get = crate::proto::kvrpcpb::GetResponse;
++
++    /// A message split across the prefix waits for the rest, then decodes;
++    /// two in one buffer come out one at a time.
++    #[test]
++    fn buffered_messages_decode_whole_and_in_order() {
++        use prost::Message as _;
++        let first = crate::proto::kvrpcpb::GetResponse { value: b"a".to_vec(), ..Default::default() };
++        let second = crate::proto::kvrpcpb::GetResponse { value: b"bc".to_vec(), ..Default::default() };
++        let mut both = frame(&first.encode_to_vec());
++        both.extend_from_slice(&frame(&second.encode_to_vec()));
++        let mut buf = both.split_to(3);
++        assert!(decode_buffered::<Get>(&mut buf, usize::MAX, false).is_none());
++        buf.extend_from_slice(&both);
++        assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, false).unwrap().unwrap(), first);
++        assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, false).unwrap().unwrap(), second);
++        assert!(decode_buffered::<Get>(&mut buf, usize::MAX, false).is_none());
++    }
++
++    /// A length over the client's decoding limit fails as tonic's does.
++    #[test]
++    fn a_message_over_the_decoding_limit_is_out_of_range() {
++        let error = decode_buffered::<Get>(&mut frame(&[0; 8]), 4, false).unwrap().unwrap_err();
++        assert_eq!(error.code(), tonic::Code::OutOfRange);
++    }
++
++    /// A gzip-compressed message on a gzip stream decodes.
++    #[test]
++    fn a_gzip_message_decodes_on_a_gzip_stream() {
++        use prost::Message as _;
++        use std::io::Write as _;
++        let message = crate::proto::kvrpcpb::GetResponse { value: b"zipped".to_vec(), ..Default::default() };
++        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
++        gz.write_all(&message.encode_to_vec()).unwrap();
++        let mut buf = frame(&gz.finish().unwrap());
++        buf[0] = 1;
++        assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, true).unwrap().unwrap(), message);
++    }
++
++    /// A compressed message on a stream that asked for none is an error, not
++    /// garbage decoded as protobuf.
++    #[test]
++    fn a_compressed_message_is_rejected() {
++        let mut buf = frame(&[]);
++        buf[0] = 1;
++        assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, false).unwrap().unwrap_err().code(), tonic::Code::Internal);
++    }
++}
 diff --git a/src/go/timer.rs b/src/go/timer.rs
 index 9d090ee..e3af4ed 100644
 --- a/src/go/timer.rs
@@ -115,10 +432,10 @@ index 9d090ee..e3af4ed 100644
      std::future::poll_fn(|cx| {
 diff --git a/src/go/transport.rs b/src/go/transport.rs
 new file mode 100644
-index 0000000..dfd254a
+index 0000000..d1a6c44
 --- /dev/null
 +++ b/src/go/transport.rs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,141 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
 +//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
@@ -185,6 +502,26 @@ index 0000000..dfd254a
 +pub enum Channel {
 +    Tonic(tonic::transport::Channel),
 +    Shared(Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>),
++    /// An embedder's channel that also opens bidirectional streams on its
++    /// own HTTP/2 connection for the client to drive itself
++    /// ([`super::grpc_stream`]): BatchCommands writes and reads them with no
++    /// task between it and the connection.
++    Streams {
++        call: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
++        open: Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>,
++    },
++}
++
++impl Channel {
++    /// The channel's raw stream opener, when it has one.
++    pub(crate) fn raw_streams(
++        &self,
++    ) -> Option<&Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>> {
++        match self {
++            Self::Streams { open, .. } => Some(open),
++            Self::Tonic(_) | Self::Shared(_) => None,
++        }
++    }
 +}
 +
 +impl From<tonic::transport::Channel> for Channel {
@@ -201,7 +538,7 @@ index 0000000..dfd254a
 +    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StdError>> {
 +        match self {
 +            Self::Tonic(channel) => channel.poll_ready(cx).map_err(Into::into),
-+            Self::Shared(_) => Poll::Ready(Ok(())),
++            Self::Shared(_) | Self::Streams { .. } => Poll::Ready(Ok(())),
 +        }
 +    }
 +
@@ -211,7 +548,7 @@ index 0000000..dfd254a
 +                let response = channel.call(req);
 +                Box::pin(async move { response.await.map_err(Into::into) })
 +            }
-+            Self::Shared(send) => send(req),
++            Self::Shared(send) | Self::Streams { call: send, .. } => send(req),
 +        }
 +    }
 +}
@@ -241,10 +578,10 @@ index 0000000..dfd254a
 +    }
 +}
 diff --git a/src/interceptor.rs b/src/interceptor.rs
-index 608c875..b38ae0b 100644
+index 99a71d3..2ddeca9 100644
 --- a/src/interceptor.rs
 +++ b/src/interceptor.rs
-@@ -469,7 +469,7 @@ mod tests {
+@@ -477,7 +477,7 @@ mod tests {
      impl Request for TestRequest {
          async fn dispatch(
              &self,
@@ -280,7 +617,7 @@ index 69c7616..5df5c8e 100644
  use std::time::Duration;
 -use tonic::transport::Channel;
 +use crate::go::transport::Channel;
-
+ 
  const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
  const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
 diff --git a/src/request/mod.rs b/src/request/mod.rs
@@ -289,18 +626,51 @@ index d224ce0..f90ecaa 100644
 +++ b/src/request/mod.rs
 @@ -160,7 +160,7 @@ mod test {
      use std::time::Duration;
-
+ 
      use async_trait::async_trait;
 -    use tonic::transport::Channel;
 +    use crate::go::transport::Channel;
-
+ 
      use super::*;
      use crate::mock::MockKvClient;
 diff --git a/src/store/batch.rs b/src/store/batch.rs
-index 58e06c6..510e7ae 100644
+index e39d368..2418f1d 100644
 --- a/src/store/batch.rs
 +++ b/src/store/batch.rs
-@@ -1347,7 +1347,9 @@ impl BatchCommandsWorker {
+@@ -1124,7 +1124,7 @@ impl BatchCommandGroup {
+     pub(crate) async fn publish(
+         self,
+         pending: &BatchPendingResponses,
+-        outbound: &mpsc::Sender<tikvpb::BatchCommandsRequest>,
++        outbound: &mut BatchOutbound,
+         target: &str,
+         connection_index: usize,
+     ) -> Result<()> {
+@@ -1141,7 +1141,7 @@ impl BatchCommandGroup {
+     async fn publish_with_labels(
+         mut self,
+         pending: &BatchPendingResponses,
+-        outbound: &mpsc::Sender<tikvpb::BatchCommandsRequest>,
++        outbound: &mut BatchOutbound,
+         target: &str,
+         stream_labels: &Arc<BatchStreamMetricLabels>,
+     ) -> Result<()> {
+@@ -1189,13 +1189,7 @@ impl BatchCommandGroup {
+             .map_or(0, |duration| {
+                 u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+             });
+-        let send_result = match outbound.try_send(self.request) {
+-            Ok(()) => Ok(()),
+-            Err(mpsc::error::TrySendError::Full(request)) => {
+-                outbound.send(request).await.map_err(|err| err.0)
+-            }
+-            Err(mpsc::error::TrySendError::Closed(request)) => Err(request),
+-        };
++        let send_result = outbound.send(self.request).await;
+         if let Err(failed_request) = send_result {
+             let failed_ids = failed_request.request_ids;
+             let error =
+@@ -1347,7 +1341,9 @@ impl BatchCommandsWorker {
                  entry.fail(|| Error::StringError("batch client closed".to_owned()));
                  return Ok(submission);
              }
@@ -311,7 +681,89 @@ index 58e06c6..510e7ae 100644
          };
          match reservation {
              Ok(Ok(permit)) => permit.send(entry),
-@@ -1911,7 +1913,7 @@ impl BatchCommandsStream {
+@@ -1849,7 +1845,68 @@ pub(crate) struct BatchCommandsStream {
+ }
+ 
+ struct BatchStreamState {
+-    outbound: Option<mpsc::Sender<tikvpb::BatchCommandsRequest>>,
++    outbound: Option<BatchOutbound>,
++}
++
++/// Where a stream's published requests go.
++pub(crate) enum BatchOutbound {
++    /// tonic's request stream, on a channel that opens no raw streams.
++    Queue(mpsc::Sender<tikvpb::BatchCommandsRequest>),
++    /// A raw stream being opened: requests published meanwhile wait here and
++    /// are written first once it opens, as they wait in tonic's queue.
++    Opening(Vec<tikvpb::BatchCommandsRequest>),
++    /// The open raw stream, written directly (client-go `batchSendLoop`'s
++    /// `stream.Send`).
++    Direct(crate::go::grpc_stream::GrpcWriter),
++}
++
++impl BatchOutbound {
++    /// Sends `request`, or hands it back when the stream is gone.
++    async fn send(
++        &mut self,
++        request: tikvpb::BatchCommandsRequest,
++    ) -> std::result::Result<(), tikvpb::BatchCommandsRequest> {
++        match self {
++            Self::Queue(outbound) => match outbound.try_send(request) {
++                Ok(()) => Ok(()),
++                Err(mpsc::error::TrySendError::Full(request)) => {
++                    outbound.send(request).await.map_err(|err| err.0)
++                }
++                Err(mpsc::error::TrySendError::Closed(request)) => Err(request),
++            },
++            Self::Opening(waiting) => {
++                waiting.push(request);
++                Ok(())
++            }
++            Self::Direct(writer) => match writer.write(&request).await {
++                Ok(()) => Ok(()),
++                Err(status) => {
++                    log::debug!(error:% = status; "BatchCommands stream write failed");
++                    Err(request)
++                }
++            },
++        }
++    }
++}
++
++/// A stream's responses: tonic's decoder, or a raw stream's reader.
++pub(crate) enum BatchResponses {
++    Tonic(tonic::codec::Streaming<tikvpb::BatchCommandsResponse>),
++    Direct(crate::go::grpc_stream::GrpcReader<tikvpb::BatchCommandsResponse>),
++}
++
++impl futures::Stream for BatchResponses {
++    type Item = std::result::Result<tikvpb::BatchCommandsResponse, tonic::Status>;
++
++    fn poll_next(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<Option<Self::Item>> {
++        match self.get_mut() {
++            Self::Tonic(responses) => std::pin::Pin::new(responses).poll_next(cx),
++            Self::Direct(responses) => std::pin::Pin::new(responses).poll_next(cx),
++        }
++    }
+ }
+ 
+ async fn begin_batch_recovery(
+@@ -1869,9 +1926,10 @@ async fn begin_batch_recovery(
+     reconnect_guard
+ }
+ 
++/// A stream's opening: on a raw stream, its writer too.
+ type BatchOpenFuture = futures::future::BoxFuture<
+     'static,
+-    Result<tonic::codec::Streaming<tikvpb::BatchCommandsResponse>>,
++    Result<(Option<crate::go::grpc_stream::GrpcWriter>, BatchResponses)>,
+ >;
+ 
+ impl BatchCommandsStream {
+@@ -1920,7 +1978,7 @@ impl BatchCommandsStream {
              event_listener,
              responses,
          );
@@ -320,18 +772,115 @@ index 58e06c6..510e7ae 100644
              Ok(task) => LoopTask::Go(task),
              Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
          };
-@@ -2265,8 +2267,7 @@ impl BatchCommandsDispatcher {
+@@ -1951,7 +2009,15 @@ impl BatchCommandsStream {
+         connection_index: usize,
+         forwarded_host: &str,
+         queue_capacity: usize,
+-    ) -> (mpsc::Sender<tikvpb::BatchCommandsRequest>, BatchOpenFuture) {
++    ) -> (BatchOutbound, BatchOpenFuture) {
++        if let Some(open) = client.open_raw_batch_commands_on(connection_index, forwarded_host) {
++            let opening = async move {
++                let (writer, reader) = open.await?;
++                Ok((Some(writer), BatchResponses::Direct(reader)))
++            }
++            .boxed();
++            return (BatchOutbound::Opening(Vec::new()), opening);
++        }
+         let (outbound, inbound) = mpsc::channel(queue_capacity);
+         let requests = futures::stream::unfold(inbound, |mut inbound| async move {
+             inbound.recv().await.map(|request| (request, inbound))
+@@ -1962,9 +2028,32 @@ impl BatchCommandsStream {
+             client
+                 .open_batch_commands_on(connection_index, &forwarded_host, requests)
+                 .await
++                .map(|responses| (None, BatchResponses::Tonic(responses)))
+         }
+         .boxed();
+-        (outbound, responses)
++        (BatchOutbound::Queue(outbound), responses)
++    }
++
++    /// A raw stream opened: the requests published while it opened are
++    /// written first, in order, under the state lock (publishers wait), then
++    /// the writer takes their place.
++    async fn start_writing(
++        state: &AsyncMutex<BatchStreamState>,
++        mut writer: crate::go::grpc_stream::GrpcWriter,
++    ) -> Result<()> {
++        let mut state = state.lock().await;
++        let waiting = match state.outbound.take() {
++            Some(BatchOutbound::Opening(waiting)) => waiting,
++            other => {
++                state.outbound = other;
++                Vec::new()
++            }
++        };
++        for request in waiting {
++            writer.write(&request).await.map_err(crate::Error::from)?;
++        }
++        state.outbound = Some(BatchOutbound::Direct(writer));
++        Ok(())
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -1989,7 +2078,26 @@ impl BatchCommandsStream {
+         let mut observed_epoch = connection_epoch.load(Ordering::Acquire);
+         loop {
+             let failure = match opening.await {
+-                Ok(responses) => {
++                Ok((Some(writer), responses)) => match Self::start_writing(&state, writer).await {
++                    Ok(()) => match run_batch_receive_loop_recovering_panics(
++                        responses,
++                        pending.clone(),
++                        forwarded_host.clone(),
++                        &target,
++                        connection_index,
++                        progress.clone(),
++                        cancellation.clone(),
++                        transport_layer_load.clone(),
++                        event_listener.clone(),
++                    )
++                    .await
++                    {
++                        BatchReceiveLoopExit::Stopped => return,
++                        BatchReceiveLoopExit::Failed(error) => error,
++                    },
++                    Err(error) => error,
++                },
++                Ok((None, responses)) => {
+                     match run_batch_receive_loop_recovering_panics(
+                         responses,
+                         pending.clone(),
+@@ -2117,7 +2225,7 @@ impl BatchCommandsStream {
+             "BatchCommands group must use its matching forwarding stream"
+         );
+         loop {
+-            let state = match self.state.try_lock() {
++            let mut state = match self.state.try_lock() {
+                 Ok(guard) => guard,
+                 Err(_) => self.state.lock().await,
+             };
+@@ -2126,7 +2234,7 @@ impl BatchCommandsStream {
+                 group.fail(|| Error::StringError("batch client closed".to_owned()));
+                 return Err(Error::StringError("batch client closed".to_owned()));
+             }
+-            if let Some(outbound) = state.outbound.as_ref() {
++            if let Some(outbound) = state.outbound.as_mut() {
+                 // Holding the state lock across `send` prevents a receive
+                 // failure from retiring the old generation between request-ID
+                 // publication and the outbound handoff.
+@@ -2274,8 +2382,7 @@ impl BatchCommandsDispatcher {
                          ),
                      );
                      let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
 -                    let idle_sleep = tokio::time::sleep_until(idle_deadline);
 -                    tokio::pin!(idle_sleep);
 +                    let mut idle_sleep = crate::go::transport::sleep_until(idle_deadline);
-                     loop {
-                         collected.reset();
-                         let send_loop_started = Instant::now();
-@@ -2299,7 +2300,7 @@ impl BatchCommandsDispatcher {
-                                 _ = dispatcher.cancellation.cancelled() => None,
+                     // One wait for the close, kept across the loop's turns
+                     // (each of its exits returns): a new one per turn would
+                     // register with the cancellation again each time.
+@@ -2313,7 +2420,7 @@ impl BatchCommandsDispatcher {
+                                 _ = &mut cancelled => None,
                                  _ = &mut idle_sleep => {
                                      if tokio::time::Instant::now() < idle_deadline {
 -                                        idle_sleep.as_mut().reset(idle_deadline);
@@ -339,7 +888,7 @@ index 58e06c6..510e7ae 100644
                                          continue;
                                      }
                                      idle = true;
-@@ -2397,8 +2398,8 @@ impl BatchCommandsDispatcher {
+@@ -2411,8 +2518,8 @@ impl BatchCommandsDispatcher {
                  crate::stats::increment_batch_send_loop_panic();
              }
          };
@@ -350,7 +899,7 @@ index 58e06c6..510e7ae 100644
                  Ok(task) => LoopTask::Go(task),
                  Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
              }
-@@ -3448,8 +3449,8 @@ mod tests {
+@@ -3462,8 +3569,8 @@ mod tests {
      async fn slow_pending_request_lines_are_per_connection_with_progress() {
          crate::logutil::test_capture::install();
          let clients = vec![
@@ -361,7 +910,7 @@ index 58e06c6..510e7ae 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3519,8 +3520,8 @@ mod tests {
+@@ -3533,8 +3640,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_limit_concurrency() {
          let clients = vec![
@@ -372,7 +921,7 @@ index 58e06c6..510e7ae 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3573,8 +3574,8 @@ mod tests {
+@@ -3587,8 +3694,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_send_when_reconnect() {
          let clients = vec![
@@ -383,7 +932,16 @@ index 58e06c6..510e7ae 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3670,7 +3671,7 @@ mod tests {
+@@ -3612,7 +3719,7 @@ mod tests {
+         let active_sender = reconnect_gate.clone().lock_owned().await;
+         let (outbound, _inbound) = mpsc::channel(1);
+         let state = Arc::new(AsyncMutex::new(BatchStreamState {
+-            outbound: Some(outbound),
++            outbound: Some(BatchOutbound::Queue(outbound)),
+         }));
+         let ready = Arc::new(tokio::sync::Notify::new());
+         let recovery = tokio::spawn({
+@@ -3684,7 +3791,7 @@ mod tests {
      async fn source_request_deadline_includes_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -392,7 +950,7 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3712,7 +3713,7 @@ mod tests {
+@@ -3726,7 +3833,7 @@ mod tests {
      async fn source_close_interrupts_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -401,7 +959,7 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3924,7 +3925,7 @@ mod tests {
+@@ -3938,7 +4045,7 @@ mod tests {
      #[tokio::test]
      async fn source_batch_dispatcher_construction_uses_client_configuration() {
          let clients = vec![TikvClient::new(
@@ -410,7 +968,7 @@ index 58e06c6..510e7ae 100644
          )];
          let client = KvRpcClient::new(clients, Duration::from_secs(1));
          let mut config = crate::config::TiKvClient::default();
-@@ -3943,7 +3944,7 @@ mod tests {
+@@ -3957,7 +4064,7 @@ mod tests {
      async fn source_epoch_retires_only_the_recovery_leader_when_reopen_cannot_finish() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -419,7 +977,34 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4322,7 +4323,7 @@ mod tests {
+@@ -4263,7 +4370,7 @@ mod tests {
+         assert!(forwarded.is_empty());
+         group
+             .expect("direct group")
+-            .publish(&pending, &outbound, target, connection_index)
++            .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), target, connection_index)
+             .await
+             .expect("open request stream channel");
+         let request = receiver.recv().await.expect("published request");
+@@ -4287,7 +4394,7 @@ mod tests {
+         assert!(matches!(
+             group
+                 .expect("second direct group")
+-                .publish(&pending, &outbound, target, connection_index)
++                .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), target, connection_index)
+                 .await,
+             Err(Error::StringError(message)) if message == "BatchCommands stream request channel closed"
+         ));
+@@ -4318,7 +4425,7 @@ mod tests {
+         let (outbound, _receiver) = mpsc::channel(1);
+         group
+             .expect("first group")
+-            .publish(&pending, &outbound, "test", 0)
++            .publish(&pending, &mut BatchOutbound::Queue(outbound.clone()), "test", 0)
+             .await
+             .expect("publish first request");
+ 
+@@ -4337,7 +4444,7 @@ mod tests {
      async fn source_test_send_request_async_and_close_client_on_handle() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -428,7 +1013,7 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4349,7 +4350,7 @@ mod tests {
+@@ -4364,7 +4471,7 @@ mod tests {
      async fn source_idle_batch_worker_retires_its_pool_before_the_next_submission() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -437,7 +1022,7 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          )
-@@ -4379,7 +4380,7 @@ mod tests {
+@@ -4394,7 +4501,7 @@ mod tests {
      async fn the_homes_of_a_store_serve_one_queue() {
          let pool = || {
              KvRpcClient::new(
@@ -446,7 +1031,7 @@ index 58e06c6..510e7ae 100644
                  Duration::from_secs(1),
              )
              .with_connection_info("127.0.0.1:1".to_owned(), 1)
-@@ -4431,7 +4432,7 @@ mod tests {
+@@ -4446,7 +4553,7 @@ mod tests {
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
              KvRpcClient::new(
                  vec![TikvClient::new(
@@ -455,7 +1040,7 @@ index 58e06c6..510e7ae 100644
                  )],
                  Duration::from_secs(1),
              ),
-@@ -4821,7 +4822,7 @@ mod tests {
+@@ -4836,7 +4943,7 @@ mod tests {
      async fn source_send_loop_recovers_panics_and_keeps_collecting() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -464,7 +1049,7 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4871,7 +4872,7 @@ mod tests {
+@@ -4886,7 +4993,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -473,7 +1058,7 @@ index 58e06c6..510e7ae 100644
              4,
          ));
          let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
-@@ -4899,7 +4900,7 @@ mod tests {
+@@ -4914,7 +5021,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -482,7 +1067,7 @@ index 58e06c6..510e7ae 100644
              4,
          ));
          dispatcher
-@@ -4965,7 +4966,7 @@ mod tests {
+@@ -4980,7 +5087,7 @@ mod tests {
      async fn source_go_integration_tests_health_feedback_test_TestGetHealthFeedback() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -491,8 +1076,8 @@ index 58e06c6..510e7ae 100644
              )],
              Duration::from_secs(1),
          );
-@@ -5090,8 +5091,8 @@ mod tests {
-
+@@ -5105,8 +5212,8 @@ mod tests {
+ 
          let client = KvRpcClient::new(
              vec![
 -                TikvClient::new(channel.clone()),
@@ -502,9 +1087,9 @@ index 58e06c6..510e7ae 100644
              ],
              Duration::from_secs(1),
          );
-@@ -5142,7 +5143,7 @@ mod tests {
+@@ -5157,7 +5264,7 @@ mod tests {
          );
-
+ 
          let direct_client = KvRpcClient::new(
 -            vec![TikvClient::new(channel.clone())],
 +            vec![TikvClient::new(channel.clone().into())],
@@ -512,7 +1097,7 @@ index 58e06c6..510e7ae 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 132bcb9..f915f25 100644
+index 5fe4d45..543f0b2 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -523,8 +1108,8 @@ index 132bcb9..f915f25 100644
 +use crate::go::transport::Channel;
  use tonic::IntoRequest;
  use tonic::Request as TonicRequest;
-
-@@ -194,36 +194,46 @@ impl TikvConnect {
+ 
+@@ -197,36 +197,46 @@ impl TikvConnect {
          let mut debug_clients = Vec::with_capacity(connection_count);
          let mut channels = Vec::with_capacity(connection_count);
          for _ in 0..connection_count {
@@ -601,7 +1186,7 @@ index 132bcb9..f915f25 100644
              clients.push(client);
              debug_clients.push(debug_client);
              channels.push(channel);
-@@ -362,6 +372,11 @@ impl KvConnect for TikvConnect {
+@@ -365,6 +375,11 @@ impl KvConnect for TikvConnect {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -613,7 +1198,7 @@ index 132bcb9..f915f25 100644
      use serial_test::serial;
      use std::convert::Infallible;
      use std::sync::atomic::AtomicUsize;
-@@ -506,7 +521,7 @@ mod tests {
+@@ -509,7 +524,7 @@ mod tests {
      async fn a_pool_resolves_a_stores_metrics_once() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -622,16 +1207,16 @@ index 132bcb9..f915f25 100644
              )],
              Duration::from_secs(1),
          );
-@@ -551,7 +566,7 @@ mod tests {
+@@ -554,7 +569,7 @@ mod tests {
              .connect()
              .await
              .unwrap();
 -        let client = KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1))
 +        let client = KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1))
              .with_open_tracing(true);
-
+ 
          client
-@@ -688,9 +703,7 @@ mod tests {
+@@ -691,9 +706,7 @@ mod tests {
              Ok(())
          })));
          let rpc = KvRpcClient::new(
@@ -642,7 +1227,7 @@ index 132bcb9..f915f25 100644
              Duration::from_secs(1),
          );
          rpc.dispatch_with_forwarded_host(
-@@ -728,9 +741,7 @@ mod tests {
+@@ -731,9 +744,7 @@ mod tests {
          })));
          let client = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -653,7 +1238,7 @@ index 132bcb9..f915f25 100644
                  Duration::from_secs(1),
              ),
              "store-stream".to_owned(),
-@@ -810,9 +821,7 @@ mod tests {
+@@ -813,9 +824,7 @@ mod tests {
          })));
          let rpc = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -664,7 +1249,7 @@ index 132bcb9..f915f25 100644
                  Duration::from_secs(1),
              ),
              "store-a".to_owned(),
-@@ -868,7 +877,7 @@ mod tests {
+@@ -871,7 +880,7 @@ mod tests {
      async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -673,7 +1258,7 @@ index 132bcb9..f915f25 100644
              )],
              Duration::from_secs(1),
          );
-@@ -897,7 +906,7 @@ mod tests {
+@@ -900,7 +909,7 @@ mod tests {
          for batch in [false, true] {
              let client = KvRpcClient::new(
                  vec![TikvClient::new(
@@ -682,7 +1267,7 @@ index 132bcb9..f915f25 100644
                  )],
                  Duration::from_secs(1),
              );
-@@ -958,9 +967,7 @@ mod tests {
+@@ -961,9 +970,7 @@ mod tests {
          })));
          let client = KvRpcClient::new(
              vec![
@@ -693,7 +1278,7 @@ index 132bcb9..f915f25 100644
              ],
              Duration::from_secs(5),
          )
-@@ -991,7 +998,7 @@ mod tests {
+@@ -994,7 +1001,7 @@ mod tests {
      #[tokio::test]
      async fn source_test_conn() {
          let clients = (0..3)
@@ -702,7 +1287,7 @@ index 132bcb9..f915f25 100644
              .collect();
          let client = KvRpcClient::new(clients, Duration::from_secs(2));
          assert_eq!(
-@@ -1034,16 +1041,12 @@ mod tests {
+@@ -1037,16 +1044,12 @@ mod tests {
          let mut config = crate::config::TiKvClient::default();
          config.max_batch_size = 8;
          let client = KvRpcClient::new(
@@ -721,7 +1306,7 @@ index 132bcb9..f915f25 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&config);
-@@ -1178,9 +1181,7 @@ mod tests {
+@@ -1181,9 +1184,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -732,7 +1317,7 @@ index 132bcb9..f915f25 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1244,9 +1245,7 @@ mod tests {
+@@ -1247,9 +1248,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -743,7 +1328,7 @@ index 132bcb9..f915f25 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1364,8 +1363,8 @@ mod tests {
+@@ -1367,8 +1366,8 @@ mod tests {
              .await
              .unwrap();
          let client = KvRpcClient::new_with_debug_clients(
@@ -753,8 +1338,67 @@ index 132bcb9..f915f25 100644
 +            vec![DebugClient::new(channel.into())],
              Duration::from_secs(1),
          );
-
-@@ -2002,7 +2001,7 @@ impl KvRpcClient {
+ 
+@@ -1904,6 +1903,58 @@ impl KvRpcClient {
+         result
+     }
+ 
++    /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
++    /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
++    /// channel opens them and requests go uncompressed: the batch loop then
++    /// writes and reads the stream itself. `None` keeps tonic's stream.
++    pub(crate) fn open_raw_batch_commands_on(
++        &self,
++        connection_index: usize,
++        forwarded_host: &str,
++    ) -> Option<
++        impl std::future::Future<
++                Output = Result<(
++                    crate::go::grpc_stream::GrpcWriter,
++                    crate::go::grpc_stream::GrpcReader<crate::proto::tikvpb::BatchCommandsResponse>,
++                )>,
++            > + Send
++            + 'static,
++    > {
++        let connector = self.read_connector.as_ref()?;
++        if connector.send_gzip_requests {
++            return None;
++        }
++        let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
++        let max_message_size = connector.grpc_max_decoding_message_size;
++        let request = Self::batch_commands_request((), forwarded_host, connection_index);
++        let client = self.clone();
++        Some(async move {
++            let mut request = request?;
++            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), client.open_tracing_enable);
++            let mut headers = request.into_parts().0.into_headers();
++            crate::go::grpc_stream::grpc_request_headers(&mut headers);
++            let mut http_request = tonic::codegen::http::Request::post("/tikvpb.Tikv/BatchCommands")
++                .body(())
++                .expect("a static path is a valid request");
++            *http_request.headers_mut() = headers;
++            client.set_connection_state(connection_index, GrpcConnectionState::Connecting);
++            let opened = open(http_request).await;
++            client.set_connection_state(
++                connection_index,
++                if opened.is_ok() {
++                    GrpcConnectionState::Ready
++                } else {
++                    GrpcConnectionState::TransientFailure
++                },
++            );
++            let raw = opened.map_err(crate::Error::from)?;
++            Ok((
++                crate::go::grpc_stream::GrpcWriter::new(raw.send),
++                crate::go::grpc_stream::GrpcReader::new(raw.response, max_message_size),
++            ))
++        })
++    }
++
+     /// Dispatches a source request through a forwarding store. This is the
+     /// transport counterpart to client-go's `Request.ForwardedHost`; callers
+     /// that own a request wrapper can select a forwarded target without
+@@ -2025,7 +2076,7 @@ impl KvRpcClient {
              let forwarded_host = forwarded_host.to_owned();
              let collapser = RESOLVE_LOCK_COLLAPSER.clone();
              let spawned_flight = flight.clone();
@@ -763,10 +1407,10 @@ index 132bcb9..f915f25 100644
                  let result = client
                      .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                      .await
-@@ -2029,7 +2028,7 @@ impl KvRpcClient {
+@@ -2052,7 +2103,7 @@ impl KvRpcClient {
              });
          }
-
+ 
 -        let result = tokio::time::timeout(caller_timeout, flight.wait())
 +        let result = crate::go::transport::timeout(caller_timeout, flight.wait())
              .await
@@ -783,7 +1427,7 @@ index f61fb82..ab32f84 100644
 -use tonic::transport::Channel;
 +use crate::go::transport::Channel;
  use tonic::IntoRequest;
-
+ 
  use crate::proto::coprocessor;
 @@ -114,7 +114,7 @@ macro_rules! streaming_response {
                  let Some(stream) = self.stream.as_mut() else {

@@ -284,7 +284,6 @@ impl GoString {
         Some(Self(Self::inline_backing(bytes)))
     }
 
-    #[inline]
     fn inline_backing(bytes: &[u8]) -> GoStringBacking {
         if bytes.is_empty() {
             return GoStringBacking::Empty;
@@ -396,7 +395,6 @@ impl GoString {
         }
     }
 
-    #[inline]
     fn eq_str(&self, other: &str) -> bool {
         if let GoStringBacking::Utf8(text, range) = &self.0 {
             if range.len() != other.len() {
@@ -623,7 +621,6 @@ fn append_go_json_valid_utf8(output: &mut String, valid: &str) {
 }
 
 // A stop is ASCII or a UTF-8 lead byte, so it lies on a character boundary.
-#[inline]
 fn append_go_json_escapes(
     output: &mut String,
     valid: &str,
@@ -655,7 +652,6 @@ fn append_go_json_escapes(
     }
 }
 
-#[inline]
 fn json_ascii_escape(byte: u8) -> Option<&'static str> {
     Some(match byte {
         0..=31 => JSON_CONTROL_ESCAPES[byte as usize],
@@ -668,7 +664,6 @@ fn json_ascii_escape(byte: u8) -> Option<&'static str> {
     })
 }
 
-#[inline]
 fn json_word_stops(word: u64) -> u64 {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const LOW: u64 = 0x0101_0101_0101_0101;
@@ -691,7 +686,6 @@ fn json_word_stops(word: u64) -> u64 {
     ascii_stops | separators
 }
 
-#[inline]
 fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;

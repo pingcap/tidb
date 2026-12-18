@@ -43,7 +43,7 @@ pub type NativeCopSendFuture<'a> = std::pin::Pin<
 pub enum NativeCopSend {
     /// The native response and the address of the store that answered
     /// (client-go `rpcCtx.Addr`).
-    Response(CoprocessorResponse, Option<String>),
+    Response(CoprocessorResponse, Option<tikv_client::StoreAddr>),
     /// A region error the caller handles: the task's ranges are located again.
     RegionError(String),
 }

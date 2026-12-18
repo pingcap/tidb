@@ -129,7 +129,6 @@ impl ArenaBytes {
 type Owner = EitherCart<Rc<[Cell<u8>]>, Rc<Box<[Cell<u8>]>>>;
 type Backing = Yoke<&'static [Cell<u8>], Option<Owner>>;
 
-#[inline]
 fn new_storage(capacity: usize) -> Backing {
     if capacity == 0 {
         Yoke::new_owned(&[])

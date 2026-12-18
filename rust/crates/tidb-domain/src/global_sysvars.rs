@@ -558,7 +558,6 @@ impl GlobalSysvars {
         }
     }
 
-    #[inline]
     fn run_get_global_hook_at(&self, index: usize, name: &str) -> Option<String> {
         let word = index >> 6;
         if word < self.get_global_hook_bits.len()

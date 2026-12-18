@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_br::errors::{errorf, Result};
 use tidb_domain_core::domain::Domain;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, TikvTxn};
+use tidb_store_driver_txn::transaction::{TikvStorage, TikvTxn};
 use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Each snapshot read's deadline.
@@ -37,7 +37,7 @@ pub(crate) struct TikvBrieNode {
 impl TikvBrieNode {
     pub(crate) fn new(
         store: TikvStore,
-        opener: RealOptimisticTransactionOpener,
+        opener: TikvStorage,
         client: Arc<dyn tidb_kv::Client>,
         domain: Arc<Domain>,
     ) -> Self {
@@ -69,7 +69,7 @@ impl tidb_executor::brie::BrieNode for TikvBrieNode {
 /// Go `kv.Storage` / `tikv.Storage` of this node.
 struct BrStorage {
     store: TikvStore,
-    opener: Arc<RealOptimisticTransactionOpener>,
+    opener: Arc<TikvStorage>,
     client: Arc<dyn tidb_kv::Client>,
 }
 

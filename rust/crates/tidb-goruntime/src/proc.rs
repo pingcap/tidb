@@ -138,18 +138,29 @@ thread_local! {
     /// `THREAD_ENTERED`'s length as [`reconcile_entered`] last left it (the
     /// stack changes nowhere else until the thread exits).
     static THREAD_ENTERED_LEN: Cell<usize> = const { Cell::new(0) };
+    /// `THREAD_ENTERED`'s bottom runtime id when length is non-zero, so a
+    /// steady-state single-runtime resume skips borrowing the stack `RefCell`.
+    static THREAD_ENTERED_FIRST_ID: Cell<Option<tokio::runtime::Id>> = const { Cell::new(None) };
 }
 
 /// Puts the thread in exactly the runtimes `wanted` names, outermost first:
 /// it leaves those past their common prefix, innermost first, and enters the
 /// rest.
 fn reconcile_entered(wanted: &[Entered]) {
-    // The common resume: neither the goroutine nor the thread is in any
-    // runtime. One `const` thread-local read skips the stack's lazily
-    // initialized `RefCell` and the comparison.
-    if wanted.is_empty() && THREAD_ENTERED_LEN.get() == 0 {
+    let len = THREAD_ENTERED_LEN.get();
+    // The common resumes: neither the goroutine nor the thread is in any
+    // runtime, or both are already in the same single runtime. One `const`
+    // thread-local read skips the stack's lazily initialized `RefCell`.
+    if wanted.is_empty() && len == 0 {
         return;
     }
+    if wanted.len() == 1 && len == 1 && THREAD_ENTERED_FIRST_ID.get() == Some(wanted[0].id) {
+        return;
+    }
+    reconcile_entered_slow(wanted);
+}
+
+fn reconcile_entered_slow(wanted: &[Entered]) {
     THREAD_ENTERED.with(|thread| {
         let thread = &mut *thread.borrow_mut();
         let common =
@@ -169,6 +180,16 @@ fn reconcile_entered(wanted: &[Entered]) {
             thread.entered.push(ThreadEntered { _guard: guard, handle, id: runtime.id });
         }
         THREAD_ENTERED_LEN.set(thread.entered.len());
+        THREAD_ENTERED_FIRST_ID.set(thread.entered.first().map(|e| e.id));
+    });
+}
+
+fn leave_single_entered() {
+    THREAD_ENTERED.with(|thread| {
+        let thread = &mut *thread.borrow_mut();
+        thread.leave_innermost();
+        THREAD_ENTERED_LEN.set(thread.entered.len());
+        THREAD_ENTERED_FIRST_ID.set(thread.entered.first().map(|e| e.id));
     });
 }
 
@@ -317,11 +338,43 @@ thread_local! {
     static STACK_CACHE: std::cell::RefCell<Vec<(usize, DefaultStack, Box<Running>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Stacks mapped so far (the stack cache's misses).
+/// Stacks mapped so far (the misses of the stack cache and the pool).
 static STACKS_MAPPED: AtomicU64 = AtomicU64::new(0);
 
+/// How many stacks move between a worker's cache and [`STACK_POOL`] at once
+/// (Go `stackcacherefill` / `stackcacherelease` move half a cache).
+const STACK_POOL_BATCH: usize = STACK_CACHE_MAX / 2;
+
+/// Go's global stack pool (`stackpool`): the stacks a worker's full cache
+/// gave up, for any worker whose cache has none of a size. Goroutines end in
+/// bursts (one batch response completes a dozen requests' helpers) and start
+/// in bursts; without the pool each burst unmapped the stacks the next one
+/// mapped again, and every new stack faults in each page its goroutine
+/// touches (18 page faults per sysbench write transaction, 88% of them in
+/// client helper goroutines).
+///
+/// Go frees pooled stacks at a GC cycle; here sysmon unmaps the ones that
+/// went unused for a whole [`STACK_POOL_TRIM_TICKS`] period.
+struct StackPool {
+    /// Per stack size: the pooled stacks, and the fewest there were since
+    /// the last trim (that many were never needed in the period).
+    classes: Vec<(usize, Vec<(DefaultStack, Box<Running>)>, usize)>,
+}
+
+// SAFETY: a pooled stack is unused memory, and the state box with it was
+// emptied when its goroutine ended (no context, yielder, goroutine, locals,
+// runtime entries or waiter: `cache_stack`); the worker that takes the pair
+// makes the box its own (`Running::shared`) before a goroutine uses it.
+unsafe impl Send for StackPool {}
+
+static STACK_POOL: Mutex<StackPool> = Mutex::new(StackPool { classes: Vec::new() });
+
+/// Sysmon trims [`STACK_POOL`] every this many of its periods (10 s).
+const STACK_POOL_TRIM_TICKS: u64 = 1000;
+
 /// A stack for a goroutine of `stack_bytes`, with the emptied state box of
-/// the goroutine that last ran on it: a cached pair, else a new map.
+/// the goroutine that last ran on it: a cached pair, else pooled ones (which
+/// refill the cache), else a new map.
 fn take_stack(stack_bytes: usize) -> std::io::Result<(DefaultStack, Option<Box<Running>>)> {
     let cached = STACK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -329,13 +382,55 @@ fn take_stack(stack_bytes: usize) -> std::io::Result<(DefaultStack, Option<Box<R
         let (_, stack, running) = cache.swap_remove(position);
         Some((stack, running))
     });
-    match cached {
-        Some((stack, running)) => Ok((stack, Some(running))),
-        None => {
-            STACKS_MAPPED.fetch_add(1, Ordering::Relaxed);
-            Ok((DefaultStack::new(stack_bytes)?, None))
-        }
+    if let Some((stack, running)) = cached {
+        return Ok((stack, Some(running)));
     }
+    let mut pooled = {
+        let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pool.classes.iter_mut().find(|(size, ..)| *size == stack_bytes) {
+            Some((_, stacks, low)) => {
+                let keep = stacks.len().saturating_sub(STACK_POOL_BATCH);
+                let taken = stacks.split_off(keep);
+                *low = (*low).min(keep);
+                taken
+            }
+            None => Vec::new(),
+        }
+    };
+    let Some((stack, mut running)) = pooled.pop() else {
+        STACKS_MAPPED.fetch_add(1, Ordering::Relaxed);
+        return Ok((DefaultStack::new(stack_bytes)?, None));
+    };
+    // The boxes are this worker's from here on.
+    WORKER.with(|worker| {
+        let shared = &worker.get().expect("a goroutine starts on its worker").shared;
+        running.shared = Arc::clone(shared);
+        STACK_CACHE.with(|cache| {
+            cache.borrow_mut().extend(pooled.into_iter().map(|(stack, mut running)| {
+                running.shared = Arc::clone(shared);
+                (stack_bytes, stack, running)
+            }));
+        });
+    });
+    Ok((stack, Some(running)))
+}
+
+/// Go's stack freeing at a GC cycle: unmaps the pooled stacks that went
+/// unused since the last call. Returns how many.
+fn trim_stack_pool() -> usize {
+    let unused: Vec<_> = {
+        let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.classes
+            .iter_mut()
+            .flat_map(|(_, stacks, low)| {
+                let unused: Vec<_> = stacks.drain(..(*low).min(stacks.len())).collect();
+                *low = stacks.len();
+                unused
+            })
+            .collect()
+    };
+    // Unmapped outside the lock.
+    unused.len()
 }
 
 /// Keeps a finished goroutine's stack, and its emptied state box, for the
@@ -353,15 +448,26 @@ fn cache_stack(task: Task) {
     let entered = std::mem::take(&mut *running.entered.borrow_mut());
     drop(entered);
     drop(running.waiter.take());
-    // Full, the oldest stack goes: the cache follows the sizes in use now
-    // (a burst of one size must not leave the next size mapping afresh).
-    let evicted = STACK_CACHE.with(|cache| {
+    // Full, the oldest stacks go to the pool: the cache follows the sizes in
+    // use now (a burst of one size must not leave the next size mapping
+    // afresh), and the next burst of theirs finds them there.
+    let released: Vec<_> = STACK_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let evicted = (cache.len() >= STACK_CACHE_MAX).then(|| cache.remove(0));
+        let released =
+            if cache.len() >= STACK_CACHE_MAX { cache.drain(..STACK_POOL_BATCH).collect() } else { Vec::new() };
         cache.push((stack_bytes, stack, running));
-        evicted
+        released
     });
-    drop(evicted);
+    if released.is_empty() {
+        return;
+    }
+    let mut pool = STACK_POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (size, stack, running) in released {
+        match pool.classes.iter_mut().find(|(class, ..)| *class == size) {
+            Some((_, stacks, _)) => stacks.push((stack, running)),
+            None => pool.classes.push((size, vec![(stack, running)], 0)),
+        }
+    }
 }
 
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static Location<'static>) -> std::io::Result<Task> {
@@ -664,6 +770,72 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
     stacker::maybe_grow(red_zone, stack_size, callback)
 }
 
+/// The deepest stack `f` used, in bytes below this call: the measurement
+/// behind the per-statement stack budgets (`tidb-session`'s
+/// `statements_stay_within_their_stack_budgets`).
+///
+/// Go passes pointers and its frames are small; here a function's frame
+/// holds every by-value temporary of every branch the compiler inlined into
+/// it (128-byte errors, 600-byte requests, whole inner futures), and one KV
+/// request once walked ~145 KB of stack. Nothing else shows that: the
+/// allocation budgets pass, and a profile spreads the cost over copies,
+/// cache misses and page faults.
+///
+/// The unused stack below the caller is painted, `f` runs, and the lowest
+/// repainted word is where it reached. On a goroutine the bounds are its own
+/// stack's; elsewhere the thread's. At most `STACK_PAINT_MAX` bytes are
+/// painted, so a deeper use reports that much.
+#[inline(never)]
+pub fn stack_used_by<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    const PATTERN: u64 = 0xA5C3_5A3C_A5C3_5A3C;
+    const WORD: usize = std::mem::size_of::<u64>();
+    // Below this frame and the red zone, and clear of the guard page.
+    const SKIP: usize = 1024;
+    const GUARD: usize = 64 * 1024;
+    const STACK_PAINT_MAX: usize = 16 << 20;
+    let marker = 0_u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    let running = running();
+    let remaining = if running.is_null() {
+        stacker::remaining_stack().unwrap_or(0)
+    } else {
+        // SAFETY: the running goroutine's state outlives this call.
+        let (limit, base) = unsafe { (*running).stack };
+        if sp > limit && sp <= base { sp - limit } else { stacker::remaining_stack().unwrap_or(0) }
+    };
+    let top = (sp - SKIP) & !(WORD - 1);
+    let window = remaining.saturating_sub(SKIP + GUARD).min(STACK_PAINT_MAX) & !(WORD - 1);
+    if window == 0 {
+        return (f(), 0);
+    }
+    let low = top - window;
+    // Downwards, as the stack grows: a thread stack the OS extends on demand
+    // is extended page by page.
+    let mut at = top;
+    while at > low {
+        at -= WORD;
+        // SAFETY: [low, top) is this stack's unused part: below this frame,
+        // above its guard; nothing live is there, and whatever runs later
+        // writes before it reads.
+        unsafe { std::ptr::write_volatile(at as *mut u64, PATTERN) };
+    }
+    let result = std::hint::black_box(f());
+    let mut reached = low;
+    // SAFETY: as above; `f` returned, so the range is unused again.
+    while reached < top && unsafe { std::ptr::read_volatile(reached as *const u64) } == PATTERN {
+        reached += WORD;
+    }
+    (result, top - reached)
+}
+
+/// Runs `f` on a new stack of `bytes` (with a guard page below it), on the
+/// calling thread. With `bytes` just under what [`stack_used_by`] reported
+/// for `f`, it overflows at its deepest point, where a debugger reads the
+/// frames of that chain (`rust/scripts/stack-chain.sh`).
+pub fn on_new_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    stacker::grow(bytes, f)
+}
+
 /// Go `time.Sleep`.
 #[track_caller]
 pub fn sleep(duration: std::time::Duration) {
@@ -695,8 +867,16 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
         fn drop(&mut self) {
             // SAFETY: the goroutine that entered is the one running.
             let entered = unsafe { &(*self.0).entered };
-            drop(entered.borrow_mut().pop());
-            reconcile_entered(&entered.borrow());
+            let remaining = {
+                let mut guard = entered.borrow_mut();
+                drop(guard.pop());
+                guard.len()
+            };
+            if remaining == 0 && THREAD_ENTERED_LEN.get() == 1 {
+                leave_single_entered();
+            } else {
+                reconcile_entered(&entered.borrow());
+            }
         }
     }
     // Already inside this runtime (the innermost one this goroutine entered,
@@ -758,7 +938,6 @@ pub enum Interest {
 
 mod netpoll;
 pub use netpoll::{Fd, TcpStream};
-use netpoll::netpoll;
 
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
@@ -889,6 +1068,11 @@ where
 
 /// One worker's state that spawners on other threads reach.
 struct Shared {
+    /// The worker's position among [`Workers::shared`].
+    index: usize,
+    /// The worker's socket selector: it blocks here while idle with a
+    /// socket to wait for (see [`netpoll`]).
+    net: netpoll::Netpoll,
     /// Send futures prefer this worker, even when woken by another poller.
     io: IoQueue,
     timers: Arc<Timers>,
@@ -905,6 +1089,8 @@ struct Shared {
     wakes: AtomicPtr<G>,
     /// Live goroutines [`spawn`] placed here.
     placed: AtomicUsize,
+    /// Live client connections [`spawn_connection`] placed here.
+    connections: AtomicUsize,
     /// The share of the last ~10 ms the worker spent running goroutines, in
     /// thousandths.
     busy_permille: std::sync::atomic::AtomicU32,
@@ -915,6 +1101,10 @@ struct Shared {
     /// When `busy_permille` was last measured ([`clock_ms`]); an older
     /// measurement means the worker has been idle since.
     measured_at: std::sync::atomic::AtomicU64,
+    /// Goroutines the worker picked, and how many others were runnable
+    /// behind each ([`LocalSched::note_pick`], for [`saturated`]).
+    picks: AtomicU64,
+    picks_waiting: AtomicU64,
     /// Go `p.schedtick`: bumped as a goroutine poll starts (odd) and ends
     /// (even).
     schedtick: AtomicU64,
@@ -1039,7 +1229,6 @@ mod tsc {
     }
 
     impl Clock {
-        #[inline]
         pub(super) fn now(&self) -> u64 {
             let ticks = read().saturating_sub(self.base_tsc);
             self.base_ns
@@ -1047,7 +1236,6 @@ mod tsc {
         }
     }
 
-    #[inline]
     fn read() -> u64 {
         // SAFETY: `rdtsc` exists on every x86-64 CPU; `trusted` checked it
         // is enabled for this process (`PR_GET_TSC`) before any read.
@@ -1184,10 +1372,11 @@ struct Parking {
 }
 
 impl Parking {
-    fn wake(&self) {
+    /// `net` is the worker's own selector, where it sleeps while `POLLING`.
+    fn wake(&self, net: &netpoll::Netpoll) {
         if !self.pending.swap(true, Ordering::SeqCst) {
             match self.state.load(Ordering::SeqCst) {
-                POLLING => netpoll().interrupt(),
+                POLLING => net.interrupt(),
                 PARKED => self.thread.unpark(),
                 _ => {}
             }
@@ -1209,12 +1398,16 @@ fn run_worker(shared: Arc<Shared>) {
         let _ = sched.set(LocalSched {
             queues: UnsafeCell::new(std::array::from_fn(|_| VecDeque::new())),
             runnext: UnsafeCell::new(None),
+            short: UnsafeCell::new(VecDeque::new()),
+            short_streak: Cell::new(0),
             spare: Cell::new(None),
             picks: Cell::new(0),
             polling: Cell::new(false),
-            armed_io: Cell::new(false),
+            goroutines_first: Cell::new(0),
+            backlog: Cell::new((0, 0)),
             idle_since: Cell::new(0),
             inject_spare: RefCell::new(VecDeque::new()),
+            unstarted_spare: RefCell::new(VecDeque::new()),
             shared,
         });
         LOCAL_SCHED.set(sched.get().map_or(std::ptr::null(), std::ptr::from_ref));
@@ -1273,6 +1466,19 @@ const IDLE_SPIN_NS: u64 = 50_000;
 /// One spin between the runtime's turns: its tasks and I/O wait at most
 /// this long behind a spinning worker.
 const SPIN_CHUNK_NS: u64 = 10_000;
+/// A goroutine whose runs average less than this is short: woken from
+/// another thread, it runs before the ordinary goroutines already waiting
+/// ([`LocalSched::push_woken`]). The hand-offs of a request (a dispatcher
+/// forwarding it, a receive loop answering, a helper recording a reply)
+/// run for a few microseconds; a statement's runs take tens to hundreds.
+const SHORT_RUN_NS: u32 = 20_000;
+/// The short lane runs at most this many goroutines in a row while
+/// ordinary ones wait ([`LocalSched::pick`]).
+const SHORT_BUDGET: u32 = 4;
+
+/// How many goroutines must already be runnable on a worker for a transport
+/// one of them readied to wait for them ([`LocalSched::transport_readied`]).
+const BATCHING_BACKLOG: usize = 2;
 
 fn idle_spin_ns() -> u64 {
     static SPIN: OnceLock<u64> = OnceLock::new();
@@ -1320,6 +1526,11 @@ struct G {
     /// A wake from another thread does not wake the parked worker
     /// ([`defer_remote_wakes`]).
     deferred: AtomicBool,
+    /// How long the goroutine's runs take, a moving average in nanoseconds
+    /// (each run weighs a quarter); zero until it has run. Below
+    /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
+    /// lane ([`LocalSched::push_woken`]).
+    run_avg_ns: AtomicU32,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
     /// recorded.
@@ -1351,6 +1562,7 @@ impl G {
                 *entry.state.get_mut() = G_QUEUED;
                 *entry.priority.get_mut() = priority;
                 *entry.deferred.get_mut() = false;
+                *entry.run_avg_ns.get_mut() = 0;
                 *entry.woken_at.get_mut() = 0;
                 *entry.woken_kind.get_mut() = 0;
                 debug_assert!(entry.next_wake.get_mut().is_null());
@@ -1365,6 +1577,7 @@ impl G {
             next_wake: AtomicPtr::new(std::ptr::null_mut()),
             priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
+            run_avg_ns: AtomicU32::new(0),
             woken_at: AtomicU64::new(0),
             woken_kind: AtomicU8::new(0),
             shared: Arc::clone(&sched.shared),
@@ -1406,6 +1619,14 @@ impl G {
         self.owned();
         // SAFETY: owner-only (checked above in debug builds).
         unsafe { *self.state.get() }
+    }
+
+    /// Folds one run's length into [`G::run_avg_ns`].
+    #[inline]
+    fn note_run(&self, ns: u64) {
+        let run = u32::try_from(ns).unwrap_or(u32::MAX);
+        let avg = self.run_avg_ns.load(Ordering::Relaxed);
+        self.run_avg_ns.store(avg - avg / 4 + run / 4, Ordering::Relaxed);
     }
 
     fn set_state(&self, state: u8) {
@@ -1486,7 +1707,6 @@ impl Shared {
     }
 
     /// Whether a remote wake or inject entry waits (read without locks).
-    #[inline]
     fn has_injected(&self) -> bool {
         self.injected.load(Ordering::Acquire) || !self.wakes.load(Ordering::Acquire).is_null()
     }
@@ -1557,7 +1777,7 @@ impl Shared {
     /// started yet drains its queue as it starts).
     fn wake_worker(&self) {
         if let Some(thread) = self.thread.get() {
-            thread.parking.wake();
+            thread.parking.wake(&self.net);
         }
     }
 }
@@ -1569,18 +1789,31 @@ struct LocalSched {
     /// Go `runnext`: the goroutine the running one woke runs next (a
     /// channel hand-off stays on a hot cache and skips the queue).
     runnext: UnsafeCell<Option<Arc<G>>>,
+    /// Short goroutines ([`SHORT_RUN_NS`]) woken from other threads, ahead
+    /// of the ordinary class ([`Self::push_woken`]).
+    short: UnsafeCell<VecDeque<Arc<G>>>,
+    /// Short-lane picks in a row ([`SHORT_BUDGET`]).
+    short_streak: Cell<u32>,
     /// One finished scheduler entry for the next spawn on this worker (Go's gFree).
     spare: Cell<Option<Arc<G>>>,
     picks: Cell<u32>,
     /// A goroutine is being polled.
     polling: Cell<bool>,
-    /// This worker just suspended a socket operation.
-    armed_io: Cell<bool>,
+    /// The goroutines that were already runnable here when a running one
+    /// readied the worker's transport ([`Self::transport_readied`]): they
+    /// run before it.
+    goroutines_first: Cell<usize>,
+    /// Picks, and the goroutines left runnable behind them, not yet
+    /// published ([`Self::note_pick`]).
+    backlog: Cell<(u32, u32)>,
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
     /// The inject queue's other buffer ([`Self::drain_injected`]).
     inject_spare: RefCell<VecDeque<Inject>>,
+    /// The unstarted queue's other buffer
+    /// ([`Self::start_own_unstarted_in_order`]).
+    unstarted_spare: RefCell<VecDeque<Unstarted>>,
     shared: Arc<Shared>,
 }
 
@@ -1593,7 +1826,6 @@ thread_local! {
 }
 
 /// This worker's scheduler, or null off a worker.
-#[inline]
 fn local_sched() -> *const LocalSched {
     LOCAL_SCHED.with(Cell::get)
 }
@@ -1611,6 +1843,29 @@ impl LocalSched {
         self.queues()[class].push_back(g);
     }
 
+    #[allow(clippy::mut_from_ref)]
+    fn short(&self) -> &mut VecDeque<Arc<G>> {
+        // SAFETY: owner-only, a leaf access like `queues`.
+        unsafe { &mut *self.short.get() }
+    }
+
+    /// A goroutine woken from another thread (an answer it waited for). A
+    /// short one of the ordinary class ([`SHORT_RUN_NS`]) joins the short
+    /// lane: under load its wake would otherwise wait behind every runnable
+    /// statement on the worker (0.5 ms at the median, 2 ms at p90, at 256
+    /// sysbench threads) for a run of a few microseconds, and a request
+    /// crosses several such hand-offs. Shortest first: the long ones lose a
+    /// few microseconds each.
+    fn push_woken(&self, g: Arc<G>) {
+        if g.priority.load(Ordering::Relaxed) == Priority::Normal as u8
+            && g.run_avg_ns.load(Ordering::Relaxed) < SHORT_RUN_NS
+        {
+            self.short().push_back(g);
+        } else {
+            self.push(g);
+        }
+    }
+
     /// A goroutine woken by another runs next. Wakes from the poller
     /// or a timer join the ordinary queue.
     fn ready(&self, g: Arc<G>) {
@@ -1624,6 +1879,49 @@ impl LocalSched {
         }
     }
 
+    /// A running goroutine handed work to this worker's transport (a request
+    /// for its batch). On a saturated worker (at least
+    /// [`BATCHING_BACKLOG`] other goroutines already runnable) those run
+    /// first, so what they send joins the same batch and the same write;
+    /// gRPC-go's loopy writer yields before it flushes a small buffer for
+    /// the same reason. Otherwise the transport runs at once: a worker with
+    /// one waiter would only trade that waiter's time for a batch of two,
+    /// and its connections, answered together, would start arriving
+    /// together. (256 sysbench point-select threads on 15 workers: 1.12 ->
+    /// ~2 requests a message, 79.9k -> 89.2k QPS; 16 and 64 threads within
+    /// the run-to-run spread.)
+    fn transport_readied(&self) {
+        if !self.polling.get() {
+            return;
+        }
+        let runnable = self.runnable();
+        if runnable >= BATCHING_BACKLOG {
+            self.goroutines_first.set(self.goroutines_first.get().max(runnable));
+        }
+    }
+
+    /// The goroutines runnable on this worker.
+    fn runnable(&self) -> usize {
+        // SAFETY: owner-only; leaf reads.
+        self.queues().iter().map(VecDeque::len).sum::<usize>()
+            + self.short().len()
+            + usize::from(unsafe { (*self.runnext.get()).is_some() })
+    }
+
+    /// Counts a pick and the goroutines left runnable behind it, published
+    /// every [`BACKLOG_PICKS`] picks: what [`saturated`] is measured from.
+    fn note_pick(&self) {
+        let (picks, waiting) = self.backlog.get();
+        let (picks, waiting) = (picks + 1, waiting.saturating_add(u32::try_from(self.runnable()).unwrap_or(u32::MAX)));
+        if picks < BACKLOG_PICKS {
+            self.backlog.set((picks, waiting));
+            return;
+        }
+        self.backlog.set((0, 0));
+        self.shared.picks.fetch_add(u64::from(picks), Ordering::Relaxed);
+        self.shared.picks_waiting.fetch_add(u64::from(waiting), Ordering::Relaxed);
+    }
+
     /// Go `runqget`: `runnext` unless a higher class waits, else the highest
     /// class; every [`STARVATION_PICK`]th pick scans from the lowest class
     /// first and passes over `runnext`, so neither starves the rest.
@@ -1633,8 +1931,18 @@ impl LocalSched {
         // SAFETY: owner-only; a leaf access.
         let runnext = unsafe { &mut *self.runnext.get() };
         let queues = self.queues();
+        let short = self.short();
+        let normal = Priority::Normal as usize;
         if picks % STARVATION_PICK == 0 {
-            return queues.iter_mut().rev().find_map(VecDeque::pop_front).or_else(|| runnext.take());
+            // From the lowest class; the short lane counts as ordinary.
+            return queues[normal + 1..]
+                .iter_mut()
+                .rev()
+                .find_map(VecDeque::pop_front)
+                .or_else(|| queues[normal].pop_front())
+                .or_else(|| short.pop_front())
+                .or_else(|| queues[..normal].iter_mut().rev().find_map(VecDeque::pop_front))
+                .or_else(|| runnext.take());
         }
         if let Some(next) = runnext.as_ref() {
             let class = usize::from(next.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
@@ -1642,7 +1950,61 @@ impl LocalSched {
                 return runnext.take();
             }
         }
-        queues.iter_mut().find_map(VecDeque::pop_front).or_else(|| runnext.take())
+        if let Some(g) = queues[..normal].iter_mut().find_map(VecDeque::pop_front) {
+            return Some(g);
+        }
+        // The short lane before the ordinary class, a budget at a time.
+        if !short.is_empty() && (self.short_streak.get() < SHORT_BUDGET || queues[normal].is_empty()) {
+            self.short_streak.set(self.short_streak.get() + 1);
+            return short.pop_front();
+        }
+        self.short_streak.set(0);
+        queues[normal..].iter_mut().find_map(VecDeque::pop_front).or_else(|| short.pop_front()).or_else(|| runnext.take())
+    }
+
+    /// Go `newproc`'s order for the goroutines this worker's goroutines
+    /// started ([`go`]) while the workers are [`saturated`]: the newest
+    /// runs next (Go `runqput(pp, newg, true)`, `runnext`), the others join
+    /// the run queue's tail in the order they were started, behind what was
+    /// runnable before them. Otherwise an unstarted goroutine waits for its
+    /// worker to run out of goroutines or for an idle worker to take it
+    /// ([`Self::start_unstarted`]), and while saturated neither comes: a
+    /// worker kept busy never empties and no worker is idle, so a
+    /// statement's helpers (a commit's per-region prewrites) waited behind
+    /// every goroutine that became runnable meanwhile. Go's order then
+    /// costs nothing: nothing would have taken them elsewhere.
+    fn start_own_unstarted_in_order(&self) {
+        if self.shared.runq_len.load(Ordering::Relaxed) == 0 || !saturated() {
+            return;
+        }
+        let mut started = self.unstarted_spare.borrow_mut();
+        {
+            let mut runq = self.shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::swap(&mut *runq, &mut *started);
+            self.shared.runq_len.store(0, Ordering::Release);
+        }
+        let count = started.len();
+        // The goroutine the running one woke goes behind the new ones, as
+        // the first `newproc` would have moved it there.
+        // SAFETY: owner-only; a leaf access.
+        if let Some(previous) = unsafe { (*self.runnext.get()).take() } {
+            self.push(previous);
+        }
+        for (index, Unstarted { job, stack_bytes, spawned_at, priority, .. }) in started.drain(..).enumerate() {
+            let g = match task(job, stack_bytes, spawned_at) {
+                Ok(task) => G::new(task, priority, self),
+                Err(error) => {
+                    eprintln!("goroutine stack: {error}");
+                    continue;
+                }
+            };
+            if index + 1 == count {
+                // SAFETY: owner-only; a leaf access.
+                unsafe { *self.runnext.get() = Some(g) };
+            } else {
+                self.push(g);
+            }
+        }
     }
 
     /// Starts an unstarted goroutine on this worker: its own oldest when it
@@ -1731,7 +2093,6 @@ impl LocalSched {
 
     /// Moves the inject queue onto the run queues, starting spawned ones
     /// (inlined to its flag check: most turns find it empty).
-    #[inline]
     fn drain_inject(&self) {
         // Acquire, as `injected`'s: on arm64 an acquire load stays after the
         // scheduler's SeqCst clearing of `Parking::pending`, where a relaxed
@@ -1767,7 +2128,7 @@ impl LocalSched {
             g.notified.store(false, Ordering::Release);
             if g.state() == G_IDLE {
                 g.set_state(G_QUEUED);
-                self.push(g);
+                self.push_woken(g);
             }
         }
     }
@@ -1860,8 +2221,10 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
         move |()| future,
         move |runnable| {
             home.io.push(runnable);
-            if !WORKER.with(|w| w.get().is_some_and(|local| Arc::ptr_eq(&local.shared, &home))) {
-                home.wake_worker();
+            // SAFETY: this worker's scheduler, read on its own thread.
+            match unsafe { local_sched().as_ref() } {
+                Some(sched) if Arc::ptr_eq(&sched.shared, &home) => sched.transport_readied(),
+                _ => home.wake_worker(),
             }
         },
     );
@@ -1876,32 +2239,16 @@ impl Workers {
             .filter(|other| !Arc::ptr_eq(other, owner) && other.io.stealable(now))
             .find_map(|other| other.io.take(Some(now)))
     }
-
-    fn wake_idle(&self) {
-        // The polling worker is still marked idle while dispatching
-        // readiness. Waking itself would write to its own eventfd.
-        let current = WORKER.with(|w| w.get().map(|local| Arc::as_ptr(&local.shared)));
-        for worker in &self.shared {
-            if worker.idle.load(Ordering::SeqCst)
-                && current != Some(Arc::as_ptr(worker))
-                && worker.idle.swap(false, Ordering::SeqCst)
-            {
-                worker.wake_worker();
-                break;
-            }
-        }
-    }
 }
 
-/// Go findRunnable. Publish idle before the final queue check. Exactly one
-/// idle worker can block in the selector, the others sleep on a thread
-/// permit until a remote wake, a timer or a handoff from the poller.
+/// Go findRunnable. Publish idle before the final queue check. An idle
+/// worker with a socket to wait for blocks in its own selector, another
+/// sleeps on a thread permit, until a socket edge, a remote wake or a timer.
 fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     let workers = workers();
     let shared = &sched.shared;
     let parking = &shared.thread.get().unwrap().parking;
     let mut last_poll = nanotime();
-    let mut polled = false;
     let mut io_turn = true;
     loop {
         if parking.pending.load(Ordering::Relaxed) {
@@ -1910,18 +2257,29 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         }
         sched.drain_inject();
         shared.timers.fire();
-        if netpoll::waiting() {
+        if shared.net.waiting() {
             let now = nanotime();
             if now.saturating_sub(last_poll) >= RUN_SLICE_NS {
-                polled |= netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
         }
 
         // Alternate under load so neither a hot transport nor an always
-        // runnable statement can starve the other.
-        let mut runnable = if io_turn { shared.io.take(None) } else { None };
-        let g = if runnable.is_none() { sched.pick() } else { None };
+        // runnable statement can starve the other; the goroutines that were
+        // runnable before one of them readied the transport go first
+        // ([`LocalSched::transport_readied`]).
+        let first = sched.goroutines_first.get();
+        let mut runnable = if io_turn && first == 0 { shared.io.take(None) } else { None };
+        let g = if runnable.is_none() {
+            sched.start_own_unstarted_in_order();
+            sched.pick()
+        } else {
+            None
+        };
+        if first != 0 {
+            sched.goroutines_first.set(if g.is_some() { first - 1 } else { 0 });
+        }
         if g.is_none() && runnable.is_none() {
             if sched.start_unstarted() {
                 continue;
@@ -1929,17 +2287,10 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             runnable = shared.io.take(None).or_else(|| workers.steal_io(shared));
         }
         if g.is_some() || runnable.is_some() {
-            if sched.armed_io.replace(false) || polled {
-                polled = false;
-                // Do not leave all the other workers asleep outside the
-                // selector when the poller goes off to execute user code.
-                if netpoll::waiting() && !netpoll().is_polling() {
-                    workers.wake_idle();
-                }
-            }
             sched.idle_since.set(0);
             io_turn = g.is_some();
             if let Some(g) = g {
+                sched.note_pick();
                 run_g(sched, g, current);
             } else if let Some(task) = runnable {
                 reconcile_entered(&[]);
@@ -1953,7 +2304,9 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         match sched.spin_for_work() {
             Spin::Found => continue,
             Spin::Yield => {
-                polled |= netpoll::waiting() && netpoll().poll(Some(std::time::Duration::ZERO), parking);
+                if shared.net.waiting() {
+                    shared.net.poll(Some(std::time::Duration::ZERO), parking);
+                }
                 last_poll = nanotime();
                 continue;
             }
@@ -1966,10 +2319,9 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
         {
             let wait = shared.timers.remaining();
-            // With no descriptor waiting, leave the next poll to the
-            // worker that actually suspends on I/O. In particular a
-            // lone SQL connection can poll and resume on the same CPU.
-            polled = netpoll::waiting() && netpoll().poll(wait, parking);
+            // With a socket to wait for, sleep in the selector: the kernel
+            // wakes this thread for its own sockets. Without one, park.
+            let polled = shared.net.waiting() && shared.net.poll(wait, parking);
             if !polled && !parking.pending.load(Ordering::SeqCst) {
                 match wait {
                     Some(wait) => std::thread::park_timeout(wait),
@@ -2003,7 +2355,9 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
+    let started = nanotime();
     let polled = task.resume(&mut cx, current);
+    g.note_run(nanotime().saturating_sub(started));
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -2062,7 +2416,11 @@ pub(crate) fn can_spin() -> bool {
         sched.get().is_none_or(|sched| {
             // SAFETY: owner-only and a leaf read; the caller is the running
             // goroutine on this worker.
-            let idle_queues = unsafe { (*sched.queues.get()).iter().all(VecDeque::is_empty) && (*sched.runnext.get()).is_none() };
+            let idle_queues = unsafe {
+                (*sched.queues.get()).iter().all(VecDeque::is_empty)
+                    && (*sched.short.get()).is_empty()
+                    && (*sched.runnext.get()).is_none()
+            };
             idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.has_injected()
         })
     })
@@ -2228,8 +2586,37 @@ pub fn gomaxprocs() -> usize {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|procs| *procs > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+            .unwrap_or_else(default_gomaxprocs)
     })
+}
+
+/// Go `runtime.defaultGOMAXPROCS`: the CPUs the process may run on, lowered
+/// to its cgroup's CPU limit rounded up (at least 2). Rust's
+/// `available_parallelism` rounds the limit down: a pod limited to 14.23
+/// CPUs ran 14 workers where Go runs 15 Ps.
+fn default_gomaxprocs() -> usize {
+    crate::cgroup::adjust_cgroup_gomaxprocs(cpu_count(), crate::cgroup::cpu_limit())
+}
+
+/// Go `getCPUCount`: the CPUs this thread may run on (`sched_getaffinity`).
+fn cpu_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a zeroed `cpu_set_t` is a valid empty set, and the call
+        // writes at most its size.
+        let count = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                libc::CPU_COUNT(&set)
+            } else {
+                0
+            }
+        };
+        if let Ok(count @ 1..) = usize::try_from(count) {
+            return count;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 fn workers() -> &'static Workers {
@@ -2238,15 +2625,20 @@ fn workers() -> &'static Workers {
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
+                    index,
+                    net: netpoll::Netpoll::new().expect("a worker's socket selector"),
                     io: IoQueue::default(),
                     timers: Arc::default(),
                     inject: Mutex::new(VecDeque::new()),
                     injected: AtomicBool::new(false),
                     wakes: AtomicPtr::new(std::ptr::null_mut()),
                     placed: AtomicUsize::new(0),
+                    connections: AtomicUsize::new(0),
                     busy_permille: AtomicU32::new(0),
                     spun_ns: AtomicU64::new(0),
                     measured_at: AtomicU64::new(0),
+                    picks: AtomicU64::new(0),
+                    picks_waiting: AtomicU64::new(0),
                     schedtick: AtomicU64::new(0),
                     preempt: AtomicBool::new(false),
                     running_at: AtomicPtr::new(std::ptr::null_mut()),
@@ -2404,6 +2796,29 @@ const BLOCKED_ABORT: std::time::Duration = std::time::Duration::from_secs(20);
 ///   goroutines on the worker were woken means a goroutine blocked its
 ///   worker in the OS (a thread-blocking wait the port must not use, see
 ///   scripts/go-blocking-audit.py): reported with where it was started.
+/// Whether goroutines wait for workers ([`saturated`]).
+static SATURATED: AtomicBool = AtomicBool::new(false);
+/// The workers count as saturated from this many goroutines left waiting
+/// behind the one a worker picks, on average (in thousandths)...
+const SATURATED_FROM: u64 = 1500;
+/// ...until the average falls to this.
+const SATURATED_UNTIL: u64 = 750;
+/// A worker publishes its backlog every this many picks
+/// ([`LocalSched::note_pick`]).
+const BACKLOG_PICKS: u32 = 64;
+
+/// Whether goroutines are waiting for workers: over the last ~100 ms a
+/// worker that picked a goroutine left more than one other runnable behind
+/// it, on average. The workers then never go idle, so a hand-off between
+/// two of them costs no thread wake, and work that saves CPU at that price
+/// pays (one batch queue per store for all workers: 256 sysbench threads
+/// 89k -> 101k QPS). A worker's CPU share does not tell this: at 64 threads
+/// the workers are 90% busy and still idle between requests, where the same
+/// hand-offs cost 9%.
+pub fn saturated() -> bool {
+    SATURATED.load(Ordering::Relaxed)
+}
+
 fn sysmon(workers: &[Arc<Shared>]) {
     struct Seen {
         tick: u64,
@@ -2418,9 +2833,15 @@ fn sysmon(workers: &[Arc<Shared>]) {
         .map(|_| Seen { tick: 0, cpu: None, spun: 0, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
         .collect();
     let mut ticks = 0u64;
+    let mut backlog = 0u64;
+    let (mut seen_picks, mut seen_waiting) = (0u64, 0u64);
     loop {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
+        let (mut picks, mut waiting) = (0u64, 0u64);
+        if ticks % STACK_POOL_TRIM_TICKS == 0 {
+            trim_stack_pool();
+        }
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
@@ -2441,6 +2862,8 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 shared.busy_permille.store(u32::try_from(permille).unwrap_or(1000), Ordering::Relaxed);
                 shared.measured_at.store(clock_ms(), Ordering::Relaxed);
             }
+            picks += shared.picks.load(Ordering::Relaxed);
+            waiting += shared.picks_waiting.load(Ordering::Relaxed);
             let same_poll = tick % 2 == 1 && tick == seen.tick;
             if same_poll {
                 shared.preempt.store(true, Ordering::Relaxed);
@@ -2449,9 +2872,14 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 // processed elsewhere, even if this worker cannot yield.
                 shared.timers.fire();
             }
+            // Go sysmon: "poll network if not polled for more than 10ms".
+            // A worker held by one long poll does not reach its selector;
+            // the transport tasks this readies can run on an idle worker.
+            let now_ns = nanotime();
+            shared.net.poll_overdue(now_ns, u64::try_from(SYSMON_PERIOD.as_nanos()).unwrap_or(u64::MAX));
             // A worker held by one long poll cannot wake a thief for the
             // goroutines and transport tasks queued behind it.
-            shared.wake_thief(nanotime());
+            shared.wake_thief(now_ns);
             // A deferred wake (`defer_remote_wakes`) waits at most a period.
             if shared.has_injected() && !deferred_wakes_held() {
                 shared.wake_worker();
@@ -2476,6 +2904,18 @@ fn sysmon(workers: &[Arc<Shared>]) {
             seen.cpu = cpu;
             seen.spun = spun;
             seen.at = now;
+        }
+        // Smoothed over ~8 periods, with hysteresis: what a request path
+        // picks from it should not flap. Idle workers pick nothing, which
+        // counts as nobody waiting.
+        let (new_picks, new_waiting) = (picks.saturating_sub(seen_picks), waiting.saturating_sub(seen_waiting));
+        (seen_picks, seen_waiting) = (picks, waiting);
+        let sample = if new_picks == 0 { 0 } else { new_waiting * 1000 / new_picks };
+        backlog = (backlog * 7 + sample) / 8;
+        if backlog >= SATURATED_FROM {
+            SATURATED.store(true, Ordering::Relaxed);
+        } else if backlog <= SATURATED_UNTIL {
+            SATURATED.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -2529,22 +2969,17 @@ where
     Ok(handle)
 }
 
-/// How many workers host client connections ([`spawn_connection`]): one per
-/// four workers.
-fn connection_workers() -> usize {
-    (gomaxprocs() / 4).max(1)
-}
-
-/// A connection worker this busy (per mille) takes no new connection while
-/// another worker is less busy.
-const CONNECTION_WORKER_BUSY_PERMILLE: u32 = 900;
-
-/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on one of
-/// the [`connection_workers`] (fewest connections, then lowest load).
-/// Keep the connection handler and its read loop together. All workers
-/// share the TiKV pool and may pick up its HTTP/2 driver on a wake.
-/// Once every connection worker is busy, a new connection is placed
-/// as [`spawn`] places goroutines.
+/// Go `go s.onConn(conn)`: a client connection's goroutine, placed on the
+/// worker that hosts the fewest connections (the less busy one among
+/// those). Go never leaves a runnable goroutine waiting while a P is idle;
+/// a goroutine here cannot move once it runs, so connections spread one to
+/// a worker before any worker takes a second. Packed four to a worker, a
+/// connection whose reply had arrived waited behind the worker's other
+/// statements wherever a statement costs more CPU than a quarter of its
+/// round trip (16 sysbench point-select connections on a 16-vCPU Xeon: the
+/// caller resumed 125 us after TiKV's reply was in, Go 4.5 us; 0.68 ms a
+/// query against 0.47 ms at one connection per worker).
+/// The connection handler and its read loop stay together.
 ///
 /// # Errors
 ///
@@ -2564,45 +2999,26 @@ where
             shared.busy_permille.load(Ordering::Relaxed)
         }
     };
-    let live = LIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
-    let shared = workers.shared[..connection_pool(live).min(workers.shared.len())]
+    let shared = workers
+        .shared
         .iter()
-        .filter(|shared| load(shared) < CONNECTION_WORKER_BUSY_PERMILLE)
-        .min_by_key(|shared| (shared.placed.load(Ordering::Relaxed), load(shared)))
-        .unwrap_or_else(|| place(workers));
-    // Reserve a worker only once it actually hosts a connection.
+        .min_by_key(|shared| (shared.connections.load(Ordering::Relaxed), load(shared)))
+        .expect("at least one worker");
+    shared.connections.fetch_add(1, Ordering::Relaxed);
+    // Other placed goroutines prefer the workers without connections.
     shared.netpoll.store(true, Ordering::Relaxed);
     /// Counts the connection out when its goroutine ends, however it ends.
-    struct Live;
+    struct Live(Arc<Shared>);
     impl Drop for Live {
         fn drop(&mut self) {
-            LIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+            self.0.connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let live = Live;
+    let live = Live(Arc::clone(shared));
     spawn_on(Arc::clone(shared), stack_bytes, move || {
         let _live = live;
         f()
     })
-}
-
-/// How many connections share a connection worker before the pool grows:
-/// the four a worker's statements batch their TiKV requests well with
-/// (16 sysbench point-select connections, packed four per worker: 59.4k
-/// QPS at 62 us of CPU a query, against 50.6k at 98 us spread one per
-/// worker).
-const CONNECTIONS_PER_WORKER: usize = 4;
-
-/// Live client connections ([`spawn_connection`]).
-static LIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-
-/// The workers `live` connections are spread over: [`connection_workers`]
-/// at least, then one more per [`CONNECTIONS_PER_WORKER`] connections, up
-/// to every worker. A fixed quarter of the workers capped a server at a
-/// quarter of its cores once connections outnumbered them four to one
-/// (64 sysbench connections on 32 workers: 8 workers saturated, 21 idle).
-fn connection_pool(live: usize) -> usize {
-    live.div_ceil(CONNECTIONS_PER_WORKER).clamp(connection_workers(), gomaxprocs())
 }
 
 /// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
@@ -2691,6 +3107,111 @@ mod tests {
         enqueue();
         queue.take(None).unwrap().run();
         assert!(queue.is_empty());
+    }
+
+    /// A short goroutine woken from another thread (an answer arriving) runs
+    /// before the long goroutines already waiting on its worker, not after
+    /// all of them.
+    #[test]
+    fn a_short_goroutine_woken_from_another_thread_runs_before_the_long_ones() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // Nothing moves to another worker. (Process-wide: nextest runs it
+        // alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let long_runs = Arc::new(AtomicUsize::new(0));
+        let owner = spawn(STACK, || WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // The short goroutine: each message takes it a few microseconds.
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (seen, observed) = std::sync::mpsc::channel::<usize>();
+        let runs = Arc::clone(&long_runs);
+        let short = spawn_on(Arc::clone(&owner), STACK, move || {
+            while block_on(receive.recv()).is_some() {
+                seen.send(runs.load(Ordering::SeqCst)).unwrap();
+            }
+        })
+        .unwrap();
+        send.send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Six long goroutines taking turns on the same worker, 2 ms a run.
+        let busy: Vec<_> = (0..6)
+            .map(|_| {
+                let (stop, long_runs) = (Arc::clone(&stop), Arc::clone(&long_runs));
+                spawn_on(Arc::clone(&owner), STACK, move || {
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                        let run = std::time::Instant::now();
+                        while run.elapsed() < Duration::from_millis(2) {
+                            std::hint::spin_loop();
+                        }
+                        long_runs.fetch_add(1, Ordering::SeqCst);
+                        yield_now();
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        while long_runs.load(Ordering::SeqCst) < 12 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = long_runs.load(Ordering::SeqCst);
+        send.send(()).unwrap();
+        let at = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(send);
+        for goroutine in busy {
+            goroutine.join().unwrap();
+        }
+        short.join().unwrap();
+        assert!(at - before <= 2, "the short goroutine waited for {} long runs", at - before);
+    }
+
+    /// While the workers are saturated, a goroutine's helper starts next on
+    /// its busy worker (Go `newproc`'s `runnext`), not once that worker has
+    /// nothing else to run: there it waited behind every goroutine that
+    /// became runnable meanwhile, which under load is forever.
+    #[test]
+    fn a_saturated_workers_helper_starts_next() {
+        use std::sync::atomic::AtomicBool;
+        // No idle worker takes it: the case the order exists for.
+        // (Process-wide: nextest runs it alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = spawn(STACK, || WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // Six goroutines taking turns on one worker: it never runs out.
+        let busy: Vec<_> = (0..6)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                spawn_on(Arc::clone(&owner), STACK, move || {
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                        yield_now();
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        while !saturated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saturated(), "six goroutines on one worker saturate it");
+        let (ran, started) = std::sync::mpsc::channel();
+        spawn_on(Arc::clone(&owner), STACK, move || {
+            drop(go(STACK, move || ran.send(()).unwrap()).unwrap());
+        })
+        .unwrap();
+        let result = started.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        for goroutine in busy {
+            goroutine.join().unwrap();
+        }
+        result.expect("the helper started while its worker stayed busy");
     }
 
     /// A goroutine's helpers started with [`go`] run on its worker when it
@@ -2797,6 +3318,106 @@ mod tests {
         .unwrap()
         .join()
         .unwrap();
+    }
+
+    /// A function that keeps `bytes` of stack live across a call.
+    #[inline(never)]
+    fn use_stack(bytes: usize) -> u8 {
+        let mut buffer = vec![0_u8; 0];
+        let mut frame = [0_u8; 4096];
+        frame[0] = bytes as u8;
+        buffer.push(std::hint::black_box(&mut frame)[0]);
+        if bytes > 4096 { use_stack(bytes - 4096).wrapping_add(buffer[0]) } else { buffer[0] }
+    }
+
+    /// The stack budgets' measurement: what a call used, on a plain thread
+    /// and on a goroutine's own stack.
+    #[test]
+    fn stack_used_by_reports_how_deep_a_call_went() {
+        let check = || {
+            let (_, shallow) = stack_used_by(|| use_stack(4096));
+            let (_, deep) = stack_used_by(|| use_stack(64 * 4096));
+            assert!(shallow < 32 * 1024, "{shallow} bytes for one 4 KB frame");
+            assert!((64 * 4096..2 * 64 * 4096).contains(&deep), "{deep} bytes for 64 frames of 4 KB");
+        };
+        check();
+        spawn(4 * STACK, check).unwrap().join().unwrap();
+    }
+
+    /// How many pooled stacks there are of `size`.
+    fn pooled_stacks(size: usize) -> usize {
+        let pool = STACK_POOL.lock().unwrap();
+        pool.classes.iter().find(|(class, ..)| *class == size).map_or(0, |(_, stacks, _)| stacks.len())
+    }
+
+    /// `count` goroutines of `size` alive at once on this worker, then all
+    /// finished: how many stacks that mapped.
+    fn burst(size: usize, count: usize) -> u64 {
+        let before = STACKS_MAPPED.load(Ordering::Relaxed);
+        let held: Vec<_> = (0..count)
+            .map(|_| {
+                let (release, wait) = crate::chan::bounded::<()>(1);
+                (spawn_local(size, move || wait.recv().unwrap()).unwrap(), release)
+            })
+            .collect();
+        yield_now();
+        for (goroutine, release) in held {
+            release.send(()).unwrap();
+            goroutine.join().unwrap();
+        }
+        STACKS_MAPPED.load(Ordering::Relaxed) - before
+    }
+
+    /// Go's global stack pool: a burst larger than a worker's cache ends,
+    /// and the next burst runs on its stacks (a batch response completes a
+    /// dozen requests' helper goroutines at once, and the next statements
+    /// start as many).
+    #[test]
+    fn a_burst_of_goroutines_runs_on_the_stacks_of_the_last_burst() {
+        // A size no other test uses: the pool is the process's.
+        const SIZE: usize = STACK + 3 * 4096;
+        const BURST: usize = 2 * STACK_CACHE_MAX;
+        let (first, second) = spawn(STACK, || (burst(SIZE, BURST), burst(SIZE, BURST))).unwrap().join().unwrap();
+        assert_eq!(first, BURST as u64);
+        assert!(second <= 2, "{second} stacks mapped for a burst of {BURST} right after another");
+    }
+
+    /// A stack one worker gave up serves a goroutine on another, whose
+    /// blocking and waking go through its own worker.
+    #[test]
+    fn a_pooled_stack_serves_another_worker() {
+        const SIZE: usize = STACK + 5 * 4096;
+        const BURST: usize = 2 * STACK_CACHE_MAX;
+        assert_eq!(spawn(STACK, || burst(SIZE, BURST)).unwrap().join().unwrap(), BURST as u64);
+        let pooled = pooled_stacks(SIZE);
+        assert!(pooled >= STACK_CACHE_MAX, "{pooled} stacks pooled after a burst of {BURST}");
+        // Another thread's worker: started from a plain thread, a goroutine
+        // is placed on a worker other than a busy one.
+        let mapped = std::thread::spawn(move || spawn(STACK, move || burst(SIZE, pooled)).unwrap().join().unwrap())
+            .join()
+            .unwrap();
+        assert!(mapped <= 2, "{mapped} stacks mapped for {pooled} goroutines with {pooled} stacks pooled");
+    }
+
+    /// Go frees unused stacks at a GC cycle; sysmon's trim unmaps the pooled
+    /// stacks that nothing took over a whole period.
+    #[test]
+    fn pooled_stacks_unused_for_a_period_are_unmapped() {
+        const SIZE: usize = STACK + 7 * 4096;
+        spawn(STACK, || burst(SIZE, 2 * STACK_CACHE_MAX)).unwrap().join().unwrap();
+        let pooled = pooled_stacks(SIZE);
+        assert!(pooled >= STACK_CACHE_MAX);
+        // The first trim after they arrived starts their period...
+        trim_stack_pool();
+        assert_eq!(pooled_stacks(SIZE), pooled);
+        // ...a burst within it uses some, which stay...
+        spawn(STACK, || burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH)).unwrap().join().unwrap();
+        trim_stack_pool();
+        let kept = pooled_stacks(SIZE);
+        assert!(kept > 0 && kept <= pooled, "{kept} of {pooled} pooled stacks kept after a smaller burst");
+        // ...and a period nothing ran in frees the rest.
+        trim_stack_pool();
+        assert_eq!(pooled_stacks(SIZE), 0);
     }
 
     /// A cache filled with one size's stacks still serves the next size:
@@ -3225,15 +3846,13 @@ mod tests {
         Waker::from(Arc::new(Noop))
     }
 
-    /// Connections go to the connection workers (spread over them), and
-    /// other placed goroutines go elsewhere while another worker is left.
+    /// Connections spread one to a worker before any worker takes a
+    /// second, and other placed goroutines go to the workers without one.
     #[test]
-    fn connections_are_packed_on_the_connection_workers() {
-        if gomaxprocs() < 2 {
+    fn connections_spread_one_to_a_worker_before_any_shares() {
+        if gomaxprocs() < 4 {
             return;
         }
-        let connection_names: Vec<String> =
-            (0..connection_workers()).map(|index| format!("goroutine-worker-{index}")).collect();
         let (release, released) = tokio::sync::watch::channel(false);
         let park = |released: tokio::sync::watch::Receiver<bool>| {
             move || {
@@ -3248,58 +3867,32 @@ mod tests {
                 std::thread::current().name().map(str::to_owned).unwrap()
             }
         };
-        let connections: Vec<_> = (0..2 * connection_workers())
+        let half = gomaxprocs() / 2;
+        let first: Vec<_> = (0..half).map(|_| spawn_connection(STACK, park(released.clone())).unwrap()).collect();
+        let others: Vec<_> = (0..gomaxprocs() - half).map(|_| spawn(STACK, park(released.clone())).unwrap()).collect();
+        // The rest of the workers get one each, then every worker a second.
+        let rest: Vec<_> = (0..gomaxprocs() - half + gomaxprocs())
             .map(|_| spawn_connection(STACK, park(released.clone())).unwrap())
             .collect();
-        let others: Vec<_> = (0..gomaxprocs() - connection_workers())
-            .map(|_| spawn(STACK, park(released.clone())).unwrap())
-            .collect();
         release.send(true).unwrap();
+        let first: Vec<String> = first.into_iter().map(|c| c.join().unwrap()).collect();
         let mut per_worker = std::collections::HashMap::<String, usize>::new();
-        for name in connections.into_iter().map(|c| c.join().unwrap()) {
-            assert!(connection_names.contains(&name), "a connection on {name}");
-            *per_worker.entry(name).or_default() += 1;
+        for name in &first {
+            *per_worker.entry(name.clone()).or_default() += 1;
         }
-        assert!(per_worker.values().all(|count| *count == 2), "spread: {per_worker:?}");
-        for name in others.into_iter().map(|g| g.join().unwrap()) {
-            assert!(!connection_names.contains(&name), "a goroutine on connection worker {name}");
-        }
-    }
-
-    /// Connections beyond four per connection worker spread onto more
-    /// workers, four to a worker, instead of piling onto the first quarter.
-    #[test]
-    fn connections_beyond_the_pool_spread_four_to_a_worker() {
-        if gomaxprocs() < 2 {
-            return;
-        }
-        let workers_wanted = connection_workers() + 1;
-        let (release, released) = tokio::sync::watch::channel(false);
-        let connections: Vec<_> = (0..CONNECTIONS_PER_WORKER * workers_wanted)
-            .map(|_| {
-                let mut released = released.clone();
-                spawn_connection(STACK, move || {
-                    block_on(async move {
-                        while !*released.borrow() {
-                            if released.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    std::thread::current().name().map(str::to_owned).unwrap()
-                })
-                .unwrap()
-            })
-            .collect();
-        release.send(true).unwrap();
-        let mut per_worker = std::collections::HashMap::<String, usize>::new();
-        for name in connections.into_iter().map(|c| c.join().unwrap()) {
-            *per_worker.entry(name).or_default() += 1;
-        }
-        assert_eq!(per_worker.len(), workers_wanted, "connections per worker: {per_worker:?}");
         assert!(
-            per_worker.values().all(|count| *count == CONNECTIONS_PER_WORKER),
-            "connections per worker: {per_worker:?}"
+            per_worker.len() == half && per_worker.values().all(|count| *count == 1),
+            "the first connections, one to a worker: {per_worker:?}"
+        );
+        for name in others.into_iter().map(|g| g.join().unwrap()) {
+            assert!(!first.contains(&name), "a goroutine on connection worker {name}");
+        }
+        for name in rest.into_iter().map(|c| c.join().unwrap()) {
+            *per_worker.entry(name).or_default() += 1;
+        }
+        assert!(
+            per_worker.len() == gomaxprocs() && per_worker.values().all(|count| *count == 2),
+            "two to every worker: {per_worker:?}"
         );
     }
 
@@ -3599,8 +4192,9 @@ mod tests {
             pending: AtomicBool::new(false),
             thread: std::thread::current(),
         };
-        parking.wake();
-        parking.wake();
+        let net = netpoll::Netpoll::new().unwrap();
+        parking.wake(&net);
+        parking.wake(&net);
         parking.state.store(PARKED, Ordering::SeqCst);
         assert!(parking.pending.swap(false, Ordering::SeqCst));
         assert!(!parking.pending.load(Ordering::SeqCst));

@@ -49,7 +49,7 @@ pub struct NodeGcWorker {
 pub fn start_gc_worker(
     factory: &Arc<Domain>,
     store: &tidb_kv::driver::tikv_store::TikvStore,
-    opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener>,
+    opener: Arc<tidb_store_driver_txn::transaction::TikvStorage>,
 ) -> Result<NodeGcWorker, String> {
     let worker = GcWorker::new(gc_worker_deps(factory, store, opener)).map_err(|error| error.to_string())?;
     Ok(NodeGcWorker {
@@ -62,7 +62,7 @@ pub fn start_gc_worker(
 pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'static>(
     factory: &Arc<Domain>,
     store: &tidb_kv::driver::tikv_store::TikvStore<S>,
-    opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>>,
+    opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
 ) -> GcWorkerDeps {
     let client = Arc::new(TikvStoreClient::new(
         Arc::clone(store.runtime()),

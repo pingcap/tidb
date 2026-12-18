@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::{ActionType, GoField, GoShared, InvolvingSchemaInfo, JobArgsValue};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::real_tikv_ddl::{ClusterDdlError, DdlJobDoneChMap};
 
@@ -106,7 +106,7 @@ pub(crate) struct JobSubmitter {
 impl JobSubmitter {
     /// Go `JobSubmitter.submitLoop`, started with the DDL.
     pub(crate) fn start<S>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         timeout: Duration,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
@@ -206,7 +206,7 @@ pub(crate) fn submit_job_without_waiting(
 /// Go `submitLoop`: a job, and every job queued behind it, are one batch.
 fn submit_loop<S: StoreClient>(
     receiver: tidb_goruntime::chan::Receiver<JobWrapper>,
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
@@ -231,7 +231,7 @@ fn submit_loop<S: StoreClient>(
 /// Go `addBatchDDLJobs`.
 fn add_batch_ddl_jobs<S: StoreClient>(
     mut job_ws: Vec<JobWrapper>,
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
@@ -280,7 +280,7 @@ fn add_batch_ddl_jobs<S: StoreClient>(
 /// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
 fn insert_ddl_jobs<S: StoreClient>(
     mut job_ws: Vec<JobWrapper>,
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
@@ -306,7 +306,7 @@ fn insert_ddl_jobs<S: StoreClient>(
 /// storage class interval recalculation jobs, over a snapshot of the current
 /// metadata: a BDR primary denies them with ErrBDRRestrictedDDL.
 fn admit_recalc_jobs<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     server_state: &dyn tidb_ddl_serverstate::Syncer,
     job_ws: &mut [JobWrapper],

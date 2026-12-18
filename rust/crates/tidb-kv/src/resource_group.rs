@@ -14,9 +14,7 @@
 
 //! Resource-group request-tag encoding from `pkg/kv/kv.go`.
 
-use prost::Message;
 use std::sync::OnceLock;
-use tidb_proto::ResourceGroupTag;
 
 use tidb_resourcegrouptag::{
     get_first_key_from_request, get_resource_group_label_by_key, FirstKeyRequest,
@@ -49,10 +47,45 @@ pub trait ResourceGroupTaggedRequest: FirstKeyRequest {
 /// matches the Go protobuf's non-nullable field.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceGroupTagBuilder {
-    sql_digest: Option<Vec<u8>>,
-    plan_digest: Option<Vec<u8>>,
+    sql_digest: DigestBytes,
+    plan_digest: DigestBytes,
     keyspace_name: Option<Vec<u8>>,
     table_id: i64,
+}
+
+/// A digest's raw bytes, kept inline: a builder is made for every tagged
+/// request, and a digest (a SHA-256) fits. Empty means unset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DigestBytes {
+    Inline { len: u8, bytes: [u8; 64] },
+    Heap(Vec<u8>),
+}
+
+impl Default for DigestBytes {
+    fn default() -> Self {
+        Self::Inline { len: 0, bytes: [0; 64] }
+    }
+}
+
+impl DigestBytes {
+    fn new(digest: &[u8]) -> Self {
+        match u8::try_from(digest.len()) {
+            Ok(len) if digest.len() <= 64 => {
+                let mut bytes = [0; 64];
+                bytes[..digest.len()].copy_from_slice(digest);
+                Self::Inline { len, bytes }
+            }
+            _ => Self::Heap(digest.to_owned()),
+        }
+    }
+
+    fn get(&self) -> Option<&[u8]> {
+        let bytes = match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        };
+        (!bytes.is_empty()).then_some(bytes)
+    }
 }
 
 impl ResourceGroupTagBuilder {
@@ -69,13 +102,13 @@ impl ResourceGroupTagBuilder {
 
     /// Sets the raw SQL digest bytes, clearing the field for an empty digest.
     pub fn set_sql_digest(&mut self, digest: &[u8]) -> &mut Self {
-        self.sql_digest = (!digest.is_empty()).then(|| digest.to_owned());
+        self.sql_digest = DigestBytes::new(digest);
         self
     }
 
     /// Sets the raw physical-plan digest bytes, clearing the field when empty.
     pub fn set_plan_digest(&mut self, digest: &[u8]) -> &mut Self {
-        self.plan_digest = (!digest.is_empty()).then(|| digest.to_owned());
+        self.plan_digest = DigestBytes::new(digest);
         self
     }
 
@@ -98,14 +131,36 @@ impl ResourceGroupTagBuilder {
         } else {
             decode_table_id(key)
         };
-        ResourceGroupTag {
-            sql_digest: self.sql_digest.clone(),
-            plan_digest: self.plan_digest.clone(),
-            label,
-            table_id: Some(table_id),
-            keyspace_name: self.keyspace_name.clone(),
+        // `tipb.ResourceGroupTag`'s encoding, written from the builder's
+        // fields into one buffer: the same bytes as building the message and
+        // encoding it, without copying the digests into it first.
+        use prost::encoding::{encode_key, encode_varint, encoded_len_varint, int32, int64, WireType};
+        let bytes_field_len = |tag: u32, value: Option<&[u8]>| {
+            value.map_or(0, |value| prost::encoding::key_len(tag) + encoded_len_varint(value.len() as u64) + value.len())
+        };
+        let (sql_digest, plan_digest) = (self.sql_digest.get(), self.plan_digest.get());
+        let keyspace_name = self.keyspace_name.as_deref();
+        let len = bytes_field_len(1, sql_digest)
+            + bytes_field_len(2, plan_digest)
+            + label.map_or(0, |label| int32::encoded_len(3, &label))
+            + int64::encoded_len(4, &table_id)
+            + bytes_field_len(5, keyspace_name);
+        let mut buf = Vec::with_capacity(len);
+        let mut put_bytes = |tag: u32, value: Option<&[u8]>, buf: &mut Vec<u8>| {
+            if let Some(value) = value {
+                encode_key(tag, WireType::LengthDelimited, buf);
+                encode_varint(value.len() as u64, buf);
+                buf.extend_from_slice(value);
+            }
+        };
+        put_bytes(1, sql_digest, &mut buf);
+        put_bytes(2, plan_digest, &mut buf);
+        if let Some(label) = label {
+            int32::encode(3, &label, &mut buf);
         }
-        .encode_to_vec()
+        int64::encode(4, &table_id, &mut buf);
+        put_bytes(5, keyspace_name, &mut buf);
+        buf
     }
 
     /// Builds and attaches a tag to a request.
@@ -169,5 +224,46 @@ impl FirstKeyRequest for ClientRequest<'_> {
 impl ResourceGroupTaggedRequest for ClientRequest<'_> {
     fn set_resource_group_tag(&mut self, tag: Vec<u8>) {
         self.0.set_resource_group_tag(tag);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+    use tidb_proto::ResourceGroupTag;
+
+    /// The direct encoding is the message's encoding, field for field.
+    #[test]
+    fn the_tag_encodes_as_the_message_does() {
+        let row_key = {
+            let mut key = b"t".to_vec();
+            key.extend_from_slice(&(42_i64 as u64 ^ (1 << 63)).to_be_bytes());
+            key.extend_from_slice(b"_r");
+            key.extend_from_slice(&7_u64.to_be_bytes());
+            key
+        };
+        let long_digest = vec![7_u8; 70];
+        for sql_digest in [&[][..], &[1_u8; 32][..], &long_digest[..]] {
+            for plan_digest in [&[][..], &[2_u8; 32][..]] {
+                for keyspace in [None, Some(&b"ks1"[..])] {
+                    for key in [&[][..], &row_key[..], &b"zz"[..]] {
+                        for table_id in [0, -5, 1 << 40] {
+                            let mut builder = ResourceGroupTagBuilder::new(keyspace);
+                            builder.set_sql_digest(sql_digest).set_plan_digest(plan_digest).set_table_id(table_id);
+                            let expected = ResourceGroupTag {
+                                sql_digest: (!sql_digest.is_empty()).then(|| sql_digest.to_vec()),
+                                plan_digest: (!plan_digest.is_empty()).then(|| plan_digest.to_vec()),
+                                label: (!key.is_empty()).then(|| get_resource_group_label_by_key(key) as i32),
+                                table_id: Some(if key.is_empty() { table_id } else { decode_table_id(key) }),
+                                keyspace_name: keyspace.map(<[u8]>::to_vec),
+                            }
+                            .encode_to_vec();
+                            assert_eq!(builder.encode_tag_with_key(key), expected, "{sql_digest:?} {plan_digest:?} {keyspace:?} {key:?} {table_id}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

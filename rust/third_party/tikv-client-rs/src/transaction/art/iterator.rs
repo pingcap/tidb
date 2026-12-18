@@ -27,11 +27,13 @@ pub(crate) struct ArtIterator {
     inner: BaseIter,
     curr_addr: ArenaAddress,
     end_addr: ArenaAddress,
-    curr_key: Vec<u8>,
+    /// Copied from the arena; inline for a key of a common length.
+    curr_key: smallvec::SmallVec<[u8; 64]>,
     curr_flags: KeyFlags,
     curr_vlog_addr: ArenaAddress,
     curr_deleted: bool,
-    value: Vec<u8>,
+    /// Copied from the arena on demand; inline for a short value.
+    value: smallvec::SmallVec<[u8; 64]>,
 
     /// only when seqNo == art.WriteSeqNo, the iterator is valid.
     seq_no: u64,
@@ -60,11 +62,11 @@ impl ArtIterator {
             // address, so it never equals the initial endAddr.
             curr_addr: BAD_ADDRESS,
             end_addr: NULL_ADDRESS,
-            curr_key: Vec::new(),
+            curr_key: smallvec::SmallVec::new(),
             curr_flags: KeyFlags::default(),
             curr_vlog_addr: NULL_ADDRESS,
             curr_deleted: false,
-            value: Vec::new(),
+            value: smallvec::SmallVec::new(),
             seq_no,
             ignore_seq_no: false,
         };
@@ -263,17 +265,24 @@ fn init(
 
 /// Go `baseIter`: the DFS stack of the nodes being visited and the index
 /// in each.
+///
+/// The stack lives inline: an iterator is made for every commit and range
+/// read, and a tree is rarely deeper than this (each level consumes at least
+/// one key byte); a deeper one spills to the heap.
 #[derive(Default)]
 pub(crate) struct BaseIter {
-    idxes: Vec<isize>,
-    nodes: Vec<ArtNode>,
+    idxes: smallvec::SmallVec<[isize; BASE_ITER_INLINE_DEPTH]>,
+    nodes: smallvec::SmallVec<[ArtNode; BASE_ITER_INLINE_DEPTH]>,
 }
+
+/// The [`BaseIter`] depth held without a heap allocation.
+const BASE_ITER_INLINE_DEPTH: usize = 16;
 
 impl BaseIter {
     /// Go `baseIter.seekToFirst`.
     fn seek_to_first(&mut self, root: ArtNode, reverse: bool) {
-        self.nodes = vec![root];
-        self.idxes = vec![if reverse {
+        self.nodes = smallvec::smallvec![root];
+        self.idxes = smallvec::smallvec![if reverse {
             NODE256_CAP as isize
         } else {
             INPLACE_INDEX
@@ -558,7 +567,7 @@ mod tests {
                     // node48 and node256 are indexed by char
                     _ => 2 * (i + 1),
                 };
-                assert_eq!(helper.idxes, vec![expect]);
+                assert_eq!(helper.idxes.as_slice(), [expect]);
             }
         }
     }
@@ -594,12 +603,12 @@ mod tests {
     fn test_iter_position_compare() {
         let compare = |idx1: &[isize], idx2: &[isize]| {
             let helper1 = BaseIter {
-                idxes: idx1.to_vec(),
-                nodes: Vec::new(),
+                idxes: idx1.iter().copied().collect(),
+                nodes: Default::default(),
             };
             let helper2 = BaseIter {
-                idxes: idx2.to_vec(),
-                nodes: Vec::new(),
+                idxes: idx2.iter().copied().collect(),
+                nodes: Default::default(),
             };
             helper1.compare(&helper2)
         };

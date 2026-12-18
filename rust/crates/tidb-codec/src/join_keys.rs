@@ -161,7 +161,6 @@ impl SerializedJoinKeys {
         self.bytes.resize(offset, 0);
         Ok(())
     }
-    #[inline]
     fn append<const COLLECT_HASHES: bool>(
         &mut self,
         row: usize,
@@ -192,7 +191,6 @@ impl SerializedJoinKeys {
     /// Go's encoder issues two slice appends for these keys. Keeping the
     /// fragments together here preserves byte and hash order while avoiding a
     /// second range check and hash loop for every variable-width value.
-    #[inline]
     fn append_parts<const COLLECT_HASHES: bool>(
         &mut self,
         row: usize,

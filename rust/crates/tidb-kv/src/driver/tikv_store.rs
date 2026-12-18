@@ -224,6 +224,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             tikv_client::connection_thread::set_worker_pools_gate(|| !tidb_keyspace::is_multi_keyspace_mode());
             // No local reactor hook is installed, so the per-reactor TSO
             // path stays off in both modes.
+            // While the workers are saturated their requests share one
+            // batch queue per store, as Go's goroutines always do.
+            tikv_client::connection_thread::set_saturation_signal(tidb_goruntime::proc::saturated);
             // Keep session callbacks on goroutine stacks. Only Send transport
             // futures are eligible for stealing after their first poll.
             tikv_client::go::set_spawner(tikv_client::go::Spawner {

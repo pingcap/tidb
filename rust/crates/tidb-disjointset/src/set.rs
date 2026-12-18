@@ -27,7 +27,6 @@ mod key_eq;
 use key_eq::keys_equal;
 
 #[cfg(not(has_min_specialization))]
-#[inline]
 fn keys_equal<T: Eq>(left: &T, right: &T) -> bool {
     left == right
 }
@@ -43,7 +42,6 @@ enum KeyHash {
 struct KeySample<'a>(FoldHasher<'a>, Option<usize>);
 
 impl KeySample<'_> {
-    #[inline]
     fn hash<T: Hash>(key: &T, hasher: &RandomState, interior: Option<usize>) -> u64 {
         let mut sample = Self(hasher.build_hasher(), interior);
         key.hash(&mut sample);
@@ -160,7 +158,6 @@ where
         }
     }
 
-    #[inline]
     fn find_root_original_value(&mut self, value: T) -> isize {
         let index = self.parent.len() as isize;
         match self.mode {

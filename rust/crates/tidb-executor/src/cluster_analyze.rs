@@ -183,7 +183,7 @@ pub fn is_columnar_index(index: &IndexInfo) -> bool {
 /// multi-valued one. The keys are summarized by the store through
 /// `AnalyzeIndexReq` (Go `analyzeIndexPushdown`).
 pub(crate) fn analyze_independent_index_with_progress<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     physical_id: i64,
     index: &IndexInfo,
     statement: &AnalyzeStatement,

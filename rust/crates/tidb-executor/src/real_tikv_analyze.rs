@@ -29,7 +29,7 @@ use tidb_mysql::errors::SqlError;
 use tidb_stats::row_sample_collector::get_adjusted_sample_rate;
 use tidb_stats_handle_globalstats::global_stats::GlobalStatsInfo;
 use tidb_store_driver_txn::transaction::StoreClient;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_sqlkiller::SqlKiller;
 
 use crate::cluster_analyze::{analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement};
@@ -811,7 +811,7 @@ fn interrupted() -> ClusterAnalyzeError {
 
 /// What one statement's `AnalyzeExec` shares with its workers.
 struct AnalyzeExec<'a, S: StoreClient> {
-    opener: &'a RealOptimisticTransactionOpener<S>,
+    opener: &'a TikvStorage<S>,
     stats_pool: &'a dyn StatsSessionPool,
     jobs: &'a dyn AnalyzeJobLifecycle,
     killer: &'a SqlKiller,
@@ -830,7 +830,7 @@ struct AnalyzeExec<'a, S: StoreClient> {
 /// tables are merged and the options are saved.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_exec_next<S: StoreClient>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     plan: &Analyze,
     vars: &AnalyzeStatement,
     stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,

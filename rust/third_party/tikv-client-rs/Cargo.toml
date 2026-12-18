@@ -36,6 +36,7 @@ members = [
 ]
 
 [dependencies]
+smallvec = { version = "1.16.6", features = ["union"] }
 arc-swap = "1.9.2"
 crossbeam-utils = "0.8"
 async-recursion = "1"
@@ -47,6 +48,9 @@ derive-new = "0.7"
 either = "1.6"
 fail = "0.5"
 futures = { version = "0.3" }
+bytes = "1"
+flate2 = "1"
+h2 = "0.4"
 lazy_static = "1"
 log = { version = "0.4", features = ["kv_std", "kv_serde"] }
 openssl = "0.10"

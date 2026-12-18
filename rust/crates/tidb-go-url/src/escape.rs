@@ -127,7 +127,6 @@ pub(crate) fn unescape(s: &[u8], mode: Encoding) -> Result<Vec<u8>, Error> {
     }
 }
 
-#[inline]
 fn unescape_from(s: &[u8], mode: Encoding, start: usize) -> Result<Vec<u8>, Error> {
     let count = count_valid_escapes(&s[start..], mode)?;
     // As in Go, allocate only after validation has found the decoded length.

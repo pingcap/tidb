@@ -71,7 +71,6 @@ impl std::fmt::Write for HostPortWriter<'_> {
     }
 }
 
-#[inline]
 fn join_text(host: &str, port: &str, port_capacity: usize) -> String {
     let bracketed = has_colon(host.as_bytes());
     let mut address = String::with_capacity(host.len() + port_capacity + if bracketed { 3 } else { 1 });
@@ -87,7 +86,6 @@ fn join_text(host: &str, port: &str, port_capacity: usize) -> String {
     address
 }
 
-#[inline]
 fn has_colon(host_bytes: &[u8]) -> bool {
     if let (Some(head), Some(tail)) =
         (host_bytes.first_chunk::<8>(), host_bytes.last_chunk::<8>())

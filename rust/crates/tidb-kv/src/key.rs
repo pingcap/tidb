@@ -161,7 +161,6 @@ impl Key {
 
 // Callers guarantee N bytes at both ends. For short prefixes the two reads
 // overlap and together cover every byte.
-#[inline]
 fn equal_ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
     let first = left.first_chunk::<N>().unwrap() == right.first_chunk::<N>().unwrap();
     let last = left.last_chunk::<N>().unwrap() == right.last_chunk::<N>().unwrap();
@@ -327,7 +326,6 @@ impl KeyRange {
     }
 }
 
-#[inline]
 fn point_after_carry(start: &[u8], end: &[u8]) -> bool {
     let mut remaining = start.len();
     if remaining >= 16 {
@@ -353,7 +351,6 @@ fn point_after_carry(start: &[u8], end: &[u8]) -> bool {
     false
 }
 
-#[inline]
 fn equal_key_prefix(left: &[u8], right: &[u8]) -> bool {
     debug_assert_eq!(left.len(), right.len());
     if left.len() < 128 {

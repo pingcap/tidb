@@ -1129,9 +1129,9 @@ mod go_tests {
 
     /// Go extstore local-directory fixtures, using isolated native directories.
     fn test_local_path(writable:bool) {
-        use tidb_config::config_tree::config::{get_global_config,update_global};
+        use tidb_config::config_tree::config::update_global;
         use std::os::unix::fs::PermissionsExt;
-        let _restore=RestoreConfig(get_global_config(),tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone());
+        let _restore=RestoreConfig(tidb_config::config_tree::config::retain_global_config(),tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone());
         let base=std::env::temp_dir().join(format!("o15-local-path-{}",uuid::Uuid::new_v4()));
         let log=base.join("log");let temp=base.join("tmp");let replayer=log.join("replayer");
         std::fs::create_dir_all(&replayer).unwrap();
@@ -1157,9 +1157,9 @@ mod go_tests {
 
     /// Go `TestGetGlobalExtStorageWithWritePerm` / `WithoutWritePerm` setup.
     fn test_global_storage(writable: bool) {
-        use tidb_config::config_tree::config::{get_global_config, update_global};
+        use tidb_config::config_tree::config::update_global;
         let _restore = RestoreConfig(
-            get_global_config(),
+            tidb_config::config_tree::config::retain_global_config(),
             tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone(),
         );
         let base = std::env::temp_dir().join(format!("o15-extstore-{}", uuid::Uuid::new_v4()));

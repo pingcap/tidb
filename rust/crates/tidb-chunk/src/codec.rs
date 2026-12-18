@@ -481,7 +481,6 @@ fn offsets_out_of_order(offsets: &[[u8; 8]]) -> bool {
     offsets_out_of_order_tail(offsets)
 }
 
-#[inline]
 fn offsets_out_of_order_tail(offsets: &[[u8; 8]]) -> bool {
     let read = |value| i64::from_ne_bytes(value);
     match offsets {
@@ -493,7 +492,6 @@ fn offsets_out_of_order_tail(offsets: &[[u8; 8]]) -> bool {
     }
 }
 
-#[inline]
 fn offset_data_len(offsets: &[[u8; 8]], ordinal: usize) -> Result<usize, CodecDecodeError> {
     let length = i64::from_ne_bytes(offsets[offsets.len() - 1]);
     usize::try_from(length).map_err(|_| CodecDecodeError::DataLengthOutOfRange { ordinal, length })

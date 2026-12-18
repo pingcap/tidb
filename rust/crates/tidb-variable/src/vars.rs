@@ -393,68 +393,41 @@ impl LastTxnInfo {
     }
 }
 
-/// Lazy representation of Go `SessionVars.PrevStmt` (`fmt.Stringer`),
-/// avoiding per-statement SQL + parameter formatting unless actually read
-/// (by slow log or error reporting).
-#[derive(Debug, Default)]
-pub struct PrevStmtText {
-    present: bool,
-    text: String,
-    redact_mode: String,
-    params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
-    render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
-    rendered: std::sync::OnceLock<String>,
+/// A statement's log text, rendered when first read (Go's `fmt.Stringer`
+/// values such as `FormatSQL(...)`).
+pub trait StatementText: Send + Sync + std::fmt::Debug {
+    /// The rendered text.
+    fn text(&self) -> &str;
 }
 
-impl Clone for PrevStmtText {
-    fn clone(&self) -> Self {
-        let rendered = std::sync::OnceLock::new();
-        if let Some(val) = self.rendered.get() {
-            let _ = rendered.set(val.clone());
-        }
-        Self {
-            present: self.present,
-            text: self.text.clone(),
-            redact_mode: self.redact_mode.clone(),
-            params: self.params.clone(),
-            render: self.render,
-            rendered,
-        }
-    }
+/// Go `SessionVars.PrevStmt` (`fmt.Stringer`): the previous statement's text,
+/// shared with the statement that produced it and rendered only when a slow
+/// log or an error reads it.
+#[derive(Clone, Debug, Default)]
+pub struct PrevStmtText {
+    ready: Option<String>,
+    lazy: Option<std::sync::Arc<dyn StatementText>>,
 }
 
 impl PrevStmtText {
     /// Stores an already-formatted previous statement text (or clears it).
     pub fn set_ready(&mut self, value: Option<String>) {
-        self.rendered = std::sync::OnceLock::new();
-        self.params = None;
-        self.render = None;
-        self.redact_mode.clear();
-        match value {
-            Some(s) => {
-                self.text = s;
-                self.present = true;
-            }
-            None => {
-                self.text.clear();
-                self.present = false;
-            }
-        }
+        self.lazy = None;
+        self.ready = value;
     }
 
-    /// Returns the rendered previous statement text, formatting lazily on first read.
+    /// Stores the previous statement's shared, lazily rendered text.
+    pub fn set_lazy(&mut self, text: std::sync::Arc<dyn StatementText>) {
+        self.ready = None;
+        self.lazy = Some(text);
+    }
+
+    /// Returns the previous statement text, rendering it on first read.
     #[must_use]
     pub fn as_deref(&self) -> Option<&str> {
-        if !self.present {
-            return None;
-        }
-        if let Some(render) = self.render {
-            let rendered = self
-                .rendered
-                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
-            Some(rendered.as_str())
-        } else {
-            Some(self.text.as_str())
+        match &self.lazy {
+            Some(text) => Some(text.text()),
+            None => self.ready.as_deref(),
         }
     }
 }
@@ -517,6 +490,9 @@ pub struct SessionVars {
     /// Go `SessionVars.DMLMaxExecutionTime`: the timeout for transactional
     /// DML statements and COMMIT, in milliseconds; zero disables it.
     dml_max_execution_time: u64,
+    /// Go `SessionVars.EnableSharedLockUpgrade`, maintained by
+    /// `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    enable_shared_lock_upgrade: bool,
     /// Go `SessionVars.InNonTransactionalDML`: a non-transactional DML and
     /// its internal statements are running.
     pub in_non_transactional_dml: bool,
@@ -1227,6 +1203,7 @@ impl Default for SessionVars {
             max_keys_read: 0,
             max_execution_time: 0,
             dml_max_execution_time: 0,
+            enable_shared_lock_upgrade: tidb_vardef::defaults::DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE,
             in_non_transactional_dml: false,
             time_zone: resolve_session_time_zone_value("SYSTEM"),
             snapshot_ts: 0,
@@ -1697,6 +1674,13 @@ impl SessionVars {
     #[must_use]
     pub const fn dml_max_execution_time(&self) -> u64 {
         self.dml_max_execution_time
+    }
+
+    /// Go `SessionVars.EnableSharedLockUpgrade`: whether a statement's
+    /// shared locks may be upgraded to exclusive ones (`newLockCtx`).
+    #[must_use]
+    pub const fn enable_shared_lock_upgrade(&self) -> bool {
+        self.enable_shared_lock_upgrade
     }
 
     /// Go `SessionVars.TimeZone`, resolved from `SET time_zone` and retained
@@ -3097,6 +3081,12 @@ impl SessionVars {
     pub(crate) fn set_session_tidb_dml_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
         let timeout_ms = crate::varsutil::tidb_opt_positive_int32(value, tidb_vardef::defaults::DEF_TIDB_DML_MAX_EXECUTION_TIME);
         self.dml_max_execution_time = u64::try_from(timeout_ms).unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_shared_lock_upgrade(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_shared_lock_upgrade = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
     }
 

@@ -538,7 +538,7 @@ num-traits = "0.2"
 # Go's MyDecimal keeps ordinary coefficients inline. Preserve that hot-path
 # ownership model in the Rust value layer while retaining heap fallback for
 # the full DECIMAL precision range.
-smallvec = { version = "1", features = ["union"] }
+smallvec = { version = "1.16.6", features = ["union"] }
 # The table behind std's HashMap, used directly for what std does not expose:
 # `HashTable` (sets and maps keyed by stored values) and raw entries (look up
 # by a borrowed key and insert on a miss with one hash). The version is the one
@@ -610,8 +610,24 @@ lto = "off"
 debug = false
 opt-level = 2
 
+# Whole-program optimization: fat LTO over one codegen unit per crate. The
+# statement path is flat (a point select runs ~1,100 functions across some
+# forty crates, none above 3% of the time), so what the server gains is
+# inlining and layout across crates, which thin LTO and sixteen units per
+# crate leave on the table. Measured on a 16-vCPU Xeon pod (14.2-core
+# quota), sysbench point select, same source:
+#
+#   lto     units   16 threads   64 threads   CPU/statement (64)   code
+#   thin    16      32.5k QPS    68.8k QPS    206 us               229 MB
+#   thin    1       33.3k        71.6k        198 us               161 MB
+#   fat     1       34.7k        78.2k        181 us               145 MB
+#
+# The price is the release link: ~27 minutes and ~43 GB of memory there
+# (thin, 16 units: 7 minutes). Tests and iteration use the gate profile and
+# benchmarks the bench profile below; neither pays it.
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 # Benchmarks are rebuilt on every edit while a measurement is in progress, and
 # `tidb-executor` alone is 114k lines: thin LTO with release's single codegen

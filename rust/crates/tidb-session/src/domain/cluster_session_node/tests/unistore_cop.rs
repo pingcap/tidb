@@ -7054,7 +7054,7 @@ fn test_maintenance_mode() {
             tidb_config::config_tree::config::store_global_config((*self.0).clone());
         }
     }
-    let _restore = Restore(previous);
+    let _restore = Restore(previous.into());
     let set_maintenance = |enabled: bool| {
         tidb_config::config_tree::config::update_global(|config| config.maintenance_mode = enabled);
     };

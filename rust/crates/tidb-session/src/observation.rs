@@ -278,7 +278,7 @@ impl Session {
     /// start time.
     fn runaway_deriver(
         &self,
-        original_sql: &str,
+        original_sql: &Arc<str>,
         start_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<tidb_sessionctx::RunawayDeriver> {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
@@ -287,7 +287,7 @@ impl Session {
         let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
-            original_sql: original_sql.to_owned(),
+            original_sql: Arc::clone(original_sql),
             start_time: start_time.into(),
         })
     }
@@ -468,6 +468,8 @@ impl Session {
         // activation.
         let source_type = &self.vars.request_source_type;
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
+        // Go `newLockCtx`: `seVars.EnableSharedLockUpgrade`.
+        let allow_shared_lock_upgrade = self.vars.enable_shared_lock_upgrade();
         self.statement_kv_context.update(|context| {
             let request_source_type = user_source.then(|| source_type.clone());
             *context = tidb_kv::StatementKvContext {
@@ -488,10 +490,7 @@ impl Session {
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
                 keyspace_name,
-                allow_shared_lock_upgrade: self
-                    .vars
-                    .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
+                allow_shared_lock_upgrade,
             };
         });
     }
@@ -691,8 +690,8 @@ impl Session {
                     phases.sql_registered,
                     &tidb_executor::exec_stmt_observation::TopProfilingPlan {
                         is_fast_plan: fast,
-                        normalized_plan: String::new(),
-                        plan_digest: String::new(),
+                        normalized_plan: Arc::default(),
+                        plan_digest: Arc::default(),
                     },
                     &observation.ru_details,
                     user.as_deref().unwrap_or_default(),
@@ -712,10 +711,7 @@ impl Session {
                 }
                 observation.binding = match retained {
                     Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => {
-                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred {
-                            stmt: Arc::clone(retained),
-                            current_db: self.vars.current_db.clone(),
-                        }
+                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt: Arc::clone(retained) }
                     }
                     _ => {
                         let (sql, digest) =
@@ -939,7 +935,7 @@ impl Session {
         if detached {
             return;
         }
-        let phases = observation
+        let mut phases = observation
             .phases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -949,7 +945,7 @@ impl Session {
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
             &observation,
-            &phases,
+            &mut phases,
             elapsed,
             succeeded,
             affected_rows,
@@ -1418,7 +1414,13 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)> {
+    fn statement_vars(&self) -> Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot> {
+        tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_var_snapshot(self)
+    }
+
+    fn previous_summary_statement(
+        &mut self,
+    ) -> &mut Option<(Arc<dyn tidb_variable::vars::StatementText>, tidb_parser::Digest)> {
         &mut self.previous_summary_statement
     }
 
@@ -1566,8 +1568,8 @@ where
             }
             tidb_executor::exec_stmt_observation::TopProfilingPlan {
                 is_fast_plan: plan.is_fast_plan,
-                normalized_plan: if top_profiling { plan.normalized_plan.clone() } else { String::new() },
-                plan_digest: plan.plan_digest.clone(),
+                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { Arc::default() },
+                plan_digest: Arc::clone(&plan.plan_digest),
             }
         };
         tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(

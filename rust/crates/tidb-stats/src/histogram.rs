@@ -151,7 +151,6 @@ impl HistogramBuckets {
         }
     }
 
-    #[inline]
     fn make_mut(&mut self) -> &mut Vec<Bucket> {
         self.scalars = None;
         self.materialize_prefix();
@@ -359,7 +358,6 @@ fn datum_bytes(value: &Datum) -> &[u8] {
     }
 }
 
-#[inline]
 fn compare_histogram_bound(
     bound: &Datum,
     value: &Datum,

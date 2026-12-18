@@ -585,7 +585,7 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
-    previous_summary_statement: Option<(String, tidb_parser::Digest)>,
+    previous_summary_statement: Option<(Arc<dyn tidb_variable::vars::StatementText>, tidb_parser::Digest)>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
     /// statement that runs, shared with its transactions and requests.
@@ -1541,6 +1541,7 @@ mod gcutil;
 mod mview_session;
 pub mod restricted_sql;
 mod session_telemetry;
+pub mod session_metrics;
 mod identity;
 pub mod load_stats_arm;
 mod perfschema_retriever;
@@ -1602,6 +1603,10 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+    /// The index view of [`Self::latest`].
+    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
+        self.latest().latest_index_schema()
+    }
     /// Go `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(.., dbID, info), info)`.
     ///
     /// # Errors

@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-pprof = "0.15"
+pprof = { version = "0.15", features = ["frame-pointer"] }
 prost.workspace = true
 flate2 = "1"
 nix = { workspace = true, features = ["pthread"] }

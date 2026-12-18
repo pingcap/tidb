@@ -1994,7 +1994,7 @@ pub fn gen_brief_plan(
     let (mut physical, scalar_subqueries) =
         crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
-    let (_, digest) = crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog);
+    let digest = crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1.to_string();
     let hints = crate::plan_hint::gen_hints_from_physical_plan(
         &physical,
         &crate::flat_plan::CatalogHints(catalog),
@@ -2056,7 +2056,7 @@ pub fn calculate_plan_digest(
     let (mut physical, _) =
         crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
-    Ok(crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1)
+    Ok(crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1.to_string())
 }
 
 /// Go `recordRelevantOptVarsAndFixes` (`pkg/planner/optimize.go`): the

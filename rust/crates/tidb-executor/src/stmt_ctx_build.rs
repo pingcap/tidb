@@ -21,7 +21,6 @@
 //! channel -- is funnelled through [`Session::statement_context`], so an
 //! expression never reaches back into the session for anything.
 
-use crate::StatsStmtCtxData as _;
 use tidb_planner::stmt_ctx::PlannerStmtCtxData as _;
 use std::sync::Arc;
 
@@ -71,52 +70,38 @@ pub struct StatementPrivilegeChecks {
 /// expressions retain the shared global accessor itself.
 pub struct StatementVarSnapshot {
     generation: u64,
+    /// The statement context's variables, parsed once per generation.
+    pub stmt_vars: Arc<tidb_sessionctx::StmtVars>,
     time_zone: crate::SessionTimeZone,
     connection_charset: std::sync::Arc<str>,
     connection_collation: std::sync::Arc<str>,
     default_collation_for_utf8mb4: std::sync::Arc<str>,
     allow_write_row_id: bool,
-    /// `tidb_enable_ordered_result_mode` (Go `EnableStableResultMode`).
-    stable_result_mode: bool,
-    /// `tidb_ignore_inlist_plan_digest`.
-    ignore_inlist_plan_digest: bool,
-    /// Go master `SessionVars.EnableTiKVShortCircuitExpression`.
-    enable_tikv_short_circuit_expression: bool,
     sysdate_is_now: bool,
     timestamp: Option<f64>,
     sql_mode: tidb_mysql::SqlMode,
     string_type_flags: tidb_datatype::ConversionFlags,
-    allow_auto_random_explicit_insert: bool,
     shard_allocate_step: u64,
-    like_default_escape: u8,
-    week_format: i64,
-    div_scale: u32,
     windowing_use_high_precision: bool,
     enable_pipelined_window_exec: bool,
-    cte_depth: i64,
     join_reorder_threshold: i32,
-    default_string_match_selectivity: f64,
     selectivity_factor: f64,
     enable_pseudo_for_outdated_stats: bool,
     stats_load_sync_wait_ms: u64,
     stats_load_pseudo_timeout: bool,
-    plan_replayer_capture_enabled: bool,
     opt_index_prune_threshold: i32,
     range_max_size: i64,
     range_max_count: i64,
     opt_prefix_index_single_scan: bool,
-    prefer_range_scan: bool,
     optimizer_use_invisible_indexes: bool,
     always_keep_join_key: bool,
     allow_agg_push_down: bool,
     enable_3_stage_distinct_agg: bool,
     enable_3_stage_multi_distinct_agg: bool,
     tiflash_pre_agg_mode: String,
-    partial_ordered_index_for_topn: bool,
     enable_unsafe_substitute: bool,
     enable_force_inline_cte: bool,
     enable_mpp_shared_cte_execution: bool,
-    advanced_join_hint: bool,
     enable_semi_join_rewrite: bool,
     enable_alternative_logical_plans: bool,
     explain_non_evaled_sub_query: bool,
@@ -124,36 +109,24 @@ pub struct StatementVarSnapshot {
     enable_no_decorrelate_in_select: bool,
     enable_skew_distinct_agg: bool,
     max_execution_time_ms: u64,
-    advanced_join_reorder: bool,
     constraint_check_in_place: bool,
-    ordering_index_selectivity_ratio: f64,
     index_join_max_scan_rows_ratio: f64,
-    ordering_index_selectivity_threshold: f64,
     allow_projection_push_down: bool,
     allow_distinct_agg_push_down: bool,
     enable_cascades_planner: bool,
     enable_full_outer_join: bool,
     enable_inl_join_inner_multi_pattern: bool,
     enable_hash_join: bool,
-    enable_null_aware_anti_join: bool,
     limit_push_down_threshold: u64,
     index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession,
-    join_reorder_through_proj: bool,
-    join_reorder_through_sel: bool,
-    outer_join_reorder: bool,
     index_merge: bool,
-    static_partition_prune: bool,
     skip_missing_partition_stats: bool,
     noop_funcs_mode: tidb_variable::set_hooks::NoopFuncsMode,
     select_limit: u64,
-    new_only_full_group_by_check: bool,
-    auto_increment_in_generated: bool,
     /// Go `SessionVars.PrimaryKeyRequired` (`@@sql_require_primary_key`).
     primary_key_required: bool,
-    tmp_table_max_size: i64,
     remove_orderby_in_subquery: bool,
     replica_read: crate::ReplicaReadType,
-    coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy,
     isolation_read_engines: std::sync::Arc<str>,
     init_chunk_size: usize,
     max_chunk_size: usize,
@@ -162,7 +135,6 @@ pub struct StatementVarSnapshot {
     /// Go `SessionVars.MetricSchemaStep` and `MetricSchemaRangeDuration`.
     metric_schema_step: i64,
     metric_schema_range_duration: i64,
-    apply_cache_capacity: i64,
     enable_parallel_apply: bool,
     /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
     enable_chunk_rpc: bool,
@@ -174,7 +146,6 @@ pub struct StatementVarSnapshot {
     allow_derive_topn: bool,
     hashagg_partial_concurrency: usize,
     hashagg_final_concurrency: usize,
-    block_encryption_mode: crate::BlockEncryptionMode,
     ddl_cdc_write_source: u64,
     ddl_reorg_priority: i64,
     pub ddl_session_alias: String,
@@ -193,6 +164,18 @@ pub struct StatementVarSnapshot {
 }
 
 impl StatementVarSnapshot {
+    /// `character_set_connection`.
+    #[must_use]
+    pub fn connection_charset(&self) -> &str {
+        &self.connection_charset
+    }
+
+    /// `collation_connection`.
+    #[must_use]
+    pub fn connection_collation(&self) -> &str {
+        &self.connection_collation
+    }
+
     /// Go `SessionVars.BatchCommit`, `BatchDelete` and `DMLBatchSize`, as
     /// parsed for this variable-table generation.
     #[must_use]
@@ -326,7 +309,6 @@ fn tiflash_fine_grained_shuffle_session_live(
     }
 }
 
-#[inline]
 fn static_sys_var_on(
     vars: &tidb_variable::SessionVars,
     idx: &tidb_variable::sysvar::StaticSysVarIndex,
@@ -1180,8 +1162,69 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 max_keys_read: self.session_vars().max_keys_read(true),
                 policy: index_lookup_push_down_policy,
             };
-        let snapshot = Arc::new(StatementVarSnapshot {
+        let stable_result_mode = self.session_vars().enable_stable_result_mode();
+        // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
+        let ignore_inlist_plan_digest = self
+                .session_vars()
+                .system_value(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
+                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1");
+        let enable_tikv_short_circuit_expression = self
+                .session_vars()
+                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
+                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1");
+        let allow_auto_random_explicit_insert = self.session_vars().allow_auto_rand_explicit_insert();
+        let like_default_escape = if sql_mode.has_no_backslash_escapes_mode()
+                && self.session_vars().enable_no_backslash_escapes_in_like()
+            {
+                0
+            } else {
+                b'\\'
+            };
+        let week_format = self
+                .session_vars()
+                .system_value("default_week_format")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(0);
+        let div_scale = self.session_vars().div_precision_increment();
+        let cte_depth = self.session_vars().cte_max_recursion_depth();
+        let default_string_match_selectivity = self.session_vars().default_str_match_selectivity();
+        let plan_replayer_capture_enabled = self.session_vars().enable_plan_replayer_capture()
+                || self.session_vars().enable_plan_replayed_continues_capture();
+        let prefer_range_scan = self.session_vars().allow_prefer_range_scan();
+        let partial_ordered_index_for_topn = self.session_vars()
+                .opt_partial_ordered_index_for_topn()
+                .eq_ignore_ascii_case("COST");
+        let advanced_join_hint = self.session_vars().enable_advanced_join_hint();
+        let advanced_join_reorder = self.session_vars().enable_advanced_join_reorder();
+        let ordering_index_selectivity_ratio = self.session_vars().opt_ordering_idx_sel_ratio();
+        let ordering_index_selectivity_threshold = self.session_vars().opt_ordering_idx_sel_thresh();
+        let enable_null_aware_anti_join = self.session_vars().optimizer_enable_naaj();
+        let join_reorder_through_proj = self.session_vars().tidb_opt_join_reorder_through_proj();
+        let join_reorder_through_sel = self.session_vars().tidb_opt_join_reorder_through_sel();
+        let outer_join_reorder = self.session_vars().enable_outer_join_reorder();
+        let static_partition_prune = self
+                .session_vars()
+                .partition_prune_mode().eq_ignore_ascii_case("static");
+        let new_only_full_group_by_check = self.session_vars().optimizer_enable_new_only_full_group_by_check();
+        let auto_increment_in_generated = self.session_vars().enable_auto_increment_in_generated();
+        let tmp_table_max_size = self.session_vars().tmp_table_size();
+        let coprocessor_read_policy = tidb_distsql::remote_scan::CoprocessorReadPolicy {
+                closest_read_threshold: self.session_vars().replica_closest_read_threshold(),
+                busy_threshold_ns: self.session_vars().load_based_replica_read_threshold(),
+                read_timeout_ms: self.session_vars().tikv_client_read_timeout(),
+            };
+        let apply_cache_capacity = self.session_vars().mem_quota_apply_cache();
+        let block_encryption_mode = self
+                .session_vars()
+                .system_value("block_encryption_mode")
+                .ok()
+                .and_then(|value| crate::BlockEncryptionMode::parse(&value))
+                .unwrap_or_default();
+        let mut snapshot = StatementVarSnapshot {
+            stmt_vars: Arc::default(),
             generation,
+
             string_type_flags: tidb_datatype::ConversionFlags::default()
                 .with_skip_ascii_check(self.session_vars().skip_ascii_check())
                 .with_skip_utf8_check(self.session_vars().skip_utf8_check()),
@@ -1196,41 +1239,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .unwrap_or_else(|_| "utf8mb4_bin".to_owned())).into(),
             default_collation_for_utf8mb4: self.session_vars().default_collation_for_utf8mb4().to_owned().into(),
             allow_write_row_id: self.session_vars().allow_write_row_id(),
-            stable_result_mode: self.session_vars().enable_stable_result_mode(),
-            // Go `vardef.IgnoreInlistPlanDigest`: a GLOBAL-only switch.
-            ignore_inlist_plan_digest: self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_IGNORE_INLIST_PLAN_DIGEST)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
-            enable_tikv_short_circuit_expression: self
-                .session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             sysdate_is_now: self.session_vars().sysdate_is_now(),
             // Only an explicit override: this snapshot outlives the statement,
             // and the hook's live answer would pin `NOW()` to its first read.
             timestamp: self.session_vars().timestamp_override(),
-            allow_auto_random_explicit_insert: self.session_vars().allow_auto_rand_explicit_insert(),
             shard_allocate_step: self.session_vars().shard_allocate_step(),
-            like_default_escape: if sql_mode.has_no_backslash_escapes_mode()
-                && self.session_vars().enable_no_backslash_escapes_in_like()
-            {
-                0
-            } else {
-                b'\\'
-            },
-            week_format: self
-                .session_vars()
-                .system_value("default_week_format")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(0),
-            div_scale: self.session_vars().div_precision_increment(),
             windowing_use_high_precision: self.session_vars().windowing_use_high_precision(),
             enable_pipelined_window_exec: self.session_vars().enable_pipelined_window_exec(),
-            cte_depth: self.session_vars().cte_max_recursion_depth(),
             join_reorder_threshold: self.session_vars().tidb_opt_join_reorder_threshold(),
-            default_string_match_selectivity: self.session_vars().default_str_match_selectivity(),
             selectivity_factor: self.session_vars().selectivity_factor(),
             enable_pseudo_for_outdated_stats: self.session_vars().enable_pseudo_for_outdated_stats(),
             stats_load_sync_wait_ms: self.session_vars().stats_load_sync_wait(),
@@ -1240,26 +1256,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .map_or(true, |value| {
                     !value.eq_ignore_ascii_case("OFF") && value != "0"
                 }),
-            plan_replayer_capture_enabled: self.session_vars().enable_plan_replayer_capture()
-                || self.session_vars().enable_plan_replayed_continues_capture(),
             opt_index_prune_threshold: self.session_vars().opt_index_prune_threshold(),
             range_max_size: self.session_vars().range_max_size(),
             range_max_count: self.session_vars().range_max_count(),
             opt_prefix_index_single_scan: self.session_vars().opt_prefix_index_single_scan(),
-            prefer_range_scan: self.session_vars().allow_prefer_range_scan(),
             optimizer_use_invisible_indexes: self.session_vars().optimizer_use_invisible_indexes(),
             always_keep_join_key: self.session_vars().always_keep_join_key(),
             allow_agg_push_down: self.session_vars().allow_agg_push_down(),
             enable_3_stage_distinct_agg: self.session_vars().enable_3_stage_distinct_agg(),
             enable_3_stage_multi_distinct_agg: self.session_vars().enable_3_stage_multi_distinct_agg(),
             tiflash_pre_agg_mode: self.session_vars().tiflash_pre_agg_mode().to_owned(),
-            partial_ordered_index_for_topn: self.session_vars()
-                .opt_partial_ordered_index_for_topn()
-                .eq_ignore_ascii_case("COST"),
             enable_unsafe_substitute: self.session_vars().enable_unsafe_substitute(),
             enable_force_inline_cte: self.session_vars().enable_force_inline_cte(),
             enable_mpp_shared_cte_execution: self.session_vars().enable_mpp_shared_cte_execution(),
-            advanced_join_hint: self.session_vars().enable_advanced_join_hint(),
             enable_semi_join_rewrite: self.session_vars().enable_semi_join_rewrite(),
             enable_alternative_logical_plans: self.session_vars().enable_alternative_logical_plans(),
             explain_non_evaled_sub_query: self.session_vars().explain_non_evaled_sub_query(),
@@ -1267,34 +1276,21 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             enable_no_decorrelate_in_select: self.session_vars().enable_no_decorrelate_in_select(),
             enable_skew_distinct_agg: self.session_vars().enable_skew_distinct_agg(),
             max_execution_time_ms: self.session_vars().max_execution_time(),
-            advanced_join_reorder: self.session_vars().enable_advanced_join_reorder(),
             constraint_check_in_place: self.session_vars().constraint_check_in_place(),
-            ordering_index_selectivity_ratio: self.session_vars().opt_ordering_idx_sel_ratio(),
             index_join_max_scan_rows_ratio: self.session_vars().index_join_max_scan_rows_ratio(),
-            ordering_index_selectivity_threshold: self.session_vars().opt_ordering_idx_sel_thresh(),
             allow_projection_push_down: self.session_vars().allow_projection_push_down(),
             allow_distinct_agg_push_down: self.session_vars().allow_distinct_agg_push_down(),
             enable_cascades_planner: self.session_vars().enable_cascades_planner(),
             enable_full_outer_join: self.session_vars().enable_full_outer_join(),
             enable_inl_join_inner_multi_pattern: self.session_vars().enable_inl_join_inner_multi_pattern(),
             enable_hash_join: self.session_vars().enable_hash_join(),
-            enable_null_aware_anti_join: self.session_vars().optimizer_enable_naaj(),
             limit_push_down_threshold: self.session_vars().limit_push_down_threshold(),
             index_lookup_push_down_session,
-            join_reorder_through_proj: self.session_vars().tidb_opt_join_reorder_through_proj(),
-            join_reorder_through_sel: self.session_vars().tidb_opt_join_reorder_through_sel(),
-            outer_join_reorder: self.session_vars().enable_outer_join_reorder(),
             index_merge: self.session_vars().enable_index_merge(),
             select_limit: self.session_vars().select_limit(),
-            static_partition_prune: self
-                .session_vars()
-                .partition_prune_mode().eq_ignore_ascii_case("static"),
             skip_missing_partition_stats: self.session_vars().skip_missing_partition_stats(),
             noop_funcs_mode: self.session_vars().noop_funcs_mode(false),
-            new_only_full_group_by_check: self.session_vars().optimizer_enable_new_only_full_group_by_check(),
-            auto_increment_in_generated: self.session_vars().enable_auto_increment_in_generated(),
             primary_key_required: self.session_vars().primary_key_required(),
-            tmp_table_max_size: self.session_vars().tmp_table_size(),
             remove_orderby_in_subquery: self.session_vars().remove_orderby_in_subquery(),
             redact_sql: match self
                 .session_vars()
@@ -1308,11 +1304,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             rate_limit_action: self.session_vars().enabled_rate_limit_action(),
             lock_wait_timeout_secs: self.session_vars().lock_wait_timeout() / 1000,
             replica_read: self.session_vars().replica_read(),
-            coprocessor_read_policy: tidb_distsql::remote_scan::CoprocessorReadPolicy {
-                closest_read_threshold: self.session_vars().replica_closest_read_threshold(),
-                busy_threshold_ns: self.session_vars().load_based_replica_read_threshold(),
-                read_timeout_ms: self.session_vars().tikv_client_read_timeout(),
-            },
             isolation_read_engines: self.session_vars().isolation_read_engines().to_owned().into(),
             init_chunk_size: self.session_vars().init_chunk_size(),
             max_chunk_size: self.session_vars().max_chunk_size(),
@@ -1329,15 +1320,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .ok()
                 .is_none_or(|value| value.eq_ignore_ascii_case("on") || value == "1"),
             allow_derive_topn: self.session_vars().allow_derive_topn(),
-            apply_cache_capacity: self.session_vars().mem_quota_apply_cache(),
             hashagg_partial_concurrency: resolved_concurrency(self.session_vars().hash_agg_partial_concurrency()),
             hashagg_final_concurrency: resolved_concurrency(self.session_vars().hash_agg_final_concurrency()),
-            block_encryption_mode: self
-                .session_vars()
-                .system_value("block_encryption_mode")
-                .ok()
-                .and_then(|value| crate::BlockEncryptionMode::parse(&value))
-                .unwrap_or_default(),
             ddl_cdc_write_source: self.ddl_cdc_write_source(),
             ddl_reorg_priority: i64::from(self.session_vars().ddl_reorg_priority()),
             ddl_session_alias: self
@@ -1571,7 +1555,94 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             },
             sql_mode,
-        });
+        };
+        // The context's share of the variables ([`tidb_sessionctx::StmtVars`]):
+        // the settings a statement's context took one by one, parsed here
+        // once, so every statement until the next `SET` points at one copy.
+        let mut vars = tidb_sessionctx::StmtVars::statement_defaults();
+        let _ = vars
+                .with_parser_config(self.session_vars().build_parser_switches())
+                .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
+                .with_cte_max_recursion_depth(cte_depth)
+                .with_join_reorder_threshold(snapshot.join_reorder_threshold)
+                .with_advanced_join_reorder(advanced_join_reorder)
+                .with_allow_agg_push_down(snapshot.allow_agg_push_down)
+                .with_enable_3_stage_distinct_agg(snapshot.enable_3_stage_distinct_agg)
+                .with_enable_3_stage_multi_distinct_agg(snapshot.enable_3_stage_multi_distinct_agg)
+                .with_tiflash_pre_agg_mode(snapshot.tiflash_pre_agg_mode.as_str())
+                .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
+                .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
+                .with_index_join_max_scan_rows_ratio(snapshot.index_join_max_scan_rows_ratio)
+                .with_ordering_index_selectivity_threshold(ordering_index_selectivity_threshold)
+                .with_projection_push_down(snapshot.allow_projection_push_down)
+                .with_distinct_agg_push_down(snapshot.allow_distinct_agg_push_down)
+                .with_cascades_planner(snapshot.enable_cascades_planner)
+                .with_full_outer_join(snapshot.enable_full_outer_join)
+                .with_inl_join_inner_multi_pattern(snapshot.enable_inl_join_inner_multi_pattern)
+                .with_enable_hash_join(snapshot.enable_hash_join)
+                .with_enable_null_aware_anti_join(enable_null_aware_anti_join)
+                .with_limit_push_down_threshold(snapshot.limit_push_down_threshold)
+                .with_optimizer_fix_control(self.session_vars().optimizer_fix_control().clone())
+                .with_enable_vectorized_expression(snapshot.extra.enable_vectorized_expression)
+                .with_join_reorder_through_proj(join_reorder_through_proj)
+                .with_join_reorder_through_sel(join_reorder_through_sel)
+                .with_outer_join_reorder(outer_join_reorder)
+                .with_enable_stable_result_mode(stable_result_mode)
+                .with_ignore_inlist_plan_digest(ignore_inlist_plan_digest)
+                .with_enable_tikv_short_circuit_expression(enable_tikv_short_circuit_expression)
+                .with_allow_write_row_id(snapshot.allow_write_row_id)
+                .with_static_partition_prune(static_partition_prune)
+                .with_skip_missing_partition_stats(snapshot.skip_missing_partition_stats)
+                .with_noop_funcs_mode(snapshot.noop_funcs_mode)
+                .with_new_only_full_group_by_check(new_only_full_group_by_check)
+                .with_auto_increment_in_generated(auto_increment_in_generated)
+                .with_tmp_table_max_size(tmp_table_max_size)
+                .with_remove_orderby_in_subquery(snapshot.remove_orderby_in_subquery)
+                .with_auto_random_policy(allow_auto_random_explicit_insert, snapshot.shard_allocate_step)
+                .with_week_and_division_scale(week_format, div_scale)
+                .with_windowing_use_high_precision(snapshot.windowing_use_high_precision)
+                .with_pipelined_window_exec(snapshot.enable_pipelined_window_exec)
+                .with_max_allowed_packet(snapshot.max_allowed_packet)
+                .with_group_concat_max_len(snapshot.group_concat_max_len)
+                .with_metric_schema(((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).0, ((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).1)
+                .with_apply_cache_capacity(apply_cache_capacity)
+                .with_parallel_apply(snapshot.enable_parallel_apply)
+                .with_enable_chunk_rpc(snapshot.enable_chunk_rpc)
+                .with_executor_session_vars(snapshot.extra.executor_session_vars.0, snapshot.extra.executor_session_vars.1, snapshot.extra.executor_session_vars.2, snapshot.extra.executor_session_vars.3.clone())
+                .with_block_encryption_mode(block_encryption_mode)
+                .with_like_default_escape(like_default_escape)
+                .with_default_string_match_selectivity(default_string_match_selectivity)
+                .with_selectivity_factor(snapshot.selectivity_factor)
+                .with_pseudo_for_outdated_stats(snapshot.enable_pseudo_for_outdated_stats)
+                .with_plan_replayer_capture(plan_replayer_capture_enabled)
+                .with_opt_index_prune_threshold(snapshot.opt_index_prune_threshold)
+                .with_range_max_size(snapshot.range_max_size)
+                .with_range_max_count(snapshot.range_max_count)
+                .with_opt_prefix_index_single_scan(snapshot.opt_prefix_index_single_scan)
+                .with_prefer_range_scan(prefer_range_scan)
+                .with_optimizer_use_invisible_indexes(snapshot.optimizer_use_invisible_indexes)
+                .with_always_keep_join_key(snapshot.always_keep_join_key)
+                .with_enable_unsafe_substitute(snapshot.enable_unsafe_substitute)
+                .with_enable_force_inline_cte(snapshot.enable_force_inline_cte)
+                .with_advanced_join_hint(advanced_join_hint)
+                .with_enable_semi_join_rewrite(snapshot.enable_semi_join_rewrite)
+                .with_enable_alternative_logical_plans(snapshot.enable_alternative_logical_plans)
+                .with_explain_non_evaled_sub_query(snapshot.explain_non_evaled_sub_query)
+                .with_enable_no_decorrelate_in_select(snapshot.enable_no_decorrelate_in_select)
+                .with_enable_skew_distinct_agg(snapshot.enable_skew_distinct_agg)
+                .with_mpp_exchange_compression_mode(snapshot.extra.mpp_exchange_compression_mode)
+                .with_mpp_version(snapshot.extra.mpp_version)
+                .with_tiflash_fast_scan(snapshot.extra.tiflash_fast_scan)
+                .with_hash_exchange_with_new_collation(snapshot.extra.hash_exchange_with_new_collation)
+                .with_enable_adaptive_limit_scan(snapshot.extra.enable_adaptive_limit_scan)
+                .with_sysdate_is_now(snapshot.sysdate_is_now)
+                .with_coprocessor_read_policy(coprocessor_read_policy.clone())
+                .with_enabled_rate_limit_action(snapshot.rate_limit_action)
+                .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
+                .with_store_batch_size(snapshot.extra.store_batch_size)
+                .with_allow_derive_topn(snapshot.allow_derive_topn);
+        snapshot.stmt_vars = Arc::new(vars);
+        let snapshot = Arc::new(snapshot);
         *self.statement_var_cache_ref().borrow_mut() = Some(Arc::clone(&snapshot));
         snapshot
     }
@@ -1722,72 +1793,25 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let connection_collation = snapshot.connection_collation.clone();
         let default_collation_for_utf8mb4 = snapshot.default_collation_for_utf8mb4.clone();
         let zone = snapshot.time_zone.clone();
-        let allow_write_row_id = snapshot.allow_write_row_id;
-        let sysdate_is_now = snapshot.sysdate_is_now;
         let sql_mode = snapshot.sql_mode;
-        let allow_auto_random_explicit_insert = snapshot.allow_auto_random_explicit_insert;
-        let shard_allocate_step = snapshot.shard_allocate_step;
-        let like_default_escape = snapshot.like_default_escape;
-        let week_format = snapshot.week_format;
-        let div_scale = snapshot.div_scale;
-        let windowing_use_high_precision = snapshot.windowing_use_high_precision;
-        let enable_pipelined_window_exec = snapshot.enable_pipelined_window_exec;
-        let cte_depth = snapshot.cte_depth;
-        let join_reorder_threshold = snapshot.join_reorder_threshold;
-        let default_string_match_selectivity = snapshot.default_string_match_selectivity;
-        let selectivity_factor = snapshot.selectivity_factor;
-        let enable_pseudo_for_outdated_stats = snapshot.enable_pseudo_for_outdated_stats;
         let stats_load_sync_wait_ms = snapshot.stats_load_sync_wait_ms;
         let stats_load_pseudo_timeout = snapshot.stats_load_pseudo_timeout;
-        let plan_replayer_capture_enabled = snapshot.plan_replayer_capture_enabled;
-        let opt_index_prune_threshold = snapshot.opt_index_prune_threshold;
-        let range_max_size = snapshot.range_max_size;
-        let range_max_count = snapshot.range_max_count;
-        let opt_prefix_index_single_scan = snapshot.opt_prefix_index_single_scan;
-        let prefer_range_scan = snapshot.prefer_range_scan;
-        let optimizer_use_invisible_indexes = snapshot.optimizer_use_invisible_indexes;
-        let always_keep_join_key = snapshot.always_keep_join_key;
-        let allow_agg_push_down = snapshot.allow_agg_push_down;
-        let enable_3_stage_distinct_agg = snapshot.enable_3_stage_distinct_agg;
-        let enable_3_stage_multi_distinct_agg = snapshot.enable_3_stage_multi_distinct_agg;
-        let tiflash_pre_agg_mode = snapshot.tiflash_pre_agg_mode.as_str();
-        let partial_ordered_index_for_topn = snapshot.partial_ordered_index_for_topn;
-        let enable_unsafe_substitute = snapshot.enable_unsafe_substitute;
-        let enable_force_inline_cte = snapshot.enable_force_inline_cte;
         let enable_mpp_shared_cte_execution = snapshot.enable_mpp_shared_cte_execution;
-        let advanced_join_hint = snapshot.advanced_join_hint;
-        let enable_semi_join_rewrite = snapshot.enable_semi_join_rewrite;
-        let enable_alternative_logical_plans = snapshot.enable_alternative_logical_plans;
-        let explain_non_evaled_sub_query = snapshot.explain_non_evaled_sub_query;
         let allow_in_subq_to_join_and_agg =
             if self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint {
                 self.stmt_hints_ref().allow_in_subq_to_join_and_agg
             } else {
                 snapshot.allow_in_subq_to_join_and_agg
             };
-        let enable_no_decorrelate_in_select = snapshot.enable_no_decorrelate_in_select;
-        let enable_skew_distinct_agg = snapshot.enable_skew_distinct_agg;
         let max_execution_time_ms = if self.stmt_hints_ref().has_max_execution_time {
             self.stmt_hints_ref().max_execution_time
         } else {
             snapshot.max_execution_time_ms
         };
-        let advanced_join_reorder = snapshot.advanced_join_reorder;
         let constraint_check_in_place = snapshot.constraint_check_in_place;
-        let ordering_index_selectivity_ratio = snapshot.ordering_index_selectivity_ratio;
-        let index_join_max_scan_rows_ratio = snapshot.index_join_max_scan_rows_ratio;
-        let ordering_index_selectivity_threshold = snapshot.ordering_index_selectivity_threshold;
-        let allow_projection_push_down = snapshot.allow_projection_push_down;
-        let allow_distinct_agg_push_down = snapshot.allow_distinct_agg_push_down;
-        let enable_cascades_planner = snapshot.enable_cascades_planner;
-        let enable_full_outer_join = snapshot.enable_full_outer_join;
         // Not sysvars: read per statement, never from the generation cache.
         let (in_mview_maintenance, in_restricted_sql) =
             (self.session_vars().in_mview_maintenance, self.session_vars().restricted_sql);
-        let enable_inl_join_inner_multi_pattern = snapshot.enable_inl_join_inner_multi_pattern;
-        let enable_hash_join = snapshot.enable_hash_join;
-        let enable_null_aware_anti_join = snapshot.enable_null_aware_anti_join;
-        let limit_push_down_threshold = snapshot.limit_push_down_threshold;
         let mut index_lookup_push_down_session = snapshot.index_lookup_push_down_session;
         // Transaction state is not part of the variable-table generation
         // that keys `StatementVarSnapshot`, so read it at every statement
@@ -1796,14 +1820,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // Go attaches the domain to the session, not to selected AST kinds.
         // EXPLAIN and ordinary planning must see the same latest infoschema.
         let latest_index_schema = self.latest_index_schema_snapshot();
-        let join_reorder_through_proj = snapshot.join_reorder_through_proj;
-        let join_reorder_through_sel = snapshot.join_reorder_through_sel;
-        let outer_join_reorder = snapshot.outer_join_reorder;
         let index_merge = snapshot.index_merge && !self.stmt_hints_ref().no_index_merge_hint;
-        let static_partition_prune = snapshot.static_partition_prune;
-        let skip_missing_partition_stats = snapshot.skip_missing_partition_stats;
-        let new_only_full_group_by_check = snapshot.new_only_full_group_by_check;
-        let remove_orderby_in_subquery = snapshot.remove_orderby_in_subquery;
         let mem_quota = if self.stmt_hints_ref().has_mem_quota_hint {
             self.stmt_hints_ref().mem_quota_query
         } else {
@@ -1837,18 +1854,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         } else {
             Arc::clone(&snapshot.isolation_read_engines)
         };
-        let max_allowed_packet = snapshot.max_allowed_packet;
-        let group_concat_max_len = snapshot.group_concat_max_len;
-        let metric_schema = (snapshot.metric_schema_step, snapshot.metric_schema_range_duration);
-        let apply_cache_capacity = snapshot.apply_cache_capacity;
-        let enable_parallel_apply = snapshot.enable_parallel_apply;
-        let enable_chunk_rpc = snapshot.enable_chunk_rpc;
-        let (fine_grained_shuffle_batch_size, parallel_hashagg_spill, track_aggregate_memory, slow_query_file) =
-            snapshot.extra.executor_session_vars.clone();
-        let allow_derive_topn = snapshot.allow_derive_topn;
         let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
         let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
-        let block_encryption_mode = snapshot.block_encryption_mode;
         let (oom_action, tmp_storage_on_oom) = self.session_vars().statement_memory_policy();
         let optimizer_cost_env = self.optimizer_cost_env(mem_quota, tmp_storage_on_oom);
         let result_authority = self.build_statement_result_authority(
@@ -1948,7 +1955,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             let query_ctx = base
             .configure(|ctx| {
                 let _ = ctx
-                    .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
+                    .with_stmt_vars(Arc::clone(&snapshot.stmt_vars))
+                    // A GLOBAL `SET` changes it without a new variable-table
+                    // generation, so it is read for every statement.
+                    .with_enable_redact_log(self.session_vars().enable_redact_log())
+                    
                     // A read's error levels do not depend on the mode, but DDL
                     // takes this same context and Go's DDL checks DO read
                     // `SQLMode.HasStrictMode()`. See `StmtContext::with_strict`.
@@ -1958,37 +1969,37 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // the statement takes.
                     .with_allow_remove_auto_inc(self.allow_remove_auto_inc())
                     .with_string_type_flags(string_type_flags)
-                    .with_cte_max_recursion_depth(cte_depth)
-                    .with_join_reorder_threshold(join_reorder_threshold)
-                    .with_advanced_join_reorder(advanced_join_reorder)
-                    .with_allow_agg_push_down(allow_agg_push_down)
-                    .with_enable_3_stage_distinct_agg(enable_3_stage_distinct_agg)
-                    .with_enable_3_stage_multi_distinct_agg(enable_3_stage_multi_distinct_agg)
-                    .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode)
-                    .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
-                    .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
-                    .with_index_join_max_scan_rows_ratio(index_join_max_scan_rows_ratio)
-                    .with_ordering_index_selectivity_threshold(ordering_index_selectivity_threshold)
-                    .with_projection_push_down(allow_projection_push_down)
-                    .with_distinct_agg_push_down(allow_distinct_agg_push_down)
-                    .with_cascades_planner(enable_cascades_planner)
-                .with_full_outer_join(enable_full_outer_join)
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                
                 .with_mview_maintenance(in_mview_maintenance, in_restricted_sql)
-                    .with_inl_join_inner_multi_pattern(enable_inl_join_inner_multi_pattern)
-                    .with_enable_hash_join(enable_hash_join)
-                    .with_enable_null_aware_anti_join(enable_null_aware_anti_join)
-                    .with_limit_push_down_threshold(limit_push_down_threshold)
+                    
+                    
+                    
+                    
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                    .with_optimizer_fix_control(self.session_vars().optimizer_fix_control().clone())
+                    
                     .with_optimizer_cost_env(optimizer_cost_env.clone())
-                    .with_enable_vectorized_expression(snapshot.extra.enable_vectorized_expression)
+                    
                     .with_hashagg_concurrency(
                         hashagg_partial_concurrency,
                         hashagg_final_concurrency,
                     )
-                    .with_join_reorder_through_proj(join_reorder_through_proj)
-                    .with_join_reorder_through_sel(join_reorder_through_sel)
-                    .with_outer_join_reorder(outer_join_reorder)
+                    
+                    
+                    
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
@@ -2002,25 +2013,25 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         Arc::clone(&self.statement_keys_read_ref()),
                         self.session_vars().max_keys_read(*self.statement_in_select_ref()),
                     ))
-                    .with_enable_stable_result_mode(snapshot.stable_result_mode)
-                    .with_ignore_inlist_plan_digest(snapshot.ignore_inlist_plan_digest)
-                    .with_enable_tikv_short_circuit_expression(snapshot.enable_tikv_short_circuit_expression)
+                    
+                    
+                    
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())
-                    .with_allow_write_row_id(allow_write_row_id)
-                    .with_static_partition_prune(static_partition_prune)
-                    .with_skip_missing_partition_stats(skip_missing_partition_stats)
-                    .with_noop_funcs_mode(snapshot.noop_funcs_mode)
-                    .with_new_only_full_group_by_check(new_only_full_group_by_check)
-                    .with_auto_increment_in_generated(snapshot.auto_increment_in_generated)
+                    
+                    
+                    
+                    
+                    
+                    
                     .with_primary_key_required(
                         !self.session_vars().restricted_sql && snapshot.primary_key_required,
                     )
-                    .with_tmp_table_max_size(snapshot.tmp_table_max_size)
-                    .with_remove_orderby_in_subquery(remove_orderby_in_subquery)
+                    
+                    
                     .with_current_db(current_db)
                     .with_user(self.session_vars().current_user.clone(), self.session_vars().login_user.clone())
-                    .with_connection_info(self.session_vars().connection_info.clone(), self.session_vars().auth_plugin.clone())
+                    .with_connection_info(self.session_vars().connection_info.clone(), &self.session_vars().auth_plugin)
                     .with_active_roles(
                         self.session_vars().current_user
                             .as_ref()
@@ -2031,12 +2042,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_pessimistic_transaction(self.statement_is_pessimistic())
                     .with_in_transaction(!self.is_autocommit() || self.in_transaction())
                     .with_txn_is_explicit(self.server_status_in_trans())
-                    .with_enable_redact_log(self.session_vars().enable_redact_log())
                     .with_optimistic_transaction(
                         (!self.is_autocommit() || self.in_transaction())
                             && !self.statement_txn_mode().is_pessimistic(),
                     )
-                    .with_auto_random_policy(allow_auto_random_explicit_insert, shard_allocate_step)
+                    
                     .with_user_vars(self.user_vars().clone())
                     .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
                     .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
@@ -2044,62 +2054,44 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_client_found_rows(
                     self.session_vars().client_capability & tidb_mysql::consts::ClientFoundRows != 0,
                 )
-                    .with_week_and_division_scale(week_format, div_scale)
-                    .with_windowing_use_high_precision(windowing_use_high_precision)
-                    .with_pipelined_window_exec(enable_pipelined_window_exec)
-                    .with_max_allowed_packet(max_allowed_packet)
-                    .with_group_concat_max_len(group_concat_max_len)
-                .with_metric_schema(metric_schema.0, metric_schema.1)
-                    .with_apply_cache_capacity(apply_cache_capacity)
-                    .with_parallel_apply(enable_parallel_apply)
-                .with_enable_chunk_rpc(enable_chunk_rpc)
-                .with_executor_session_vars(
-                    fine_grained_shuffle_batch_size,
-                    parallel_hashagg_spill,
-                    track_aggregate_memory,
-                    slow_query_file.clone(),
-                )
-                    .with_allow_derive_topn(allow_derive_topn)
-                    .with_block_encryption_mode(block_encryption_mode)
-                    .with_parser_config(self.session_vars().build_parser_switches())
                     .with_ddl_job_context(
                         snapshot.ddl_cdc_write_source,
                         snapshot.ddl_reorg_priority,
                         snapshot.ddl_session_alias.clone(),
                         Vec::new(),
                     )
-                    .with_like_default_escape(like_default_escape)
-                    .with_default_string_match_selectivity(default_string_match_selectivity)
-                    .with_selectivity_factor(selectivity_factor)
-                    .with_pseudo_for_outdated_stats(enable_pseudo_for_outdated_stats)
+                    
+                    
+                    
+                    
                     .with_stats_load_policy(
                         stats_load_sync_wait_ms,
                         stats_load_pseudo_timeout,
                         max_execution_time_ms,
                     )
-                    .with_plan_replayer_capture(plan_replayer_capture_enabled)
+                    
                     .with_column_stats_usage(self.column_stats_usage_updater())
                     .with_index_usage_collector(index_usage_collector)
                     .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
                     .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
-                    .with_opt_index_prune_threshold(opt_index_prune_threshold)
-                    .with_range_max_size(range_max_size)
-                    .with_range_max_count(range_max_count)
-                    .with_opt_prefix_index_single_scan(opt_prefix_index_single_scan)
-                    .with_prefer_range_scan(prefer_range_scan)
-                    .with_optimizer_use_invisible_indexes(optimizer_use_invisible_indexes)
-                    .with_always_keep_join_key(always_keep_join_key)
-                    .with_enable_unsafe_substitute(enable_unsafe_substitute)
-                    .with_enable_force_inline_cte(enable_force_inline_cte)
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
+                    
                     .with_enable_mpp_shared_cte_execution(enable_mpp_shared_cte_execution)
-                    .with_advanced_join_hint(advanced_join_hint)
-                    .with_enable_semi_join_rewrite(enable_semi_join_rewrite)
-                    .with_enable_alternative_logical_plans(enable_alternative_logical_plans)
-                .with_explain_non_evaled_sub_query(explain_non_evaled_sub_query)
+                    
+                    
+                    
+                
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                    .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
-                    .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
+                    
+                    
                     .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                         self.session_vars().query_cop_store_limit() as isize,
                     ))
@@ -2109,24 +2101,24 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_lock_unchanged_keys(self.lock_unchanged_keys())
                     .with_rc_check_ts(self.stmt_rc_check_ts())
                     .with_txn_plan_advisor(self.txn_plan_advisor())
-                    .with_mpp_exchange_compression_mode(snapshot.extra.mpp_exchange_compression_mode)
-                    .with_mpp_version(snapshot.extra.mpp_version)
-                    .with_tiflash_fast_scan(snapshot.extra.tiflash_fast_scan)
+                    
+                    
+                    
                     .with_tiflash_fine_grained_shuffle(
                         snapshot.extra.tiflash_fine_grained_shuffle_session,
                         self.tiflash_cluster_info(),
                     )
                     .with_weak_consistency(self.stmt_weak_consistency())
-                    .with_hash_exchange_with_new_collation(snapshot.extra.hash_exchange_with_new_collation)
+                    
                     .with_row_encoding_config(row_encoding_config_from(self.session_vars(), &snapshot))
-                    .with_enable_adaptive_limit_scan(snapshot.extra.enable_adaptive_limit_scan)
-                    .with_sysdate_is_now(sysdate_is_now)
+                    
+                    
                     .with_replica_read(replica_read)
                     .with_read_consistency(read_replica_scope, is_staleness)
-                    .with_coprocessor_read_policy(snapshot.coprocessor_read_policy.clone())
-                    .with_enabled_rate_limit_action(snapshot.rate_limit_action)
-                    .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
-                    .with_store_batch_size(snapshot.extra.store_batch_size)
+                    
+                    
+                    
+                    
                     .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
                     .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone);
                 if let Some(latest_index_schema) = latest_index_schema {
@@ -2160,7 +2152,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         base
         .configure(|ctx| {
             let _ = ctx
-                .with_executor_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size)
+                .with_stmt_vars(Arc::clone(&snapshot.stmt_vars))
+                    // A GLOBAL `SET` changes it without a new variable-table
+                    // generation, so it is read for every statement.
+                    .with_enable_redact_log(self.session_vars().enable_redact_log())
+                
                 .with_string_type_flags(string_type_flags)
                 .with_resource_group_runtime_state(self.resource_group_runtime_state())
                 .with_ru_version_provider(self.ru_version_provider())
@@ -2170,10 +2166,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 // replica read, for every statement's plan and requests, a
                 // write's read among them.
                 .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
-                .with_allow_derive_topn(snapshot.allow_derive_topn)
-                .with_enabled_rate_limit_action(snapshot.rate_limit_action)
-                .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
-                .with_store_batch_size(snapshot.extra.store_batch_size)
+                
+                
+                
+                
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
                 .with_statement_hooks(self.statement_hooks())
                 .with_request_source(session_request_source(self.session_vars()))
@@ -2183,19 +2179,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     Arc::clone(&self.statement_keys_read_ref()),
                     self.session_vars().max_keys_read(*self.statement_in_select_ref()),
                 ))
-                .with_enable_stable_result_mode(snapshot.stable_result_mode)
-                .with_ignore_inlist_plan_digest(snapshot.ignore_inlist_plan_digest)
-                .with_enable_tikv_short_circuit_expression(snapshot.enable_tikv_short_circuit_expression)
+                
+                
+                
                 .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                 .with_in_execute(*self.in_execute_ref())
-                .with_allow_write_row_id(allow_write_row_id)
-                .with_new_only_full_group_by_check(new_only_full_group_by_check)
-                .with_auto_increment_in_generated(snapshot.auto_increment_in_generated)
+                
+                
+                
                 .with_primary_key_required(
                     !self.session_vars().restricted_sql && snapshot.primary_key_required,
                 )
-                .with_tmp_table_max_size(snapshot.tmp_table_max_size)
-                .with_remove_orderby_in_subquery(remove_orderby_in_subquery)
+                
+                
                 .with_current_db(current_db)
                 .with_user(
                     self.session_vars().current_user.clone(),
@@ -2203,7 +2199,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 )
                 .with_connection_info(
                     self.session_vars().connection_info.clone(),
-                    self.session_vars().auth_plugin.clone(),
+                    &self.session_vars().auth_plugin,
                 )
                 .with_active_roles(
                     self.session_vars().current_user
@@ -2215,12 +2211,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_pessimistic_transaction(self.statement_is_pessimistic())
                 .with_in_transaction(!self.is_autocommit() || self.in_transaction())
                 .with_txn_is_explicit(self.server_status_in_trans())
-                .with_enable_redact_log(self.session_vars().enable_redact_log())
                 .with_optimistic_transaction(
                     (!self.is_autocommit() || self.in_transaction())
                         && !self.statement_txn_mode().is_pessimistic(),
                 )
-                .with_auto_random_policy(allow_auto_random_explicit_insert, shard_allocate_step)
+                
                 .with_user_vars(self.user_vars().clone())
                     .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
                 .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
@@ -2228,64 +2223,58 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_client_found_rows(
                     self.session_vars().client_capability & tidb_mysql::consts::ClientFoundRows != 0,
                 )
-                .with_week_and_division_scale(week_format, div_scale)
-                .with_windowing_use_high_precision(windowing_use_high_precision)
-                .with_pipelined_window_exec(enable_pipelined_window_exec)
-                .with_max_allowed_packet(max_allowed_packet)
-                .with_group_concat_max_len(group_concat_max_len)
-                .with_metric_schema(metric_schema.0, metric_schema.1)
-                .with_apply_cache_capacity(apply_cache_capacity)
-                .with_parallel_apply(enable_parallel_apply)
-                .with_enable_chunk_rpc(enable_chunk_rpc)
-                .with_executor_session_vars(
-                    fine_grained_shuffle_batch_size,
-                    parallel_hashagg_spill,
-                    track_aggregate_memory,
-                    slow_query_file.clone(),
-                )
-                .with_block_encryption_mode(block_encryption_mode)
-                .with_sysdate_is_now(sysdate_is_now)
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
                 .with_replica_read(replica_read)
-                .with_coprocessor_read_policy(snapshot.coprocessor_read_policy.clone())
+                
                 .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone)
-                .with_parser_config(self.session_vars().build_parser_switches())
                 .with_ddl_job_context(
                     snapshot.ddl_cdc_write_source,
                     snapshot.ddl_reorg_priority,
                     snapshot.ddl_session_alias.clone(),
                     Vec::new(),
                 )
-                .with_like_default_escape(like_default_escape)
-                .with_default_string_match_selectivity(default_string_match_selectivity)
-                .with_selectivity_factor(selectivity_factor)
-                .with_pseudo_for_outdated_stats(enable_pseudo_for_outdated_stats)
+                
+                
+                
+                
                 .with_stats_load_policy(
                     stats_load_sync_wait_ms,
                     stats_load_pseudo_timeout,
                     max_execution_time_ms,
                 )
-                .with_plan_replayer_capture(plan_replayer_capture_enabled)
+                
                 .with_column_stats_usage(self.column_stats_usage_updater())
                 .with_index_usage_collector(index_usage_collector)
                 .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
                 .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
-                .with_opt_index_prune_threshold(opt_index_prune_threshold)
-                .with_range_max_size(range_max_size)
-                    .with_range_max_count(range_max_count)
-                .with_opt_prefix_index_single_scan(opt_prefix_index_single_scan)
-                .with_prefer_range_scan(prefer_range_scan)
-                .with_optimizer_use_invisible_indexes(optimizer_use_invisible_indexes)
-                .with_always_keep_join_key(always_keep_join_key)
-                .with_enable_unsafe_substitute(enable_unsafe_substitute)
-                .with_enable_force_inline_cte(enable_force_inline_cte)
-                .with_advanced_join_hint(advanced_join_hint)
-                .with_enable_semi_join_rewrite(enable_semi_join_rewrite)
-                .with_enable_alternative_logical_plans(enable_alternative_logical_plans)
-                .with_explain_non_evaled_sub_query(explain_non_evaled_sub_query)
+                
+                
+                    
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
                 .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                .with_enable_no_decorrelate_in_select(enable_no_decorrelate_in_select)
-                .with_enable_skew_distinct_agg(enable_skew_distinct_agg)
+                
+                
                 .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
                     self.session_vars().query_cop_store_limit() as isize,
                 ))
@@ -2297,19 +2286,19 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_lock_unchanged_keys(self.lock_unchanged_keys())
                     .with_rc_check_ts(self.stmt_rc_check_ts())
                     .with_txn_plan_advisor(self.txn_plan_advisor())
-                    .with_mpp_exchange_compression_mode(snapshot.extra.mpp_exchange_compression_mode)
-                    .with_mpp_version(snapshot.extra.mpp_version)
-                    .with_tiflash_fast_scan(snapshot.extra.tiflash_fast_scan)
+                    
+                    
+                    
                     .with_tiflash_fine_grained_shuffle(
                         snapshot.extra.tiflash_fine_grained_shuffle_session,
                         self.tiflash_cluster_info(),
                     )
                     .with_weak_consistency(self.stmt_weak_consistency())
-                    .with_hash_exchange_with_new_collation(snapshot.extra.hash_exchange_with_new_collation)
+                    
                     .with_row_encoding_config(row_encoding_config_from(self.session_vars(), &snapshot))
                 .with_constraint_check_in_place(constraint_check_in_place)
                 .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
-                .with_enable_adaptive_limit_scan(snapshot.extra.enable_adaptive_limit_scan)
+                
                 .with_pessimistic_check_in_prewrite(
                     !self.pessimistic_constraint_check_in_place()
                         && self.in_transaction()
@@ -2327,39 +2316,39 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         && self.session_vars().connection_id.is_some_and(|id| id > 0),
                 )
                 .with_allow_remove_auto_inc(self.allow_remove_auto_inc())
-                .with_cte_max_recursion_depth(cte_depth)
-                .with_join_reorder_threshold(join_reorder_threshold)
-                .with_advanced_join_reorder(advanced_join_reorder)
-                .with_allow_agg_push_down(allow_agg_push_down)
-                .with_enable_3_stage_distinct_agg(enable_3_stage_distinct_agg)
-                .with_enable_3_stage_multi_distinct_agg(enable_3_stage_multi_distinct_agg)
-                .with_tiflash_pre_agg_mode(tiflash_pre_agg_mode)
-                .with_partial_ordered_index_for_topn(partial_ordered_index_for_topn)
-                .with_ordering_index_selectivity_ratio(ordering_index_selectivity_ratio)
-                .with_index_join_max_scan_rows_ratio(index_join_max_scan_rows_ratio)
-                .with_ordering_index_selectivity_threshold(ordering_index_selectivity_threshold)
-                .with_projection_push_down(allow_projection_push_down)
-                .with_distinct_agg_push_down(allow_distinct_agg_push_down)
-                .with_cascades_planner(enable_cascades_planner)
-                .with_full_outer_join(enable_full_outer_join)
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
+                
                 .with_mview_maintenance(in_mview_maintenance, in_restricted_sql)
-                .with_inl_join_inner_multi_pattern(enable_inl_join_inner_multi_pattern)
-                .with_enable_hash_join(enable_hash_join)
-                .with_enable_null_aware_anti_join(enable_null_aware_anti_join)
-                .with_limit_push_down_threshold(limit_push_down_threshold)
+                
+                
+                
+                
                 .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                .with_optimizer_fix_control(self.session_vars().optimizer_fix_control().clone())
+                
                 .with_optimizer_cost_env(optimizer_cost_env)
-                .with_enable_vectorized_expression(snapshot.extra.enable_vectorized_expression)
+                
                 .with_hashagg_concurrency(hashagg_partial_concurrency, hashagg_final_concurrency)
-                .with_join_reorder_through_proj(join_reorder_through_proj)
-                .with_join_reorder_through_sel(join_reorder_through_sel)
-                .with_outer_join_reorder(outer_join_reorder)
+                
+                
+                
                 .with_index_merge(index_merge)
                 .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
-                .with_static_partition_prune(static_partition_prune)
-                .with_skip_missing_partition_stats(skip_missing_partition_stats)
-                .with_noop_funcs_mode(snapshot.noop_funcs_mode);
+                
+                
+                ;
             if let Some(parameters) = &self.prepared_params_ref() {
                 let _ = ctx.with_prepared_params(Arc::clone(parameters));
             }
@@ -3077,3 +3066,4 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         regions: tidb_kv::region_map::StoreRegions(session.region_store()),
     }
 }
+

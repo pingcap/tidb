@@ -676,7 +676,6 @@ impl Chunk {
     /// Column 0 is only consulted when a selection is present (Go's
     /// `colIdx == 0 && c.sel != nil`); a column-less chunk never carries a
     /// selection, so this must not touch `columns[0]` otherwise.
-    #[inline]
     fn append_sel(&mut self, col_idx: usize) {
         if col_idx == 0 {
             if let Some(sel) = &mut self.sel {
@@ -1220,7 +1219,6 @@ impl Chunk {
     }
 
     /// The chunk's private ownership slots for dependency-closed helpers.
-    #[inline]
     pub(crate) fn column_slots(&self) -> &[ColumnSlot] {
         &self.columns
     }

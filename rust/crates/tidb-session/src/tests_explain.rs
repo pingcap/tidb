@@ -370,11 +370,11 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     {
         let mut locked = cell.lock().unwrap();
         locked.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
-        locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
+        locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource::from_fn(move || {
             assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             "plan".to_owned()
-        })));
+        }));
     }
     session.materialize_brief_binary_plan_if_pending();
     // Go `SetProcessInfo`'s retention check asks for emptiness under the
@@ -388,7 +388,7 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     // An empty start text stays empty: the re-encoding never runs.
     let session = Session::new();
     session.process_plan_info.lock().unwrap().brief_plan_source =
-        Some(tidb_stmtctx::BriefPlanSource(Arc::new(|| panic!("an empty brief plan must not re-encode"))));
+        Some(tidb_stmtctx::BriefPlanSource::from_fn(|| panic!("an empty brief plan must not re-encode")));
     session.materialize_brief_binary_plan_if_pending();
     assert!(session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty());
 }

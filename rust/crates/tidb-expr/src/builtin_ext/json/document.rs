@@ -73,7 +73,6 @@ pub(crate) fn literal_root_path(path: &crate::expression::Expression) -> bool {
 }
 
 /// A strict byte-string literal, with SQL NULL distinguished from a dynamic argument.
-#[inline]
 pub(crate) fn literal_string(arg: &crate::expression::Expression) -> Option<Option<&[u8]>> {
     let crate::expression::Expression::Constant(constant) = arg else {
         return None;
@@ -346,7 +345,6 @@ pub(crate) fn json_keys_row(
     .map(|keys| keys.map_or(Datum::Null, Datum::Json))
 }
 
-#[inline]
 pub(crate) fn json_length_row(
     args: &[crate::expression::Expression],
     ctx: &dyn crate::Columns,
@@ -366,7 +364,6 @@ pub(crate) fn json_length_row(
     })
 }
 
-#[inline]
 fn packed_document<'row>(
     arg: &crate::expression::Expression,
     row: tidb_chunk::row::Row<'row>,

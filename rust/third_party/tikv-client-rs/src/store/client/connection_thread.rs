@@ -73,9 +73,12 @@ static WORKER_POOLS_GATE: OnceLock<fn() -> bool> = OnceLock::new();
 
 /// Installs a check that runs before a caller without a local reactor
 /// selects (looks up or dials) its worker's pool. When it answers false, the
-/// request takes the store's shared pool. The first installation wins.
+/// request takes the store's own client: neither a worker's pool nor the
+/// saturation signal's homed shared pool ([`SHARED_HOME`]), so a gated store
+/// keeps one batch queue whether or not the embedder is saturated. The first
+/// installation wins.
 ///
-/// TEMPORARY, for the 2026-12-17 sync of the multi-keyspace fork only: TiDB
+/// TEMPORARY, since the 2026-12-17 sync of the multi-keyspace fork: TiDB
 /// turns per-worker pools off in a multi-keyspace process, the policy it had
 /// before this client chose worker pools without a local reactor.
 /// [`homed_client`] keys a pool on the store identity (`Arc::ptr_eq`) and
@@ -91,19 +94,43 @@ fn worker_pools_allowed() -> bool {
     WORKER_POOLS_GATE.get().map_or(true, |allowed| allowed())
 }
 
-/// The pool the calling thread uses: its own with [`set_pool_per_thread`],
-/// else threads take the homes in turn, so the callers split evenly.
+/// The embedder's load signal ([`set_saturation_signal`]).
+static SATURATED: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// With [`set_pool_per_thread`]: while `saturated()` holds, every thread
+/// sends through the store's one shared pool (all of the store's
+/// connections behind one batch queue, client-go's `batchConn`), so
+/// requests of different threads share a message; otherwise each thread
+/// uses its own pool, where its reply wakes it directly. The first
+/// installation wins.
+pub fn set_saturation_signal(saturated: fn() -> bool) {
+    let _ = SATURATED.set(saturated);
+}
+
+/// The home of a store's shared pool ([`set_saturation_signal`]).
+const SHARED_HOME: usize = usize::MAX;
+
+/// The pool the calling thread uses: its own with [`set_pool_per_thread`]
+/// (the shared one while the embedder reports saturation), else threads
+/// take the homes in turn, so the callers split evenly.
 fn home_of_current_thread() -> usize {
     use std::sync::atomic::AtomicUsize;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static HOME: usize = NEXT.fetch_add(1, Ordering::Relaxed);
     }
-    HOME.with(|home| if POOL_PER_THREAD.get().is_some() { *home } else { *home % homes() })
+    HOME.with(|home| match POOL_PER_THREAD.get() {
+        Some(_) if SATURATED.get().is_some_and(|saturated| saturated()) => SHARED_HOME,
+        Some(_) => *home,
+        None => *home % homes(),
+    })
 }
 
-/// The connections a pool dials of `count` per store.
-fn pool_connections(count: usize) -> usize {
+/// The connections the pool of `home` dials of `count` per store.
+fn pool_connections(count: usize, home: usize) -> usize {
+    if home == SHARED_HOME {
+        return count.max(1);
+    }
     POOL_PER_THREAD.get().copied().unwrap_or_else(|| (count / homes()).max(1))
 }
 
@@ -133,29 +160,65 @@ fn homed() -> &'static arc_swap::ArcSwap<Homed> {
 }
 
 /// client-go `connArray` lookup: the live pool of `identity`'s address; a
-/// pool its batch loop retired as idle (or closed) is recycled by the next dial.
+/// pool its batch loop retired as idle (or closed) is recycled by the next
+/// dial. Each thread remembers the pools it found (keyed by the store's
+/// identity and the home), so a request does not load and scan the list of
+/// every thread's pools for every store.
 fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpcClient>> {
-    homed()
+    type Found = std::collections::HashMap<(usize, usize), (Arc<ConnectionInfo>, Arc<KvRpcClient>)>;
+    thread_local! {
+        static FOUND: std::cell::RefCell<Found> = std::cell::RefCell::default();
+    }
+    let live = |client: &KvRpcClient| !client.is_idle() && !client.is_closed();
+    // The identity is kept with its entry, so its address stays its own.
+    let key = (Arc::as_ptr(identity) as usize, home);
+    let remembered = FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        match found.get(&key) {
+            Some((_, client)) if live(client) => Some(Arc::clone(client)),
+            Some(_) => {
+                found.remove(&key);
+                None
+            }
+            None => None,
+        }
+    });
+    if remembered.is_some() {
+        return remembered;
+    }
+    let client = homed()
         .load()
         .iter()
-        .find(|(owner, k, client)| {
-            Arc::ptr_eq(owner, identity)
-                && *k == home
-                && !client.is_idle()
-                && !client.is_closed()
-        })
-        .map(|(_, _, client)| Arc::clone(client))
+        .find(|(owner, k, client)| Arc::ptr_eq(owner, identity) && *k == home && live(client))
+        .map(|(_, _, client)| Arc::clone(client))?;
+    FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        found.retain(|_, (owner, client)| !owner.is_closed() && live(client));
+        found.insert(key, (Arc::clone(identity), Arc::clone(&client)));
+    });
+    Some(client)
 }
 
-// Keep the dial and batch futures off the ordinary dispatch future. Other
-// callers and clients pay no extra heap allocation.
-pub(super) fn dispatch_connection_read<'a>(
+/// Where [`resolve_connection_read`] sends a request.
+pub(super) enum HomedDispatch<'a> {
+    /// Not a request for a homed pool: the caller's own client.
+    Bypass,
+    /// The calling thread's live pool, and the request's timeout: the
+    /// caller dispatches on it, with no future boxed for the request.
+    Hit(Arc<KvRpcClient>, Duration),
+    /// No live pool yet: dial one, then dispatch.
+    Dial(BoxFuture<'a, Result<Box<dyn Any>>>),
+}
+
+// Keep the dial future off the ordinary dispatch future. Other callers and
+// clients pay no extra heap allocation, nor does a request whose pool is up.
+pub(super) fn resolve_connection_read<'a>(
     shared: &'a KvRpcClient,
     request: &'a dyn Request,
     patch: Option<&'a super::ResourceControlPatch>,
     timeout: Option<Duration>,
     forwarded_host: &'a str,
-) -> Option<BoxFuture<'a, Result<Box<dyn Any>>>> {
+) -> HomedDispatch<'a> {
     let reactor = local_reactor();
     // The gate comes first: a gated caller neither looks up nor dials a
     // worker pool (see `set_worker_pools_gate`, temporary).
@@ -165,7 +228,7 @@ pub(super) fn dispatch_connection_read<'a>(
             && crate::go::spawner().is_some()
             && worker_pools_allowed())
     {
-        return None;
+        return HomedDispatch::Bypass;
     }
     let any = request.as_any();
     if !any.is::<kvrpcpb::GetRequest>()
@@ -178,25 +241,24 @@ pub(super) fn dispatch_connection_read<'a>(
         && !any.is::<kvrpcpb::BatchRollbackRequest>()
         && !any.is::<crate::proto::coprocessor::Request>()
     {
-        return None;
+        return HomedDispatch::Bypass;
     }
-    let connector = shared.read_connector.as_deref()?;
-    let identity = shared.connection.load_full()?;
-    if identity.is_closed() {
-        return None;
-    }
+    let Some(connector) = shared.read_connector.as_deref() else {
+        return HomedDispatch::Bypass;
+    };
+    let identity = shared.connection.load();
+    let Some(identity) = identity.as_ref().filter(|identity| !identity.is_closed()) else {
+        return HomedDispatch::Bypass;
+    };
     let timeout = timeout.unwrap_or(shared.timeout);
     // `dispatch_uncollapsed()` runs outside `on_runtime(&reactor, ...)`: its
     // per-RPC `timeout_at` timer stays on the caller's runtime wheel.
     let home = home_of_current_thread();
-    if let Some(client) = homed_client(&identity, home) {
-        return Some(Box::pin(async move {
-            client
-                .dispatch_uncollapsed(request, patch, Some(timeout), forwarded_host)
-                .await
-        }));
+    if let Some(client) = homed_client(identity, home) {
+        return HomedDispatch::Hit(client, timeout);
     }
-    Some(Box::pin(async move {
+    let identity = Arc::clone(identity);
+    HomedDispatch::Dial(Box::pin(async move {
         let started = Instant::now();
         let connecting = dial(shared, connector, &identity, home, timeout);
         let client = match reactor {
@@ -224,7 +286,7 @@ async fn dial(
     home: usize,
     timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
-    let connections = pool_connections(connector.grpc_connection_count);
+    let connections = pool_connections(connector.grpc_connection_count, home);
     let mut client = crate::go::transport::timeout(
         timeout,
         connector.connect_channels_with_count(&identity.address, connections),
@@ -305,6 +367,31 @@ mod tests {
         let result = f(&runtime);
         LOCAL.with(|local| *local.borrow_mut() = None);
         result
+    }
+
+    /// With a pool per thread, a saturated embedder's threads all send
+    /// through the store's shared pool, which dials all of the store's
+    /// connections; otherwise each thread keeps its own pool of one.
+    #[test]
+    fn a_saturated_embedder_sends_through_the_shared_pool() {
+        use std::sync::atomic::AtomicBool;
+        static SATURATED_NOW: AtomicBool = AtomicBool::new(false);
+        set_pool_per_thread(1);
+        set_saturation_signal(|| SATURATED_NOW.load(Ordering::Relaxed));
+        let homes = || {
+            let here = home_of_current_thread();
+            let there = thread::scope(|scope| scope.spawn(home_of_current_thread).join().unwrap());
+            (here, there)
+        };
+        let (here, there) = homes();
+        assert_ne!(here, there);
+        assert!(here != SHARED_HOME && there != SHARED_HOME);
+        assert_eq!(pool_connections(4, here), 1);
+        SATURATED_NOW.store(true, Ordering::Relaxed);
+        assert_eq!(homes(), (SHARED_HOME, SHARED_HOME));
+        assert_eq!(pool_connections(4, SHARED_HOME), 4);
+        SATURATED_NOW.store(false, Ordering::Relaxed);
+        assert_eq!(homes().0, here);
     }
 
     /// The hook names the reactor of the calling thread only.

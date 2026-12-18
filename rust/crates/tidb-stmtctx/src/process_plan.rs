@@ -56,13 +56,38 @@ impl PartialEq for StoredPlan {
 /// published without its encodings: renders `(encoded, binary)` only when a
 /// consumer (the statement summary's sample, the slow log) needs them.
 #[derive(Clone)]
-pub struct PlanSource(pub Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>);
+pub struct PlanSource(pub Arc<dyn PlanRenderer>);
+
+/// One statement's plan renderings: the encodings (Go `LazyInfo`), the brief
+/// binary plan and the plan hints. The process info's lazy sources share one
+/// renderer per statement, which renders only what a reader asks for.
+pub trait PlanRenderer: Send + Sync {
+    /// The `(encoded, binary)` plans, `None` when the plan cannot be rendered.
+    fn encodings(&self) -> Option<(String, String)>;
+    /// The brief binary plan, rendered once: without runtime statistics
+    /// (what Go encodes before any executor ran) or with them (Go's
+    /// re-encoding when the statement ends), as the caller asks a renderer
+    /// that can render both.
+    fn brief(&self, with_runtime_stats: bool) -> Arc<str>;
+    /// The brief binary plan if it was rendered already.
+    fn brief_rendered(&self, with_runtime_stats: bool) -> Option<Arc<str>>;
+    /// Go `GenHintsFromFlatPlan` over the plan.
+    fn hints(&self) -> Vec<tidb_ast::Hint>;
+}
 
 impl PlanSource {
+    /// Go `GenHintsFromFlatPlan` over the plan, for the statement summary's
+    /// `PLAN_HINT` (Go `getEncodedPlan` through `LazyInfo`): rendered when
+    /// the summary samples the plan, not as every statement starts.
+    #[must_use]
+    pub fn hints(&self) -> Vec<tidb_ast::Hint> {
+        self.0.hints()
+    }
+
     /// The `(encoded, binary)` plans, empty when the plan cannot be rendered.
     #[must_use]
     pub fn render(&self) -> (String, String) {
-        (self.0)().unwrap_or_default()
+        self.0.encodings().unwrap_or_default()
     }
 }
 
@@ -82,7 +107,46 @@ impl PartialEq for PlanSource {
 /// once the statement ended: re-encodes the published plan's brief binary
 /// plan with the runtime stats and memory its execution left.
 #[derive(Clone)]
-pub struct BriefPlanSource(pub Arc<dyn Fn() -> String + Send + Sync>);
+pub struct BriefPlanSource {
+    renderer: Arc<dyn PlanRenderer>,
+    with_runtime_stats: bool,
+}
+
+impl BriefPlanSource {
+    /// `renderer`'s brief binary plan, with or without runtime statistics.
+    #[must_use]
+    pub fn new(renderer: Arc<dyn PlanRenderer>, with_runtime_stats: bool) -> Self {
+        Self { renderer, with_runtime_stats }
+    }
+
+    /// A brief plan rendered by `render`, once (tests).
+    pub fn from_fn(render: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        struct Fn<F>(F, std::sync::OnceLock<Arc<str>>);
+        impl<F: std::ops::Fn() -> String + Send + Sync> PlanRenderer for Fn<F> {
+            fn encodings(&self) -> Option<(String, String)> {
+                None
+            }
+            fn brief(&self, _: bool) -> Arc<str> {
+                Arc::clone(self.1.get_or_init(|| (self.0)().into()))
+            }
+            fn brief_rendered(&self, _: bool) -> Option<Arc<str>> {
+                self.1.get().cloned()
+            }
+            fn hints(&self) -> Vec<tidb_ast::Hint> {
+                Vec::new()
+            }
+        }
+        Self::new(Arc::new(Fn(render, std::sync::OnceLock::new())), false)
+    }
+
+    fn render(&self) -> Arc<str> {
+        self.renderer.brief(self.with_runtime_stats)
+    }
+
+    fn rendered(&self) -> Option<Arc<str>> {
+        self.renderer.brief_rendered(self.with_runtime_stats)
+    }
+}
 
 impl std::fmt::Debug for BriefPlanSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,7 +156,7 @@ impl std::fmt::Debug for BriefPlanSource {
 
 impl PartialEq for BriefPlanSource {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.renderer, &other.renderer) && self.with_runtime_stats == other.with_runtime_stats
     }
 }
 
@@ -109,7 +173,7 @@ enum BriefPlanState {
     #[default]
     Empty,
     Text(Arc<str>),
-    Pending(Arc<(BriefPlanSource, std::sync::OnceLock<Arc<str>>)>),
+    Pending(BriefPlanSource),
 }
 
 impl BriefPlan {
@@ -126,7 +190,7 @@ impl BriefPlan {
     /// encode a non-empty text: [`Self::is_empty`] never renders it.
     #[must_use]
     pub fn pending(source: BriefPlanSource) -> Self {
-        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+        Self(BriefPlanState::Pending(source))
     }
 
     /// The re-encoding `source` makes when first read, replacing `self`
@@ -140,7 +204,7 @@ impl BriefPlan {
         if self.is_empty() {
             return Self::default();
         }
-        Self(BriefPlanState::Pending(Arc::new((source, std::sync::OnceLock::new()))))
+        Self(BriefPlanState::Pending(source))
     }
 
     /// The encoded text, rendering a pending one now (call it outside any
@@ -150,7 +214,7 @@ impl BriefPlan {
         match &self.0 {
             BriefPlanState::Empty => Arc::from(""),
             BriefPlanState::Text(text) => Arc::clone(text),
-            BriefPlanState::Pending(pending) => Arc::clone(pending.1.get_or_init(|| (pending.0 .0)().into())),
+            BriefPlanState::Pending(pending) => pending.render(),
         }
     }
 
@@ -160,7 +224,7 @@ impl BriefPlan {
         match &self.0 {
             BriefPlanState::Empty => true,
             BriefPlanState::Text(text) => text.is_empty(),
-            BriefPlanState::Pending(pending) => pending.1.get().is_some_and(|text| text.is_empty()),
+            BriefPlanState::Pending(pending) => pending.rendered().is_some_and(|text| text.is_empty()),
         }
     }
 }
@@ -168,7 +232,7 @@ impl BriefPlan {
 impl std::fmt::Debug for BriefPlan {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
-            BriefPlanState::Pending(pending) if pending.1.get().is_none() => formatter.write_str("BriefPlan(pending)"),
+            BriefPlanState::Pending(pending) if pending.rendered().is_none() => formatter.write_str("BriefPlan(pending)"),
             _ => formatter.debug_tuple("BriefPlan").field(&self.get()).finish(),
         }
     }
@@ -183,24 +247,6 @@ impl PartialEq for BriefPlan {
 impl PartialEq<&str> for BriefPlan {
     fn eq(&self, other: &&str) -> bool {
         &*self.get() == *other
-    }
-}
-
-/// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
-/// statement summary samples the plan (Go `getEncodedPlan` through
-/// `LazyInfo`), not as every statement starts.
-#[derive(Clone)]
-pub struct PlanHintsSource(pub Arc<dyn Fn() -> Vec<tidb_ast::Hint> + Send + Sync>);
-
-impl std::fmt::Debug for PlanHintsSource {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PlanHintsSource")
-    }
-}
-
-impl PartialEq for PlanHintsSource {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -248,6 +294,47 @@ impl PartialEq for UsedStatsSource {
     }
 }
 
+/// What every execution of a cached plan publishes the same: Go
+/// `GetPlanDigest`'s normalized text and digest, and `StmtCtx.TableIDs` and
+/// `IndexNames`, which depend only on the physical plan and the schema the
+/// plan was built against (a schema change replans). The plan's first
+/// execution builds them, beside the cached plan; later executions share
+/// them instead of rebuilding and copying them per statement.
+#[derive(Clone, Debug, Default)]
+pub struct CachedPlanFacts {
+    pub normalized_plan: Arc<str>,
+    pub plan_digest: Arc<str>,
+    pub table_ids: Arc<[i64]>,
+    pub index_names: Arc<[String]>,
+}
+
+impl CachedPlanFacts {
+    /// `ids` shared, in one allocation; an empty list is the one shared
+    /// empty slice, so a plan that reads no table by ID allocates nothing.
+    #[must_use]
+    pub fn table_ids_of(ids: &[i64]) -> Arc<[i64]> {
+        static EMPTY: std::sync::LazyLock<Arc<[i64]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        if ids.is_empty() { Arc::clone(&EMPTY) } else { Arc::from(ids) }
+    }
+
+    /// `names` moved into a shared slice allocated once at its length (no
+    /// list built first and copied); an empty list is the one shared empty
+    /// slice.
+    #[must_use]
+    pub fn index_names_of<I>(names: I) -> Arc<[String]>
+    where
+        I: IntoIterator<Item = String>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        static EMPTY: std::sync::LazyLock<Arc<[String]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        let names = names.into_iter();
+        if names.len() == 0 {
+            return Arc::clone(&EMPTY);
+        }
+        tidb_hack::shared::shared_slice(names)
+    }
+}
+
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -280,19 +367,16 @@ pub struct ProcessPlanInfo {
 
     /// Go `StatementContext.GetPlanDigest` normalized text: the select plan with
     /// constants and statistics removed (empty without a physical select plan).
-    pub normalized_plan: String,
+    pub normalized_plan: Arc<str>,
     /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
     /// in lowercase hex, empty when there is no normalized plan.
-    pub plan_digest: String,
-    /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
-    /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Option<PlanHintsSource>,
+    pub plan_digest: Arc<str>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
-    /// Go `StmtCtx.TableIDs`.
-    pub table_ids: Vec<i64>,
-    /// Go `StmtCtx.IndexNames`.
-    pub index_names: Vec<String>,
+    /// Go `StmtCtx.TableIDs` (shared with the cached plan's facts).
+    pub table_ids: Arc<[i64]>,
+    /// Go `StmtCtx.IndexNames` (shared with the cached plan's facts).
+    pub index_names: Arc<[String]>,
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,

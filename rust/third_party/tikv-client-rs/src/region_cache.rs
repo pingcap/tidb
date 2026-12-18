@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+
+use crate::util::fx_hash::FxHashMap;
 use std::future::Future;
 use std::pin::Pin;
 use crossbeam_utils::sync::ShardedLock;
@@ -115,7 +117,7 @@ struct CachedRegion {
     /// Snapshot of every peer store's failure epoch at the time this region
     /// entered the cache. A later failure on any of those stores invalidates
     /// only regions that still carry this old snapshot.
-    store_epochs: HashMap<StoreId, u32>,
+    store_epochs: FxHashMap<StoreId, u32>,
     /// Epoch seconds; client-go treats `now == ttl` as still live. Atomic,
     /// as client-go's `Region.ttl`: a lookup refreshes it under the read lock.
     ttl: AtomicI64,
@@ -145,7 +147,7 @@ impl Clone for CachedRegion {
 }
 
 impl CachedRegion {
-    fn new(region: RegionWithLeader, store_epochs: HashMap<StoreId, u32>, now: i64) -> Self {
+    fn new(region: RegionWithLeader, store_epochs: FxHashMap<StoreId, u32>, now: i64) -> Self {
         let sync_flags = if region.down_peers.is_empty() {
             0
         } else {
@@ -653,21 +655,40 @@ struct RegionCacheMap {
     /// RegionVerID -> Region. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
     // TODO: does it need TTL?
-    ver_id_to_region: HashMap<RegionVerId, CachedRegion>,
+    ver_id_to_region: FxHashMap<RegionVerId, CachedRegion>,
     /// Start_key -> RegionVerID
     ///
     /// Invariant: there are no intersecting regions in the map at any time.
     key_to_ver_id: BTreeMap<Key, RegionVerId>,
     /// RegionID -> RegionVerID. Note: regions with identical ID doesn't necessarily
     /// mean they are the same, they can be different regions across time.
-    id_to_ver_id: HashMap<RegionId, RegionVerId>,
+    id_to_ver_id: FxHashMap<RegionId, RegionVerId>,
     /// We don't want to spawn multiple queries querying a same region id. If a
     /// request is on its way, others will wait for its completion.
     on_my_way_id: HashMap<RegionId, Arc<Notify>>,
 }
 
+/// What a route records about its target store (client-go `RPCContext`'s
+/// store fields): copied out under the store-cache read, so a request
+/// holds no reference to the store's metadata.
+pub(crate) struct RouteTarget {
+    pub(crate) store_id: StoreId,
+    pub(crate) address: crate::store::StoreAddr,
+    pub(crate) endpoint_type: EndpointType,
+    pub(crate) access_location: crate::kv::AccessLocationType,
+    pub(crate) health_status: Option<Arc<StoreHealthStatus>>,
+    pub(crate) token_count: Arc<AtomicI64>,
+    pub(crate) access_index: usize,
+}
+
 struct CachedStore {
     meta: Arc<Store>,
+    /// `EndpointType::from_store(&meta)`, kept with it: routing reads it for
+    /// every peer of every request, client-go's `Store.storeType`.
+    endpoint_type: EndpointType,
+    /// The store's `zone` label (empty when it has none), kept with its
+    /// metadata for the access location each route records.
+    zone_label: Box<str>,
     resolve_state: AtomicU8,
     health_status: Arc<StoreHealthStatus>,
     epoch: AtomicU32,
@@ -915,7 +936,7 @@ async fn recover_panic(message: &'static str, round: impl std::future::Future<Ou
 
 /// Source `regionStore.accessIndex[mode]`'s index of `selected_peer`.
 fn access_index_in(
-    stores: &HashMap<StoreId, CachedStore>,
+    stores: &FxHashMap<StoreId, CachedStore>,
     region: &RegionWithLeader,
     selected_peer: &metapb::Peer,
     endpoint_type: EndpointType,
@@ -928,7 +949,7 @@ fn access_index_in(
         }
         let peer_is_tiflash = stores
             .get(&peer.store_id)
-            .is_some_and(|store| EndpointType::from_store(&store.meta).is_tiflash_related());
+            .is_some_and(|store| store.endpoint_type.is_tiflash_related());
         if peer_is_tiflash != selected_is_tiflash {
             continue;
         }
@@ -949,6 +970,8 @@ impl CachedStore {
         };
         Self {
             health_status: Arc::new(StoreHealthStatus::new(meta.id)),
+            endpoint_type: EndpointType::from_store(&meta),
+            zone_label: crate::store::store_zone_label(&meta).into(),
             meta: Arc::new(meta),
             resolve_state: AtomicU8::new(resolve_state as u8),
             epoch: AtomicU32::new(0),
@@ -1019,6 +1042,8 @@ impl CachedStore {
     }
 
     fn update_metadata(&mut self, meta: Store) {
+        self.endpoint_type = EndpointType::from_store(&meta);
+        self.zone_label = crate::store::store_zone_label(&meta).into();
         self.meta = Arc::new(meta);
     }
 
@@ -1037,7 +1062,7 @@ impl CachedStore {
 
     fn update_liveness_metric(&self) {
         if self.resolve_state() == StoreResolveState::Resolved
-            && EndpointType::from_store(&self.meta) == EndpointType::TiKv
+            && self.endpoint_type == EndpointType::TiKv
         {
             crate::stats::set_store_liveness(self.meta.id, self.liveness.load(Ordering::Acquire));
         }
@@ -1079,9 +1104,9 @@ impl std::fmt::Display for StoreLiveness {
 impl RegionCacheMap {
     fn new() -> RegionCacheMap {
         RegionCacheMap {
-            ver_id_to_region: HashMap::new(),
+            ver_id_to_region: FxHashMap::default(),
             key_to_ver_id: BTreeMap::new(),
-            id_to_ver_id: HashMap::new(),
+            id_to_ver_id: FxHashMap::default(),
             on_my_way_id: HashMap::new(),
         }
     }
@@ -1093,7 +1118,7 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     // Read on every request by every thread: a reader locks only its
     // thread's shard, so readers do not write a cache line they share.
     region_cache: ShardedLock<RegionCacheMap>,
-    store_cache: ShardedLock<HashMap<StoreId, CachedStore>>,
+    store_cache: ShardedLock<FxHashMap<StoreId, CachedStore>>,
     store_resolve_locks: AsyncMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
     tiflash_compute_store_cache: TiFlashComputeStoreCache,
     store_check_notify: Notify,
@@ -1131,7 +1156,7 @@ impl<Client> RegionCache<Client> {
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
         RegionCache {
             region_cache: ShardedLock::new(RegionCacheMap::new()),
-            store_cache: ShardedLock::new(HashMap::new()),
+            store_cache: ShardedLock::new(FxHashMap::default()),
             store_resolve_locks: AsyncMutex::new(HashMap::new()),
             tiflash_compute_store_cache: TiFlashComputeStoreCache::default(),
             store_check_notify: Notify::new(),
@@ -2985,7 +3010,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                             .map_or(0, |store| store.epoch.load(Ordering::Acquire)),
                     )
                 })
-                .collect::<HashMap<_, _>>()
+                .collect::<FxHashMap<_, _>>()
         };
         let mut cache = self.write_regions();
         let new_ver_id = region.ver_id();
@@ -3342,7 +3367,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .values()
             .filter(|store| {
                 store.resolve_state() == StoreResolveState::Resolved
-                    && EndpointType::from_store(&store.meta) == endpoint_type
+                    && store.endpoint_type == endpoint_type
             })
             .map(|store| store.meta.as_ref().clone())
             .collect()
@@ -3356,7 +3381,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .filter(|store| {
                 store.resolve_state() == StoreResolveState::Resolved
                     && matches!(
-                        EndpointType::from_store(&store.meta),
+                        store.endpoint_type,
                         EndpointType::TiKv | EndpointType::TiFlash
                     )
             })
@@ -3371,7 +3396,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .values()
             .filter(|store| {
                 store.resolve_state() == StoreResolveState::Resolved
-                    && EndpointType::from_store(&store.meta) == EndpointType::TiFlash
+                    && store.endpoint_type == EndpointType::TiFlash
                     && store_labels_match(&store.meta.labels, labels)
             })
             .map(|store| store.meta.as_ref().clone())
@@ -3500,7 +3525,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     matches!(
                         store.resolve_state(),
                         StoreResolveState::Resolved | StoreResolveState::NeedCheck
-                    ) && EndpointType::from_store(&store.meta) == EndpointType::TiKv
+                    ) && store.endpoint_type == EndpointType::TiKv
                 })
             })
             .count()
@@ -3523,7 +3548,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .filter(|peer| {
                 stores
                     .get(&peer.store_id)
-                    .is_some_and(|store| EndpointType::from_store(&store.meta).is_tiflash_related())
+                    .is_some_and(|store| store.endpoint_type.is_tiflash_related())
                     == selected_is_tiflash
             })
             .cloned()
@@ -3575,27 +3600,33 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ))
     }
 
-    /// The target store and what a route to `target_peer` records about it
-    /// ([`Self::route_target_state`]) under one store-cache read; an
-    /// unresolved store is loaded first.
-    #[allow(clippy::type_complexity)]
+    /// What a route to `target_peer` records about its store, under one
+    /// store-cache read (client-go `RPCContext` from `replica.store`); an
+    /// unresolved store is loaded first. `self_zone_label` is the client's
+    /// zone, against which the store's access location is judged.
     pub(crate) async fn route_target(
         &self,
         region: &RegionWithLeader,
         target_peer: &metapb::Peer,
-    ) -> Result<(Arc<Store>, Option<Arc<StoreHealthStatus>>, Arc<AtomicI64>, usize)> {
+        self_zone_label: &str,
+    ) -> Result<RouteTarget> {
         {
             let stores = self.store_cache.read().unwrap();
             if let Some(store) = stores.get(&target_peer.store_id) {
                 match store.resolve_state() {
                     StoreResolveState::Resolved | StoreResolveState::NeedCheck => {
-                        let endpoint_type = EndpointType::from_store(&store.meta);
-                        return Ok((
-                            Arc::clone(&store.meta),
-                            Some(store.health_status.clone()),
-                            store.token_count.clone(),
-                            access_index_in(&stores, region, target_peer, endpoint_type),
-                        ));
+                        return Ok(RouteTarget {
+                            store_id: store.meta.id,
+                            address: crate::store::StoreAddr::new(&store.meta.address),
+                            endpoint_type: store.endpoint_type,
+                            access_location: crate::store::zone_access_location(
+                                self_zone_label,
+                                &store.zone_label,
+                            ),
+                            health_status: Some(store.health_status.clone()),
+                            token_count: store.token_count.clone(),
+                            access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
+                        });
                     }
                     StoreResolveState::Tombstone => {
                         return Err(store_tombstone_error(target_peer.store_id))
@@ -3605,15 +3636,38 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             }
         }
         let store = self.shared_store_by_id(target_peer.store_id).await?;
-        let (health, token_count, access_index) =
-            self.route_target_state(region, target_peer, EndpointType::from_store(&store));
-        Ok((store, health, token_count, access_index))
+        Ok(self.route_target_of(region, target_peer, &store, self_zone_label))
+    }
+
+    /// [`Self::route_target`] for a store the caller already holds.
+    pub(crate) fn route_target_of(
+        &self,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+        store: &Store,
+        self_zone_label: &str,
+    ) -> RouteTarget {
+        let endpoint_type = EndpointType::from_store(store);
+        let (health_status, token_count, access_index) =
+            self.route_target_state(region, target_peer, endpoint_type);
+        RouteTarget {
+            store_id: store.id,
+            address: crate::store::StoreAddr::new(&store.address),
+            endpoint_type,
+            access_location: crate::store::zone_access_location(
+                self_zone_label,
+                crate::store::store_zone_label(store),
+            ),
+            health_status,
+            token_count,
+            access_index,
+        }
     }
 
     /// What a route to `target_peer` records about its store (client-go
     /// `RPCContext` from `replica.store`: its health, its token count, the
     /// peer's access index), under one store-cache read.
-    pub(crate) fn route_target_state(
+    fn route_target_state(
         &self,
         region: &RegionWithLeader,
         target_peer: &metapb::Peer,
@@ -3908,7 +3962,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     // source `tiKVOnly` access mode. TiFlash peers are cached
                     // alongside TiKV peers but must never become transactional
                     // follower-read candidates.
-                    if EndpointType::from_store(&store.meta) != EndpointType::TiKv {
+                    if store.endpoint_type != EndpointType::TiKv {
                         return None;
                     }
                     let store_matches = stores.is_empty() || stores.contains(&store.meta.id);
@@ -4031,7 +4085,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 .iter()
                 .filter_map(|peer| {
                     let store = stores.get(&peer.store_id)?;
-                    (EndpointType::from_store(&store.meta) == EndpointType::TiFlash).then(|| {
+                    (store.endpoint_type == EndpointType::TiFlash).then(|| {
                         (
                             peer.store_id,
                             store.meta.labels.clone(),
@@ -4080,7 +4134,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .values()
             .filter(|store| {
                 store.resolve_state() == StoreResolveState::Resolved
-                    && EndpointType::from_store(&store.meta) == EndpointType::TiFlash
+                    && store.endpoint_type == EndpointType::TiFlash
                     && filter.matches(&store.meta.labels)
             })
             .map(|store| store.meta.as_ref().clone())
@@ -4135,7 +4189,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     }
                     let store = stores.get(&peer.store_id)?;
                     (store.resolve_state() != StoreResolveState::Unresolved
-                        && EndpointType::from_store(&store.meta) == EndpointType::TiFlash)
+                        && store.endpoint_type == EndpointType::TiFlash)
                         .then(|| {
                             (
                                 peer.clone(),
@@ -4260,7 +4314,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 .iter()
                 .filter(|peer| {
                     stores.get(&peer.store_id).is_some_and(|store| {
-                        EndpointType::from_store(&store.meta) == EndpointType::TiFlash
+                        store.endpoint_type == EndpointType::TiFlash
                     })
                 })
                 .map(|peer| peer.store_id)
@@ -4318,7 +4372,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .filter(|peer| {
                 !is_unroutable_peer(&cached_region, peer)
                     && stores.get(&peer.store_id).is_some_and(|store| {
-                        EndpointType::from_store(&store.meta) == EndpointType::TiFlash
+                        store.endpoint_type == EndpointType::TiFlash
                     })
             })
             .collect::<Vec<_>>();
@@ -4566,6 +4620,42 @@ mod test {
         NEED_DELAYED_RELOAD_READY, NEED_EXPIRE_AFTER_TTL, NEED_RELOAD_ON_ACCESS,
         REGION_CACHE_TTL_JITTER_SECS, REGION_CACHE_TTL_SECS,
     };
+
+    /// A cached store's engine type and zone follow its metadata: routing
+    /// reads the cached values, so a store relabelled by PD must update them.
+    #[test]
+    fn a_cached_store_keeps_its_endpoint_type_with_its_metadata() {
+        use crate::store::EndpointType;
+        let tiflash = metapb::Store {
+            id: 1,
+            labels: vec![
+                metapb::StoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                },
+                metapb::StoreLabel {
+                    key: "zone".to_owned(),
+                    value: "z1".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut store = CachedStore::new(metapb::Store {
+            id: 1,
+            ..Default::default()
+        });
+        assert_eq!(store.endpoint_type, EndpointType::TiKv);
+        assert_eq!(&*store.zone_label, "");
+        store.update_metadata(tiflash);
+        assert_eq!(store.endpoint_type, EndpointType::TiFlash);
+        assert_eq!(&*store.zone_label, "z1");
+        store.update_metadata(metapb::Store {
+            id: 1,
+            ..Default::default()
+        });
+        assert_eq!(store.endpoint_type, EndpointType::TiKv);
+        assert_eq!(&*store.zone_label, "");
+    }
     use crate::async_util::Cancellation;
     use crate::common::Error;
     use crate::kv::ReplicaReadType;
@@ -5218,9 +5308,13 @@ mod test {
         let leader = region.leader.clone().unwrap();
         let first = client.map_region_to_route(region.clone(), leader.clone(), None).await?;
         let second = client.map_region_to_route(region, leader, None).await?;
-        assert!(Arc::ptr_eq(&first.store_token_count, &second.store_token_count));
-        first.store_token_count.fetch_add(1, SeqCst);
-        assert_eq!(second.store_token_count.load(SeqCst), 1);
+        let (first, second) = (
+            first.store_token_count.expect("a routed store has its counter"),
+            second.store_token_count.expect("a routed store has its counter"),
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+        first.fetch_add(1, SeqCst);
+        assert_eq!(second.load(SeqCst), 1);
         Ok(())
     }
 
@@ -5707,7 +5801,7 @@ mod test {
         let right = codec.encode_key(b"t\x80\0\0\0\0\0\x22\xa1");
         let next_keyspace = codec.end_key().to_vec();
         let halves = [(11, &left, &right), (12, &right, &next_keyspace)].map(|(id, start, end)| {
-            let mut half = region(id, encoded(start), encoded(end)).region;
+            let mut half = region(id, encoded(start), encoded(end)).region.clone();
             half.region_epoch = Some(RegionEpoch { conf_ver: 1, version: 2 });
             half
         });
@@ -6131,6 +6225,59 @@ mod test {
         let cached = &regions.ver_id_to_region[&cached.ver_id()];
         assert_eq!(cached.ttl(), now);
         assert!(cached.has_sync_flags(NEED_EXPIRE_AFTER_TTL));
+    }
+
+    /// A route's target as the cache reads it: the store's address, id,
+    /// engine and zone-relative access location, the same whether the store
+    /// is cached or the caller holds its metadata.
+    #[tokio::test]
+    async fn a_route_target_carries_the_store_address_engine_and_zone() {
+        use crate::kv::AccessLocationType;
+        use crate::store::EndpointType;
+        let cache = Arc::new(RegionCache::new(Arc::new(MockRetryClient::default())));
+        let store = metapb::Store {
+            id: 9,
+            address: "tikv-9:20160".to_owned(),
+            labels: vec![
+                metapb::StoreLabel {
+                    key: "zone".to_owned(),
+                    value: "z1".to_owned(),
+                },
+                metapb::StoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        cache
+            .store_cache
+            .write()
+            .unwrap()
+            .insert(9, CachedStore::new(store.clone()));
+        let mut routed = region(1, vec![], vec![]);
+        let peer = metapb::Peer {
+            id: 2,
+            store_id: 9,
+            ..Default::default()
+        };
+        routed.region.peers.push(peer.clone());
+        for (zone, expected) in [
+            ("z1", AccessLocationType::LocalZone),
+            ("z2", AccessLocationType::CrossZone),
+            ("", AccessLocationType::Unknown),
+        ] {
+            let cached = cache.route_target(&routed, &peer, zone).await.unwrap();
+            let held = cache.route_target_of(&routed, &peer, &store, zone);
+            for target in [&cached, &held] {
+                assert_eq!(target.store_id, 9);
+                assert_eq!(target.address, "tikv-9:20160");
+                assert_eq!(target.endpoint_type, EndpointType::TiFlash);
+                assert_eq!(target.access_location, expected, "client zone {zone:?}");
+                assert_eq!(target.access_index, 0);
+            }
+            assert!(cached.health_status.is_some());
+        }
     }
 
     #[tokio::test]

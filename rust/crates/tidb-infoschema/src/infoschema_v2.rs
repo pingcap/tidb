@@ -297,7 +297,7 @@ impl Data {
     /// Go `NewData` (initial capacity 1GiB; Builder sets the configured size).
     pub fn new() -> Self {
         let table_cache = Sieve::new(1024 * 1024 * 1024);
-        table_cache.set_status_hook(Arc::new(crate::sieve::MetricsHook));
+        table_cache.set_status_hook(Arc::new(crate::sieve::MetricsHook::new()));
         Self {
             indexes: RwLock::new(Indexes::default()),
             table_cache,
@@ -1092,7 +1092,6 @@ impl<T> BorrowCache<T> {
             hash: self.hash.clone(),
         }
     }
-    #[inline]
     fn hash_parts(&self, database: &str, table: &str) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut hasher = self.hash.build_hasher();
@@ -1100,7 +1099,6 @@ impl<T> BorrowCache<T> {
         table.hash(&mut hasher);
         hasher.finish()
     }
-    #[inline]
     fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
         self.hash_parts(&key.database, &key.table)
     }

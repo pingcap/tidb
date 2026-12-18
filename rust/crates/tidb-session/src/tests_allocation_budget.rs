@@ -3,7 +3,9 @@
 //! allocations to the statement path fails here instead of in a benchmark.
 //! Go is the reference: these shapes are the ones the Go-vs-Rust allocation
 //! comparison measures (point get, wide `SELECT *`, index lookup, range
-//! count). Lower a budget when a change lowers the count.
+//! count). Lower a budget when a change lowers the count. Each statement
+//! also has a byte budget: the bytes its allocations request, so a change
+//! that copies more (a longer text, a cloned vector) fails too.
 
 use crate::*;
 
@@ -14,7 +16,7 @@ use crate::*;
 /// `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:0`), a heap profile is dumped
 /// before and after the measured runs as `<label>.before.heap` /
 /// `<label>.after.heap`, for per-site allocation counts.
-fn allocations_per_statement(session: &mut Session, label: &str, sql: &str) -> u64 {
+fn allocations_per_statement(session: &mut Session, label: &str, sql: &str) -> (u64, u64) {
     for _ in 0..3 {
         session.run(sql).unwrap();
     }
@@ -26,17 +28,156 @@ fn allocations_per_statement(session: &mut Session, label: &str, sql: &str) -> u
         }
     };
     dump("before");
-    let before = tidb_jemalloc::thread_allocations();
-    for _ in 0..RUNS {
-        session.run(sql).unwrap();
-    }
-    let count = (tidb_jemalloc::thread_allocations() - before) / RUNS;
+    let measured = measure(RUNS, || session.run(sql).map(drop).unwrap());
     dump("after");
-    count
+    measured
 }
+
+/// `(allocations, bytes)` per run of `run`, averaged over `runs`.
+fn measure(runs: u64, mut run: impl FnMut()) -> (u64, u64) {
+    let (count, bytes) = (tidb_jemalloc::thread_allocations(), tidb_jemalloc::thread_allocated_bytes());
+    for _ in 0..runs {
+        run();
+    }
+    (
+        (tidb_jemalloc::thread_allocations() - count) / runs,
+        (tidb_jemalloc::thread_allocated_bytes() - bytes) / runs,
+    )
+}
+
+/// The deepest stack each statement shape uses on the session's thread, in
+/// bytes: planning, execution, and the KV client's request path, which the
+/// session polls on its own stack.
+///
+/// Go's frames are small (it passes pointers); a Rust frame holds every
+/// by-value temporary of every branch inlined into it, and nothing else
+/// measured that: with the allocation budgets green, one KV request walked
+/// ~145 KB of stack (`KvRpcClient` dispatch 17 KB, the pessimistic lock
+/// layers 11-31 KB each), which cost page faults on every new goroutine
+/// stack, copies, and cache misses. A budget here fails when a change adds
+/// a large value to a hot path's frames; `rust/scripts/stack-slot-audit.py`
+/// then lists the frames' slots by function.
+#[test]
+fn statements_stay_within_their_stack_budgets() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let mut report = String::new();
+    let mut over = false;
+    let mut check = |session: &mut Session, what: &str, budget: usize, run: &mut dyn FnMut(&mut Session)| {
+        for _ in 0..3 {
+            run(session);
+        }
+        let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(session)).1).max().unwrap_or(0);
+        over |= used > budget;
+        report.push_str(&format!("{used:>8} B (budget {budget}) {what}\n"));
+    };
+    // (statement, budget in bytes)
+    let cases: [(&str, usize); 6] = [
+        ("select c1 from t where id = 3", STACK_BUDGETS[0]),
+        ("select c1 from t where c2 = 3", STACK_BUDGETS[1]),
+        ("select count(*) from t where c2 between 1 and 4", STACK_BUDGETS[2]),
+        ("update t set c1 = c1 + 1 where id = 4", STACK_BUDGETS[3]),
+        ("update t set c2 = c2 + 1 where id = 5", STACK_BUDGETS[4]),
+        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", STACK_BUDGETS[5]),
+    ];
+    for (sql, budget) in cases {
+        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
+    }
+    // sysbench's write transaction: pessimistic locks, then two-phase commit.
+    check(&mut session, "begin; update (index); update; delete; insert; commit", STACK_BUDGETS[6], &mut |session| {
+        for sql in [
+            "begin",
+            "update t set c2 = c2 + 1 where id = 6",
+            "update t set c3 = c3 + 1 where id = 7",
+            "delete from t where id = 8",
+            "insert into t values (8, 8, 1, 8, 8, 8)",
+            "commit",
+        ] {
+            session.run(sql).unwrap();
+        }
+    });
+    // The binary protocol's cached executions.
+    for (sql, budget) in [
+        ("select c1 from t where id = ?", STACK_BUDGETS[7]),
+        ("update t set c1 = c1 + 1 where id = ?", STACK_BUDGETS[8]),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        });
+    }
+    eprintln!("{report}");
+    assert!(!over, "a statement exceeds its stack budget:\n{report}");
+}
+
+/// The frames of a statement's deepest call chain (not run by default):
+///
+///     rust/scripts/stack-chain.sh 'update t set c1 = c1 + 1 where id = 4'
+///
+/// `TRACE_SQL` is the measured unit, statements separated by `;`;
+/// `TRACE_SETUP` runs first. The test prints the stack the unit used and
+/// then, with `STACK_CHAIN_OVERFLOW` set, runs it once more on a stack
+/// `STACK_CHAIN_MARGIN` bytes (default 2048) too small: the overflow is at
+/// the deepest point, and the script's debugger prints each frame there with
+/// its size.
+#[test]
+#[ignore = "diagnostic: lists a statement's deepest call chain"]
+fn stack_chain_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    for setup in std::env::var("TRACE_SETUP").unwrap_or_default().split(';').filter(|stmt| !stmt.trim().is_empty()) {
+        session.run(setup).unwrap();
+    }
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let mut run = |session: &mut Session| {
+        for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+            session.run(statement).unwrap();
+        }
+    };
+    for _ in 0..3 {
+        run(&mut session);
+    }
+    let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(&mut session)).1).max().unwrap_or(0);
+    eprintln!("{used} bytes of stack: {sql}");
+    if std::env::var_os("STACK_CHAIN_OVERFLOW").is_some() {
+        let margin = std::env::var("STACK_CHAIN_MARGIN").ok().and_then(|margin| margin.parse().ok()).unwrap_or(2048);
+        tidb_goruntime::proc::on_new_stack(used.saturating_sub(margin), || run(&mut session));
+        panic!("the statement fit in {} bytes: raise STACK_CHAIN_MARGIN", used.saturating_sub(margin));
+    }
+}
+
+/// Bytes of stack per statement shape, in the order
+/// `statements_stay_within_their_stack_budgets` runs them. They only move
+/// down: lower one when a change lowers its statement's use.
+///
+/// Measured 2026-12-18 on aarch64 macOS under the gate profile (49.8, 146.5,
+/// 146.5, 179.6, 179.6, 179.6, 265.5, 49.0 and 177.2 KB), with ~3% of room
+/// for the NextGen build. Frame layout is the compiler's for one target, so
+/// other targets only print.
+const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    [51_500, 151_000, 151_000, 185_000, 185_000, 185_000, 273_500, 50_500, 182_500]
+} else {
+    [usize::MAX; 9]
+};
 
 #[test]
 fn statements_stay_within_their_allocation_budgets() {
+    // Production's level: at Debug, Go (and this port) write every
+    // statement's slow-log entry, which a server at Info never formats.
+    tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
     session
         .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
@@ -50,21 +191,187 @@ fn statements_stay_within_their_allocation_budgets() {
     }
     session.run("insert into w (id, c1, c2) values (1, 1, 1), (2, 2, 2)").unwrap();
 
-    // (statement, budget: allocations per statement on the session thread)
-    let cases: [(&str, u64); 5] = [
-        ("select c1 from t where id = 3", 360),
-        ("select * from t where id = 3", 413),
-        ("select c1 from t where c2 = 3", 1087),
-        ("select count(*) from t where c2 between 1 and 4", 1734),
-        ("select * from w where id = 1", 876),
+    // (statement, budgets: allocations and bytes per statement on the
+    // session thread, on the classic kernel and on NextGen). NextGen keys
+    // carry the keyspace prefix, and its autocommit DML is pessimistic, so
+    // its prepared update locks the row first.
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
+    let cases: [(&str, (u64, u64)); 5] = [
+        ("select c1 from t where id = 3", budget((318, 43_800), (325, 43_900))),
+        ("select * from t where id = 3", budget((371, 61_000), (378, 61_100))),
+        ("select c1 from t where c2 = 3", budget((1071, 246_600), (1094, 247_200))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1704, 402_100), (1748, 404_100))),
+        ("select * from w where id = 1", budget((834, 216_200), (841, 216_300))),
     ];
     let mut report = String::new();
     let mut over = false;
-    for (index, (sql, budget)) in cases.into_iter().enumerate() {
-        let count = allocations_per_statement(&mut session, &format!("case{index}"), sql);
-        over |= count > budget;
-        report.push_str(&format!("{count:>6} (budget {budget}) {sql}\n"));
+    let mut check = |count: u64, bytes: u64, budget: u64, byte_budget: u64, what: &str| {
+        over |= count > budget || bytes > byte_budget;
+        report.push_str(&format!("{count:>6} (budget {budget}) {bytes:>8} B (budget {byte_budget}) {what}\n"));
+    };
+    for (index, (sql, (budget, byte_budget))) in cases.into_iter().enumerate() {
+        let (count, bytes) = allocations_per_statement(&mut session, &format!("case{index}"), sql);
+        check(count, bytes, budget, byte_budget, sql);
+    }
+    // The binary protocol's cached executions (sysbench's shapes).
+    let prepared_cases: [(&str, tidb_param::PreparedValue, (u64, u64)); 2] = [
+        (
+            "select c1 from t where id = ?",
+            tidb_param::PreparedValue::SignedLongLong(3),
+            budget((208, 29_800), (215, 29_900)),
+        ),
+        (
+            "update t set c1 = c1 + 1 where id = ?",
+            tidb_param::PreparedValue::SignedLongLong(4),
+            budget((592, 124_500), (775, 172_900)),
+        ),
+    ];
+    for (sql, value, (budget, byte_budget)) in prepared_cases {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [value];
+        let run = |session: &mut Session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        };
+        for _ in 0..3 {
+            run(&mut session);
+        }
+        let (count, bytes) = measure(20, || run(&mut session));
+        check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     }
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
+}
+
+
+/// The allocation sites of one statement, for finding what to remove (not a
+/// check; run by hand):
+///
+///     TRACE_SQL='select c1 from t where id = 3' [TRACE_SITE=<name part>] \
+///       cargo nextest run -p tidb-session --lib --run-ignored only \
+///       -E 'test(allocation_sites_of_a_statement)' --no-capture
+///
+/// Each allocation on the session thread is attributed to the first TiDB or
+/// client frame outside the allocation helpers; `TRACE_SITE` also prints the
+/// call chains of the sites whose name contains it (`a|b` for several). Capturing a backtrace
+/// per allocation slows each statement past the 300 ms slow threshold, so
+/// slow-log formatting shows up here although a production statement never
+/// formats it.
+#[test]
+#[ignore]
+fn allocation_sites_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    // `TRACE_SETUP='stmt;stmt'`: statements run first, such as the TiKV
+    // store's bootstrap settings (`set tidb_enable_1pc = 1`), which a
+    // unistore session does not have.
+    for setup in std::env::var("TRACE_SETUP").unwrap_or_default().split(';').filter(|stmt| !stmt.trim().is_empty()) {
+        session.run(setup).unwrap();
+    }
+    // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
+    // its `?` bound to 3.
+    let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
+    let mut run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &[tidb_param::PreparedValue::SignedLongLong(3)]).unwrap()),
+        None => drop(session.run(&sql).unwrap()),
+    };
+    const RUNS: usize = 10;
+    for _ in 0..5 {
+        run(&mut session);
+    }
+    let traces = tidb_jemalloc::trace_sites(|| {
+        for _ in 0..RUNS {
+            run(&mut session);
+        }
+    });
+    let helper = |frame: &str| {
+        ["alloc::", "core::", "std::", "tidb_jemalloc", "__rust", "hashbrown", "smallvec", "smol_str", "bytes::", "backtrace", "as core::", "as alloc::"]
+            .iter()
+            .any(|part| frame.contains(part))
+    };
+    let first_party = |frame: &str| frame.contains("tidb_") || frame.contains("tikv_client");
+    let mut by_site: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for trace in &traces {
+        let text = trace.to_string();
+        let frames: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .map(|line| line.split_once(": ").map_or(line, |(_, name)| name).trim())
+            .collect();
+        let site = frames.iter().find(|frame| first_party(frame) && !helper(frame)).copied().unwrap_or("?");
+        let site = site.rsplit_once("::h").filter(|(_, hash)| hash.len() == 16).map_or(site, |(name, _)| name);
+        if std::env::var("TRACE_SITE").is_ok_and(|want| want.split('|').any(|want| site.contains(want))) {
+            // The frames from the allocator up to the site: what is allocated.
+            let at = frames.iter().position(|frame| frame.contains(site)).unwrap_or(0);
+            let chain: Vec<&str> = frames[at..].iter().filter(|frame| first_party(frame)).take(12).copied().collect();
+            // The library frames just below the site: what it allocates
+            // (`String::clone`, `Arc::new`, `Vec::push`...).
+            let below: Vec<&str> = frames[..at]
+                .iter()
+                .rev()
+                .filter(|frame| !frame.contains("tidb_jemalloc") && !frame.contains("backtrace") && !frame.contains("__rust"))
+                .take(3)
+                .copied()
+                .collect();
+            eprintln!("CHAIN {}\n    allocates via {}", chain.join("\n    <- "), below.join(" <- "));
+        }
+        *by_site.entry(site.to_owned()).or_default() += 1;
+    }
+    let mut sites: Vec<_> = by_site.into_iter().collect();
+    sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    eprintln!("{:.1} allocations per statement: {sql}", traces.len() as f64 / RUNS as f64);
+    for (site, count) in sites {
+        eprintln!("{:6.1} {site}", count as f64 / RUNS as f64);
+    }
+}
+
+/// A CPU profile target for the session's statement path: one prepared
+/// statement (`TRACE_SQL`, one `?` bound to 3; a prepared update by
+/// default) run in a loop for `LOOP_SECS` seconds (default 20), printing
+/// statements per second. Sample the test process meanwhile, e.g.
+/// `sample <pid> 10 -file out.txt`, for per-function time.
+///
+///     LOOP_SECS=30 cargo nextest run -p tidb-session --lib --run-ignored only \
+///       -E 'test(statement_cpu_loop)' --no-capture
+#[test]
+#[ignore]
+fn statement_cpu_loop() {
+    tidb_logutil::set_level("info").unwrap();
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "update t set c1 = c1 + 1 where id = ?".to_owned());
+    let secs: u64 = std::env::var("LOOP_SECS").ok().and_then(|value| value.parse().ok()).unwrap_or(20);
+    let mut session = Session::new();
+    if let Ok(setup) = std::env::var("TRACE_SETUP") {
+        for stmt in setup.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+            session.run(stmt).unwrap();
+        }
+    }
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let prepared = session.prepare_stmt(&sql).unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let started = std::time::Instant::now();
+    let mut count = 0u64;
+    while std::time::Instant::now() < deadline {
+        for _ in 0..100 {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        }
+        count += 100;
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "{count} statements in {elapsed:?}: {:.1} us per statement: {sql}",
+        elapsed.as_secs_f64() * 1e6 / count as f64
+    );
 }

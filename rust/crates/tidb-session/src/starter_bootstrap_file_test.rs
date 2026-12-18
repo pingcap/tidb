@@ -29,7 +29,7 @@ impl Drop for RestoreConfig {
 /// Go `TestStarterBootstrapFileValidationAndRendering`.
 #[test]
 fn test_starter_bootstrap_file_validation_and_rendering() {
-    let _restore = RestoreConfig(get_global_config());
+    let _restore = RestoreConfig(get_global_config().into());
     update_global(|conf| conf.keyspace_name = "ks'name".to_owned());
 
     let bootstrap_file = parse_starter_bootstrap_file(
@@ -82,7 +82,7 @@ fn test_starter_bootstrap_file_load_noop_outside_starter() {
     if tidb_config_kerneltype::is_next_gen() {
         tidb_config_deploymode::set(tidb_config_deploymode::Mode::Premium).unwrap();
     }
-    let _restore = RestoreConfig(get_global_config());
+    let _restore = RestoreConfig(get_global_config().into());
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.json").to_string_lossy().into_owned();
     update_global(|conf| conf.starter_params.bootstrap_file = missing);
@@ -105,7 +105,7 @@ fn test_starter_bootstrap_file_load_in_starter() {
     std::fs::write(&path, br#"{"version": 1, "bootstrap": ["SELECT 1"]}"#).unwrap();
 
     let origin_mode = tidb_config_deploymode::get();
-    let _restore = RestoreConfig(get_global_config());
+    let _restore = RestoreConfig(get_global_config().into());
     tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
     let path = path.to_string_lossy().into_owned();
     update_global(|conf| conf.starter_params.bootstrap_file = path);

@@ -874,7 +874,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         lock_hints: &mut RequestLockHints,
         context: &tidb_proto::KvrpcContext,
         region: (u64, u64, u64),
-        address: String,
+        address: tikv_client::StoreAddr,
         response: CopReadTaskResponse,
         (cost_time, req_stats): (std::time::Duration, Arc<tikv_client::RegionRequestRuntimeStats>),
     ) -> Result<(), NativeCopError> {

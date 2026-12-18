@@ -359,7 +359,7 @@ pub fn spawn_node_stats(
 pub fn spawn_catalog_reloader<S>(
     startup: SessionExtendedInfoSchema,
     startup_lease_grant_ts: u64,
-    transaction_opener: RealOptimisticTransactionOpener<S>,
+    transaction_opener: TikvStorage<S>,
     schema_lease: Duration,
     row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
 ) -> Result<(Arc<InfoCache>, Syncer, Arc<SchemaValidator>), CatalogReloadError>

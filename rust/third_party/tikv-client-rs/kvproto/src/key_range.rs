@@ -42,7 +42,6 @@ impl Message for KeyRange {
     }
 }
 
-#[inline]
 fn bound_len(len: usize) -> usize {
     if len < 128 {
         // Both field tags and a short length fit in one byte each.
@@ -52,7 +51,6 @@ fn bound_len(len: usize) -> usize {
     }
 }
 
-#[inline]
 fn encode_bound(tag: u8, key: &[u8], buf: &mut impl BufMut) {
     if !key.is_empty() {
         if key.len() < 128 {
