@@ -3446,12 +3446,12 @@ where
             let backoff = self.backoff.clone();
             let concurrency_permits = concurrency_permits.clone();
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
-                crate::trace::inherit_client_spans(async move {
+                crate::trace::inherit_client_spans(Box::pin(async move {
                     (
                         idx,
                         Self::single_store_handler(clone, backoff, concurrency_permits).await,
                     )
-                }),
+                })),
             )));
         }
 
@@ -3564,7 +3564,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             let timeout = self.timeout;
             let (store_id, store_addr) = (store.id, store.target.clone());
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
-                crate::trace::inherit_client_spans(async move {
+                crate::trace::inherit_client_spans(Box::pin(async move {
                     let _permit = permits.acquire_owned().await;
                     let result = match tokio::time::timeout(timeout, plan.execute()).await {
                         Ok(result) => result,
@@ -3580,7 +3580,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
                             result,
                         },
                     )
-                }),
+                })),
             )));
         }
         collect_join_set_results(join_set, stores_len, "broadcast_tikv_store").await
