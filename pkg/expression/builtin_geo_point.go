@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -161,26 +162,20 @@ func (b *builtinStSRIDSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalInt returns any SRID. A GEOMETRY is read from its header only; bytes, which MySQL's
-// format can put out of range on 4326, are range-checked.
+// evalInt returns any SRID, in the catalog or not.
 func (b *builtinStSRIDSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
 	const fn = ast.StSRID
 	val, isNull, err := b.args[0].EvalString(ctx, row)
 	if isNull || err != nil {
 		return 0, isNull, err
 	}
-	bare, err := readBare(ctx, fn, b.args[0], val)
+	bare, err := readCheckedBare(ctx, fn, b.args[0], val)
 	if err != nil {
 		return 0, false, err
 	}
 	srid, _, err := geocodec.Header(bare)
 	if err != nil {
 		return 0, false, errGeometryData(fn)
-	}
-	if !IsGeometry(ctx, b.args[0]) {
-		if err := checkGeometryRange(fn, srid, bare); err != nil {
-			return 0, false, err
-		}
 	}
 	return int64(srid), false, nil
 }
@@ -195,9 +190,8 @@ func (b *builtinStSRIDSetSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString writes only the SRID, keeping Z and M. MySQL checks the SRID before the geometry.
-// An SRID outside the catalog is accepted, since no axis order applies, and not range-checked.
-// ST_SetSRID shares it, so its errors name st_srid.
+// evalString checks the SRID before the geometry, as MySQL does. An SRID outside the catalog is
+// accepted and not range-checked, since no axis order applies.
 func (b *builtinStSRIDSetSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StSRID
 	val, isNull, err := b.args[0].EvalString(ctx, row)
@@ -235,8 +229,8 @@ func readBare(ctx EvalContext, fn string, arg Expression, val string) ([]byte, e
 	return bare, nil
 }
 
-// checkGeometryRange: on 4326 the first position out of range, its longitude before its
-// latitude, is ERROR 3731 or 3732.
+// checkGeometryRange: on a geographic SRS the first position out of range, its longitude before
+// its latitude, is ERROR 3731 or 3732.
 func checkGeometryRange(fn string, srid uint32, bare []byte) error {
 	if !geosrs.Geographic(srid) {
 		return nil
@@ -257,14 +251,14 @@ func checkGeometryRange(fn string, srid uint32, bare []byte) error {
 type pointCoordinate uint8
 
 const (
-	// coordX is the latitude on a geographic SRS, which WKT gives first.
+	// coordX is the latitude on a geographic SRS, whose axis order puts latitude first.
 	coordX pointCoordinate = iota
 	coordY
 	coordLatitude
 	coordLongitude
 )
 
-// storedY: the stored order is X, Y, so longitude, latitude on a geographic SRS.
+// storedY reports whether c reads the stored Y, which is the latitude on a geographic SRS.
 func (c pointCoordinate) storedY(geographic bool) bool {
 	switch c {
 	case coordX:
@@ -315,15 +309,10 @@ func (c *stPointCoordinateFunctionClass) getFunction(ctx BuildContext, args []Ex
 	return &builtinStLongitudeSetSig{bf}, nil
 }
 
-// geometryTypeNames names a type as MySQL's messages do.
-var geometryTypeNames = [...]string{
-	geocodec.TypePoint:              "POINT",
-	geocodec.TypeLineString:         "LINESTRING",
-	geocodec.TypePolygon:            "POLYGON",
-	geocodec.TypeMultiPoint:         "MULTIPOINT",
-	geocodec.TypeMultiLineString:    "MULTILINESTRING",
-	geocodec.TypeMultiPolygon:       "MULTIPOLYGON",
-	geocodec.TypeGeometryCollection: "GEOMCOLLECTION",
+// errNotPoint is ERROR 3516. The parser's type names are MySQL's, numbered by WKB type code as
+// geocodec's are.
+func errNotPoint(fn string, typ geocodec.GeomType) error {
+	return ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", strings.ToUpper(parsertypes.GeometryType(typ).String()), fn)
 }
 
 // readPoint keeps MySQL's check order; the SRID of bytes is looked up before they are read.
@@ -348,7 +337,7 @@ func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression
 		return nil, 0, 0, 0, err
 	}
 	if typ != geocodec.TypePoint {
-		return nil, 0, 0, 0, ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeNames[typ], fn)
+		return nil, 0, 0, 0, errNotPoint(fn, typ)
 	}
 	if x, y, err = geocodec.PointXY(bare); err != nil {
 		return nil, 0, 0, 0, errGeometryData(fn)
@@ -375,7 +364,7 @@ func evalPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, arg 
 }
 
 // evalSetPointCoordinate: a NULL argument makes the result NULL before anything is checked. On
-// 4326 the new coordinate out of range is ERROR 3616 or 3617.
+// a geographic SRS the new coordinate out of range is ERROR 3616 or 3617.
 func evalSetPointCoordinate(ctx EvalContext, fn string, coord pointCoordinate, args []Expression, row chunk.Row) (string, bool, error) {
 	val, isNull, err := args[0].EvalString(ctx, row)
 	if isNull || err != nil {
@@ -590,7 +579,8 @@ func (b *builtinStPointSig) evalString(ctx EvalContext, row chunk.Row) (string, 
 	return string(hack.String(stored)), false, nil
 }
 
-// readCheckedBare is readBare with bytes range-checked on 4326, as a GEOMETRY already is.
+// readCheckedBare is readBare that also range-checks bytes on a geographic SRS, as a GEOMETRY
+// was when built.
 func readCheckedBare(ctx EvalContext, fn string, arg Expression, val string) ([]byte, error) {
 	bare, err := readBare(ctx, fn, arg, val)
 	if err != nil || IsGeometry(ctx, arg) {
@@ -640,7 +630,7 @@ func evalPointOrdinate(ctx EvalContext, fn string, read func([]byte) (float64, b
 		return 0, false, errGeometryData(fn)
 	}
 	if typ != geocodec.TypePoint {
-		return 0, false, ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeNames[typ], fn)
+		return 0, false, errNotPoint(fn, typ)
 	}
 	v, ok, err := read(bare)
 	if err != nil {
