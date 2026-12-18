@@ -3820,3 +3820,27 @@ func (b *builtinMaskDateSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinRoaring64ContainsSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinRoaring64ContainsSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinRoaring64CardinalitySig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinRoaring64CardinalitySig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinRoaringContainsSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinRoaringContainsSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinRoaringCardinalitySig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinRoaringCardinalitySig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
