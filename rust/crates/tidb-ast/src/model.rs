@@ -53,7 +53,6 @@ impl CiString {
         Self::from_text(value, utf8_to_case_cow::<false>)
     }
 
-    #[inline]
     fn from_text<'a>(
         value: &'a str,
         fold: impl FnOnce(&'a str) -> std::borrow::Cow<'a, str>,

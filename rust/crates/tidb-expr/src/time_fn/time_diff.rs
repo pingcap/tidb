@@ -209,7 +209,6 @@ fn truncate_overflow(
 }
 
 /// Go `SubInt64` and `SubDuration` share the signed-minimum subtraction case.
-#[inline]
 pub(crate) fn subtract_duration(left: i64, right: i64) -> Result<i64, EvalError> {
     if let Some(value) = left.checked_sub(right) {
         return Ok(value);
@@ -228,7 +227,6 @@ pub(crate) fn duration_overflow(left: i64, right: i64) -> EvalError {
     }
 }
 
-#[inline]
 pub(crate) fn truncate_duration_difference(nanos: i64, ctx: &dyn Columns) -> Result<i64, EvalError> {
     let limit = tidb_datatype::MAX_TIME_NANOS;
     if nanos.unsigned_abs() <= limit as u64 {

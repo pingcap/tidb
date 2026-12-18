@@ -934,14 +934,12 @@ impl Default for StatementMemorySlot {
 }
 
 impl StatementMemorySlot {
-    #[inline]
     fn get(&self) -> &StatementMemory {
         self.0
             .as_ref()
             .expect("live StmtContext always carries a StatementMemory")
     }
 
-    #[inline]
     fn get_mut(&mut self) -> &mut StatementMemory {
         self.0
             .as_mut()

@@ -624,7 +624,6 @@ pub fn column_into_pb(column: ScanColumnInfo) -> ColumnInfo {
     column_pb_fields(column, elems)
 }
 
-#[inline]
 pub(crate) fn column_pb_fields(column: ScanColumnInfo, elems: Vec<String>) -> ColumnInfo {
     ColumnInfo {
         column_id: Some(column.column_id),

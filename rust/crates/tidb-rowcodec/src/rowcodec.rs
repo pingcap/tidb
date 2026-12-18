@@ -552,7 +552,6 @@ pub fn decode_shared_row_to_map_with_fields<'a>(
     decode_row_to_map_with_backing(row_data, fields, timezone, output, Some(row_data))
 }
 
-#[inline]
 fn decode_row_to_map_with_backing<'a>(
     row_data: &[u8],
     fields: impl IntoIterator<Item = (i64, &'a FieldType)>,
@@ -671,7 +670,6 @@ fn decode_owned_projected_string(
     })
 }
 
-#[inline]
 fn decode_row_to_datums_impl(
     row_data: &[u8],
     columns: &[ColumnInfo],
@@ -718,7 +716,6 @@ fn decode_row_to_datums_impl(
     })
 }
 
-#[inline]
 fn missing_datum(
     index: usize,
     column: &ColumnInfo,
@@ -968,7 +965,6 @@ fn decode_common_handle_column(
         .map(|(_, datum)| datum))
 }
 
-#[inline]
 fn decode_column_with_backing(
     bytes: &[u8],
     field_type: &FieldType,

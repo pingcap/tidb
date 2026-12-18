@@ -30,12 +30,10 @@ const K0: u64 = 0xc3a5_c85c_97cb_3127;
 const K1: u64 = 0xb492_b66f_be98_f273;
 const K2: u64 = 0x9ae1_6a3b_2f90_404f;
 
-#[inline]
 fn shift_mix(val: u64) -> u64 {
     val ^ (val >> 47)
 }
 
-#[inline]
 fn hash128to64(lo: u64, hi: u64) -> u64 {
     const MUL: u64 = 0x9ddf_ea08_eb38_2d69;
     let mut a = (lo ^ hi).wrapping_mul(MUL);
@@ -46,12 +44,10 @@ fn hash128to64(lo: u64, hi: u64) -> u64 {
     b
 }
 
-#[inline]
 fn hash_len16(u: u64, v: u64) -> u64 {
     hash128to64(u, v)
 }
 
-#[inline]
 fn hash_len16_mul(u: u64, v: u64, mul: u64) -> u64 {
     // Murmur-inspired hashing.
     let mut a = (u ^ v).wrapping_mul(mul);
@@ -62,12 +58,10 @@ fn hash_len16_mul(u: u64, v: u64, mul: u64) -> u64 {
     b
 }
 
-#[inline]
 fn le_u32(s: &[u8]) -> u32 {
     u32::from_le_bytes(s[0..4].try_into().unwrap())
 }
 
-#[inline]
 fn le_u64(s: &[u8]) -> u64 {
     u64::from_le_bytes(s[0..8].try_into().unwrap())
 }
@@ -121,7 +115,6 @@ fn hash_len17to32(s: &[u8]) -> u64 {
     )
 }
 
-#[inline]
 fn weak_hash_len32_with_seeds_words(w: u64, x: u64, y: u64, z: u64, a: u64, b: u64) -> (u64, u64) {
     let mut a = a.wrapping_add(w);
     let mut b = (b.wrapping_add(a).wrapping_add(z)).rotate_right(21);
@@ -132,7 +125,6 @@ fn weak_hash_len32_with_seeds_words(w: u64, x: u64, y: u64, z: u64, a: u64, b: u
     (a.wrapping_add(z), b.wrapping_add(c))
 }
 
-#[inline]
 fn weak_hash_len32_with_seeds(s: &[u8], a: u64, b: u64) -> (u64, u64) {
     weak_hash_len32_with_seeds_words(
         le_u64(&s[0..8]),
@@ -327,7 +319,6 @@ fn hash_len33to64(s: &[u8]) -> u64 {
     )
 }
 
-#[inline]
 fn uo_h(x: u64, y: u64, mul: u64, r: u32) -> u64 {
     let mut a = (x ^ y).wrapping_mul(mul);
     a ^= a >> 47;

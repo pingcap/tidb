@@ -347,7 +347,6 @@ fn tiflash_fine_grained_shuffle_session_live(
     }
 }
 
-#[inline]
 fn static_sys_var_on(
     vars: &tidb_variable::SessionVars,
     idx: &tidb_variable::sysvar::StaticSysVarIndex,

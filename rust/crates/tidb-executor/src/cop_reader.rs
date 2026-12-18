@@ -642,7 +642,6 @@ pub fn column_to_proto(column: &PushdownScanColumn) -> Option<ScanColumnInfo> {
     )
 }
 
-#[inline]
 pub(crate) fn column_parts_to_proto(
     column_id: i64,
     field_type: &FieldType,
@@ -682,7 +681,6 @@ pub(crate) struct ColumnProtoScalars {
     pub(crate) array: bool,
 }
 
-#[inline]
 pub(crate) fn column_proto_scalars(
     column_id: i64,
     field_type: &FieldType,

@@ -193,7 +193,6 @@ fn std_instant(at: Instant) -> std::time::Instant {
 /// Derives a UTC wall-clock timestamp from an already-sampled `Instant` using
 /// a per-thread anchor refreshed every second, eliminating `CLOCK_REALTIME`
 /// syscalls on every statement start/finish.
-#[inline]
 fn fast_utc_now(now: Instant) -> DateTime<Utc> {
     thread_local! {
         static ANCHOR: std::cell::Cell<Option<(Instant, DateTime<Utc>)>> = const { std::cell::Cell::new(None) };

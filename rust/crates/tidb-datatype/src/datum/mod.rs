@@ -158,13 +158,11 @@ thread_local! {
 struct StringSnapshot(Vec<u8>);
 
 impl StringSnapshot {
-    #[inline]
     fn slot(size: usize) -> usize {
         let log2_rounded_up = usize::BITS - (size - 1).leading_zeros();
         (log2_rounded_up - MIN_CACHED_STRING_BYTES.ilog2()) as usize
     }
 
-    #[inline]
     fn copy_from(source: &[u8]) -> Self {
         let mut bytes = STRING_SNAPSHOT_BUFFERS
             .try_with(|buffers| buffers[Self::slot(source.len())].take())

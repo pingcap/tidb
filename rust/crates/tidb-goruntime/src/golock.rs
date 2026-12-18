@@ -84,7 +84,6 @@ pub struct RawMutex {
 }
 
 impl RawMutex {
-    #[inline]
     fn try_acquire(&self) -> bool {
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return true;
@@ -92,7 +91,6 @@ impl RawMutex {
         self.try_acquire_with_waiters()
     }
 
-    #[inline]
     fn try_acquire_with_waiters(&self) -> bool {
         let mut state = self.state.load(Ordering::Relaxed);
         loop {
@@ -114,7 +112,6 @@ impl RawMutex {
     /// A waiter's attempt: a free lock, or one an unlock handed to the
     /// waiters (any waiter may claim it, so no hand-off waits on the one
     /// notification that announced it).
-    #[inline]
     fn try_acquire_waiting(&self) -> bool {
         let mut state = self.state.load(Ordering::Relaxed);
         loop {
@@ -130,7 +127,6 @@ impl RawMutex {
     }
 
     /// Go `Mutex.lockSlow`.
-    #[inline]
     pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
@@ -296,7 +292,6 @@ impl RawRwLock {
     }
 
     /// Go `RWMutex.RLock`'s wait.
-    #[inline]
     pub(crate) fn lock_shared_at(&self, site: &'static Location<'static>) {
         if self.try_shared() {
             return;
@@ -328,7 +323,6 @@ impl RawRwLock {
     }
 
     /// Go `RWMutex.Lock`'s wait: new readers wait behind a waiting writer.
-    #[inline]
     pub(crate) fn lock_exclusive_at(&self, site: &'static Location<'static>) {
         if self.try_exclusive() {
             return;

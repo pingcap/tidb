@@ -55,7 +55,6 @@ impl Hash128 {
         Self::default().mix_blocks(blocks).finish(tail, bytes.len() as u64)
     }
 
-    #[inline]
     fn mix_blocks(self, blocks: &[[u8; 16]]) -> Self {
         const FIRST_LANE_ADD: u64 = 0x52dc_e729;
         const SECOND_LANE_ADD: u64 = 0x3849_5ab5;
@@ -80,7 +79,6 @@ impl Hash128 {
         Self { h1, h2 }
     }
 
-    #[inline]
     fn finish(self, tail: &[u8], byte_count: u64) -> Self {
         let Self { mut h1, mut h2 } = self;
         if !tail.is_empty() {

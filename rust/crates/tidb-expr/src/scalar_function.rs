@@ -355,22 +355,18 @@ impl ScalarFunctionExtra {
 pub(super) struct LazyScalarFunctionExtra(std::sync::OnceLock<Box<ScalarFunctionExtra>>);
 
 impl LazyScalarFunctionExtra {
-    #[inline]
     pub(super) fn get(&self) -> Option<&ScalarFunctionExtra> {
         self.0.get().map(|b| b.as_ref())
     }
 
-    #[inline]
     pub(super) fn get_or_init(&self) -> &ScalarFunctionExtra {
         self.0.get_or_init(|| Box::new(ScalarFunctionExtra::default()))
     }
 
-    #[inline]
     pub(super) fn get_mut(&mut self) -> Option<&mut ScalarFunctionExtra> {
         self.0.get_mut().map(|b| b.as_mut())
     }
 
-    #[inline]
     pub(super) fn get_mut_or_init(&mut self) -> &mut ScalarFunctionExtra {
         if self.0.get().is_none() {
             let _ = self.0.set(Box::new(ScalarFunctionExtra::default()));

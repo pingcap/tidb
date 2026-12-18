@@ -1092,7 +1092,6 @@ impl<T> BorrowCache<T> {
             hash: self.hash.clone(),
         }
     }
-    #[inline]
     fn hash_parts(&self, database: &str, table: &str) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut hasher = self.hash.build_hasher();
@@ -1100,7 +1099,6 @@ impl<T> BorrowCache<T> {
         table.hash(&mut hasher);
         hasher.finish()
     }
-    #[inline]
     fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
         self.hash_parts(&key.database, &key.table)
     }

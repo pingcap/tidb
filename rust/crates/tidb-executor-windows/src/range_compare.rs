@@ -72,7 +72,6 @@ impl RangeComparison {
         }
     }
 
-    #[inline]
     pub(crate) fn compare(
         &self,
         ctx: &AggFuncUpdateContext,
@@ -84,7 +83,6 @@ impl RangeComparison {
         self.compare_tracked(ctx, lhs, rhs, lhs_row, rhs_row, &mut true)
     }
 
-    #[inline]
     pub(crate) fn compare_tracked(
         &self,
         ctx: &AggFuncUpdateContext,
@@ -237,7 +235,6 @@ impl IntegerOperand {
 
     /// Outer None requests regular evaluation, including its overflow errors.
     /// Inner None is a SQL NULL candidate or bound.
-    #[inline]
     fn read(&self, ctx: &AggFuncUpdateContext, row: Row<'_>) -> Option<Option<i64>> {
         let chunk = row.chunk().filter(|chunk| self.index < chunk.num_cols())?;
         let column = chunk.column(self.index);
@@ -285,7 +282,6 @@ fn column_index(
     usize::try_from(column.index).ok()
 }
 
-#[inline]
 fn read_fixed<T>(
     row: Row<'_>,
     index: usize,
@@ -355,7 +351,6 @@ impl DecimalOperand {
         })
     }
 
-    #[inline]
     fn read(&self, row: Row<'_>) -> Option<Option<MyDecimal>> {
         read_fixed(
             row,
@@ -372,7 +367,6 @@ impl DecimalOperand {
     }
 }
 
-#[inline]
 fn compare_decimal(left: MyDecimal, right: MyDecimal) -> i64 {
     if left.is_negative() != right.is_negative()
         && left.to_i128_scaled().is_some_and(|(value, _)| value == 0)
@@ -454,7 +448,6 @@ impl TimeOperand {
         })
     }
 
-    #[inline]
     fn read(&self, row: Row<'_>) -> Option<Option<u64>> {
         read_fixed(row, self.index, 8, |column, index| {
             let raw = column.get_uint64(index);
@@ -469,7 +462,6 @@ impl TimeOperand {
 }
 
 impl TimeOffset {
-    #[inline]
     fn shift(&self, time: Time) -> Option<u64> {
         let core = time.core_time();
         let (year, month, day) = (core.year(), core.month(), core.day());

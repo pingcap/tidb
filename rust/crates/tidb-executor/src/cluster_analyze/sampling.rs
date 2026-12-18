@@ -83,7 +83,6 @@ pub fn encode_columns_request(
     }
 }
 
-#[inline]
 fn analyze_column_descriptor(
     column: &PushdownScanColumn,
 ) -> Result<tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo, AnalyzeError> {
@@ -117,7 +116,6 @@ fn is_scalar_column(column: &PushdownScanColumn) -> bool {
     column.origin_default.is_none() && column.field_type.with_elems_visible(<[_]>::is_empty)
 }
 
-#[inline]
 fn encode_columns_in_one_pass(
     mut request: tipb::AnalyzeReq,
     columns: &[PushdownScanColumn],
@@ -289,7 +287,6 @@ fn encode_single_labeled_column(
 const SCALAR_COLUMN_BOOL_FIELDS_SIZE: usize = 2 * 3;
 const SCALAR_COLUMN_WIRE_CAPACITY: usize = 2 + 6 * (1 + 10) + SCALAR_COLUMN_BOOL_FIELDS_SIZE;
 
-#[inline]
 fn scalar_column_wire(
     fields: crate::cop_reader::ColumnProtoScalars,
     scratch: &mut [u8; SCALAR_COLUMN_WIRE_CAPACITY],
@@ -311,7 +308,6 @@ fn scalar_column_wire(
     &scratch[..2 + length]
 }
 
-#[inline]
 fn write_column_varint(output: &mut [u8], key: u8, value: u64) -> &mut [u8] {
     if value < 128 {
         output[..2].copy_from_slice(&[key, value as u8]);

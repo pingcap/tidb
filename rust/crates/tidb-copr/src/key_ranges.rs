@@ -211,7 +211,6 @@ impl KeyRanges {
         }
     }
 
-    #[inline]
     fn split_position(&self, key: &[u8]) -> (usize, Option<&KeyRange>) {
         let ends_before = |range: &KeyRange| {
             let end = range.end_key.as_bytes();

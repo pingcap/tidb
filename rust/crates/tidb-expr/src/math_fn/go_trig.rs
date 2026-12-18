@@ -94,7 +94,6 @@ const M_PI4: [u64; 20] = [
 
 /// Go shifts are defined for amounts >= width (result 0); Rust's are not,
 /// so the reduction uses saturating helpers.
-#[inline]
 fn shl(a: u64, s: u32) -> u64 {
     if s >= 64 {
         0
@@ -103,7 +102,6 @@ fn shl(a: u64, s: u32) -> u64 {
     }
 }
 
-#[inline]
 fn shr(a: u64, s: u32) -> u64 {
     if s >= 64 {
         0
@@ -182,12 +180,10 @@ fn trig_reduce(x: f64) -> (u64, f64) {
 }
 
 /// Go `math.Tan`, bit-exact.
-#[inline]
 pub(crate) fn go_tan(x: f64) -> f64 {
     tan::<{ super::GO_MATH_FMA }>(x)
 }
 
-#[inline]
 pub(crate) fn tan<const FUSED: bool>(x: f64) -> f64 {
     // special cases
     if x == 0.0 || x.is_nan() {
@@ -228,12 +224,10 @@ pub(crate) fn tan<const FUSED: bool>(x: f64) -> f64 {
 }
 
 /// Go `math.Sin`, bit-exact.
-#[inline]
 pub(crate) fn go_sin(x: f64) -> f64 {
     sin::<{ super::GO_MATH_FMA }>(x)
 }
 
-#[inline]
 pub(crate) fn sin<const FUSED: bool>(x: f64) -> f64 {
     // special cases
     if x == 0.0 || x.is_nan() {
@@ -285,12 +279,10 @@ pub(crate) fn sin<const FUSED: bool>(x: f64) -> f64 {
 }
 
 /// Go `math.Cos`, bit-exact.
-#[inline]
 pub(crate) fn go_cos(x: f64) -> f64 {
     cos::<{ super::GO_MATH_FMA }>(x)
 }
 
-#[inline]
 pub(crate) fn cos<const FUSED: bool>(x: f64) -> f64 {
     // special cases
     if x.is_nan() || x.is_infinite() {
@@ -507,12 +499,10 @@ fn go_satan<const FUSED: bool>(x: f64) -> f64 {
 /// Go `math.Atan` (src/math/atan.go), bit-exact. TiDB's `ATAN`/`ATAN2`
 /// evaluate through go's standard library, whose Cephes-derived arctangent
 /// rounds one ulp away from the system libm on ordinary inputs.
-#[inline]
 pub(crate) fn go_atan(x: f64) -> f64 {
     atan::<{ super::GO_MATH_FMA }>(x)
 }
 
-#[inline]
 pub(crate) fn atan<const FUSED: bool>(x: f64) -> f64 {
     if x == 0.0 {
         return x;
@@ -529,12 +519,10 @@ pub(crate) fn atan<const FUSED: bool>(x: f64) -> f64 {
 
 /// Go `math.Atan2` (src/math/atan2.go), bit-exact: the special-case table
 /// and the quadrant fix-up over [`go_atan`].
-#[inline]
 pub(crate) fn go_atan2(y: f64, x: f64) -> f64 {
     atan2::<{ super::GO_MATH_FMA }>(y, x)
 }
 
-#[inline]
 pub(crate) fn atan2<const FUSED: bool>(y: f64, x: f64) -> f64 {
     // special cases
     if y.is_nan() || x.is_nan() {
@@ -576,7 +564,6 @@ pub(crate) fn atan2<const FUSED: bool>(y: f64, x: f64) -> f64 {
 }
 
 /// Go math.Asin reduces the interval to the arctangent polynomial.
-#[inline]
 pub(crate) fn asin<const FUSED: bool>(input: f64) -> f64 {
     if input == 0.0 {
         return input;

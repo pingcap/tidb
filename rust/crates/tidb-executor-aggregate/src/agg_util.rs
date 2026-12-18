@@ -106,7 +106,6 @@ pub(crate) fn get_group_key_mem_usage(group_key: &GroupKeys) -> i64 {
     keys as i64 + DEF_SLICE_SIZE * group_key.cap as i64
 }
 
-#[inline]
 fn encode_varint_stack(buf: &mut [u8; 10], value: i64) -> usize {
     let mut ux = (value as u64) << 1;
     if value < 0 {

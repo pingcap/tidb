@@ -641,7 +641,6 @@ enum BoxedExprRef<'a> {
 }
 
 impl<'a> BoxedExprRef<'a> {
-    #[inline]
     fn as_ref(&self) -> &Expression {
         match self {
             Self::Borrowed(expr) => expr,
@@ -649,7 +648,6 @@ impl<'a> BoxedExprRef<'a> {
         }
     }
 
-    #[inline]
     fn to_cow(&self) -> Cow<'a, Expression> {
         match self {
             Self::Borrowed(expr) => Cow::Borrowed(expr),
@@ -657,7 +655,6 @@ impl<'a> BoxedExprRef<'a> {
         }
     }
 
-    #[inline]
     fn into_owned(self) -> Expression {
         match self {
             Self::Borrowed(expr) => expr.clone(),

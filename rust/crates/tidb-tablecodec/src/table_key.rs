@@ -291,7 +291,6 @@ pub fn gen_table_record_prefix(table_id: i64) -> Vec<u8> {
     record_key_prefix(table_id).to_vec()
 }
 
-#[inline]
 fn record_key_prefix(table_id: i64) -> [u8; PREFIX_LEN] {
     let mut prefix = [0; PREFIX_LEN];
     prefix[0] = TABLE_PREFIX[0];

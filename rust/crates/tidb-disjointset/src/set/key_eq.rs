@@ -14,7 +14,6 @@
 
 //! Exact key comparison with a fast path for borrowed strings.
 
-#[inline]
 pub(super) fn keys_equal<T: Eq>(left: &T, right: &T) -> bool {
     left.key_eq(right)
 }

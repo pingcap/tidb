@@ -254,7 +254,6 @@ impl PartitionDefinition {
             let policy = policy.read();
             sum += GO_POLICY_ID_SIZE + ci_string_usage(&policy.name);
         }
-        #[inline]
         fn string_bytes(values: &GoSharedSlice<String>) -> i64 {
             values.with_visible(|values| values.iter().map(String::len).sum::<usize>() as i64)
         }

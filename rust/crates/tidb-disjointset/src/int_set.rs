@@ -55,7 +55,6 @@ impl SimpleIntSet {
 }
 
 /// Finds the root, then compresses the complete path without using the stack.
-#[inline]
 pub(crate) fn find_root(parents: &mut [isize], element: isize) -> isize {
     let index = usize::try_from(element).expect("negative disjoint set index");
     let mut root = parents[index];

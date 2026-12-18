@@ -558,7 +558,6 @@ impl Column {
         self.append_fixed(value.to_ne_bytes());
     }
 
-    #[inline]
     fn append_fixed<const N: usize>(&mut self, bytes: [u8; N]) {
         if let Some(buffer) = self.elem_buf.as_deref_mut().filter(|buffer| buffer.len() == N) {
             // Go keeps these bytes in the scratch element for the next NULL.
@@ -690,7 +689,6 @@ impl Column {
         (GoString::from(name), value)
     }
 
-    #[inline]
     pub(crate) fn get_name_value_number(&self, row_id: usize) -> u64 {
         let data = self.data.read();
         name_value_parts(&data[self.var_byte_range(row_id)]).1
@@ -749,7 +747,6 @@ impl Column {
 
     /// Go `finishAppendVar`: commit the bytes appended to `data` as one not-null
     /// variable-length row (records the new end offset).
-    #[inline]
     fn finish_append_var(&mut self) {
         self.null_bitmap.append_set_bit(self.length);
         self.offsets.go_push(self.data.len() as i64);
@@ -770,7 +767,6 @@ impl Column {
         self.finish_append_bytes(bytes.len());
     }
 
-    #[inline]
     pub(crate) fn append_byte_array<const N: usize>(&mut self, bytes: &[u8; N]) {
         debug_assert!(!self.is_fixed(), "append_bytes on a fixed-length column");
         if N != 0 {
@@ -779,7 +775,6 @@ impl Column {
         self.finish_append_bytes(N);
     }
 
-    #[inline]
     pub(crate) fn try_append_prefixed_bytes<const N: usize>(
         &mut self,
         prefix: &[u8; N],
@@ -793,7 +788,6 @@ impl Column {
         true
     }
 
-    #[inline]
     fn finish_append_bytes(&mut self, len: usize) {
         if len >= Self::MIN_STRING_BACKING_BYTES {
             self.data.retain_for_slices();
@@ -967,7 +961,6 @@ impl Column {
         self.data.retained_slice(range).map(ColumnBytes::retained)
     }
 
-    #[inline]
     pub(crate) fn snapshot_var_bytes(&self, row: usize) -> ColumnBytes<'static> {
         let range = self.var_byte_range(row);
         if range.len() > INLINE_COPY_BYTES && row < self.length && !self.is_null(row) {
@@ -1012,12 +1005,10 @@ impl Column {
         Some(start + range.start..start + range.end)
     }
 
-    #[inline]
     pub(crate) fn try_borrow_cell_bytes(&self, row: usize) -> Option<&[u8]> {
         self.borrow_cell_with_range(row).map(|(cell, _)| cell)
     }
 
-    #[inline]
     pub(crate) fn borrow_cell_with_range(
         &self,
         row: usize,
@@ -1028,7 +1019,6 @@ impl Column {
     }
 
     /// Borrows variable-width bytes after the caller has checked the null bit.
-    #[inline]
     pub(crate) fn borrow_nonnull_var_cell(&self, row: usize) -> Option<&[u8]> {
         self.data.try_borrow()?.get(self.var_byte_range(row))
     }
@@ -1048,7 +1038,6 @@ impl Column {
         &data[self.var_byte_range(row_id)]
     }
 
-    #[inline]
     fn present_var_cell_range(&self, row: usize) -> Option<std::ops::Range<usize>> {
         if self.is_fixed() || row >= self.length || self.is_null(row) {
             return None;
@@ -1081,7 +1070,6 @@ impl Column {
         self.finish_append_bytes(width);
     }
 
-    #[inline]
     pub(crate) fn append_checked_json_bytes(
         &mut self,
         encoded: &[u8],
@@ -1100,7 +1088,6 @@ impl Column {
         self.data.remember_json_layout(self.var_byte_range(row), layout);
     }
 
-    #[inline]
     pub(crate) fn known_json_layout(&self, row: usize) -> Option<tidb_datatype::EncodedJSONLayout> {
         self.data.known_json_layout(&self.var_byte_range(row))
     }
@@ -1114,7 +1101,6 @@ impl Column {
         Some((bytes, self.known_json_layout(row)))
     }
 
-    #[inline]
     pub(crate) fn var_byte_range(&self, row_id: usize) -> std::ops::Range<usize> {
         self.offsets.cell_range(row_id)
     }
@@ -1134,7 +1120,6 @@ impl Column {
         self.data.get_string(self.var_byte_range(row_id))
     }
 
-    #[inline]
     pub(crate) fn write_string_datum(
         &self,
         row_id: usize,
@@ -1149,7 +1134,6 @@ impl Column {
         );
     }
 
-    #[inline]
     pub(crate) fn select_string_datum(
         &self,
         row: usize,
@@ -1217,7 +1201,6 @@ impl Column {
             .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
     }
 
-    #[inline]
     pub(crate) fn try_vector_cell(&self, row_id: usize) -> Result<VectorFloat32, VectorError> {
         let range = self.var_byte_range(row_id);
         if range.len() >= Self::MIN_RETAINED_CELL_BYTES {
@@ -2028,7 +2011,6 @@ impl Column {
         }
     }
 
-    #[inline]
     fn copy_null_bit(&mut self, src: &Column, source_row: usize, destination_row: usize) {
         let source_mask = 1_u8 << (source_row & 7);
         let destination_mask = 1_u8 << (destination_row & 7);
@@ -2651,7 +2633,6 @@ fn copy_bitmap_bits_within(bitmap: &mut [u8], source: std::ops::Range<usize>, de
     }
 }
 
-#[inline]
 fn copy_cell_ends_within<const N: usize>(
     bytes: &mut [u8],
     source: std::ops::Range<usize>,
@@ -2705,7 +2686,6 @@ fn set_bitmap_bit(bitmap: &mut [u8], row: usize, not_null: bool) {
     *byte = (*byte & !(1 << shift)) | (u8::from(not_null) << shift);
 }
 
-#[inline]
 fn reconstruct_bitmap<const SORTED: bool>(
     bitmap: &mut [u8],
     selection: &[usize],
@@ -2750,7 +2730,6 @@ fn append_null_run(bitmap: &mut ColumnBuffer<u8>, length: usize, not_null: bool,
     bitmap[last] &= bit_mask;
 }
 
-#[inline]
 pub(crate) fn name_value_parts(cell: &[u8]) -> (&[u8], u64) {
     if cell.is_empty() {
         return (&[], 0);

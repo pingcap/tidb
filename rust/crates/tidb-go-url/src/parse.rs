@@ -13,7 +13,6 @@ fn contains(haystack: &[u8], needle: u8) -> bool {
 }
 
 /// Go `strings.Cut`.
-#[inline]
 pub(super) fn cut(s: &[u8], sep: u8) -> (&[u8], &[u8], bool) {
     match memchr::memchr(sep, s) {
         Some(i) => (&s[..i], &s[i + 1..], true),

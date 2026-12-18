@@ -709,7 +709,6 @@ impl<'a> VectorSlice<'a> {
         }
     }
 
-    #[inline]
     fn equal_elements(self, other: Self) -> bool {
         match (self, other) {
             (Self::Native(a), Self::Native(b)) => equal_vector_slices(a, b, |x| x, |x| x),
@@ -725,7 +724,6 @@ impl<'a> VectorSlice<'a> {
         }
     }
 
-    #[inline]
     fn map_pair(self, other: Self, operation: impl Fn(f32, f32) -> f32) -> Vec<f32> {
         let operation = |(left, right)| operation(left, right);
         match (self, other) {
@@ -758,7 +756,6 @@ impl<'a> VectorSlice<'a> {
         }
     }
 
-    #[inline]
     fn fold<T>(self, start: T, update: impl FnMut(T, f32) -> T) -> T {
         match self {
             Self::Native(elements) => elements.iter().copied().fold(start, update),
@@ -770,7 +767,6 @@ impl<'a> VectorSlice<'a> {
         }
     }
 
-    #[inline]
     fn fold_pair<T>(self, other: Self, start: T, mut update: impl FnMut(T, f32, f32) -> T) -> T {
         match self.try_fold_pair(other, start, |state, left, right| {
             ControlFlow::<Infallible, _>::Continue(update(state, left, right))
@@ -780,7 +776,6 @@ impl<'a> VectorSlice<'a> {
         }
     }
 
-    #[inline]
     fn try_fold_pair<B, T>(
         self,
         other: Self,
@@ -816,7 +811,6 @@ impl<'a> VectorSlice<'a> {
     }
 }
 
-#[inline]
 fn equal_vector_slices<T: Copy, U: Copy>(
     left: &[T],
     right: &[U],
@@ -845,7 +839,6 @@ fn equal_vector_slices<T: Copy, U: Copy>(
         && left_tail.iter().zip(right_tail).all(equal)
 }
 
-#[inline]
 fn first_wire_difference<'a>(
     pairs: impl Iterator<Item = (&'a [u8; 4], &'a [u8; 4])>,
 ) -> Option<Ordering> {
@@ -862,7 +855,6 @@ fn first_wire_difference<'a>(
     None
 }
 
-#[inline]
 fn compare_wire_vectors(left: &[[u8; 4]], right: &[[u8; 4]]) -> Ordering {
     let ([first_left, left @ ..], [first_right, right @ ..]) = (left, right) else {
         return left.len().cmp(&right.len());
@@ -882,7 +874,6 @@ fn compare_wire_vectors(left: &[[u8; 4]], right: &[[u8; 4]]) -> Ordering {
     compare_wire_vector_blocks(left, right)
 }
 
-#[inline]
 fn wire_vector_payload(bytes: &[u8]) -> Result<&[[u8; 4]], VectorError> {
     let Some((header, payload)) = bytes.as_chunks::<4>().0.split_first() else {
         return Err(vector_size_error(bytes.len(), None));
@@ -1053,7 +1044,6 @@ fn check_identical_dims(left: usize, right: usize) -> Result<(), VectorError> {
     }
 }
 
-#[inline]
 fn accumulate_product(sum: f32, left: f32, right: f32) -> f32 {
     // Go's arm64 compiler fuses the product and addition in these loops.
     if cfg!(target_arch = "aarch64") {
@@ -1137,7 +1127,6 @@ fn parse_vector_text(text: &str) -> Result<VectorFloat32, VectorError> {
     })
 }
 
-#[inline]
 fn skip_vector_space(input: &str) -> &str {
     let count = input
         .as_bytes()
@@ -1153,7 +1142,6 @@ fn valid_vector_tail(tail: &str) -> bool {
     matches!(skip_vector_space(tail).as_bytes(), [] | [b'\x0b' | b'\x0c', ..])
 }
 
-#[inline]
 fn read_vector_number(input: &str) -> Option<(f64, &str)> {
     const POW10: [f64; 7] = [1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0, 1_000_000.0];
     let magnitude = input.strip_prefix('-').unwrap_or(input);

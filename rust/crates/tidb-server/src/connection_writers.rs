@@ -63,7 +63,6 @@ pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
 }
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
-#[inline]
 fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
     if value < 251 {
         buf[*pos] = value as u8;

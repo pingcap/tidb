@@ -1199,7 +1199,6 @@ pub(crate) fn period_add(vals: &[Datum]) -> Result<Datum, EvalError> {
     period_add_int(period, months).map(Datum::Int)
 }
 
-#[inline]
 pub(crate) fn period_add_int(period: i64, months: i64) -> Result<i64, EvalError> {
     let Some(month) = valid_period_month(period) else {
         return Err(invalid_period("period_add"));
@@ -1220,7 +1219,6 @@ pub(crate) fn period_diff(vals: &[Datum]) -> Result<Datum, EvalError> {
     period_diff_int(period1, period2).map(Datum::Int)
 }
 
-#[inline]
 pub(crate) fn period_diff_int(period1: i64, period2: i64) -> Result<i64, EvalError> {
     let (Some(first), Some(second)) = (valid_period_month(period1), valid_period_month(period2))
     else {
@@ -1236,7 +1234,6 @@ fn invalid_period(name: &str) -> EvalError {
 }
 
 /// TiDB's period validation and `period2Month` share the same quotient.
-#[inline]
 fn valid_period_month(period: i64) -> Option<u64> {
     let period = u64::try_from(period).ok()?;
     let month = period % 100;

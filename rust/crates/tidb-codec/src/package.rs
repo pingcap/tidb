@@ -716,7 +716,6 @@ impl ChunkValueDecoder {
         decode_chunk_value(input, output, column, field_type, timezone, Some(self))
     }
 
-    #[inline]
     fn check_json_layout(&mut self, encoded: &[u8], more_values: bool) -> EncodedJSONLayout {
         match &mut self.json_layout {
             Some(CachedObjectLayout::Complete { prefix, layout }) if encoded.starts_with(prefix) => {
@@ -850,7 +849,6 @@ pub fn decode_one_to_chunk<'a, TZ: TimeZone>(
     decode_chunk_value(input, output, column, field_type, timezone, None)
 }
 
-#[inline]
 fn decode_chunk_value<'a, TZ: TimeZone>(
     input: &'a [u8],
     output: &mut Chunk,

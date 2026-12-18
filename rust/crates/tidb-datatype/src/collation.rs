@@ -85,7 +85,6 @@ impl From<Collation> for Collator {
     }
 }
 
-#[inline]
 fn compare_binary_strings(left: &[u8], right: &[u8]) -> Ordering {
     if let (Some((left, left_tail)), Some((right, right_tail))) =
         (left.split_first_chunk::<8>(), right.split_first_chunk::<8>())

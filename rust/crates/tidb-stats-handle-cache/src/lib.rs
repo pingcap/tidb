@@ -162,7 +162,6 @@ impl StatsCacheImpl {
         }
     }
 
-    #[inline]
     fn read_published<R>(&self, read: impl FnOnce(&StatsCache) -> R) -> R {
         let published = self
             .published
@@ -367,7 +366,6 @@ impl StatsCacheImpl {
         })
     }
 
-    #[inline]
     fn get_returns_nil() -> bool {
         #[cfg(feature = "failpoints")]
         {

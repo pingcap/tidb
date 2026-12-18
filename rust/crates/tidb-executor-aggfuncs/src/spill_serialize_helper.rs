@@ -46,7 +46,6 @@ impl SerializeHelper {
     }
 
     /// Writes a spill cell whose header ends with a Go byte-buffer length.
-    #[inline]
     pub(crate) fn append_buffer<const N: usize>(
         &mut self,
         chunk: &mut Chunk,

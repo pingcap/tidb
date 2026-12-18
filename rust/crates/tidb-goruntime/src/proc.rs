@@ -146,7 +146,6 @@ thread_local! {
 /// Puts the thread in exactly the runtimes `wanted` names, outermost first:
 /// it leaves those past their common prefix, innermost first, and enters the
 /// rest.
-#[inline]
 fn reconcile_entered(wanted: &[Entered]) {
     let len = THREAD_ENTERED_LEN.get();
     // The common resumes: neither the goroutine nor the thread is in any
@@ -1079,7 +1078,6 @@ mod tsc {
     }
 
     impl Clock {
-        #[inline]
         pub(super) fn now(&self) -> u64 {
             let ticks = read().saturating_sub(self.base_tsc);
             self.base_ns
@@ -1087,7 +1085,6 @@ mod tsc {
         }
     }
 
-    #[inline]
     fn read() -> u64 {
         // SAFETY: `rdtsc` exists on every x86-64 CPU; `trusted` checked it
         // is enabled for this process (`PR_GET_TSC`) before any read.
@@ -1531,7 +1528,6 @@ impl Shared {
     }
 
     /// Whether a remote wake or inject entry waits (read without locks).
-    #[inline]
     fn has_injected(&self) -> bool {
         self.injected.load(Ordering::Acquire) || !self.wakes.load(Ordering::Acquire).is_null()
     }
@@ -1643,7 +1639,6 @@ thread_local! {
 }
 
 /// This worker's scheduler, or null off a worker.
-#[inline]
 fn local_sched() -> *const LocalSched {
     LOCAL_SCHED.with(Cell::get)
 }
@@ -1822,7 +1817,6 @@ impl LocalSched {
 
     /// Moves the inject queue onto the run queues, starting spawned ones
     /// (inlined to its flag check: most turns find it empty).
-    #[inline]
     fn drain_inject(&self) {
         // Acquire, as `injected`'s: on arm64 an acquire load stays after the
         // scheduler's SeqCst clearing of `Parking::pending`, where a relaxed

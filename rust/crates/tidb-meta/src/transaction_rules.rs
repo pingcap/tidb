@@ -213,7 +213,6 @@ pub fn unescape_name_bytes(value: &[u8]) -> Vec<u8> {
     unescape_from(value, first)
 }
 
-#[inline]
 fn first_escape(value: &[u8]) -> Option<usize> {
     let first = memchr(b'\\', value)?;
     let rest = &value[first + 1..];

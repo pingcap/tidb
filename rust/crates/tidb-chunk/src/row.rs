@@ -43,7 +43,6 @@ pub(crate) struct DatumCell<'a> {
 impl DatumCell<'_> {
     /// Go `DatumWithBuffer`: materializes one cell into caller-owned datum
     /// storage. Existing contents are overwritten for every supported kind.
-    #[inline]
     pub(crate) fn datum_with_buffer(&self, field_type: &FieldType, datum: &mut Datum) {
         if self.column.is_null(self.row) {
             *datum = Datum::Null;

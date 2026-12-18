@@ -416,7 +416,6 @@ fn has_prefix(input: &[u8], prefix: &[u8]) -> bool {
         .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
 }
 
-#[inline]
 fn skip_whitespace(mut input: &[u8]) -> &[u8] {
     while let Some(&first) = input.first() {
         match first {
