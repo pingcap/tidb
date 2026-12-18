@@ -252,6 +252,9 @@ func TestIntervalFunc(t *testing.T) {
 		getErr bool
 	}{
 		{types.MakeDatums(lower, upper), 0, false},
+		{types.MakeDatums(lower, nil, upper), 1, false},
+		{types.MakeDatums(lower, upper, nil), 0, false},
+		{types.MakeDatums(int64(9223372036854775806), nil, int64(9223372036854775807)), 1, false},
 		{types.MakeDatums(upper, lower), 1, false},
 		{types.MakeDatums(lower, 1, lower, upper), 2, false},
 		{types.MakeDatums(int64(9223372036854775807), upper), 0, false},

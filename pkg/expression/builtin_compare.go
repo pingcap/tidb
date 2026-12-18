@@ -1197,6 +1197,11 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	// https://github.com/mysql/mysql-server/blob/f8cdce86448a211511e8a039c62580ae16cb96f5/sql/item_cmpfunc.cc#L2632-L2686
 	for i := range args {
 		tp := args[i].GetType(ctx.GetEvalCtx())
+		// A NULL literal requires linear search but does not change comparison precision.
+		if tp.GetType() == mysql.TypeNull {
+			hasNullable = true
+			continue
+		}
 		et := tp.EvalType()
 		allInt = allInt && et == types.ETInt
 		allExact = allExact && (et == types.ETInt || et == types.ETDecimal)
