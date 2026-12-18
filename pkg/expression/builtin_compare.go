@@ -65,6 +65,7 @@ var (
 	_ builtinFunc = &builtinLeastCmpStringAsTimeSig{}
 	_ builtinFunc = &builtinLeastVectorFloat32Sig{}
 	_ builtinFunc = &builtinIntervalIntSig{}
+	_ builtinFunc = &builtinIntervalDecimalSig{}
 	_ builtinFunc = &builtinIntervalRealSig{}
 
 	_ builtinFunc = &builtinLTIntSig{}
@@ -1188,7 +1189,7 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 		return nil, err
 	}
 
-	allInt := true
+	allInt, allExact := true, true
 	hasNullable := false
 	// if we have nullable columns in the argument list, we won't do a binary search, instead we will linearly scan the arguments.
 	// this behavior is in line with MySQL's, see MySQL's source code here:
@@ -1196,9 +1197,9 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	// https://github.com/mysql/mysql-server/blob/f8cdce86448a211511e8a039c62580ae16cb96f5/sql/item_cmpfunc.cc#L2632-L2686
 	for i := range args {
 		tp := args[i].GetType(ctx.GetEvalCtx())
-		if tp.EvalType() != types.ETInt {
-			allInt = false
-		}
+		et := tp.EvalType()
+		allInt = allInt && et == types.ETInt
+		allExact = allExact && (et == types.ETInt || et == types.ETDecimal)
 		if !mysql.HasNotNullFlag(tp.GetFlag()) {
 			hasNullable = true
 		}
@@ -1207,6 +1208,8 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 	argTps, argTp := make([]types.EvalType, 0, len(args)), types.ETReal
 	if allInt {
 		argTp = types.ETInt
+	} else if allExact {
+		argTp = types.ETDecimal
 	}
 	for range args {
 		argTps = append(argTps, argTp)
@@ -1216,10 +1219,14 @@ func (c *intervalFunctionClass) getFunction(ctx BuildContext, args []Expression)
 		return nil, err
 	}
 	var sig builtinFunc
-	if allInt {
+	switch argTp {
+	case types.ETInt:
 		sig = &builtinIntervalIntSig{bf, hasNullable}
 		sig.setPbCode(tipb.ScalarFuncSig_IntervalInt)
-	} else {
+	case types.ETDecimal:
+		// tipb has no decimal INTERVAL signature. IntervalReal would lose precision.
+		sig = &builtinIntervalDecimalSig{bf, hasNullable}
+	default:
 		sig = &builtinIntervalRealSig{bf, hasNullable}
 		sig.setPbCode(tipb.ScalarFuncSig_IntervalReal)
 	}
@@ -1321,6 +1328,60 @@ func (b *builtinIntervalIntSig) binSearch(ctx EvalContext, target int64, isUint1
 		}
 	}
 	return i, err
+}
+
+type builtinIntervalDecimalSig struct {
+	baseBuiltinFunc
+	hasNullable bool
+}
+
+func (b *builtinIntervalDecimalSig) Clone() builtinFunc {
+	newSig := &builtinIntervalDecimalSig{hasNullable: b.hasNullable}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+func (b *builtinIntervalDecimalSig) evalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
+	target, isNull, err := b.args[0].EvalDecimal(ctx, row)
+	if err != nil {
+		return 0, true, err
+	}
+	if isNull {
+		return -1, false, nil
+	}
+	idx, err := b.search(ctx, target, row)
+	return idx, err != nil, err
+}
+
+func (b *builtinIntervalDecimalSig) search(ctx EvalContext, target *types.MyDecimal, row chunk.Row) (int64, error) {
+	bounds := b.args[1:]
+	// Match the integer and real signatures: nullable bounds require a linear scan.
+	if b.hasNullable {
+		for i, bound := range bounds {
+			v, isNull, err := bound.EvalDecimal(ctx, row)
+			if err != nil {
+				return 0, err
+			}
+			if !isNull && target.Compare(v) < 0 {
+				return int64(i), nil
+			}
+		}
+		return int64(len(bounds)), nil
+	}
+	lo, hi := 0, len(bounds)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		v, isNull, err := bounds[mid].EvalDecimal(ctx, row)
+		if err != nil {
+			return 0, err
+		}
+		if !isNull && target.Compare(v) < 0 {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return int64(lo), nil
 }
 
 type builtinIntervalRealSig struct {
