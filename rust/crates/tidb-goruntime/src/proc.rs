@@ -1462,7 +1462,16 @@ const RUN_SLICE_NS: u64 = 100_000;
 /// hand-off between goroutines on two workers otherwise parks and wakes a
 /// thread per message: 29 us a round trip against Go's 0.35 us measured on
 /// a 2-vCPU VM, where a futex or eventfd wake is several microseconds.
-const IDLE_SPIN_NS: u64 = 50_000;
+///
+/// 20 us, not more: a longer spin buys nothing a load can show and costs
+/// CPU wherever workers are idle. Measured on a 14-CPU pod, 50 us against
+/// 20 us (sysbench, CPU per statement and QPS): point select at 16 threads
+/// 274 -> 225 us (Go 244) for 35.9k -> 35.5k QPS; write_only at 16 threads
+/// 555 -> 476 us, at 256 threads p95 50 -> 44 ms (Go 45) for 45.0k ->
+/// 45.6k QPS; read_only at 16 threads 364 -> 319 us. 10 us and 0 save more
+/// CPU (208 and 192 us a point select) and start to cost throughput (-1.6%
+/// and -1.8%).
+const IDLE_SPIN_NS: u64 = 20_000;
 /// One spin between the runtime's turns: its tasks and I/O wait at most
 /// this long behind a spinning worker.
 const SPIN_CHUNK_NS: u64 = 10_000;
@@ -1520,8 +1529,11 @@ fn io_steal_after_ns(idle_for: u64) -> u64 {
 
 /// How long a worker must have been idle before it serves another worker's
 /// transport (takes its ready tasks early, polls its sockets);
-/// `TIDB_GOROUTINE_IDLE_SERVE_US` sets it.
-const IDLE_BEFORE_SERVING_NS: u64 = 20_000;
+/// `TIDB_GOROUTINE_IDLE_SERVE_US` sets it. One spin chunk, and so less than
+/// the spin ([`IDLE_SPIN_NS`]): a worker that parked before reaching it
+/// would serve nobody while awake.
+const IDLE_BEFORE_SERVING_NS: u64 = SPIN_CHUNK_NS;
+const _: () = assert!(IDLE_BEFORE_SERVING_NS < IDLE_SPIN_NS);
 
 fn idle_before_serving_ns() -> u64 {
     static AFTER: OnceLock<u64> = OnceLock::new();
