@@ -885,7 +885,7 @@ func indexJoinProbeAccessRowsFloor(ds *logicalop.DataSource, indexJoinProp *prop
 	// This adjustment shares the Fix44855 switch with the NDV-based upper bound in
 	// constructDS2IndexScanTask, but defaults to ON: setting 44855:OFF disables both.
 	enabled := fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44855, true)
-	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855)
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855, "ON")
 	if !enabled {
 		return 0
 	}
@@ -1201,7 +1201,7 @@ func constructDS2IndexScanTask(
 	// We can calculate the lower bound of the NDV therefore we can get an upper bound of the row count here.
 	rowCountUpperBound := -1.0
 	fixControlOK := fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44855, false)
-	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855)
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44855, "OFF")
 	if fixControlOK && ds.TableStats != nil {
 		usedColIDs := make([]int64, 0)
 		// We only consider columns in this index that (1) are used to probe as join key,

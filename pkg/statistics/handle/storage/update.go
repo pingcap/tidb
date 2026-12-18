@@ -61,6 +61,39 @@ func NewDeltaUpdate(tableID int64, delta variable.TableDelta, isLocked bool) *De
 	}
 }
 
+const (
+	// StatsMetaLockBucketWidth is the number of consecutive table IDs that share one bucket lock key.
+	// Wider buckets make dumps of unrelated tables wait for each other, and narrower ones make a dump
+	// lock more keys. 128 did well for both in a test with up to 300 TiDB nodes.
+	StatsMetaLockBucketWidth = 128
+	// statsMetaLockBucketBase puts the bucket keys below all real table IDs, which are positive,
+	// so that no bucket key is a real row and all bucket keys are next to each other in one region.
+	statsMetaLockBucketBase = -(int64(1) << 50)
+)
+
+// LockStatsMetaBuckets locks one key in mysql.stats_meta for each bucket of table IDs in tableIDs.
+// Stats delta dumps take these locks before row locks, so dumps of the same tables wait for each
+// other with no row locks held and cannot deadlock on rows in different regions.
+// Note: Make sure call this function in a pessimistic transaction.
+func LockStatsMetaBuckets(ctx context.Context, sctx sessionctx.Context, tableIDs ...int64) error {
+	if len(tableIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(tableIDs))
+	keys := make([]string, 0, len(tableIDs))
+	for _, id := range tableIDs {
+		key := statsMetaLockBucketBase - id/StatsMetaLockBucketWidth
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, fmt.Sprintf("%d", key))
+	}
+	_, _, err := statsutil.ExecRowsWithCtx(ctx, sctx, fmt.Sprintf(
+		"select table_id from mysql.stats_meta where table_id in (%s) for update", strings.Join(keys, ",")))
+	return err
+}
+
 // UpdateStatsMeta updates the stats meta for multiple tables.
 // It uses the INSERT INTO ... ON DUPLICATE KEY UPDATE syntax to fill the missing records.
 // Note: Make sure call this function in a transaction.
