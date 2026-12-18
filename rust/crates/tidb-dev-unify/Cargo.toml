@@ -303,7 +303,7 @@ simd-adler32 = { version = "=0.3.9", default-features = false }
 simdutf8 = { version = "=0.1.5", features = ["aarch64_neon", "std"] }
 siphasher = { version = "=1.0.3", features = ["std"] }
 slab = { version = "=0.4.12", features = ["std"] }
-smallvec = { version = "=1.15.2", default-features = false, features = ["const_generics", "const_new", "union"] }
+smallvec = { version = "=1.16.6", default-features = false, features = ["const_generics", "const_new", "union"] }
 smol_str = { version = "=0.3.7", default-features = false }
 snap = { version = "=1.1.2", default-features = false }
 socket2 = { version = "=0.6.5", default-features = false, features = ["all"] }

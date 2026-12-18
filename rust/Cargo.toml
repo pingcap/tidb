@@ -537,7 +537,7 @@ num-traits = "0.2"
 # Go's MyDecimal keeps ordinary coefficients inline. Preserve that hot-path
 # ownership model in the Rust value layer while retaining heap fallback for
 # the full DECIMAL precision range.
-smallvec = { version = "1", features = ["union"] }
+smallvec = { version = "1.16.6", features = ["union"] }
 # The table behind std's HashMap, used directly for what std does not expose:
 # `HashTable` (sets and maps keyed by stored values) and raw entries (look up
 # by a borrowed key and insert on a miss with one hash). The version is the one
