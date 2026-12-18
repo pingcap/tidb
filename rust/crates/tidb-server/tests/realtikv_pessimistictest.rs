@@ -2300,7 +2300,7 @@ fn test_issue42937() {
 pub(super) struct ConfigRestore(std::sync::Arc<tidb_config::config_tree::config::Config>);
 impl ConfigRestore {
     /// Go `config.RestoreFunc`.
-    pub(super) fn new() -> Self { Self(tidb_config::config_tree::config::get_global_config()) }
+    pub(super) fn new() -> Self { Self(tidb_config::config_tree::config::retain_global_config()) }
 }
 impl Drop for ConfigRestore {
     /// Go `config.StoreGlobalConfig`.

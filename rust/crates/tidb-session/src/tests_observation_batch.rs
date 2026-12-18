@@ -1614,3 +1614,35 @@ fn observation_batch_executors_register_the_statement_once_top_sql_is_on() {
     tidb_topsql_state::disable_top_sql();
     assert!(registered(&reporter), "the executors registered the statement");
 }
+
+/// Go `recordOnTransactionExecution` and `executeRollback`: a commit
+/// observes its duration and statement count under `commit`/`ok`; an
+/// explicit ROLLBACK observes only its duration, under `rollback`; neither
+/// is an `abort`, which is a failed commit's.
+#[test]
+fn transaction_metrics_label_commit_and_rollback_like_go() {
+    let duration = |kind: &str| {
+        tidb_metrics::session::TRANSACTION_DURATION.with_label_values(&["pessimistic", kind, "general"]).get_sample_count()
+    };
+    let statements = |result: &str| {
+        tidb_metrics::session::STATEMENT_PER_TRANSACTION
+            .with_label_values(&["pessimistic", result, "general"])
+            .get_sample_count()
+    };
+    let before = (duration("commit"), duration("rollback"), duration("abort"), statements("ok"), statements("error"));
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t_txn_metrics(a int)");
+    tk.must_exec("begin pessimistic");
+    tk.must_exec("insert into t_txn_metrics values (1)");
+    tk.must_exec("commit");
+    tk.must_exec("begin pessimistic");
+    tk.must_exec("insert into t_txn_metrics values (2)");
+    tk.must_exec("rollback");
+    let after = (duration("commit"), duration("rollback"), duration("abort"), statements("ok"), statements("error"));
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4),
+        (1, 1, 0, 1, 0),
+        "(commit, rollback, abort) durations and (ok, error) statement counts"
+    );
+}

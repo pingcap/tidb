@@ -20,7 +20,6 @@
 //! live here and in the sibling modules.
 
 use std::sync::{atomic::{AtomicBool as StdAtomicBool, Ordering}, Arc, OnceLock};
-use tidb_goruntime::sync::RwLock;
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -459,12 +458,10 @@ pub fn new_config() -> Config {
     Config::default()
 }
 
-static GLOBAL_CONFIG: OnceLock<RwLock<Arc<Config>>> = OnceLock::new();
+/// Serializes the publications (Go `UpdateGlobal`'s read/modify/publish).
+static GLOBAL_CONFIG_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CHECK_TABLE_BEFORE_DROP: StdAtomicBool = StdAtomicBool::new(false);
 
-fn global_config() -> &'static RwLock<Arc<Config>> {
-    GLOBAL_CONFIG.get_or_init(|| RwLock::new(Arc::new(initial_global_config())))
-}
 
 /// Go `initByLDFlags`: nextgen tests start with a valid SYSTEM configuration.
 fn initial_global_config() -> Config {
@@ -475,58 +472,48 @@ fn initial_global_config() -> Config {
     config
 }
 
-static GLOBAL_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-thread_local! {
-    static TLS_GLOBAL_CONFIG: std::cell::RefCell<(u64, Option<Arc<Config>>)> =
-        const { std::cell::RefCell::new((0, None)) };
-}
-
-/// Borrow the thread-local published [`Config`] snapshot without cloning or
-/// dropping the shared global `Arc<Config>` refcount.
+/// Borrow the published [`Config`] without cloning or dropping its shared
+/// reference count.
 pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
-    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
-    TLS_GLOBAL_CONFIG.with(|cell| {
-        if let Ok(borrow) = cell.try_borrow() {
-            if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_deref() {
-                    return f(cfg);
-                }
-            }
-        }
-        let (fresh_gen, fresh) = {
-            let guard = global_config().read().expect("global config lock poisoned");
-            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
-        };
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
-        }
-        f(fresh.as_ref())
-    })
+    f(&CURRENT_CONFIG.load())
 }
 
-/// Go `GetGlobalConfig`: retain the published configuration without copying
-/// its contents. Readers release the publication lock before using the snapshot.
-pub fn get_global_config() -> Arc<Config> {
-    let gen = GLOBAL_CONFIG_GEN.load(Ordering::Acquire);
-    TLS_GLOBAL_CONFIG.with(|cell| {
-        if let Ok(borrow) = cell.try_borrow() {
-            if borrow.0 == gen {
-                if let Some(cfg) = borrow.1.as_ref() {
-                    return Arc::clone(cfg);
-                }
-            }
-        }
-        let (fresh_gen, fresh) = {
-            let guard = global_config().read().expect("global config lock poisoned");
-            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
-        };
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
-        }
-        fresh
-    })
+/// The published configuration, read without a shared write: Go's
+/// `GetGlobalConfig` returns a pointer, and a reference-counted clone here
+/// would make every core write the same count on every read.
+static CURRENT_CONFIG: std::sync::LazyLock<arc_swap::ArcSwap<Config>> = std::sync::LazyLock::new(|| {
+    arc_swap::ArcSwap::from_pointee(initial_global_config())
+});
+
+/// A read of the published configuration ([`get_global_config`]): it
+/// dereferences to the [`Config`] and converts into the shared snapshot.
+pub struct GlobalConfigGuard(arc_swap::Guard<Arc<Config>>);
+
+impl std::ops::Deref for GlobalConfigGuard {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        &self.0
+    }
 }
+
+impl From<GlobalConfigGuard> for Arc<Config> {
+    fn from(guard: GlobalConfigGuard) -> Self {
+        arc_swap::Guard::into_inner(guard.0)
+    }
+}
+
+/// Go `GetGlobalConfig`: the published configuration, without copying its
+/// contents or writing its shared reference count.
+pub fn get_global_config() -> GlobalConfigGuard {
+    GlobalConfigGuard(CURRENT_CONFIG.load())
+}
+
+/// [`get_global_config`] kept beyond a read (a test's restore point).
+pub fn retain_global_config() -> Arc<Config> {
+    CURRENT_CONFIG.load_full()
+}
+
 
 /// Go `GetErrorMessageExtensions`.
 pub fn get_error_message_extensions() -> Vec<ErrorMessageExtension> {
@@ -539,11 +526,8 @@ pub fn store_global_config(config: impl Into<Arc<Config>>) {
     let (extensions, _) = prepare_error_message_extensions(&config.error_message_extensions, true)
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
-    let mut global = global_config()
-        .write()
-        .expect("global config lock poisoned");
-    *global = config;
-    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
+    let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    CURRENT_CONFIG.store(config);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -564,16 +548,13 @@ pub fn init_by_ld_flags(_edition: &str, check_before_drop_ld_flag: &str) {
 /// Go `UpdateGlobal`: serialize read/modify/publication. The callback must not
 /// reenter global configuration access.
 pub fn update_global(update: impl FnOnce(&mut Config)) {
-    let mut global = global_config()
-        .write()
-        .expect("global config lock poisoned");
-    let mut config = (**global).clone();
+    let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut config = Config::clone(&CURRENT_CONFIG.load());
     update(&mut config);
     let (extensions, _) = prepare_error_message_extensions(&config.error_message_extensions, true)
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
-    *global = Arc::new(config);
-    GLOBAL_CONFIG_GEN.fetch_add(1, Ordering::Release);
+    CURRENT_CONFIG.store(Arc::new(config));
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
@@ -585,8 +566,8 @@ pub fn get_txn_scope_from_config() -> String {
 
 /// Go `RestoreFunc`.
 pub fn restore_func() -> impl Fn() {
-    let original = get_global_config();
-    move || store_global_config(original.clone())
+    let original = retain_global_config();
+    move || store_global_config(Arc::clone(&original))
 }
 
 /// Go `TableLockEnabled`.
@@ -1119,6 +1100,24 @@ mod tests {
         assert_ne!(first.repair_table_list, second.repair_table_list);
     }
 
+    /// A publication before the process's first read, then reads and an
+    /// update: the published configuration is read without the writers'
+    /// lock (a first read under a writer once deadlocked here).
+    #[test]
+    fn a_first_publication_precedes_any_read() {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut config = new_config();
+            config.keyspace_name = "published_first".to_owned();
+            store_global_config(config);
+            update_global(|config| config.lease = "7s".to_owned());
+            done_tx.send((get_global_config().keyspace_name.clone(), with_global_config(|config| config.lease.clone()))).unwrap();
+        });
+        let (keyspace, lease) = done.recv_timeout(std::time::Duration::from_secs(10)).expect("publication finishes");
+        assert_eq!((keyspace.as_str(), lease.as_str()), ("published_first", "7s"));
+        store_global_config(new_config());
+    }
+
     // Go TestGetGlobalKeyspaceName.
     #[test]
     fn test_get_global_keyspace_name() {
@@ -1164,7 +1163,7 @@ mod tests {
     fn test_modify_through_ld_flags() {
         let _guard = GLOBAL_CONFIG_TEST_LOCK.lock().unwrap();
         let original_check_table_before_drop = check_table_before_drop();
-        let original_global_config = get_global_config();
+        let original_global_config = retain_global_config();
 
         for (edition, flag, enable_telemetry, expected_check_before_drop) in [
             ("Community", "None", false, false),
@@ -1411,7 +1410,7 @@ metric-label = "keyspace_meta_label_a"
     #[test]
     fn error_message_extension_config_global_copy() {
         let _guard = GLOBAL_CONFIG_TEST_LOCK.lock().unwrap();
-        let original = get_global_config();
+        let original = retain_global_config();
         let mut config = new_config();
         config.error_message_extensions = vec![ErrorMessageExtension {
             pattern: "^Access denied$".to_owned(),

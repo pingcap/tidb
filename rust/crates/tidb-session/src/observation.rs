@@ -267,7 +267,7 @@ impl Session {
     /// start time.
     fn runaway_deriver(
         &self,
-        original_sql: &str,
+        original_sql: &Arc<str>,
         start_time: chrono::DateTime<chrono::Utc>,
     ) -> Option<tidb_sessionctx::RunawayDeriver> {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
@@ -276,7 +276,7 @@ impl Session {
         let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
-            original_sql: original_sql.to_owned(),
+            original_sql: Arc::clone(original_sql),
             start_time: start_time.into(),
         })
     }
@@ -922,7 +922,7 @@ impl Session {
         if detached {
             return;
         }
-        let phases = observation
+        let mut phases = observation
             .phases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -932,7 +932,7 @@ impl Session {
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
             &observation,
-            &phases,
+            &mut phases,
             elapsed,
             succeeded,
             affected_rows,
@@ -1393,7 +1393,9 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.prepared_params.as_deref()
     }
 
-    fn previous_summary_statement(&mut self) -> &mut Option<(String, tidb_parser::Digest)> {
+    fn previous_summary_statement(
+        &mut self,
+    ) -> &mut Option<(Arc<dyn tidb_variable::vars::StatementText>, tidb_parser::Digest)> {
         &mut self.previous_summary_statement
     }
 

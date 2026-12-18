@@ -25,7 +25,7 @@ mod tests {
     #[test]
     fn test_task_key() {
         use tidb_config::config_tree::config::{
-            get_global_config, store_global_config, update_global,
+            store_global_config, update_global,
         };
         struct Restore(std::sync::Arc<tidb_config::config_tree::config::Config>);
         impl Drop for Restore {
@@ -34,7 +34,7 @@ mod tests {
                 store_global_config(self.0.clone());
             }
         }
-        let _restore = Restore(get_global_config());
+        let _restore = Restore(tidb_config::config_tree::config::retain_global_config());
         update_global(|config| config.keyspace_name = "tenant".into());
         for id in [-1, 0, 9527] {
             let classic = format!("ImportInto/{id}");

@@ -5286,6 +5286,7 @@ dependencies = [
 name = "tidb-config"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "base64",
  "regex",
  "rustix",

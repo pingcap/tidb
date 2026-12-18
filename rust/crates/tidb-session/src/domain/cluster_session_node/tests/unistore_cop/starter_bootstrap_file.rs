@@ -31,7 +31,7 @@ use tidb_sqlescape::SqlArg;
 struct KeyspaceName(Arc<tidb_config::config_tree::config::Config>);
 impl KeyspaceName {
     fn set(name: &str) -> Self {
-        let restore = Self(get_global_config());
+        let restore = Self(get_global_config().into());
         let name = name.to_owned();
         update_global(|conf| conf.keyspace_name = name);
         restore

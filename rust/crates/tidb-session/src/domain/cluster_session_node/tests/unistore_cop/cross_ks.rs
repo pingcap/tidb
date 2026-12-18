@@ -463,7 +463,7 @@ fn test_domain_acquire_ks_runtime_handle() {
             tidb_config::config_tree::config::store_global_config(self.0.clone());
         }
     }
-    let _config = RestoreConfig(tidb_config::config_tree::config::get_global_config());
+    let _config = RestoreConfig(tidb_config::config_tree::config::get_global_config().into());
     tidb_config::config_tree::config::update_global(|config| {
         config.keyspace_name = "ks-runtime-domain".into()
     });

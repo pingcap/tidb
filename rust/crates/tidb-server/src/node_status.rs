@@ -313,7 +313,7 @@ mod tests {
         let refused = call("POST", "/internal/v1/users/testuser/reset-password", r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#);
         assert_eq!(refused, (403, "client certificate invalid or missing (mTLS failure)".to_owned()));
 
-        let original = tidb_config::config_tree::config::get_global_config();
+        let original = tidb_config::config_tree::config::retain_global_config();
         tidb_config::config_tree::config::update_global(|config| {
             config.security.cluster_ssl_ca = "ca.pem".to_owned();
             config.security.cluster_verify_cn = vec!["tidb-client".to_owned()];

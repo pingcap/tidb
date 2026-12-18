@@ -63,6 +63,13 @@ impl<F: CatalogFollowing> TxnManagerOps for StoreTxnOps<'_, F> {
         self.txn.rollback(session).map_err(driver_error_of)
     }
 
+    fn valid_txn(&self) -> Option<(bool, std::time::Instant)> {
+        let transaction = self.txn.explicit()?;
+        transaction
+            .start_ts_if_active()
+            .map(|_| (transaction.is_pessimistic(), transaction.opened_at()))
+    }
+
     fn enter_new_txn_with_begin(&mut self, session: &mut Session) -> Result<(), DriverError> {
         // The refresh runs before the transaction pins its schema view: Go
         // activates a transaction with the LATEST schema at start, on a

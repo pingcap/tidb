@@ -297,7 +297,7 @@ impl Data {
     /// Go `NewData` (initial capacity 1GiB; Builder sets the configured size).
     pub fn new() -> Self {
         let table_cache = Sieve::new(1024 * 1024 * 1024);
-        table_cache.set_status_hook(Arc::new(crate::sieve::MetricsHook));
+        table_cache.set_status_hook(Arc::new(crate::sieve::MetricsHook::new()));
         Self {
             indexes: RwLock::new(Indexes::default()),
             table_cache,

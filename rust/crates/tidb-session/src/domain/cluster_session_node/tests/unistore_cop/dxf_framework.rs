@@ -2385,7 +2385,7 @@ fn test_store_keyspace_identity_survives_config_change() {
     impl Drop for Restore {
         fn drop(&mut self) { store_global_config(std::sync::Arc::clone(&self.0)); }
     }
-    let _restore = Restore(get_global_config());
+    let _restore = Restore(get_global_config().into());
     update_global(|config| config.keyspace_name = "changed_after_open".into());
     tm.with_new_session(&mut |session| {
         let expected = if tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" };

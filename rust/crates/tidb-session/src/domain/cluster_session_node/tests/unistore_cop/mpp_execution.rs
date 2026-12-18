@@ -2296,7 +2296,7 @@ impl DisaggregatedTiFlash {
         conf.disaggregated_tiflash = true;
         conf.use_auto_scaler = use_auto_scaler;
         tidb_config::config_tree::config::store_global_config(conf);
-        Self(previous)
+        Self(previous.into())
     }
 }
 

@@ -393,68 +393,41 @@ impl LastTxnInfo {
     }
 }
 
-/// Lazy representation of Go `SessionVars.PrevStmt` (`fmt.Stringer`),
-/// avoiding per-statement SQL + parameter formatting unless actually read
-/// (by slow log or error reporting).
-#[derive(Debug, Default)]
-pub struct PrevStmtText {
-    present: bool,
-    text: String,
-    redact_mode: String,
-    params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
-    render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
-    rendered: std::sync::OnceLock<String>,
+/// A statement's log text, rendered when first read (Go's `fmt.Stringer`
+/// values such as `FormatSQL(...)`).
+pub trait StatementText: Send + Sync + std::fmt::Debug {
+    /// The rendered text.
+    fn text(&self) -> &str;
 }
 
-impl Clone for PrevStmtText {
-    fn clone(&self) -> Self {
-        let rendered = std::sync::OnceLock::new();
-        if let Some(val) = self.rendered.get() {
-            let _ = rendered.set(val.clone());
-        }
-        Self {
-            present: self.present,
-            text: self.text.clone(),
-            redact_mode: self.redact_mode.clone(),
-            params: self.params.clone(),
-            render: self.render,
-            rendered,
-        }
-    }
+/// Go `SessionVars.PrevStmt` (`fmt.Stringer`): the previous statement's text,
+/// shared with the statement that produced it and rendered only when a slow
+/// log or an error reads it.
+#[derive(Clone, Debug, Default)]
+pub struct PrevStmtText {
+    ready: Option<String>,
+    lazy: Option<std::sync::Arc<dyn StatementText>>,
 }
 
 impl PrevStmtText {
     /// Stores an already-formatted previous statement text (or clears it).
     pub fn set_ready(&mut self, value: Option<String>) {
-        self.rendered = std::sync::OnceLock::new();
-        self.params = None;
-        self.render = None;
-        self.redact_mode.clear();
-        match value {
-            Some(s) => {
-                self.text = s;
-                self.present = true;
-            }
-            None => {
-                self.text.clear();
-                self.present = false;
-            }
-        }
+        self.lazy = None;
+        self.ready = value;
     }
 
-    /// Returns the rendered previous statement text, formatting lazily on first read.
+    /// Stores the previous statement's shared, lazily rendered text.
+    pub fn set_lazy(&mut self, text: std::sync::Arc<dyn StatementText>) {
+        self.ready = None;
+        self.lazy = Some(text);
+    }
+
+    /// Returns the previous statement text, rendering it on first read.
     #[must_use]
     pub fn as_deref(&self) -> Option<&str> {
-        if !self.present {
-            return None;
-        }
-        if let Some(render) = self.render {
-            let rendered = self
-                .rendered
-                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
-            Some(rendered.as_str())
-        } else {
-            Some(self.text.as_str())
+        match &self.lazy {
+            Some(text) => Some(text.text()),
+            None => self.ready.as_deref(),
         }
     }
 }

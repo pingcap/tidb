@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn error_packets_apply_configured_suffixes_and_preserve_raw_bytes() {
-        let _restore = ConfigRestore(Some(get_global_config()));
+        let _restore = ConfigRestore(Some(get_global_config().into()));
         let mut config = (*get_global_config()).clone();
         config.error_message_extensions = vec![ErrorMessageExtension {
             pattern: "^Access denied$".to_owned(),

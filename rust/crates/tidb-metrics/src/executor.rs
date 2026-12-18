@@ -23,7 +23,7 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
+use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
 fn register<C: prometheus::core::Collector + Clone + 'static>(
@@ -46,6 +46,27 @@ pub static AFFECTED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
         &["sql_type"],
     ))
 });
+
+/// Go `AffectedRowsCounterInsert`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_INSERT: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Insert"]));
+/// Go `AffectedRowsCounterUpdate`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_UPDATE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Update"]));
+/// Go `AffectedRowsCounterDelete`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_DELETE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Delete"]));
+/// Go `AffectedRowsCounterReplace`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_REPLACE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Replace"]));
+/// Go `AffectedRowsCounterNTDMLUpdate`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_UPDATE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Update"]));
+/// Go `AffectedRowsCounterNTDMLDelete`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_DELETE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Delete"]));
+/// Go `AffectedRowsCounterNTDMLInsert`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_INSERT: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Insert"]));
+/// Go `AffectedRowsCounterNTDMLReplace`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_REPLACE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Replace"]));
+/// Go `AffectedRowsCounterPurgeMLog`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_PURGE_MLOG: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["PurgeMLog"]));
+/// Go `AffectedRowsCounterRefreshMV`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_REFRESH_MV: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["RefreshMV"]));
 
 /// Go `ExecutorCounter` (`pkg/metrics`).
 pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {

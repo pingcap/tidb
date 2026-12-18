@@ -32,7 +32,7 @@ impl Drop for RestoreGlobal {
 #[test]
 fn auto_scaler_config_matches_source() {
     let _guard = TEST_LOCK.lock().unwrap();
-    let original = get_global_config();
+    let original = tidb_config::config_tree::config::retain_global_config();
     let _restore = RestoreGlobal(original);
 
     let config = new_config();

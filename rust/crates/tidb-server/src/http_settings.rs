@@ -47,7 +47,7 @@ impl Settings {
 
     /// Reads canonical configuration at request time, including SQL updates.
     pub fn read(&self) -> Result<String, String> {
-        serde_json::to_string(get_global_config().as_ref()).map_err(|e| e.to_string())
+        serde_json::to_string(&*get_global_config()).map_err(|e| e.to_string())
     }
 
     /// Applies fields in Go order, retaining preceding effects on error.
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn runtime_settings_share_owners_and_preserve_go_field_order() {
-        let original = get_global_config();
+        let original = tidb_config::config_tree::config::retain_global_config();
         struct Restore(Arc<tidb_config::config_tree::Config>, String);
         impl Drop for Restore {
             fn drop(&mut self) {

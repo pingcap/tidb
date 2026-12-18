@@ -1174,8 +1174,8 @@ impl std::ops::DerefMut for StmtContext {
 /// planned.
 pub struct RunawayDeriver {
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
-    /// Go `ExecStmt.OriginText()`.
-    pub original_sql: String,
+    /// Go `ExecStmt.OriginText()`, the statement's shared text.
+    pub original_sql: Arc<str>,
     /// Go `SessionVars.StartTime`.
     pub start_time: std::time::SystemTime,
 }
@@ -9573,7 +9573,7 @@ mod tests {
             }
             let deriver = RunawayDeriver {
                 manager: Arc::new(Deriving { derived, answer }),
-                original_sql: String::new(),
+                original_sql: Arc::from(""),
                 start_time: std::time::SystemTime::UNIX_EPOCH,
             };
             StmtContext::for_query_with_session(

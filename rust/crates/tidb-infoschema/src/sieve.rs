@@ -15,24 +15,36 @@ pub trait SieveStatusHook: std::fmt::Debug + Send + Sync {
 }
 impl SieveStatusHook for () {}
 
-/// Go `sieveStatusHookImpl`, pkg/infoschema/metrics.go.
+/// Go `sieveStatusHookImpl`, pkg/infoschema/metrics.go: the cache counters
+/// bound once (`newSieveStatusHookImpl`), not resolved per lookup.
 #[derive(Debug)]
-pub(crate) struct MetricsHook;
+pub(crate) struct MetricsHook {
+    evict: tidb_metrics::Counter,
+    hit: tidb_metrics::Counter,
+    miss: tidb_metrics::Counter,
+}
+
+impl MetricsHook {
+    /// Go `newSieveStatusHookImpl`.
+    pub(crate) fn new() -> Self {
+        let counter = &tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER;
+        Self {
+            evict: counter.with_label_values(&["evict"]),
+            hit: counter.with_label_values(&["hit"]),
+            miss: counter.with_label_values(&["miss"]),
+        }
+    }
+}
+
 impl SieveStatusHook for MetricsHook {
     fn on_hit(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["hit"])
-            .inc();
+        self.hit.inc();
     }
     fn on_miss(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["miss"])
-            .inc();
+        self.miss.inc();
     }
     fn on_evict(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["evict"])
-            .inc();
+        self.evict.inc();
     }
     fn on_update(&self, size: u64, count: u64) {
         tidb_metrics::domain::INFOSCHEMA_V2_CACHE_SIZE.set(size as f64);

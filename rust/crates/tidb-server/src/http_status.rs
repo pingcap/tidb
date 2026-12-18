@@ -800,7 +800,7 @@ fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Respo
         Err(error) => return Some(serve_error(500, &format!("Could not enable CPU profiling: {error}"))),
     };
     // Dump config: Go `json.MarshalIndent(config.GetGlobalConfig(), "", " ")`.
-    let config = match serde_json::to_string(tidb_config::config_tree::config::get_global_config().as_ref()) {
+    let config = match serde_json::to_string(&*tidb_config::config_tree::config::get_global_config()) {
         Ok(compact) => write_data(&compact),
         Err(error) => return Some(serve_error(500, &format!("get config info fail{error}"))),
     };
@@ -2934,7 +2934,7 @@ mod schema_route_tests {
         assert!(config.starts_with("{\n \""), "{config}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&config).unwrap(),
-            serde_json::to_value(tidb_config::config_tree::config::get_global_config().as_ref()).unwrap()
+            serde_json::to_value(&*tidb_config::config_tree::config::get_global_config()).unwrap()
         );
         assert_eq!(String::from_utf8(files[2].1.clone()).unwrap(), tidb_printer::get_tidb_info());
     }

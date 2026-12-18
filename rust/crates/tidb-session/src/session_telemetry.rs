@@ -336,14 +336,12 @@ impl StatementTelemetry {
             }
         }
         if let Some(account_lock) = &ti.account_lock_telemetry {
-            let account = &m::TELEMETRY_ACCOUNT_LOCK_CNT;
+            use crate::session_metrics as sm;
             #[expect(clippy::cast_precision_loss, reason = "Go float64(int64)")]
             {
-                account.with_label_values(&["lockUser"]).inc_by(account_lock.lock_user as f64);
-                account.with_label_values(&["unlockUser"]).inc_by(account_lock.unlock_user as f64);
-                account
-                    .with_label_values(&["createOrAlterUser"])
-                    .inc_by(account_lock.create_or_alter_user as f64);
+                sm::TELEMETRY_LOCK_USER_USAGE.inc_by(account_lock.lock_user as f64);
+                sm::TELEMETRY_UNLOCK_USER_USAGE.inc_by(account_lock.unlock_user as f64);
+                sm::TELEMETRY_CREATE_OR_ALTER_USER_USAGE.inc_by(account_lock.create_or_alter_user as f64);
             }
         }
         if ti.use_table_lookup && self.store_batch_size > 0 {
