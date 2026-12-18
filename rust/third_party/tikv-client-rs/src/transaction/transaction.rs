@@ -1258,12 +1258,16 @@ enum FirstLock {
 async fn send_pessimistic_lock_first<PdC: PdClient>(
     rpc: &Arc<PdC>,
     plan: &mut PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+    region: crate::region::RegionWithLeader,
 ) -> FirstLock {
     use crate::request::Shardable;
     let dispatch = plan.plan_mut();
-    let Some(Ok((shard, region))) = dispatch.shards(rpc).next().await else {
-        return FirstLock::NotSent;
-    };
+    // The one-key batch on the region its caller located: the shard the
+    // request's grouping would make, without grouping it again.
+    let shard = (
+        std::mem::take(&mut dispatch.request.mutations),
+        dispatch.request.wake_up_mode,
+    );
     dispatch.apply_shard(shard.clone());
     let Ok(store) = rpc
         .map_region_to_store_with_replica(
@@ -6130,6 +6134,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     async fn execute_pessimistic_lock_request(
         &self,
         mut request: kvrpcpb::PessimisticLockRequest,
+        mut located: Option<crate::region::RegionWithLeader>,
         timing: PessimisticLockDispatchTiming,
         resource_group_tag: Vec<u8>,
         resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
@@ -6151,6 +6156,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         // client-go `handleSingleBatch`: the first send of a one-key lock
         // goes out as built ([`send_pessimistic_lock_first`]).
         let mut first_pass = request.mutations.len() == 1
+            && located.is_some()
             && decorated_requests.is_none()
             && crate::trace::current_client_span_context().is_none()
             && !killed_before_send(&self.commit_settings.variables)
@@ -6227,7 +6233,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                 })
                 .priority(self.options.priority);
             let first = if std::mem::take(&mut first_pass) {
-                send_pessimistic_lock_first(&self.rpc, &mut plan).await
+                let region = located.take().expect("a first pass has its located region");
+                send_pessimistic_lock_first(&self.rpc, &mut plan, region).await
             } else {
                 FirstLock::NotSent
             };
@@ -6538,17 +6545,21 @@ impl<PdC: PdClient> Transaction<PdC> {
         // region resolution up front (hitting RegionCache in-memory when warm)
         // so a pre-send PD error never sets `region_num = 1`, `primary_key`, or
         // dispatches a spurious `PessimisticRollback` RPC.
+        // The region it finds is the one the lock's first send goes to
+        // (client-go `handleSingleBatch` sends the batch `groupMutations`
+        // located), so it is looked up once.
+        let mut located = None;
         let primary_batch = if request.mutations.len() <= 1 {
             if let Some(first) = request.mutations.first() {
-                self.rpc
-                    .region_for_key(&Key::from(first.key.clone()))
-                    .await?;
+                let key: &Key = (&first.key).into();
+                located = Some(self.rpc.region_for_key(key).await?);
             }
-            if let Some(details) =
-                crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
-            {
-                details.lock().unwrap().region_num = request.mutations.len() as i32;
-            }
+            let region_num = request.mutations.len() as i32;
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    details.lock().unwrap().region_num = region_num;
+                }
+            });
             None
         } else {
             // Locate first so the batch containing the primary can complete before
@@ -6560,16 +6571,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .collect::<Result<Vec<_>>>()?;
             // client-go `doActionOnGroupMutations`: a pessimistic lock sets
             // `Stats.RegionNum` to the number of region groups.
-            if let Some(details) =
-                crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
-            {
-                let mut regions = located_shards
-                    .iter()
-                    .map(|(_, region)| region.id())
-                    .collect::<Vec<_>>();
-                regions.dedup();
-                details.lock().unwrap().region_num = regions.len() as i32;
-            }
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    let mut regions = located_shards
+                        .iter()
+                        .map(|(_, region)| region.id())
+                        .collect::<Vec<_>>();
+                    regions.dedup();
+                    details.lock().unwrap().region_num = regions.len() as i32;
+                }
+            });
             (located_shards.len() > 1)
                 .then(|| {
                     located_shards.iter().find_map(|((mutations, _), _)| {
@@ -6594,6 +6605,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 match self
                     .execute_pessimistic_lock_request(
                         primary_request,
+                        None,
                         timing.clone(),
                         lock_resource_group_tag.clone(),
                         lock_resource_group_tagger.clone(),
@@ -6615,6 +6627,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         match self
                             .execute_pessimistic_lock_request(
                                 secondary_request,
+                                None,
                                 timing,
                                 lock_resource_group_tag.clone(),
                                 lock_resource_group_tagger.clone(),
@@ -6654,6 +6667,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         } else {
             self.execute_pessimistic_lock_request(
                 request,
+                located,
                 timing,
                 lock_resource_group_tag,
                 lock_resource_group_tagger,
