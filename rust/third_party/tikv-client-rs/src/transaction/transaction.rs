@@ -6181,8 +6181,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         // that does not take the first send) runs behind one box, so its
         // retry layers are not part of every lock call's future (they were
         // three quarters of it, copied whole at each enclosing layer).
-        let mut answered = None;
-        if first_pass {
+        // `answered` is made after the send, so it takes no room beside it.
+        let answered = if first_pass {
             let mut plan = self.pessimistic_lock_plan(
                 std::mem::take(request),
                 &timing,
@@ -6196,14 +6196,20 @@ impl<PdC: PdClient> Transaction<PdC> {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
                         Err(Error::PessimisticLockRetry) => {
                             *request = std::mem::take(&mut plan.plan_mut().request);
+                            None
                         }
                         result => return result,
                     }
                 }
-                FirstLock::Answered(first, shard) => answered = Some((plan, first, shard)),
-                FirstLock::NotSent => *request = std::mem::take(&mut plan.plan_mut().request),
+                FirstLock::Answered(first, shard) => Some((plan, first, shard)),
+                FirstLock::NotSent => {
+                    *request = std::mem::take(&mut plan.plan_mut().request);
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         Box::pin(self.pessimistic_lock_retry_passes(
             std::mem::take(request),
             answered,
