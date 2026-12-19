@@ -668,8 +668,7 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 	}
 	for _, v := range showInfos {
 		// Test with mysql.AllPrivMask means any privilege would be OK.
-		// TODO: Should consider column privileges, which also make a table visible.
-		if checker != nil && !checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask&(^mysql.CreateTMPTablePriv)) {
+		if !tableVisibleByName(ctx, e.is, checker, activeRoles, e.DBName.O, v.Name.O, mysql.AllPrivMask&(^mysql.CreateTMPTablePriv)) {
 			continue
 		} else if fieldFilter != "" && v.Name.L != fieldFilter {
 			continue
@@ -740,7 +739,7 @@ func (e *ShowExec) fetchShowTableStatus(ctx context.Context) error {
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 	for _, row := range rows {
 		tableName := row.GetString(0)
-		if checker != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tableName, "", mysql.AllPrivMask) {
+		if !tableVisibleByName(ctx, e.is, checker, activeRoles, e.DBName.O, tableName, mysql.AllPrivMask) {
 			continue
 		} else if fieldFilter != "" && strings.ToLower(tableName) != fieldFilter {
 			continue
@@ -3936,4 +3935,58 @@ func fetchShowCreateTable4MaterializedViewLog(
 	if mlogInfo.LogAccumulationAlertRows != nil {
 		fmt.Fprintf(buf, " ALERT ROWS %d", *mlogInfo.LogAccumulationAlertRows)
 	}
+}
+
+// columnGrantVisibility reports whether the user can see the table through priv, which can be granted on the
+// table or on some of its columns. The check with an empty column name only matches the table level grants,
+// so column grants are looked up one column at a time. colAllowed is nil when priv is held on the whole table,
+// otherwise it tells which columns priv is held on.
+func columnGrantVisibility(
+	checker privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	schema string,
+	tbl *model.TableInfo,
+	priv mysql.PrivilegeType,
+) (visible bool, colAllowed func(colName string) bool) {
+	if checker == nil || checker.RequestVerification(activeRoles, schema, tbl.Name.L, "", priv) {
+		return true, nil
+	}
+	allowed := make(map[string]struct{})
+	for _, col := range tbl.Columns {
+		if checker.RequestVerification(activeRoles, schema, tbl.Name.L, col.Name.L, priv) {
+			allowed[col.Name.L] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return false, nil
+	}
+	return true, func(colName string) bool {
+		_, ok := allowed[strings.ToLower(colName)]
+		return ok
+	}
+}
+
+// tableVisibleByName is like columnGrantVisibility for a caller that only has the table name, and it only
+// looks the table up when the table level check fails.
+func tableVisibleByName(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	checker privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	schema, name string,
+	priv mysql.PrivilegeType,
+) bool {
+	if checker == nil || checker.RequestVerification(activeRoles, schema, name, "", priv) {
+		return true
+	}
+	tbl, err := is.TableByName(ctx, ast.NewCIStr(schema), ast.NewCIStr(name))
+	if err != nil {
+		return false
+	}
+	if tbl.Meta().TempTableType != model.TempTableNone {
+		// Column grants belong to the persistent table, not to a temporary table that shadows it.
+		return false
+	}
+	visible, _ := columnGrantVisibility(checker, activeRoles, schema, tbl.Meta(), priv)
+	return visible
 }
