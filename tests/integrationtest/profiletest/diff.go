@@ -47,6 +47,9 @@ const (
 	catError
 	// catRows: different rows.
 	catRows
+	// catPinned: differs from the result file recorded for this profile, which
+	// is compared exactly.
+	catPinned
 	numCategories
 )
 
@@ -54,7 +57,7 @@ var categoryNames = [numCategories]string{
 	"same", "same rows, different order (no ORDER BY)", "plan output differs",
 	"reads a profiled variable", "row order differs despite ORDER BY",
 	"LIMIT without ORDER BY returns different rows", "warnings differ",
-	"error differs", "rows differ",
+	"error differs", "rows differ", "differs from the profile result file",
 }
 
 // needsReview is true for differences that may be legitimate but need a person
@@ -74,7 +77,10 @@ type finding struct {
 type fileResult struct {
 	test string
 	// problem is set when the file could not be compared statement by statement.
-	problem  string
+	problem string
+	// pinned is set when the test has a result file recorded for this profile.
+	// That file is the expected output and is compared exactly.
+	pinned   bool
 	counts   [numCategories]int
 	findings []finding
 }
@@ -114,7 +120,13 @@ func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests 
 			}
 			found = true
 			fr := fileResult{test: test + suffix}
-			baseline, err := os.ReadFile(filepath.Join(baseDir, test+suffix+".result"))
+			// A result file recorded for this profile replaces the default one.
+			baseline, err := os.ReadFile(profileResultPath(baseDir, test+suffix, p.name))
+			if err == nil {
+				fr.pinned = true
+			} else {
+				baseline, err = os.ReadFile(filepath.Join(baseDir, test+suffix+".result"))
+			}
 			if err != nil {
 				fr.problem = "no default result file: " + err.Error()
 			} else {
@@ -133,26 +145,40 @@ func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests 
 	return rep, nil
 }
 
+// profileResultPath names the result file of a test recorded for one profile:
+// r/<test>.<profile>.result, next to the default r/<test>.result.
+func profileResultPath(baseDir, test, profileName string) string {
+	return filepath.Join(baseDir, test+"."+profileName+".result")
+}
+
 func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string) {
 	if baseline == actual {
 		fr.counts[catSame] = len(stmts)
 		return
 	}
+	against := "results differ"
+	if fr.pinned {
+		against = "results differ from the profile result file"
+	}
 	if len(stmts) == 0 {
-		fr.problem = "results differ, and the test echoes no statement to compare them by"
+		fr.problem = against + ", and the test echoes no statement to compare them by"
 		return
 	}
 	base, ok1 := segment(baseline, stmts)
 	act, ok2 := segment(actual, stmts)
 	if !ok1 || !ok2 {
-		fr.problem = "results differ, but the result file could not be split into statements"
+		fr.problem = against + ", but the result file could not be split into statements"
 		return
 	}
+	prefixCat := catRows
+	if fr.pinned {
+		prefixCat = catPinned
+	}
 	if base.prefix != act.prefix {
-		fr.counts[catRows]++
+		fr.counts[prefixCat]++
 		fr.findings = append(fr.findings, finding{
 			stmt: stmt{echo: "(output before the first echoed statement)\n", line: 1},
-			cat:  catRows, baseline: base.prefix, actual: act.prefix,
+			cat:  prefixCat, baseline: base.prefix, actual: act.prefix,
 		})
 	}
 	for i, s := range stmts {
@@ -160,6 +186,9 @@ func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string)
 		// the text may not belong to this statement, so no exemption applies.
 		strict := s.hasUnechoed || base.ambiguous[i] || act.ambiguous[i]
 		c := classify(p, s, base.outputs[i], act.outputs[i], strict)
+		if fr.pinned && c != catSame {
+			c = catPinned
+		}
 		fr.counts[c]++
 		if c.isFailure() || c.needsReview() {
 			fr.findings = append(fr.findings, finding{stmt: s, cat: c, baseline: base.outputs[i], actual: act.outputs[i]})
@@ -394,7 +423,17 @@ func (r *report) failed() bool {
 func (r *report) summary() string {
 	counts, problems := r.totals()
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "\nprofile %s: %d test files compared with the default results\n", r.profile.name, len(r.files))
+	pinned := 0
+	for _, f := range r.files {
+		if f.pinned {
+			pinned++
+		}
+	}
+	fmt.Fprintf(&sb, "\nprofile %s: %d test files compared with the default results", r.profile.name, len(r.files)-pinned)
+	if pinned > 0 {
+		fmt.Fprintf(&sb, ", %d with their result files for this profile", pinned)
+	}
+	sb.WriteString("\n")
 	for c, n := range counts {
 		if n == 0 {
 			continue
@@ -457,8 +496,12 @@ func (r *report) markdown() string {
 			}
 			fmt.Fprintf(&sb, "\n**%s** at line %d of `t/%s.test`\n\n", categoryNames[fd.cat],
 				fd.stmt.line, strings.TrimSuffix(strings.TrimSuffix(f.test, "_enabled"), "_disabled"))
-			fmt.Fprintf(&sb, "```sql\n%s```\n\nDefault:\n\n```\n%s```\n\nProfile:\n\n```\n%s```\n",
-				clip(fd.stmt.echo), clip(fd.baseline), clip(fd.actual))
+			expected, got := "Default", "Profile"
+			if f.pinned {
+				expected, got = "Profile result file", "This run"
+			}
+			fmt.Fprintf(&sb, "```sql\n%s```\n\n%s:\n\n```\n%s```\n\n%s:\n\n```\n%s```\n",
+				clip(fd.stmt.echo), expected, clip(fd.baseline), got, clip(fd.actual))
 		}
 	}
 	if none {
@@ -481,4 +524,50 @@ func clip(s string) string {
 		return s
 	}
 	return strings.Join(lines[:maxOutputLines], "") + fmt.Sprintf("... (%d more lines)\n", len(lines)-1-maxOutputLines)
+}
+
+// pinResults keeps, next to the default result files, the results recorded
+// under the profile that differ from them: r/<test>.<profile>.result. A test
+// whose result equals the default needs no such file, and a stale one is
+// removed. Later runs under the profile compare these tests with their own
+// file, exactly.
+func pinResults(p *profile, baseDir, actualDir, testerLog string) (written, same []string, err error) {
+	aborted := abortReasons(testerLog)
+	if len(aborted) > 0 {
+		names := make([]string, 0, len(aborted))
+		for name := range aborted {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return nil, nil, fmt.Errorf("no result file was written, because these tests did not finish under the profile: %s (%s)",
+			strings.Join(names, ", "), aborted[names[0]])
+	}
+	err = filepath.WalkDir(actualDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".result") {
+			return err
+		}
+		rel, _ := filepath.Rel(actualDir, path)
+		test := strings.TrimSuffix(rel, ".result")
+		actual, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		target := profileResultPath(baseDir, test, p.name)
+		baseline, err := os.ReadFile(filepath.Join(baseDir, rel))
+		if err == nil && string(baseline) == string(actual) {
+			same = append(same, test)
+			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		written = append(written, test)
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return err
+		}
+		return os.WriteFile(target, actual, 0o644)
+	})
+	sort.Strings(written)
+	sort.Strings(same)
+	return written, same, err
 }

@@ -279,3 +279,64 @@ func TestAbortNotHiddenByOtherRun(t *testing.T) {
 	require.Len(t, rep.files, 2)
 	require.Contains(t, rep.files[1].problem, "aborted")
 }
+
+func TestProfileResultFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	plan := "explain select 1;\nid\nA\n"
+	write("t/a/same.test", "select 1;\n")
+	write("t/a/plan.test", "explain select 1;\n")
+	write("r/a/same.result", "select 1;\n1\n1\n")
+	write("r/a/plan.result", plan)
+	write("r/a/same.p7.result", "stale\n")
+	write("out/a/same.result", "select 1;\n1\n1\n")
+	write("out/a/plan.result", "explain select 1;\nid\nB\n")
+	p := &profile{name: "p7", vars: map[string]string{}}
+	tDir, rDir, outDir := filepath.Join(dir, "t"), filepath.Join(dir, "r"), filepath.Join(dir, "out")
+
+	// Without a profile result file, a plan difference is expected.
+	require.NoError(t, os.Remove(filepath.Join(rDir, "a/same.p7.result")))
+	rep, err := diffSuite(p, tDir, rDir, outDir, "", nil)
+	require.NoError(t, err)
+	require.False(t, rep.failed())
+	write("r/a/same.p7.result", "stale\n")
+
+	written, same, err := pinResults(p, rDir, outDir, "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/plan"}, written)
+	require.Equal(t, []string{"a/same"}, same)
+	require.NoFileExists(t, filepath.Join(rDir, "a/same.p7.result"))
+	pinned, err := os.ReadFile(filepath.Join(rDir, "a/plan.p7.result"))
+	require.NoError(t, err)
+	require.Equal(t, "explain select 1;\nid\nB\n", string(pinned))
+	// The default result is untouched.
+	base, err := os.ReadFile(filepath.Join(rDir, "a/plan.result"))
+	require.NoError(t, err)
+	require.Equal(t, plan, string(base))
+
+	rep, err = diffSuite(p, tDir, rDir, outDir, "", nil)
+	require.NoError(t, err)
+	require.False(t, rep.failed())
+	require.Contains(t, rep.summary(), "1 with their result files for this profile")
+
+	// With a profile result file the comparison is exact, plan output included.
+	write("out/a/plan.result", "explain select 1;\nid\nC\n")
+	rep, err = diffSuite(p, tDir, rDir, outDir, "", nil)
+	require.NoError(t, err)
+	require.True(t, rep.failed())
+	require.Contains(t, rep.markdown(), "differs from the profile result file")
+
+	// Another profile does not use this profile's file.
+	rep, err = diffSuite(&profile{name: "p8", vars: map[string]string{}}, tDir, rDir, outDir, "", nil)
+	require.NoError(t, err)
+	require.False(t, rep.failed())
+
+	// Nothing is written when a test did not finish.
+	write("tester.log", "time=x level=error msg=\"run test [a/plan] err: sql:select 1;: boom\"\n")
+	_, _, err = pinResults(p, rDir, outDir, filepath.Join(dir, "tester.log"))
+	require.ErrorContains(t, err, "a/plan")
+}

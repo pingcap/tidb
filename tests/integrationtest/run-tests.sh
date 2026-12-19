@@ -38,6 +38,7 @@ profile=""
 profile_out=""
 profile_ext="profile_result"
 profile_race=0
+profile_record=0
 collation_opt_set=0
 # Directory that holds t/ and r/. Set with -T to run tests kept outside this directory.
 test_root="."
@@ -87,7 +88,11 @@ function help_message()
     -p <profile>: Run the tests with the global system variables in the TOML file <profile>
                   and compare the results with the default results in \"r/\", ignoring plan output.
                   Results and a report are written to \"profile-out/<profile-name>/\".
-                  Cannot be combined with -r or -P. See README.md.
+                  A test that has a result file for this profile, \"r/<test-name>.<profile-name>.result\",
+                  is compared with that file exactly instead.
+                  With -r <test-name>|all, record such a file for each test whose result under the
+                  profile differs from its default result.
+                  Cannot be combined with -P. See README.md.
 
     -T <dir>: Use the tests in \"<dir>/t\" and the results in \"<dir>/r\" instead of the ones here,
               for tests kept outside this repository. Works with -t, -r and -p.
@@ -241,9 +246,18 @@ if [[ "$test_root" != "." ]]; then
 fi
 
 if [[ -n "$profile" ]]; then
-    if [[ $record = 1 || "$runs_on_port" -ne 0 ]]; then
-        echo "Error: -p cannot be combined with -r or -P." >&2
+    if [[ "$runs_on_port" -ne 0 ]]; then
+        echo "Error: -p cannot be combined with -P." >&2
         exit 1
+    fi
+    # With -r, record result files for this profile instead of comparing.
+    if [[ $record = 1 ]]; then
+        profile_record=1
+        record=0
+        tests="$record_case"
+        if [[ "$tests" = "all" ]]; then
+            tests=""
+        fi
     fi
     if [[ ! -f "$profile" ]]; then
         echo "Error: profile file not found: $profile" >&2
@@ -615,11 +629,18 @@ if [[ $run_diagnostic_after_regular = 1 ]]; then
 fi
 
 if [[ -n "$profile" ]]; then
+    if [[ $profile_race = 1 ]]; then
+        echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
+    fi
+    if [[ $profile_record = 1 ]]; then
+        go run ./profiletest pin -profile "$profile" -baseline "$test_root/r" -actual "$profile_out/r" \
+            -tester-log "$profile_out/mysql_tester.log"
+        exit "$profile_race"
+    fi
     diff_status=0
     go run ./profiletest diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
         -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $tests || diff_status=$?
     if [[ $profile_race = 1 ]]; then
-        echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
         exit 1
     fi
     if [[ $diff_status -ne 0 ]]; then

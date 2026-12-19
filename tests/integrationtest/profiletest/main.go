@@ -43,6 +43,8 @@ func main() {
 		err = runVerify(os.Args[2:])
 	case "diff":
 		err = runDiff(os.Args[2:])
+	case "pin":
+		err = runPin(os.Args[2:])
 	default:
 		usage()
 	}
@@ -53,7 +55,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: profiletest <from-vars|init-sql|verify|diff> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: profiletest <from-vars|init-sql|verify|diff|pin> [flags]")
 	os.Exit(2)
 }
 
@@ -143,6 +145,30 @@ func runDiff(args []string) error {
 	}
 	if rep.failed() {
 		return fmt.Errorf("results under profile %q differ from the default results", p.name)
+	}
+	return nil
+}
+
+func runPin(args []string) error {
+	fs := flag.NewFlagSet("pin", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "profile TOML file")
+	baseDir := fs.String("baseline", "r", "directory of default .result files; profile result files are written here")
+	actualDir := fs.String("actual", "", "directory of .result files recorded under the profile")
+	testerLog := fs.String("tester-log", "", "mysql-tester output of the profile run")
+	_ = fs.Parse(args)
+	p, err := loadProfile(*profilePath)
+	if err != nil {
+		return err
+	}
+	written, same, err := pinResults(p, *baseDir, *actualDir, *testerLog)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nprofile %s: %d tests recorded\n", p.name, len(written)+len(same))
+	fmt.Printf("  %7d  same as the default result, no file needed\n", len(same))
+	fmt.Printf("  %7d  differ from the default result, file written\n", len(written))
+	for _, test := range written {
+		fmt.Println("    " + profileResultPath(*baseDir, test, p.name))
 	}
 	return nil
 }

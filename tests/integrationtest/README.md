@@ -126,8 +126,30 @@ Limits:
   session, so a profile cannot change them.
 - A statement that fails unexpectedly stops its test file; the rest of that
   file is not compared.
-- `-p` cannot be combined with `-r` or `-P`, and by default runs only with the
-  new collation enabled.
+- `-p` cannot be combined with `-P`, and by default runs only with the new
+  collation enabled.
+
+#### Result files for a profile
+
+When a profile is meant to change the output of a test, record the output it
+produces and keep it next to the default result:
+
+```sh
+./run-tests.sh -p profiles/example.toml -r all             # every test
+./run-tests.sh -p profiles/example.toml -r executor/union  # one test
+```
+
+A test whose result under the profile differs from its default result gets a
+file named `r/<test-name>.<profile-name>.result`, where `<profile-name>` is the
+profile's file name without `.toml`. A test whose result is the same gets no
+file, and a stale one is removed. The default result files are not modified.
+
+A later `./run-tests.sh -p <profile>` compares such a test with its own file,
+exactly, plan output included. Tests without one are still compared with the
+default result as described above. The same `.test` file therefore serves the
+default settings and every profile.
+
+Nothing is written when a test does not finish under the profile.
 
 ### Tests Outside This Directory
 
@@ -184,6 +206,8 @@ Usage: ./run-tests.sh [options]
     -p <profile>: Run the tests under a system variable profile and compare the results
         with the default results. See "System Variable Profiles" above.
         Example: ./run-tests.sh -p profiles/example.toml
+        With -r, record r/<test-name>.<profile-name>.result for each test whose
+        result differs from the default. See "Result files for a profile" above.
 
     -T <dir>: Use the tests in <dir>/t and the results in <dir>/r instead of the ones here.
         Works with -t, -r and -p. See "Tests Outside This Directory" above.
