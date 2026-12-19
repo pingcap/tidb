@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +459,52 @@ func TestShouldWriteSlowLog(t *testing.T) {
 		tk.MustExec(`set session tidb_slow_log_rules="cop_mvcc_read_amplification:10.01"`)
 		require.False(t, executor.ShouldWriteSlowLog(vardef.GlobalSlowLogRules.Load(), seVars, items))
 	})
+}
+
+func TestWriteSlowLogHintKeepsExecInfo(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec(`use test`)
+	tk.MustExec(`create table t(a int);`)
+	tk.MustExec(`insert into t values (1)`)
+
+	core, recorded := observer.New(zap.WarnLevel)
+	prev := logutil.SlowQueryLogger
+	logutil.SlowQueryLogger = zap.New(core)
+	defer func() { logutil.SlowQueryLogger = prev }()
+
+	slowLogOf := func(marker string) string {
+		for _, entry := range recorded.All() {
+			if strings.Contains(entry.Message, marker) {
+				return entry.Message
+			}
+		}
+		require.FailNow(t, "no slow log entry", marker)
+		return ""
+	}
+	queryTimeOf := func(msg string) float64 {
+		for line := range strings.SplitSeq(msg, "\n") {
+			if v, ok := strings.CutPrefix(line, "# Query_time: "); ok {
+				d, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				require.NoError(t, err)
+				return d
+			}
+		}
+		require.FailNow(t, "no Query_time in slow log", msg)
+		return 0
+	}
+
+	// The slow log threshold isn't reached, the hint forces the entry.
+	tk.MustQuery(`select /*+ WRITE_SLOW_LOG */ 'hint_a', a from t`).Check(testkit.Rows("hint_a 1"))
+	require.Contains(t, slowLogOf("hint_a"), "# Succ: true")
+
+	// Query_time is one of the effective rule fields here.
+	tk.MustExec(`set session tidb_slow_log_rules="Query_time:100"`)
+	tk.MustQuery(`select /*+ WRITE_SLOW_LOG */ 'hint_b', sleep(0.05), a from t`).Check(testkit.Rows("hint_b 0 1"))
+	msg := slowLogOf("hint_b")
+	require.Contains(t, msg, "# Succ: true")
+	require.GreaterOrEqual(t, queryTimeOf(msg), 0.05)
 }
 
 func TestWriteSlowLog(t *testing.T) {
