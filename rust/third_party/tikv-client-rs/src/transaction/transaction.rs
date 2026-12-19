@@ -761,7 +761,9 @@ struct CommitSettings {
     variables: Arc<Variables>,
     force_sync_log: bool,
     causal_consistency: bool,
-    scope: String,
+    /// Go `KVTxn.scope`: a string header in Go, so the global scope (every
+    /// transaction's unless one is set) is shared rather than copied.
+    scope: std::borrow::Cow<'static, str>,
     disk_full_option: kvrpcpb::DiskFullOpt,
     transaction_source: u64,
     session_id: u64,
@@ -789,7 +791,7 @@ impl Default for CommitSettings {
             variables: crate::kv::default_variables(),
             force_sync_log: false,
             causal_consistency: false,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             disk_full_option: kvrpcpb::DiskFullOpt::NotAllowedOnFull,
             transaction_source: 0,
             session_id: 0,
@@ -5571,7 +5573,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     pub fn set_scope(&mut self, scope: impl Into<String>) {
-        self.commit_settings.scope = scope.into();
+        self.commit_settings.scope = std::borrow::Cow::Owned(scope.into());
     }
 
     pub fn scope(&self) -> &str {
@@ -7854,7 +7856,7 @@ pub struct TransactionOptions {
     /// Priority carried by read and write request contexts.
     priority: Priority,
     /// Transaction timestamp scope retained by commit timestamp allocation.
-    scope: String,
+    scope: std::borrow::Cow<'static, str>,
     /// Optional caller-supplied start timestamp, matching root `tikv.WithStartTS`.
     start_timestamp: Option<Timestamp>,
     /// Optional pipelined transaction protocol.
@@ -7934,7 +7936,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_optimistic(),
             check_level: CheckLevel::Panic,
             priority: Priority::Normal,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             start_timestamp: None,
             pipelined: PipelinedTxnOptions::default(),
             heartbeat_option: HeartbeatOption::Managed,
@@ -7951,7 +7953,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_pessimistic(),
             check_level: CheckLevel::Panic,
             priority: Priority::Normal,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             start_timestamp: None,
             pipelined: PipelinedTxnOptions::default(),
             heartbeat_option: HeartbeatOption::Managed,
@@ -8016,7 +8018,7 @@ impl TransactionOptions {
 
     #[must_use]
     pub fn scope(mut self, scope: impl Into<String>) -> TransactionOptions {
-        self.scope = scope.into();
+        self.scope = std::borrow::Cow::Owned(scope.into());
         self
     }
 
@@ -8725,7 +8727,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 };
                 let error = result.as_ref().err().map(ToString::to_string);
                 let info = TxnInfo {
-                    txn_scope: self.settings.scope.clone(),
+                    txn_scope: self.settings.scope.to_string(),
                     start_ts: self.start_version.version(),
                     commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
                     txn_commit_mode: commit_mode.to_owned(),
