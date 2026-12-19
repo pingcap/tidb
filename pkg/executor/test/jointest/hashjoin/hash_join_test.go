@@ -18,8 +18,10 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/join"
@@ -1165,4 +1167,288 @@ func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
 	}
 	require.True(t, spilled)
 	tk.MustQuery(tuple).Check(want)
+}
+
+// orderPreservingHashJoinData builds a probe table with an index on the ordering column
+// and a small build table that only covers part of the probe side's join keys.
+func orderPreservingHashJoinData(t *testing.T, tk *testkit.TestKit) {
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists probe, build")
+	tk.MustExec("create table probe(a int, b int, key(b))")
+	tk.MustExec("create table build(a int, c int)")
+	probeRows := make([]string, 0, 20000)
+	for i := range 20000 {
+		probeRows = append(probeRows, fmt.Sprintf("(%d,%d)", i%50, i))
+	}
+	tk.MustExec("insert into probe values " + strings.Join(probeRows, ","))
+	buildRows := make([]string, 0, 40)
+	for i := range 40 {
+		buildRows = append(buildRows, fmt.Sprintf("(%d,%d)", i, i*10))
+	}
+	tk.MustExec("insert into build values " + strings.Join(buildRows, ","))
+	// The plans asserted below depend on the collected statistics. The statistics
+	// handle processes the table creation in the background and can do so after an
+	// ANALYZE, leaving the table with pseudo statistics, so analyze until they stick.
+	require.Eventually(t, func() bool {
+		tk.MustExec("analyze table probe, build")
+		for table, rowCount := range map[string]string{"probe": "20000.00", "build": "40.00"} {
+			rows := tk.MustQuery("explain select * from " + table).Rows()
+			last := rows[len(rows)-1]
+			if fmt.Sprint(last[1]) != rowCount || strings.Contains(fmt.Sprint(last[4]), "stats:pseudo") {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 100*time.Millisecond)
+}
+
+// requireOrderedBy checks that col of every returned row is non-decreasing, which is what
+// an order-preserving hash join promises the Limit above it.
+func requireOrderedBy(t *testing.T, rows [][]any, col int) {
+	sawValue := false
+	prev := 0
+	for i, row := range rows {
+		s := fmt.Sprintf("%v", row[col])
+		if s == "<nil>" {
+			// NULL sorts first in ascending order, so it must not follow a value.
+			require.Falsef(t, sawValue, "row %d breaks the ordering: NULL after %d", i, prev)
+			continue
+		}
+		var v int
+		_, err := fmt.Sscanf(s, "%d", &v)
+		require.NoError(t, err)
+		if sawValue {
+			require.LessOrEqualf(t, prev, v, "row %d breaks the ordering: %d after %d", i, v, prev)
+		}
+		prev = v
+		sawValue = true
+	}
+}
+
+// TestOrderPreservingHashJoin covers the hash join that serves ORDER BY from its probe
+// side instead of leaving a Sort above the join.
+func TestOrderPreservingHashJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+
+	var plan string
+	// The shapes the optimization is meant for: the ordering comes from the probe side and
+	// the parent only wants a few rows, so the Sort/TopN disappears.
+	for _, q := range []string{
+		"select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
+		"select /*+ hash_join(probe, build) */ probe.b from probe where probe.a in (select a from build) order by probe.b limit 10",
+		"select /*+ hash_join(probe, build) */ probe.b from probe where not exists (select 1 from build where build.a = probe.a) order by probe.b limit 10",
+	} {
+		plan = tk.MustQuery("explain " + q).String()
+		require.Containsf(t, plan, "keep probe order:true", "expected an order-preserving hash join for %s, got:\n%s", q, plan)
+		require.NotContainsf(t, plan, "TopN", "the TopN should be gone for %s, got:\n%s", q, plan)
+		requireOrderedBy(t, tk.MustQuery(q).Rows(), 0)
+	}
+
+	// A filter between the Limit and the join makes the join produce more rows than the
+	// Limit asks for; every one of them still has to come out.
+	q := "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a where build.c > 100 order by probe.b limit 2000"
+	require.Contains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+	rows := tk.MustQuery(q).Rows()
+	require.Len(t, rows, 2000)
+	requireOrderedBy(t, rows, 0)
+
+	// All probe workers run, and the rows must still be exactly the ones a TopN over an
+	// ordinary hash join returns, whether the Limit stops inside the first small probe
+	// fetch or only after most of the probe side has been read.
+	plan = tk.MustQuery("explain analyze select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10").String()
+	require.Contains(t, plan, "keep probe order:true")
+	require.Contains(t, plan, "probe:{concurrency:5")
+	for _, limit := range []int{1, 31, 33, 1025, 9000, 15999, 20000} {
+		q := fmt.Sprintf("select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit %d", limit)
+		tk.MustExec("set @@tidb_hash_join_version = 'legacy'")
+		want := tk.MustQuery(q).Rows()
+		tk.MustExec("set @@tidb_hash_join_version = 'optimized'")
+		if limit <= 1025 {
+			require.Contains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+		}
+		for range 5 {
+			require.Equal(t, want, tk.MustQuery(q).Rows(), "limit %d", limit)
+		}
+	}
+}
+
+// TestOrderPreservingHashJoinFanOut covers duplicate build keys: every matching probe row
+// joins 60 build rows, so one probe chunk fills several result chunks and the worker sends
+// full chunks while it is still inside that probe chunk. The Limit stops at every position
+// of that fan-out: inside a probe row's matches, at their end, and across result chunks.
+func TestOrderPreservingHashJoinFanOut(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+	const fanOut = 60
+	tk.MustExec("create table dup(a int, c int)")
+	dupRows := make([]string, 0, 40*fanOut)
+	for a := range 40 {
+		for j := range fanOut {
+			dupRows = append(dupRows, fmt.Sprintf("(%d,%d)", a, a*1000+j))
+		}
+	}
+	tk.MustExec("insert into dup values " + strings.Join(dupRows, ","))
+	tk.MustExec("analyze table dup")
+
+	// The matching probe rows in order: probe.b = i has probe.a = i % 50, and dup holds
+	// the keys below 40.
+	matching := make([]int, 0, 16000)
+	for b := range 20000 {
+		if b%50 < 40 {
+			matching = append(matching, b)
+		}
+	}
+	check := func(limit int) {
+		q := fmt.Sprintf("select /*+ hash_join(probe, dup) */ probe.b, probe.a, dup.c from probe join dup on probe.a = dup.a order by probe.b limit %d", limit)
+		plan := tk.MustQuery("explain " + q).String()
+		require.Containsf(t, plan, "keep probe order:true", "limit %d:\n%s", limit, plan)
+		require.NotContainsf(t, plan, "TopN", "limit %d:\n%s", limit, plan)
+		for range 3 {
+			rows := tk.MustQuery(q).Rows()
+			require.Len(t, rows, limit)
+			requireOrderedBy(t, rows, 0)
+			// Group by probe row: the groups are the matching probe rows in order, every
+			// group but the last is complete, and no build row repeats inside a group.
+			group, seen := -1, map[string]struct{}{}
+			for i, row := range rows {
+				b, err := strconv.Atoi(row[0].(string))
+				require.NoError(t, err)
+				if i%fanOut == 0 {
+					group++
+					seen = map[string]struct{}{}
+				}
+				require.Equalf(t, matching[group], b, "limit %d, row %d", limit, i)
+				a, c := row[1].(string), row[2].(string)
+				require.Equal(t, strconv.Itoa(b%50), a)
+				cv, err := strconv.Atoi(c)
+				require.NoError(t, err)
+				require.Equalf(t, b%50, cv/1000, "limit %d, row %d", limit, i)
+				require.Less(t, cv%1000, fanOut)
+				require.NotContainsf(t, seen, c, "limit %d, row %d: build row returned twice", limit, i)
+				seen[c] = struct{}{}
+			}
+		}
+	}
+	limits := []int{1, fanOut - 1, fanOut, fanOut + 1, 1023, 1024, 1025, 1500, 5000, 32 * fanOut, 32*fanOut + 7, 100000}
+	for _, limit := range limits {
+		check(limit)
+	}
+	// Small chunks: many more result chunks per probe chunk.
+	tk.MustExec("set @@tidb_max_chunk_size = 32")
+	for _, limit := range limits {
+		check(limit)
+	}
+}
+
+// TestOrderPreservingHashJoinCachedPlan checks that a cached plan which keeps the probe order
+// still returns ordered rows after the session switches to the legacy hash join, which
+// does not preserve that order.
+func TestOrderPreservingHashJoinCachedPlan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+
+	q := "select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit ?"
+	tk.MustExec("set @@tidb_hash_join_version = 'optimized'")
+	tk.MustExec("prepare st from '" + q + "'")
+	tk.MustExec("set @n = 1025")
+	want := tk.MustQuery("execute st using @n").Rows()
+	require.Len(t, want, 1025)
+	requireOrderedBy(t, want, 0)
+	tk.MustQuery("execute st using @n").Check(want)
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	require.Contains(t, tk.MustQuery("explain "+strings.Replace(q, "?", "1025", 1)).String(), "keep probe order:true")
+
+	tk.MustExec("set @@tidb_hash_join_version = 'legacy'")
+	for range 10 {
+		tk.MustQuery("execute st using @n").Check(want)
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	}
+}
+
+// TestOrderPreservingHashJoinRejected pins the cases the planner must not claim it can
+// order, because the executor that would run them does not preserve the probe order.
+func TestOrderPreservingHashJoinRejected(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+
+	for _, tc := range []struct {
+		name string
+		prep string
+		sql  string
+	}{
+		{
+			// Hash join v1 has no order-preserving probe at all.
+			name: "hash join v1",
+			prep: "set @@tidb_hash_join_version = 'legacy'",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 3000",
+		},
+		{
+			// NullEQ keys are not supported by v2, so this falls back to v1.
+			name: "null-safe equal",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a <=> build.a order by probe.b limit 3000",
+		},
+		{
+			// A cartesian join has no equal conditions, which v2 does not support either.
+			name: "cartesian join",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a > build.a order by probe.b limit 3000",
+		},
+		{
+			// outerJoinProbe appends a batch's null-extended rows after that batch's
+			// matched rows, so probe order does not survive an outer join.
+			name: "left outer join",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe left join build on probe.a = build.a order by probe.b limit 3000",
+		},
+		{
+			// Without a limit the probe side is read to the end anyway, so there is
+			// nothing to gain from giving up probe parallelism.
+			name: "no limit",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			if tc.prep != "" {
+				tk.MustExec(tc.prep)
+			}
+			plan := tk.MustQuery("explain " + tc.sql).String()
+			require.NotContainsf(t, plan, "keep probe order:true",
+				"%s must not be planned as an order-preserving hash join, got:\n%s", tc.name, plan)
+			requireOrderedBy(t, tk.MustQuery(tc.sql).Rows(), 0)
+		})
+	}
+}
+
+// TestOrderPreservingHashJoinOuterBuild makes sure a build side that is also the outer
+// side keeps emitting all of its unmatched rows: that scan is split across Concurrency
+// workers, while an order-preserving join only runs one of them.
+func TestOrderPreservingHashJoinOuterBuild(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists big, small")
+	tk.MustExec("create table big(a int, b int)")
+	tk.MustExec("create table small(a int, c int, key(c))")
+	bigRows := make([]string, 0, 20000)
+	for i := range 20000 {
+		bigRows = append(bigRows, fmt.Sprintf("(%d,%d)", i, i))
+	}
+	tk.MustExec("insert into big values " + strings.Join(bigRows, ","))
+	smallRows := make([]string, 0, 3000)
+	for i := range 3000 {
+		smallRows = append(smallRows, fmt.Sprintf("(%d,%d)", i, i))
+	}
+	tk.MustExec("insert into small values " + strings.Join(smallRows, ","))
+	tk.MustExec("analyze table big, small")
+
+	q := "select /*+ hash_join(big, small), hash_join_build(big) */ small.c, big.b from big left join small on big.a = small.a order by small.c limit 20000"
+	require.NotContains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+	rows := tk.MustQuery(q).Rows()
+	require.Len(t, rows, 20000)
+	requireOrderedBy(t, rows, 0)
 }

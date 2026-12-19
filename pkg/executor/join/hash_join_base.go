@@ -65,6 +65,33 @@ type probeSideTupleFetcherBase struct {
 	requiredRows       int64
 	joinResultChannel  chan *hashjoinWorkerResult
 	buildSuccess       bool
+
+	// pace, when set, limits how far the fetcher reads ahead of the consumer.
+	pace *probeFetchPace
+	// beforeDispatch, when set, is called in fetch order just before a probe chunk is
+	// handed to the join worker that owns the chunk. Returning false stops the fetcher.
+	beforeDispatch func(workerID uint) bool
+}
+
+// probeFetchPace makes the probe fetcher start small and grow. An order-preserving join
+// sits under a parent that stops early, so fetching full chunks for every join worker
+// from the start would read rows nobody asks for. The fetch size doubles from rows up to
+// the max chunk size with one probe chunk outstanding at a time; after that the number
+// of probe chunks that may be outstanding grows by one for every chunk the consumer
+// finishes, up to maxWindow. Read-ahead therefore only widens while the consumer keeps
+// asking for more.
+type probeFetchPace struct {
+	rows      int
+	window    int
+	maxWindow int
+	// fetched counts the probe chunks fetched so far, and lastDrained is the value of
+	// drained seen at the previous fetch; only the fetcher touches them.
+	fetched     int64
+	lastDrained int64
+	// drained counts the probe chunks whose results the consumer has taken completely.
+	// The consumer adds to it and then makes a non-blocking send on notify.
+	drained *atomic.Int64
+	notify  <-chan struct{}
 }
 
 func (fetcher *probeSideTupleFetcherBase) initializeForProbeBase(concurrency uint, joinResultChannel chan *hashjoinWorkerResult) {
@@ -80,8 +107,9 @@ func (fetcher *probeSideTupleFetcherBase) initializeForProbeBase(concurrency uin
 	fetcher.probeChkResourceCh = make(chan *probeChkResource, concurrency)
 	for i := range concurrency {
 		fetcher.probeChkResourceCh <- &probeChkResource{
-			chk:  exec.NewFirstChunk(fetcher.ProbeSideExec),
-			dest: fetcher.probeResultChs[i],
+			chk:      exec.NewFirstChunk(fetcher.ProbeSideExec),
+			dest:     fetcher.probeResultChs[i],
+			workerID: i,
 		}
 	}
 	fetcher.joinResultChannel = joinResultChannel
@@ -153,6 +181,24 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 		required := int(atomic.LoadInt64(&fetcher.requiredRows))
 		probeSideResource.chk.SetRequiredRows(required, maxChunkSize)
 	}
+	if p := fetcher.pace; p != nil {
+		for p.fetched-p.drained.Load() >= int64(p.window) {
+			select {
+			case <-hashJoinCtx.closeCh:
+				return nil
+			case <-p.notify:
+			}
+		}
+		p.fetched++
+		probeSideResource.chk.SetRequiredRows(p.rows, maxChunkSize)
+		drained := p.drained.Load()
+		if p.rows < maxChunkSize {
+			p.rows = min(p.rows*2, maxChunkSize)
+		} else {
+			p.window = min(p.window+int(drained-p.lastDrained), p.maxWindow)
+		}
+		p.lastDrained = drained
+	}
 	return probeSideResource
 }
 
@@ -202,6 +248,9 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 			return
 		}
 
+		if fetcher.beforeDispatch != nil && !fetcher.beforeDispatch(probeSideResource.workerID) {
+			return
+		}
 		probeSideResource.dest <- probeSideResult
 	}
 }
@@ -379,4 +428,6 @@ func (w *buildWorkerBase) fetchBuildSideRows(ctx context.Context, hashJoinCtx *h
 type probeChkResource struct {
 	chk  *chunk.Chunk
 	dest chan<- *chunk.Chunk
+	// workerID is the join worker that reads from dest.
+	workerID uint
 }
