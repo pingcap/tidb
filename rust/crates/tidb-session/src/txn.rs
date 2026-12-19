@@ -72,7 +72,7 @@ pub type SnapshotSchemaProvider =
 /// its reads go through the statement's snapshot.
 pub(crate) struct TxnCtx {
     /// Go `TransactionContext.LockExpire`, shared with the client TTL manager.
-    lock_expire: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) lock_expire: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The mode the transaction opened in, resolved from the `BEGIN` keyword
     /// and `@@tidb_txn_mode` exactly as Go resolves it (`TxnCtx.IsPessimistic`).
     mode: SessionTxnMode,

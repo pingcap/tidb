@@ -451,6 +451,128 @@ thread_local! {
     static EMPTY_INDEX_NAMES: Arc<[String]> = Arc::from(Vec::new());
 }
 
+/// What a statement start evicts from the process row (the plans and
+/// renders of two statements back) and what a finished statement leaves
+/// (its own plan and runtime statistics): held until the connection has
+/// flushed the response, as Go's collector frees them off the request path.
+#[derive(Default)]
+pub struct EvictedPlans {
+    plans: Vec<StoredPlan>,
+    briefs: Vec<BriefPlan>,
+    explain_rows: Vec<Arc<Vec<Vec<String>>>>,
+}
+
+impl EvictedPlans {
+    /// Holds `plan` until [`Self::clear`].
+    pub fn push(&mut self, plan: Option<StoredPlan>) {
+        self.plans.extend(plan);
+    }
+
+    /// Frees everything held.
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.briefs.clear();
+        self.explain_rows.clear();
+    }
+
+    fn push_brief(&mut self, brief: BriefPlan) {
+        if !matches!(brief.0, BriefPlanState::Empty) {
+            self.briefs.push(brief);
+        }
+    }
+}
+
+impl ProcessPlanInfo {
+    /// Go `SetProcessInfo` as a statement starts, in place: a statement
+    /// that published a plan (or an EXPLAIN marker) becomes the previous
+    /// one, a planless one keeps the last valid plan, and everything of the
+    /// current statement goes back to its default. What leaves the row goes
+    /// to `evicted`.
+    pub fn begin_statement(&mut self, evicted: &mut EvictedPlans) {
+        // Destructured so a new field cannot be left out of the reset.
+        let Self {
+            brief_binary_plan,
+            brief_plan_source,
+            previous_brief_binary_plan,
+            redact_plan_values,
+            plan_explain_rows,
+            previous_redact_plan_values,
+            previous_plan_explain_rows,
+            in_execute,
+            previous_in_execute,
+            plan_retained,
+            normalized_plan,
+            plan_digest,
+            is_fast_plan,
+            table_ids,
+            index_names,
+            is_ddl_job_in_queue,
+            stats_info,
+            previous_stats_info,
+            max_execution_time,
+            execution_started,
+            plan,
+            stmt_plan,
+            previous_plan,
+            runtime_stats_coll,
+            previous_runtime_stats_coll,
+            stmt_runtime_stats_coll,
+            statement_memory,
+            explain_marker,
+            previous_explain,
+            used_stats,
+            is_sync_stats_failed,
+            is_tiflash,
+            plan_source,
+            runaway_rule_kill_action,
+        } = self;
+        if plan.is_some() || *explain_marker {
+            evicted.push(std::mem::replace(previous_plan, plan.take()));
+            evicted.push(std::mem::replace(previous_runtime_stats_coll, runtime_stats_coll.take()));
+            *previous_explain = *explain_marker;
+            evicted.push_brief(std::mem::replace(previous_brief_binary_plan, std::mem::take(brief_binary_plan)));
+            *previous_in_execute = *in_execute;
+            *previous_redact_plan_values = *redact_plan_values;
+            evicted.explain_rows.extend(std::mem::replace(previous_plan_explain_rows, plan_explain_rows.take()));
+            std::mem::swap(previous_stats_info, stats_info);
+        }
+        evicted.push(plan.take());
+        evicted.push(runtime_stats_coll.take());
+        evicted.push(stmt_plan.take());
+        evicted.push(stmt_runtime_stats_coll.take());
+        evicted.push(statement_memory.take());
+        evicted.push_brief(std::mem::take(brief_binary_plan));
+        evicted.explain_rows.extend(plan_explain_rows.take());
+        stats_info.clear();
+        *brief_plan_source = None;
+        *redact_plan_values = false;
+        *in_execute = false;
+        *plan_retained = false;
+        if !normalized_plan.is_empty() {
+            *normalized_plan = tidb_hack::shared::empty_str();
+        }
+        if !plan_digest.is_empty() {
+            *plan_digest = tidb_hack::shared::empty_str();
+        }
+        *is_fast_plan = false;
+        if !table_ids.is_empty() {
+            *table_ids = EMPTY_TABLE_IDS.with(Arc::clone);
+        }
+        if !index_names.is_empty() {
+            *index_names = EMPTY_INDEX_NAMES.with(Arc::clone);
+        }
+        *is_ddl_job_in_queue = false;
+        *max_execution_time = 0;
+        *execution_started = None;
+        *explain_marker = false;
+        *used_stats = Default::default();
+        *is_sync_stats_failed = false;
+        *is_tiflash = false;
+        *plan_source = None;
+        *runaway_rule_kill_action = None;
+    }
+}
+
 impl Default for ProcessPlanInfo {
     fn default() -> Self {
         Self {
@@ -506,5 +628,81 @@ impl std::fmt::Debug for RunawayRuleKillAction {
 impl PartialEq for RunawayRuleKillAction {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(test)]
+mod begin_statement_tests {
+    use super::*;
+
+    fn stored(value: u64) -> (StoredPlan, std::sync::Weak<u64>) {
+        let plan = Arc::new(value);
+        let watch = Arc::downgrade(&plan);
+        (StoredPlan::new(plan), watch)
+    }
+
+    /// Go `SetProcessInfo`: a statement that published a plan becomes the
+    /// previous one (its plan, render, stats and flags), the one before it
+    /// leaves the row, and every current field returns to its default; the
+    /// evicted values live until the response is flushed.
+    #[test]
+    fn a_statement_start_rotates_a_published_plan_in_place() {
+        let mut info = ProcessPlanInfo::default();
+        let (current, current_watch) = stored(1);
+        let (older, older_watch) = stored(2);
+        let (own, own_watch) = stored(3);
+        info.plan = Some(current);
+        info.previous_plan = Some(older);
+        info.stmt_plan = Some(own);
+        info.brief_binary_plan = BriefPlan::text("brief".to_owned());
+        info.in_execute = true;
+        info.redact_plan_values = true;
+        info.plan_explain_rows = Some(Arc::new(vec![vec!["row".to_owned()]]));
+        info.stats_info.insert("t".to_owned(), 7);
+        info.previous_stats_info.insert("old".to_owned(), 1);
+        info.normalized_plan = "plan".into();
+        info.plan_digest = "digest".into();
+        info.table_ids = Arc::from(vec![5]);
+        info.execution_started = Some((std::time::Instant::now(), chrono::Utc::now()));
+        info.max_execution_time = 9;
+
+        let mut evicted = EvictedPlans::default();
+        info.begin_statement(&mut evicted);
+
+        assert_eq!(info.previous_plan.as_ref().and_then(StoredPlan::get::<u64>).as_deref(), Some(&1));
+        assert!(info.plan.is_none() && info.stmt_plan.is_none());
+        assert!(info.brief_binary_plan.is_empty() && !info.previous_brief_binary_plan.is_empty());
+        assert!(info.previous_in_execute && info.previous_redact_plan_values);
+        assert!(!info.in_execute && !info.redact_plan_values);
+        assert_eq!(info.previous_plan_explain_rows.as_deref(), Some(&vec![vec!["row".to_owned()]]));
+        assert!(info.plan_explain_rows.is_none());
+        assert_eq!(info.previous_stats_info.get("t"), Some(&7));
+        assert!(info.stats_info.is_empty());
+        assert!(info.normalized_plan.is_empty() && info.plan_digest.is_empty() && info.table_ids.is_empty());
+        assert!(info.execution_started.is_none() && info.max_execution_time == 0);
+        assert!(current_watch.upgrade().is_some());
+        assert!(older_watch.upgrade().is_some() && own_watch.upgrade().is_some(), "freed before the response");
+        evicted.clear();
+        assert!(older_watch.upgrade().is_none() && own_watch.upgrade().is_none());
+        assert!(current_watch.upgrade().is_some(), "the previous plan stays on the row");
+    }
+
+    /// A planless statement (a binary EXECUTE, a failure before planning)
+    /// keeps the last valid plan as the previous one.
+    #[test]
+    fn a_planless_statement_keeps_the_last_valid_plan() {
+        let mut info = ProcessPlanInfo::default();
+        let (older, older_watch) = stored(2);
+        info.previous_plan = Some(older);
+        info.previous_stats_info.insert("old".to_owned(), 1);
+        info.previous_in_execute = true;
+        info.stats_info.insert("t".to_owned(), 7);
+        let mut evicted = EvictedPlans::default();
+        info.begin_statement(&mut evicted);
+        evicted.clear();
+        assert!(older_watch.upgrade().is_some());
+        assert_eq!(info.previous_stats_info.get("old"), Some(&1));
+        assert!(info.previous_in_execute);
+        assert!(info.stats_info.is_empty());
     }
 }

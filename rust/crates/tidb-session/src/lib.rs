@@ -2391,44 +2391,16 @@ impl Session {
     pub(crate) fn begin_process_plan_info(&mut self) {
         self.current_plan_nil = self.binary_prepared_execution;
         {
-            let mut cell = self
-                .process_plan_info
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A session no connection drives (an internal one) never
+            // releases: what the previous statement left goes now.
+            self.statement_handles.deferred_plans.clear();
             // Go `SetProcessInfo` keeps the last valid plan while a
             // statement's plan is nil (a binary EXECUTE, a statement that
             // failed before it planned); any other plan replaces it.
-            let mut previous = std::mem::take(&mut *cell);
-            let mut evicted = tidb_stmtctx::process_plan::ProcessPlanInfo::default();
-            if previous.plan.is_some() || previous.explain_marker {
-                evicted.previous_plan = std::mem::replace(&mut previous.previous_plan, previous.plan.take());
-                evicted.previous_runtime_stats_coll = std::mem::replace(
-                    &mut previous.previous_runtime_stats_coll,
-                    previous.runtime_stats_coll.take(),
-                );
-                previous.previous_explain = previous.explain_marker;
-                previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
-                previous.previous_in_execute = previous.in_execute;
-                previous.previous_redact_plan_values = previous.redact_plan_values;
-                previous.previous_plan_explain_rows = previous.plan_explain_rows.take();
-                evicted.previous_stats_info =
-                    std::mem::replace(&mut previous.previous_stats_info, std::mem::take(&mut previous.stats_info));
-            }
-            cell.previous_plan = previous.previous_plan.take();
-            cell.previous_brief_binary_plan = std::mem::take(&mut previous.previous_brief_binary_plan);
-            cell.previous_in_execute = previous.previous_in_execute;
-            cell.previous_redact_plan_values = previous.previous_redact_plan_values;
-            cell.previous_plan_explain_rows = previous.previous_plan_explain_rows.take();
-            cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
-            cell.previous_stats_info = std::mem::take(&mut previous.previous_stats_info);
-            cell.previous_explain = previous.previous_explain;
-            drop(cell);
-            // A session no connection drives (an internal one) never
-            // releases: what the previous statement left goes now.
-            self.statement_handles.deferred_drops.clear();
-            self.statement_handles.deferred_plans.clear();
-            self.statement_handles.deferred_drops.push(evicted);
-            self.statement_handles.deferred_drops.push(previous);
+            self.process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_statement(&mut self.statement_handles.deferred_plans);
         }
     }
 
@@ -2436,7 +2408,6 @@ impl Session {
     /// the connection calls it once a response is flushed, before it waits
     /// for the next command.
     pub fn release_deferred_drops(&mut self) {
-        self.statement_handles.deferred_drops.clear();
         self.statement_handles.deferred_plans.clear();
         tidb_goruntime::deferred_drop::drain();
     }
@@ -4541,14 +4512,15 @@ pub(crate) struct StatementHandles {
     /// The recorder into [`Self::stmt_related_table_ids`].
     related_table_ids_recorder: tidb_variable::MdlRelatedTableRecorder,
     /// What a statement evicted and nothing reads again (the process row's
-    /// plan and runtime stats from two statements back), released once its
+    /// plan and runtime stats from two statements back, a finished
+    /// statement's own plan and runtime statistics), released once its
     /// response is flushed ([`Session::release_deferred_drops`]): Go's
     /// collector frees them off the request path, and freeing them here as
     /// the next statement starts cost ~3 us of its latency.
-    deferred_drops: Vec<tidb_stmtctx::process_plan::ProcessPlanInfo>,
-    /// A finished statement's own plan and runtime statistics, released with
-    /// [`Self::deferred_drops`].
-    deferred_plans: Vec<tidb_stmtctx::StoredPlan>,
+    deferred_plans: tidb_stmtctx::process_plan::EvictedPlans,
+    /// The statement taggers last published to the KV context, before and
+    /// after planning: the next statement with the same digest reuses one.
+    pub(crate) statement_taggers: std::cell::RefCell<[Option<Arc<crate::observation::SessionStatementTagger>>; 2]>,
     /// The statement contexts' callbacks over session-lifetime cells, built
     /// on a statement's first use and dropped when the session replaces an
     /// input: Go's statement reaches the same cells through the session, so
@@ -4597,8 +4569,8 @@ impl Default for StatementHandles {
             related_table_ids_recorder: std::sync::Arc::new(move |id| {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
-            deferred_drops: Vec::new(),
-            deferred_plans: Vec::new(),
+            deferred_plans: Default::default(),
+            statement_taggers: Default::default(),
             builtin_function_usage_inc: std::sync::OnceLock::new(),
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),

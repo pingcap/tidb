@@ -431,7 +431,7 @@ impl Session {
             &observation.exec_details,
             &observation.normalized,
             &observation.digest,
-            Some(Arc::clone(&self.process_plan_info)),
+            Some(&self.process_plan_info),
         );
     }
 
@@ -445,21 +445,37 @@ impl Session {
         exec_details: &Arc<tikv_client::util::ExecDetails>,
         normalized: &str,
         digest: &tidb_parser::Digest,
-        plan: Option<Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
+        plan: Option<&Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
     ) {
         // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
         // Shared: the digest is one reference, not a copy per tagger.
-        let sql_digest = (!normalized.is_empty()).then(|| digest.clone());
+        let sql_digest = (!normalized.is_empty()).then_some(digest);
         let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
-        let tagger: Arc<dyn tidb_kv::StatementTagger> = Arc::new(SessionStatementTagger {
-            keyspace_name,
-            sql_digest,
-            plan: plan.as_ref().map(Arc::downgrade),
-        });
+        // A tagger holds nothing but these values (the plan digest is read
+        // from the session's cell when a request is tagged), so the one the
+        // previous statement with the same digest published serves again.
+        let tagger: Arc<dyn tidb_kv::StatementTagger> = {
+            let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
+            let slot = &mut taggers[usize::from(plan.is_some())];
+            match slot {
+                Some(tagger) if tagger.keyspace_name == keyspace_name && tagger.sql_digest.as_ref() == sql_digest => {
+                    Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>
+                }
+                _ => {
+                    let tagger = Arc::new(SessionStatementTagger {
+                        keyspace_name,
+                        sql_digest: sql_digest.cloned(),
+                        plan: plan.map(Arc::downgrade),
+                    });
+                    *slot = Some(Arc::clone(&tagger));
+                    tagger
+                }
+            }
+        };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
         // activation.
@@ -467,27 +483,50 @@ impl Session {
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
         // Go `newLockCtx`: `seVars.EnableSharedLockUpgrade`.
         let allow_shared_lock_upgrade = self.vars.enable_shared_lock_upgrade();
+        let killed = &self.sql_killer().signal;
+        let lock_expired = self.txn_ctx.as_ref().map(|ctx| &ctx.lock_expire);
+        let caller_context = tikv_client::trace::current_trace_context();
+        // Every field is the statement's own, assigned in place: a handle
+        // the previous statement already published is kept, not recounted.
         self.statement_kv_context.update(|context| {
-            let request_source_type = user_source.then(|| source_type.clone());
-            *context = tidb_kv::StatementKvContext {
-                caller_context: Some(tikv_client::trace::current_trace_context()),
-                session_id: self.vars.connection_id,
-                killed: Some(Arc::clone(&self.sql_killer().signal)),
-                lock_expired: self.txn_lock_expire(),
-                lock_wait_start: None,
-                max_execution_deadline: None,
-                ru_details: Some(Arc::clone(ru_details)),
-                exec_details: Some(Arc::clone(exec_details)),
-                txn_start_ts: None,
-                resource_group_tagger: Some(Arc::clone(&tagger)),
-                pessimistic_lock_resource_group_tagger: Some(tagger),
-                commit_details: Some(Arc::clone(&self.statement_commit_details)),
+            let tidb_kv::StatementKvContext {
+                caller_context: context_caller,
+                session_id,
+                killed: context_killed,
+                lock_expired: context_lock_expired,
+                lock_wait_start,
+                max_execution_deadline,
+                ru_details: context_ru,
+                exec_details: context_exec,
+                txn_start_ts,
+                resource_group_tagger,
+                pessimistic_lock_resource_group_tagger,
+                commit_details,
                 request_source_type,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
-                resource_group_name: None,
-                allow_shared_lock_upgrade,
-            };
+                resource_group_name,
+                allow_shared_lock_upgrade: context_shared_lock_upgrade,
+            } = context;
+            *context_caller = Some(caller_context);
+            *session_id = self.vars.connection_id;
+            keep_or_set(context_killed, Some(killed));
+            keep_or_set(context_lock_expired, lock_expired);
+            *lock_wait_start = None;
+            *max_execution_deadline = None;
+            keep_or_set(context_ru, Some(ru_details));
+            keep_or_set(context_exec, Some(exec_details));
+            *txn_start_ts = None;
+            keep_or_set(resource_group_tagger, Some(&tagger));
+            keep_or_set(pessimistic_lock_resource_group_tagger, Some(&tagger));
+            keep_or_set(commit_details, Some(&self.statement_commit_details));
+            match (user_source, request_source_type.as_ref()) {
+                (true, Some(current)) if current == source_type => {}
+                (true, _) => *request_source_type = Some(source_type.clone()),
+                (false, _) => *request_source_type = None,
+            }
+            *resource_group_name = None;
+            *context_shared_lock_upgrade = allow_shared_lock_upgrade;
         });
     }
 
@@ -885,7 +924,8 @@ impl Session {
             cell.plan_source = None;
             (cell.stmt_plan.take(), cell.stmt_runtime_stats_coll.take())
         };
-        self.statement_handles.deferred_plans.extend(plan.into_iter().chain(runtime_stats));
+        self.statement_handles.deferred_plans.push(plan);
+        self.statement_handles.deferred_plans.push(runtime_stats);
     }
 
     fn publish_statement_observation_inner(
@@ -1642,7 +1682,7 @@ where
 
 /// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
 /// keyspace, SQL digest and plan digest.
-struct SessionStatementTagger {
+pub(crate) struct SessionStatementTagger {
     keyspace_name: Option<&'static [u8]>,
     /// Go `StatementContext.SQLDigest`: none for a statement with no
     /// normalized text.
@@ -1685,6 +1725,15 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());
         tagger.encode_tag_with_key(key)
+    }
+}
+
+/// Sets `slot` to `value`, keeping the handle it holds when it is the same
+/// one.
+fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
+    match (slot.as_ref(), value) {
+        (Some(current), Some(value)) if Arc::ptr_eq(current, value) => {}
+        _ => *slot = value.map(Arc::clone),
     }
 }
 
