@@ -76,6 +76,10 @@ pub struct StatementVarSnapshot {
     connection_charset: std::sync::Arc<str>,
     connection_collation: std::sync::Arc<str>,
     default_collation_for_utf8mb4: std::sync::Arc<str>,
+    /// The session scope this generation's statements share (see
+    /// [`tidb_sessionctx::StmtSessionScope`]), built by the first statement
+    /// that needs it.
+    session_scope: std::sync::OnceLock<Arc<tidb_sessionctx::StmtSessionScope>>,
     allow_write_row_id: bool,
     sysdate_is_now: bool,
     timestamp: Option<f64>,
@@ -1232,6 +1236,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .and_then(|value| crate::BlockEncryptionMode::parse(&value))
                 .unwrap_or_default();
         let mut snapshot = StatementVarSnapshot {
+            session_scope: std::sync::OnceLock::new(),
             stmt_vars: Arc::default(),
             generation,
 
@@ -1794,9 +1799,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let string_type_flags = snapshot
             .string_type_flags
             .with_skip_utf8mb4_check(!check_mb4);
-        let connection_charset = snapshot.connection_charset.clone();
-        let connection_collation = snapshot.connection_collation.clone();
-        let default_collation_for_utf8mb4 = snapshot.default_collation_for_utf8mb4.clone();
         let zone = snapshot.time_zone.clone();
         let sql_mode = snapshot.sql_mode;
         let stats_load_sync_wait_ms = snapshot.stats_load_sync_wait_ms;
@@ -1848,16 +1850,18 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         // Go's TiFlash fallback re-runs a statement with TiFlash deleted from
         // `IsolationReadEngines`.
-        let isolation_read_engines: Arc<str> = if self.tiflash_fallback() {
-            snapshot
-                .isolation_read_engines
-                .split(',')
-                .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
-                .collect::<Vec<_>>()
-                .join(",")
-                .into()
+        let fallback_isolation_read_engines: Option<Arc<str>> = if self.tiflash_fallback() {
+            Some(
+                snapshot
+                    .isolation_read_engines
+                    .split(',')
+                    .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            )
         } else {
-            Arc::clone(&snapshot.isolation_read_engines)
+            None
         };
         let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
         let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
@@ -1912,10 +1916,39 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
         let privilege_checks = self.statement_privilege_checks();
+        // The session scope: this generation's handle while the statement's
+        // resource group and engines are the ones it was built with (one
+        // reference count, not one per value), else a new one.
+        let resource_group = self.active_resource_group();
+        let fresh_scope = |isolation_read_engines: Arc<str>| {
+            Arc::new(tidb_sessionctx::StmtSessionScope {
+                tiflash_compute_dispatch_policy: Arc::clone(&snapshot.extra.tiflash_compute_dispatch_policy),
+                resource_group_name: match resource_group {
+                    "default" => tidb_sessionctx::default_resource_group_name(),
+                    name => name.into(),
+                },
+                isolation_read_engines,
+                connection_charset: Arc::clone(&snapshot.connection_charset),
+                connection_collation: Arc::clone(&snapshot.connection_collation),
+                default_collation_for_utf8mb4: Arc::clone(&snapshot.default_collation_for_utf8mb4),
+            })
+        };
+        let scope = match fallback_isolation_read_engines {
+            Some(engines) => fresh_scope(engines),
+            None => {
+                let shared = snapshot
+                    .session_scope
+                    .get_or_init(|| fresh_scope(Arc::clone(&snapshot.isolation_read_engines)));
+                if &*shared.resource_group_name == resource_group {
+                    Arc::clone(shared)
+                } else {
+                    fresh_scope(Arc::clone(&snapshot.isolation_read_engines))
+                }
+            }
+        };
         let session_state = crate::StmtContextSessionState {
             mpp_query_info: Arc::clone(&self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
-            tiflash_compute_dispatch_policy: snapshot.extra.tiflash_compute_dispatch_policy.clone(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
             kv_exec_counter: self.statement_kv_exec_counter(),
@@ -1933,15 +1966,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             txn_store: self.txn_store(),
             shared: Arc::clone(self.stmt_ctx_shared()),
             sequences: Some(self.sequence_snapshot()),
-            resource_group_name: match self.active_resource_group() {
-                "default" => tidb_sessionctx::default_resource_group_name(),
-                name => name.into(),
-            },
-            isolation_read_engines,
+            scope,
             select_limit: snapshot.select_limit,
-            connection_charset,
-            connection_collation,
-            default_collation_for_utf8mb4,
             dynamic_privilege: privilege_checks.dynamic,
             schema_read_only_write: privilege_checks.schema_read_only_write,
             sequence_read_only_check: self.sequence_read_only_check(),

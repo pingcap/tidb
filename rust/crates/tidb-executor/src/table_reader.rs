@@ -138,7 +138,10 @@ mod paging_size_bytes_tests {
             crate::StmtContext::for_query_with_session(
                 tidb_variable::mem_quota::StatementMemory::default(),
                 StmtContextSessionState {
-                    resource_group_name: if allows { "rg1".to_owned().into() } else { "rg2".to_owned().into() },
+                    scope: Arc::new(tidb_sessionctx::StmtSessionScope {
+                        resource_group_name: if allows { "rg1".into() } else { "rg2".into() },
+                        ..Default::default()
+                    }),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -168,7 +171,10 @@ mod paging_size_bytes_tests {
             bytes(
                 &crate::StmtContext::for_query_with_session(
                     tidb_variable::mem_quota::StatementMemory::default(),
-                    StmtContextSessionState { resource_group_name: name.to_owned().into(), ..StmtContextSessionState::default() },
+                    StmtContextSessionState {
+                        scope: Arc::new(tidb_sessionctx::StmtSessionScope { resource_group_name: name.into(), ..Default::default() }),
+                        ..StmtContextSessionState::default()
+                    },
                 )
                 .with_latest_info_schema(tidb_sessionctx::LatestInfoSchema::new(Arc::new(latest))),
             )
