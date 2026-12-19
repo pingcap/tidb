@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/testargsv1"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -45,6 +46,11 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/pkg/util/collate"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
+>>>>>>> 2cceb0728ea (ddl: validate generated column expressions before schema changes (#73881))
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -337,6 +343,74 @@ func TestModifyColumn(t *testing.T) {
 		} else {
 			require.EqualError(t, err, tt.err.Error())
 		}
+	}
+}
+
+func TestCheckGeneratedColumnExprsAllowsRepair(t *testing.T) {
+	sctx := mock.NewContext()
+	ctx := NewMetaBuildContextWithSctx(sctx)
+	stmt, err := parser.New().ParseOneStmt("create table t (c0 int, c1 int as (json_contains(c0, '1')) virtual)", "", "")
+	require.NoError(t, err)
+	tblInfo, err := BuildTableInfoWithStmt(ctx, stmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+
+	stmt, err = parser.New().ParseOneStmt("alter table t modify column c1 int as (c0 + 1) virtual", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.AlterTableStmt).Specs[0].NewColumns[0].Options[0].Expr
+	originalBuilder := expression.BuildSimpleExpr
+	t.Cleanup(func() { expression.BuildSimpleExpr = originalBuilder })
+	buildErr := fmt.Errorf("invalid generated expression")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"success", nil}, {"builder error", buildErr}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := mock.NewContext()
+			originalCtx := sctx.GetExprCtx().GetEvalCtx()
+			originalCtx.AppendWarning(fmt.Errorf("existing warning"))
+			originalCtx.AppendNote(fmt.Errorf("existing note"))
+			originalWarnings := originalCtx.CopyWarnings(nil)
+			var validationWarnings []contextutil.SQLWarn
+			calls := 0
+			// The planner cannot be imported into this package. Install a scoped
+			// builder to verify that validation uses a flat schema even when an
+			// existing generated expression cannot be rebuilt.
+			expression.BuildSimpleExpr = func(ctx expression.BuildContext, node ast.ExprNode, opts ...expression.BuildOption) (expression.Expression, error) {
+				calls++
+				require.Same(t, expr, node)
+				var options expression.BuildOptions
+				for _, opt := range opts {
+					opt(&options)
+				}
+				require.Same(t, tblInfo, options.SourceTable)
+				require.Len(t, options.InputSchema.Columns, 2)
+				for i, col := range options.InputSchema.Columns {
+					require.Nil(t, col.VirtualExpr)
+					require.Equal(t, &tblInfo.Columns[i].FieldType, col.RetType)
+					require.Equal(t, tblInfo.Columns[i].Name, options.InputNames[i].ColName)
+				}
+				evalCtx := ctx.GetEvalCtx()
+				typeCtx, originalTypeCtx := evalCtx.TypeCtx(), originalCtx.TypeCtx()
+				errCtx, originalErrCtx := evalCtx.ErrCtx(), originalCtx.ErrCtx()
+				require.Equal(t, originalTypeCtx.Flags(), typeCtx.Flags())
+				require.Equal(t, originalErrCtx.LevelMap(), errCtx.LevelMap())
+				require.Equal(t, originalCtx.SQLMode(), evalCtx.SQLMode())
+				require.Equal(t, originalCtx.GetOptionalPropSet(), evalCtx.GetOptionalPropSet())
+				evalCtx.AppendWarning(fmt.Errorf("direct warning"))
+				evalCtx.AppendNote(fmt.Errorf("direct note"))
+				typeCtx.AppendWarning(fmt.Errorf("type warning"))
+				errCtx.AppendWarning(fmt.Errorf("error warning"))
+				errCtx.AppendNote(fmt.Errorf("error note"))
+				validationWarnings = evalCtx.CopyWarnings(nil)
+				require.Equal(t, len(validationWarnings), evalCtx.WarningCount())
+				return nil, tc.err
+			}
+			err := checkGeneratedColumnExprs(sctx.GetExprCtx(), ast.NewCIStr("test"), tblInfo, expr)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, 1, calls)
+			require.Equal(t, originalWarnings, originalCtx.CopyWarnings(nil))
+			require.Len(t, validationWarnings, 5)
+		})
 	}
 }
 
