@@ -77,12 +77,20 @@ type RpcInterceptorFn = dyn for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) ->
     + Send
     + Sync;
 
-struct FunctionRpcInterceptor {
-    name: String,
-    function: Arc<RpcInterceptorFn>,
+/// One allocation: the name is borrowed when static and the function is
+/// held inline (the handle's `Arc` already shares it).
+struct FunctionRpcInterceptor<F> {
+    name: std::borrow::Cow<'static, str>,
+    function: F,
 }
 
-impl RpcInterceptor for FunctionRpcInterceptor {
+impl<F> RpcInterceptor for FunctionRpcInterceptor<F>
+where
+    F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
+        + Send
+        + Sync
+        + 'static,
+{
     fn name(&self) -> &str {
         &self.name
     }
@@ -116,7 +124,7 @@ impl RpcInterceptor for FunctionRpcInterceptor {
 ///     }) as BoxFuture<'_, RpcDispatchResult>
 /// });
 /// ```
-pub fn new_rpc_interceptor<F>(name: impl Into<String>, function: F) -> RpcInterceptorHandle
+pub fn new_rpc_interceptor<F>(name: impl Into<std::borrow::Cow<'static, str>>, function: F) -> RpcInterceptorHandle
 where
     F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
         + Send
@@ -125,7 +133,7 @@ where
 {
     Arc::new(FunctionRpcInterceptor {
         name: name.into(),
-        function: Arc::new(function),
+        function,
     })
 }
 
@@ -221,7 +229,8 @@ pub fn get_rpc_interceptor_from_ctx(
 pub struct RpcInterceptorChain {
     /// Shared by clones (a transaction and its snapshot each hold the
     /// chain) and copied on a change; `None` is the empty chain.
-    interceptors: Option<Arc<Vec<RpcInterceptorHandle>>>,
+    /// One allocation: a link builds the next list at its exact length.
+    interceptors: Option<Arc<[RpcInterceptorHandle]>>,
     /// A snapshot read's per-RPC accounting, run by the sender around the
     /// transport call (inside every linked interceptor); not an interceptor,
     /// so it neither counts in [`Self::len`] nor stops the chain being a
@@ -241,13 +250,10 @@ impl RpcInterceptorChain {
 
     /// The linked interceptors, in link order.
     fn interceptors(&self) -> &[RpcInterceptorHandle] {
-        self.interceptors.as_deref().map_or(&[], Vec::as_slice)
+        self.interceptors.as_deref().unwrap_or(&[])
     }
 
     /// The linked interceptors for a change, copied first if shared.
-    fn interceptors_mut(&mut self) -> &mut Vec<RpcInterceptorHandle> {
-        Arc::make_mut(self.interceptors.get_or_insert_with(Default::default))
-    }
 
     /// Number of linked interceptors.
     pub fn len(&self) -> usize {
@@ -281,11 +287,6 @@ impl RpcInterceptorChain {
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
-    /// Room for `additional` more interceptors without reallocating.
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        self.interceptors_mut().reserve(additional);
-    }
-
     pub fn link(&mut self, interceptor: RpcInterceptorHandle) -> &mut Self {
         if let Some(chain) = interceptor.as_any().downcast_ref::<RpcInterceptorChain>() {
             for interceptor in chain.interceptors().iter().cloned() {
@@ -293,14 +294,24 @@ impl RpcInterceptorChain {
             }
             return self;
         }
-        let interceptors = self.interceptors_mut();
-        if let Some(index) = interceptors
-            .iter()
-            .position(|existing| existing.name() == interceptor.name())
-        {
-            interceptors.remove(index);
-        }
-        interceptors.push(interceptor);
+        // A same-named interceptor is replaced: it leaves its place and the
+        // new one goes last.
+        let current = self.interceptors();
+        let next: Arc<[RpcInterceptorHandle]> =
+            if current.iter().any(|existing| existing.name() == interceptor.name()) {
+                let name = interceptor.name().to_owned();
+                current
+                    .iter()
+                    .filter(|existing| existing.name() != name)
+                    .cloned()
+                    .chain(std::iter::once(interceptor))
+                    .collect::<Vec<_>>()
+                    .into()
+            } else {
+                // Exact-size: `Arc::from_iter` allocates the list once.
+                current.iter().cloned().chain(std::iter::once(interceptor)).collect()
+            };
+        self.interceptors = Some(next);
         self
     }
 
