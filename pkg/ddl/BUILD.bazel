@@ -66,6 +66,12 @@ go_library(
         "sequence.go",
         "split_region.go",
         "stat.go",
+<<<<<<< HEAD
+=======
+        "step_savepoint.go",
+        "storage_class.go",
+        "storage_class_transition.go",
+>>>>>>> 2098c6222d2 (ddl: introduce unified step savepoint and outcome contract (#73643))
         "table.go",
         "table_lock.go",
         "table_mode.go",
@@ -300,6 +306,16 @@ go_test(
         "schema_version_test.go",
         "sequence_test.go",
         "stat_test.go",
+<<<<<<< HEAD
+=======
+        "step_savepoint_test.go",
+        "storage_class_admission_test.go",
+        "storage_class_partition_test.go",
+        "storage_class_test.go",
+        "storage_class_transition_history_test.go",
+        "storage_class_transition_poll_test.go",
+        "storage_class_transition_test.go",
+>>>>>>> 2098c6222d2 (ddl: introduce unified step savepoint and outcome contract (#73643))
         "table_mode_test.go",
         "table_modify_test.go",
         "table_split_test.go",
