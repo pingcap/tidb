@@ -17,8 +17,10 @@ package executor
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -26,21 +28,27 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/distsql"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprstatic"
+	"github.com/pingcap/tidb/pkg/expression/sessionexpr"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
+	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tipb/go-tipb"
@@ -65,8 +73,6 @@ type mvHandleEntries struct {
 	entries map[string][]types.Datum
 }
 
-type mvEntryCallback func(handle kv.Handle, handleHash uint64, idxKey []byte, idxVals []types.Datum) error
-
 type mvCheckTarget struct {
 	// phyTables holds the physical table(s) to scan on the table side.
 	// For non-partitioned tables or local partition indexes, len == 1.
@@ -81,18 +87,8 @@ type mvCheckTarget struct {
 // mvIndexEntryHash computes a non-linear 128-bit digest of (idxKey, handle[, phyID])
 // so that XOR aggregation cannot suffer algebraic cancellation (e.g. swapped index entries
 // between two rows that CRC64 would cancel out due to GF(2) linearity).
-func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo, hi uint64) {
-	need := 4 + len(key) + 4 + len(handleEncoded)
-	if isGlobal {
-		need += 8
-	}
-	var stackBuf [256]byte
-	var buf []byte
-	if need <= len(stackBuf) {
-		buf = stackBuf[:0]
-	} else {
-		buf = make([]byte, 0, need)
-	}
+func mvIndexEntryHash(buf, key, handleEncoded []byte, phyID int64, isGlobal bool) (lo, hi uint64, outBuf []byte) {
+	buf = buf[:0]
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
 	buf = append(buf, key...)
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(handleEncoded)))
@@ -100,26 +96,17 @@ func mvIndexEntryHash(key, handleEncoded []byte, phyID int64, isGlobal bool) (lo
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	return murmur3.Sum128(buf)
+	lo, hi = murmur3.Sum128(buf)
+	return lo, hi, buf
 }
 
-func mvIndexHandleHash(handleEncoded []byte, phyID int64, isGlobal bool) uint64 {
-	need := len(handleEncoded)
-	if isGlobal {
-		need += 8
-	}
-	var stackBuf [128]byte
-	var buf []byte
-	if need <= len(stackBuf) {
-		buf = stackBuf[:0]
-	} else {
-		buf = make([]byte, 0, need)
-	}
+func mvIndexHandleHash(buf, handleEncoded []byte, phyID int64, isGlobal bool) (uint64, []byte) {
+	buf = buf[:0]
 	buf = append(buf, handleEncoded...)
 	if isGlobal {
 		buf = binary.BigEndian.AppendUint64(buf, uint64(phyID))
 	}
-	return murmur3.Sum64(buf)
+	return murmur3.Sum64(buf), buf
 }
 
 func findTableIndexByID(t table.Table, idxID int64) table.Index {
@@ -134,6 +121,13 @@ func findTableIndexByID(t table.Table, idxID int64) table.Index {
 // checkMVIndex verifies consistency of a multi-valued index using native Go streaming
 // scans with O(1) memory for the global quick pass and fixed-size bucket arrays for
 // localization, avoiding SQL HashAgg and disk spill on large tables.
+//
+// Unlike ordinary indexes in check_table_index.go, MV indexes do not use internal SQL:
+//   - Table side: standard SQL cannot replicate MV array expansion, type/collation key
+//     encoding, and per-row encoded-key deduplication without custom SQL/planner hacks.
+//   - Index side: SQL cannot select scalar elements directly from an ARRAY virtual column
+//     via a covering IndexFullScan, and both sides must hash identical canonical index keys
+//     (via GenIndexKVIter / GenIndexKey) to avoid encoding or collation drift.
 func (w *checkIndexWorker) checkMVIndex(ctx context.Context, se sessionctx.Context, idxInfo *model.IndexInfo) error {
 	// Until #70099 is resolved, the stored membership may depend on the writer's time zone.
 	if idxInfo.HasCondition() {
@@ -224,151 +218,295 @@ func (w *checkIndexWorker) buildMVCheckTargets(idxInfo *model.IndexInfo) ([]mvCh
 	return targets, nil
 }
 
-func (w *checkIndexWorker) checkMVIndexTarget(
-	ctx context.Context,
-	se sessionctx.Context,
-	idxInfo *model.IndexInfo,
-	target mvCheckTarget,
-	startTS uint64,
-) error {
-	// Phase 1: Global quick pass with O(1) memory.
-	var tblGlobal, idxGlobal mvCheckBucket
-	if err := w.scanMVTableSide(ctx, se, idxInfo, target, startTS, false, func(handle kv.Handle, _ uint64, idxKey []byte, _ []types.Datum) error {
-		phyID := handlePhysicalID(handle, target.indexPhyID)
-		lo, hi := mvIndexEntryHash(idxKey, handle.Encoded(), phyID, idxInfo.Global)
-		tblGlobal.add(lo, hi)
+type mvScanResult struct {
+	collectEntries bool
+	buckets        []mvCheckBucket
+	entries        map[string]*mvHandleEntries
+	hashBuf        []byte
+}
+
+func newMVBucketResult(bucketCount int) *mvScanResult {
+	return &mvScanResult{buckets: make([]mvCheckBucket, bucketCount)}
+}
+
+func newMVEntryResult() *mvScanResult {
+	return &mvScanResult{collectEntries: true, entries: make(map[string]*mvHandleEntries)}
+}
+
+func (r *mvScanResult) newLocal() *mvScanResult {
+	if r.collectEntries {
+		return newMVEntryResult()
+	}
+	return newMVBucketResult(len(r.buckets))
+}
+
+func (r *mvScanResult) merge(other *mvScanResult) {
+	for i, b := range other.buckets {
+		r.buckets[i].count += b.count
+		r.buckets[i].xorLo ^= b.xorLo
+		r.buckets[i].xorHi ^= b.xorHi
+	}
+	// Index entries for one handle can span multiple chunks.
+	for k, he := range other.entries {
+		if existing := r.entries[k]; existing != nil {
+			maps.Copy(existing.entries, he.entries)
+		} else {
+			r.entries[k] = he
+		}
+	}
+}
+
+func (r *mvScanResult) add(bucket uint64, handle kv.Handle, key []byte, vals []types.Datum, phyID int64, global bool) {
+	if r.collectEntries {
+		recordMVEntry(r.entries, handle, key, vals)
+		return
+	}
+	var lo, hi uint64
+	lo, hi, r.hashBuf = mvIndexEntryHash(r.hashBuf, key, handle.Encoded(), phyID, global)
+	r.buckets[bucket].add(lo, hi)
+}
+
+type mvHashPushdown struct {
+	projection []*tipb.Expr
+	selection  *tipb.Expr
+	fieldType  *types.FieldType
+}
+
+// canPushMVHash requires IndexScan and TableScan to hash the same handle values.
+// Prefix keys and version 0 common handles for non-binary strings under new collations
+// require local hashing because IndexScan has only truncated bytes or collation weights.
+func canPushMVHash(tbl *model.TableInfo, idx *model.IndexInfo) bool {
+	// Global handles also need the partition ID, a special trailing IndexScan column.
+	if idx.Global {
+		return false
+	}
+	if tbl.IsCommonHandle {
+		for _, pk := range tables.FindPrimaryIndex(tbl).Columns {
+			ft := &tbl.Columns[pk.Offset].FieldType
+			if pk.Length != types.UnspecifiedLength ||
+				(tbl.CommonHandleVersion == 0 && collate.NewCollationEnabled() && ft.EvalType() == types.ETString && !mysql.HasBinaryFlag(ft.GetFlag())) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildMVHashPushdown(
+	se sessionctx.Context, handles plannerutil.HandleCols, fields []*types.FieldType,
+	projection []*tipb.Expr, mod, offset uint64,
+) *mvHashPushdown {
+	ctx := se.GetExprCtx()
+	eval := ctx.GetEvalCtx()
+	client := se.GetDistSQLCtx().Client
+	pc := expression.NewPushDownContextFromSessionVars(eval, se.GetSessionVars(), client)
+	args := []expression.Expression{expression.NewStrConst("\x02")}
+	for col := range handles.IterColumns() {
+		args = append(args, col)
+	}
+	joined, err := expression.NewFunction(ctx, ast.ConcatWS, types.NewFieldType(mysql.TypeVarString), args...)
+	if err != nil {
 		return nil
-	}); err != nil {
+	}
+	digest, err := expression.NewFunction(ctx, ast.MD5, types.NewFieldType(mysql.TypeVarString), joined)
+	if err != nil {
+		return nil
+	}
+	hash, err := expression.NewFunction(ctx, ast.CRC32, types.NewFieldType(mysql.TypeLonglong), digest)
+	if err != nil {
+		return nil
+	}
+	ft := hash.GetType(eval)
+	// Validate the entire predicate even in the first round, before choosing a hash.
+	divisor := expression.NewUInt64ConstWithFieldType(max(mod, 2), ft)
+	remainder, err := expression.NewFunction(ctx, ast.Mod, ft, hash, divisor)
+	if err != nil {
+		return nil
+	}
+	cond, err := expression.NewFunction(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), remainder, expression.NewUInt64ConstWithFieldType(offset, ft))
+	if err != nil || !expression.CanExprsPushDown(pc, []expression.Expression{cond}, kv.TiKV) {
+		return nil
+	}
+	pb, err := expression.ExpressionsToPBList(eval, []expression.Expression{cond}, client)
+	if err != nil {
+		return nil
+	}
+	var exprs []expression.Expression
+	if len(projection) == 0 {
+		for i, field := range fields {
+			exprs = append(exprs, &expression.Column{Index: i, RetType: field})
+		}
+	}
+	cols, err := expression.ProjectionExpressionsToPBList(eval, append(exprs, hash), client)
+	if err != nil {
+		return nil
+	}
+	p := &mvHashPushdown{projection: append(slices.Clip(projection), cols...), fieldType: ft}
+	if mod > 1 {
+		p.selection = pb[0]
+	}
+	return p
+}
+
+func applyMVScanPushdown(dag *tipb.DAGRequest, fields []*types.FieldType, baseProjection []*tipb.Expr, p *mvHashPushdown) []*types.FieldType {
+	projection := baseProjection
+	if p != nil {
+		if p.selection != nil {
+			last := dag.Executors[len(dag.Executors)-1]
+			if last.Selection == nil {
+				last = &tipb.Executor{Tp: tipb.ExecType_TypeSelection, Selection: &tipb.Selection{Child: last}}
+				dag.Executors = append(dag.Executors, last)
+			}
+			last.Selection.Conditions = append(last.Selection.Conditions, p.selection)
+		}
+		projection = p.projection
+		dag.OutputOffsets = append(dag.OutputOffsets, uint32(len(fields)))
+		fields = append(slices.Clip(fields), p.fieldType)
+	}
+	if len(projection) > 0 {
+		dag.Executors = append(dag.Executors, &tipb.Executor{
+			Tp:         tipb.ExecType_TypeProjection,
+			Projection: &tipb.Projection{Exprs: projection, Child: dag.Executors[len(dag.Executors)-1]},
+		})
+	}
+	return fields
+}
+
+type mvScan struct {
+	mvCheckTarget
+	concurrentIndexes int
+	memTracker        *memory.Tracker
+	se                sessionctx.Context
+	idxInfo           *model.IndexInfo
+	startTS           uint64
+	cop               *copr.CopContextSingleIndex
+	idxCols           []*model.ColumnInfo
+	idxFields         []*types.FieldType
+	idxHandles        plannerutil.HandleCols
+	physTblIDOffset   int
+}
+
+type mvScanPass struct {
+	active               bool
+	mod, offset          uint64
+	hashPushed           bool
+	tableHash, indexHash *mvHashPushdown
+}
+
+func (s *mvScan) bucketPass(mod, offset uint64, push bool) mvScanPass {
+	pass := mvScanPass{active: true, mod: mod, offset: offset}
+	if !push {
+		return pass
+	}
+	base := s.cop.GetBase()
+	handles := buildMVHandleColsFromCopBase(base.TableInfo, base)
+	// Both Selection and Projection consume scan offsets, before JSON projection pruning.
+	if len(base.ProjectionPBExprs) > 0 {
+		for col := range handles.IterColumns() {
+			col.Index = slices.IndexFunc(base.ScanColumnInfos, func(c *model.ColumnInfo) bool { return c.ID == col.ID })
+		}
+	}
+	tableHash := buildMVHashPushdown(s.se, handles, base.FieldTypes, base.ProjectionPBExprs, mod, offset)
+	indexHash := buildMVHashPushdown(s.se, s.idxHandles, s.idxFields, nil, mod, offset)
+	if tableHash != nil && indexHash != nil {
+		pass.hashPushed = true
+		pass.tableHash, pass.indexHash = tableHash, indexHash
+	}
+	return pass
+}
+
+func (w *checkIndexWorker) checkMVIndexTarget(
+	ctx context.Context, se sessionctx.Context, idxInfo *model.IndexInfo, target mvCheckTarget, startTS uint64,
+) error {
+	tbl := w.table.Meta()
+	cop, err := copr.NewCopContextSingleIndex(se.GetExprCtx(), se.GetSessionVars().StmtCtx.PushDownFlags(), tbl, idxInfo, kv.InternalTxnAdmin)
+	if err != nil {
 		return err
 	}
-	if err := w.scanMVIndexSide(ctx, se, idxInfo, target, startTS, false, func(handle kv.Handle, _ uint64, idxKey []byte, _ []types.Datum) error {
-		phyID := handlePhysicalID(handle, target.indexPhyID)
-		lo, hi := mvIndexEntryHash(idxKey, handle.Encoded(), phyID, idxInfo.Global)
-		idxGlobal.add(lo, hi)
-		return nil
-	}); err != nil {
-		return err
+	s := &mvScan{
+		mvCheckTarget:     target,
+		concurrentIndexes: max(min(len(w.indexInfos), fastCheckTableIndexConcurrency), 1),
+		cop:               cop,
+		se:                se,
+		idxInfo:           idxInfo,
+		startTS:           startTS,
+		memTracker:        w.sctx.GetSessionVars().StmtCtx.MemTracker,
+	}
+	s.idxCols, s.idxHandles, s.physTblIDOffset = buildMVIndexScanCols(tbl, idxInfo)
+	for _, col := range s.idxCols {
+		s.idxFields = append(s.idxFields, col.FieldType.ArrayType())
 	}
 
-	match := tblGlobal == idxGlobal
-	failpoint.Inject("forceAdminCheckBucketed", func() {
-		match = false
-	})
+	// The global checksum needs no handle hash.
+	tableResult, indexResult := newMVBucketResult(1), newMVBucketResult(1)
+	if err := w.scanMVBothSides(ctx, s, mvScanPass{}, tableResult, indexResult); err != nil {
+		return err
+	}
+	match := tableResult.buckets[0] == indexResult.buckets[0]
+	failpoint.Inject("forceAdminCheckBucketed", func() { match = false })
 	if match {
 		return nil
 	}
-
 	failpoint.Inject("mockFastCheckTableBucketedCalled", func() {
 		failpoint.Return(errors.New("mock fast check table bucketed called"))
 	})
 
-	// Phase 2: Fixed-size bucketed localization (O(bucketSize) memory, zero spill).
 	bucketSize := uint64(max(CheckTableFastBucketSize.Load(), 2))
-	const (
-		lookupCheckThreshold = int64(100)
-		maxTimes             = 10
-	)
+	pass := s.bucketPass(1, 0, canPushMVHash(tbl, idxInfo))
+	pass, mismatch, err := w.refineMVBuckets(ctx, s, bucketSize, pass)
+	if err != nil || !mismatch {
+		return err
+	}
 
-	var (
-		offset       uint64
-		mod          uint64 = 1
-		entriesToChk int64
-		meetError    bool
-		checkOnce    bool
-		times        int
-		tableBuckets = make([]mvCheckBucket, bucketSize)
-		indexBuckets = make([]mvCheckBucket, bucketSize)
-		tblMeta      = w.table.Meta()
-	)
+	tableResult, indexResult = newMVEntryResult(), newMVEntryResult()
+	if err := w.scanMVBothSides(ctx, s, pass, tableResult, indexResult); err != nil {
+		return err
+	}
+	return w.reportMVInconsistency(ctx, idxInfo, target, tableResult.entries, indexResult.entries)
+}
 
-	for (entriesToChk > lookupCheckThreshold || !checkOnce) && mod <= math.MaxUint64/bucketSize {
-		times++
-		if times > maxTimes {
+func (w *checkIndexWorker) refineMVBuckets(
+	ctx context.Context, s *mvScan, bucketSize uint64, pass mvScanPass,
+) (mvScanPass, bool, error) {
+	const lookupCheckThreshold, maxTimes = 100, 10
+	var entries int64
+	for round := 0; (round == 0 || entries > lookupCheckThreshold) &&
+		pass.mod <= math.MaxUint64/bucketSize && (!pass.hashPushed || pass.mod <= math.MaxUint32); round++ {
+		tableResult, indexResult := newMVBucketResult(int(bucketSize)), newMVBucketResult(int(bucketSize))
+		if err := w.scanMVBothSides(ctx, s, pass, tableResult, indexResult); err != nil {
+			return pass, false, err
+		}
+		b := 0
+		for b < len(tableResult.buckets) && tableResult.buckets[b] == indexResult.buckets[b] {
+			b++
+		}
+		if b == len(tableResult.buckets) {
+			return pass, false, nil
+		}
+		entries = max(tableResult.buckets[b].count, indexResult.buckets[b].count)
+		next := s.bucketPass(pass.mod*bucketSize, pass.offset+uint64(b)*pass.mod, pass.hashPushed)
+		if pass.hashPushed && !next.hashPushed {
+			// Local hashing partitions handles differently, so restart once over the full range.
+			return w.refineMVBuckets(ctx, s, bucketSize, s.bucketPass(1, 0, false))
+		}
+		pass = next
+		if round+1 == maxTimes && entries > lookupCheckThreshold {
 			logutil.BgLogger().Warn("compare mv-index checksum by bucket reaches time limit",
-				zap.String("table", tblMeta.Name.String()),
-				zap.String("index", idxInfo.Name.String()),
-				zap.Int("times", times))
-			break
-		}
-		checkOnce = true
-		clear(tableBuckets)
-		clear(indexBuckets)
-
-		// TODO: Build a TiKV selection equivalent to mvIndexHandleHash(...) % mod = offset
-		// for both scans so only entries in the selected bucket are returned.
-		curOffset := offset
-		curMod := mod
-
-		if err := w.scanMVTableSide(ctx, se, idxInfo, target, startTS, false, func(handle kv.Handle, handleHash uint64, idxKey []byte, _ []types.Datum) error {
-			if curMod > 1 && handleHash%curMod != curOffset {
-				return nil
-			}
-			bkt := (handleHash / curMod) % bucketSize
-			phyID := handlePhysicalID(handle, target.indexPhyID)
-			lo, hi := mvIndexEntryHash(idxKey, handle.Encoded(), phyID, idxInfo.Global)
-			tableBuckets[bkt].add(lo, hi)
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := w.scanMVIndexSide(ctx, se, idxInfo, target, startTS, false, func(handle kv.Handle, handleHash uint64, idxKey []byte, _ []types.Datum) error {
-			if curMod > 1 && handleHash%curMod != curOffset {
-				return nil
-			}
-			bkt := (handleHash / curMod) % bucketSize
-			phyID := handlePhysicalID(handle, target.indexPhyID)
-			lo, hi := mvIndexEntryHash(idxKey, handle.Encoded(), phyID, idxInfo.Global)
-			indexBuckets[bkt].add(lo, hi)
-			return nil
-		}); err != nil {
-			return err
-		}
-
-		meetError = false
-		for bkt := range bucketSize {
-			if tableBuckets[bkt] != indexBuckets[bkt] {
-				// Both offset and mod are updated together while mod <= MaxUint64/bucketSize,
-				// preserving the invariant 0 <= offset < mod across every exit path.
-				offset += bkt * mod
-				mod *= bucketSize
-				entriesToChk = max(tableBuckets[bkt].count, indexBuckets[bkt].count)
-				meetError = true
-				break
-			}
-		}
-		if !meetError {
+				zap.String("table", w.table.Meta().Name.String()), zap.String("index", s.idxInfo.Name.String()), zap.Int("times", maxTimes))
 			break
 		}
 	}
+	return pass, true, nil
+}
 
-	if !meetError {
-		return nil
-	}
-
-	// Phase 3: Detail row comparison for the narrowed handle bucket (in-memory Go diff).
-	tableEntries := make(map[string]*mvHandleEntries)
-	indexEntries := make(map[string]*mvHandleEntries)
-
-	if err := w.scanMVTableSide(ctx, se, idxInfo, target, startTS, true, func(handle kv.Handle, handleHash uint64, idxKey []byte, idxVals []types.Datum) error {
-		if mod > 1 && handleHash%mod != offset {
-			return nil
-		}
-		recordMVEntry(tableEntries, handle, idxKey, idxVals)
-		return nil
-	}); err != nil {
+func (w *checkIndexWorker) scanMVBothSides(
+	ctx context.Context, s *mvScan,
+	pass mvScanPass, tableResult, indexResult *mvScanResult,
+) error {
+	if err := w.scanMVTableSide(ctx, s, pass, tableResult); err != nil {
 		return err
 	}
-	if err := w.scanMVIndexSide(ctx, se, idxInfo, target, startTS, true, func(handle kv.Handle, handleHash uint64, idxKey []byte, idxVals []types.Datum) error {
-		if mod > 1 && handleHash%mod != offset {
-			return nil
-		}
-		recordMVEntry(indexEntries, handle, idxKey, idxVals)
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	return w.reportMVInconsistency(ctx, idxInfo, target, tableEntries, indexEntries)
+	return w.scanMVIndexSide(ctx, s, pass, indexResult)
 }
 
 func handlePhysicalID(h kv.Handle, defaultPhyID int64) int64 {
@@ -511,27 +649,132 @@ func firstSortedKey(m map[string][]types.Datum) string {
 	return first
 }
 
-func (w *checkIndexWorker) scanMVTableSide(
-	ctx context.Context,
-	se sessionctx.Context,
-	idxInfo *model.IndexInfo,
-	target mvCheckTarget,
-	startTS uint64,
-	needEntryVals bool,
-	cb mvEntryCallback,
+func (s *mvScan) chunkWorkerConcurrency() int {
+	total := min(max(s.se.GetSessionVars().ExecutorConcurrency, 1), 16)
+	indexes := max(s.concurrentIndexes, 1)
+	// Round up to keep CPU workers busy across indexes.
+	return max((total+indexes-1)/indexes, 1)
+}
+
+func (s *mvScan) distSQLScanConcurrency() int {
+	total := max(s.se.GetSessionVars().DistSQLScanConcurrency(), 1)
+	indexes := max(s.concurrentIndexes, 1)
+	// Round down because prefetched responses share the statement memory quota.
+	return max(total/indexes, 1)
+}
+
+func (s *mvScan) processChunks(
+	ctx context.Context, result distsql.SelectResult, fields []*types.FieldType,
+	pass mvScanPass, out *mvScanResult, newWorker func(mvChunkWorker) func(*chunk.Chunk) error,
 ) error {
-	tblMeta := w.table.Meta()
-	sc := se.GetSessionVars().StmtCtx
-	copCtx, err := copr.NewCopContextSingleIndex(se.GetExprCtx(), sc.PushDownFlags(), tblMeta, idxInfo, kv.InternalTxnAdmin)
-	if err != nil {
+	defer terror.Call(result.Close)
+	vars := s.se.GetSessionVars()
+	n := s.chunkWorkerConcurrency()
+	newProcessor := func(sc *stmtctx.StatementContext, local *mvScanResult, trackChunk func(int64)) func(*chunk.Chunk) error {
+		return newWorker(mvChunkWorker{
+			trackChunk: trackChunk,
+			sc:         sc,
+			pass:       pass,
+			out:        local,
+			idx:        s.idx,
+			global:     s.idxInfo.Global,
+			idxVals:    make([]types.Datum, len(s.idxInfo.Columns)),
+		})
+	}
+	newChunk := func() *chunk.Chunk { return chunk.New(fields, vars.InitChunkSize, vars.MaxChunkSize) }
+	if n == 1 {
+		process := newProcessor(vars.StmtCtx, out, nil)
+		chk := newChunk()
+		for {
+			if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
+				return err
+			}
+			if err := process(chk); err != nil {
+				return err
+			}
+		}
+	}
+
+	parentCtx := ctx
+	group, ctx := util.NewErrorGroupWithRecoverWithCtx(ctx)
+	var (
+		mu   sync.Mutex
+		done bool
+	)
+	nextChunk := func(chk *chunk.Chunk, trackChunk func(int64)) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done || ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
+			done = true
+			return false, err
+		}
+		// Charge retained columns before another worker can release the DistSQL response.
+		trackChunk(chk.MemoryUsage())
+		return true, nil
+	}
+
+	locals := make([]*mvScanResult, n)
+	contexts := make([]*stmtctx.StatementContext, n)
+	for i := range n {
+		sc := stmtctx.NewStmtCtxWithTimeZone(vars.StmtCtx.TimeZone())
+		sc.SetTypeFlags(vars.StmtCtx.TypeFlags())
+		sc.SetErrLevels(vars.StmtCtx.ErrLevels())
+		contexts[i] = sc
+		locals[i] = out.newLocal()
+		var tracked int64
+		trackChunk := func(usage int64) {
+			if s.memTracker == nil {
+				return
+			}
+			prev := tracked
+			// Consume can panic on quota after applying the delta.
+			tracked = usage
+			s.memTracker.Consume(tracked - prev)
+		}
+		process := newProcessor(sc, locals[i], trackChunk)
+		group.Go(func() error {
+			chk := newChunk()
+			defer trackChunk(0)
+			for {
+				if ok, err := nextChunk(chk, trackChunk); !ok {
+					return err
+				}
+				if err := process(chk); err != nil {
+					return err
+				}
+			}
+		})
+	}
+	if err := group.Wait(); err != nil {
 		return err
 	}
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
+	for i, local := range locals {
+		out.merge(local)
+		vars.StmtCtx.AppendWarnings(contexts[i].GetWarnings())
+	}
+	return nil
+}
+
+func (w *checkIndexWorker) scanMVTableSide(
+	ctx context.Context,
+	target *mvScan,
+	pass mvScanPass,
+	out *mvScanResult,
+) error {
+	se, idxInfo := target.se, target.idxInfo
+	tblMeta := w.table.Meta()
+	copCtx := target.cop
 	base := copCtx.GetBase()
 	idxOffsets := copCtx.IndexColumnOutputOffsets(idxInfo.ID)
-	handleCols := buildMVHandleColsFromCopBase(tblMeta, base)
-
 	var pushDownCondExpr, localCondExpr expression.Expression
 	if idxInfo.HasCondition() {
+		var err error
 		pushDownCondExpr, err = copCtx.GetCondition()
 		if err != nil {
 			return err
@@ -545,12 +788,6 @@ func (w *checkIndexWorker) scanMVTableSide(
 			return err
 		}
 	}
-
-	evalCtx := se.GetExprCtx().GetEvalCtx()
-	chk := chunk.New(base.FieldTypes, se.GetSessionVars().InitChunkSize, se.GetSessionVars().MaxChunkSize)
-	idxVals := make([]types.Datum, len(idxInfo.Columns))
-	rowSeenKeys := make(map[string]struct{})
-	var keyBuf []byte
 
 	var ranges []*ranger.Range
 	if tblMeta.IsCommonHandle {
@@ -567,24 +804,16 @@ func (w *checkIndexWorker) scanMVTableSide(
 		}
 
 		conditionPushed := ddl.TryPushDownSelection(ctx, base, se.GetDistSQLCtx(), dagReq, pushDownCondExpr)
-		if len(base.ProjectionPBExprs) > 0 {
-			dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
-				Tp: tipb.ExecType_TypeProjection,
-				Projection: &tipb.Projection{
-					Exprs: base.ProjectionPBExprs,
-					Child: dagReq.Executors[len(dagReq.Executors)-1],
-				},
-			})
-		}
+		fields := applyMVScanPushdown(dagReq, base.FieldTypes, base.ProjectionPBExprs, pass.tableHash)
 
 		var builder distsql.RequestBuilder
 		kvReq, err := builder.
 			SetHandleRanges(se.GetDistSQLCtx(), phyID, tblMeta.IsCommonHandle, ranges).
 			SetDAGRequest(dagReq).
-			SetStartTS(startTS).
-			SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
+			SetStartTS(target.startTS).
+			SetMemTracker(target.memTracker).
 			SetKeepOrder(false).
-			SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
+			SetConcurrency(target.distSQLScanConcurrency()).
 			SetFromSessionVars(se.GetDistSQLCtx()).
 			SetFromInfoSchema(se.GetInfoSchema()).
 			SetConnIDAndConnAlias(se.GetSessionVars().ConnectionID, se.GetSessionVars().SessionAlias).
@@ -593,81 +822,38 @@ func (w *checkIndexWorker) scanMVTableSide(
 			return err
 		}
 
-		result, err := distsql.Select(ctx, se.GetDistSQLCtx(), kvReq, base.FieldTypes)
+		result, err := distsql.Select(ctx, se.GetDistSQLCtx(), kvReq, fields)
 		if err != nil {
 			return err
 		}
 
-		scanErr := func() error {
-			defer terror.Call(result.Close)
-			for {
-				if err := result.Next(ctx, chk); err != nil {
-					return err
-				}
-				if chk.NumRows() == 0 {
-					return nil
-				}
-				if err := table.FillVirtualColumnValue(
-					base.VirtualColumnsFieldTypes, base.VirtualColumnsOutputOffsets,
-					base.ExprColumnInfos, base.ColumnInfos, se.GetExprCtx(), chk,
-				); err != nil {
-					return err
-				}
-				iter := chunk.NewIterator4Chunk(chk)
-				for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-					if localCondExpr != nil && !conditionPushed {
-						v, isNull, err := localCondExpr.EvalInt(evalCtx, row)
-						if err != nil {
-							return err
-						}
-						if isNull || v == 0 {
-							continue
-						}
-					}
-
-					handle, err := handleCols.BuildHandle(sc, row)
-					if err != nil {
-						return err
-					}
-					if idxInfo.Global {
-						handle = kv.NewPartitionHandle(phyID, handle)
-					}
-					handleHash := mvIndexHandleHash(handle.Encoded(), phyID, idxInfo.Global)
-
-					for i, off := range idxOffsets {
-						val := row.GetDatum(off, base.FieldTypes[off])
-						val.Copy(&idxVals[i])
-					}
-
-					// Deduplicate encoded index keys within a single row. Although getIndexedValue
-					// deduplicates by BinaryJSON.HashValue, distinct JSON values (e.g. -0.0 and 0.0
-					// for DOUBLE ARRAY, or collation-equivalent strings) can still encode to the
-					// exact same index KV key and overwrite each other in storage.
-					if len(rowSeenKeys) > 0 {
-						clear(rowSeenKeys)
-					}
-					kvIter := target.idx.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), idxVals, handle, nil)
-					for kvIter.Valid() {
-						var entryVals []types.Datum
-						if needEntryVals {
-							entryVals = kvIter.PeekIndexedValues()
-						}
-						key, _, _, err := kvIter.Next(keyBuf[:0], nil)
-						if err != nil {
-							return err
-						}
-						keyBuf = key
-						if _, dup := rowSeenKeys[string(key)]; dup {
-							continue
-						}
-						rowSeenKeys[string(key)] = struct{}{}
-						if err := cb(handle, handleHash, key, entryVals); err != nil {
-							return err
-						}
-					}
-				}
+		scanErr := target.processChunks(ctx, result, fields, pass, out, func(common mvChunkWorker) func(*chunk.Chunk) error {
+			common.handleCols = buildMVHandleColsFromCopBase(tblMeta, base)
+			ectx := sessionexpr.NewExprContext(se).IntoStatic()
+			evalCtx := ectx.GetStaticEvalCtx().Apply(exprstatic.WithWarnHandler(common.sc.WarnHandler))
+			ectx = ectx.Apply(exprstatic.WithEvalCtx(evalCtx))
+			cols := make([]*expression.Column, len(base.ExprColumnInfos))
+			for _, off := range base.VirtualColumnsOutputOffsets {
+				col := base.ExprColumnInfos[off].Clone().(*expression.Column)
+				col.VirtualExpr = col.VirtualExpr.Clone()
+				cols[off] = col
 			}
-		}()
+			var cond expression.Expression
+			if !conditionPushed && localCondExpr != nil {
+				cond = localCondExpr.Clone()
+			}
+			worker := &mvTableChunkWorker{
+				mvChunkWorker: common,
+				base:          base,
+				phyID:         phyID,
+				idxOffsets:    idxOffsets,
+				ectx:          ectx,
+				cols:          cols,
+				cond:          cond,
+				rowSeenKeys:   newMVRowKeySet(target.memTracker),
+			}
+			return worker.processChunk
+		})
 		if scanErr != nil {
 			return scanErr
 		}
@@ -675,36 +861,187 @@ func (w *checkIndexWorker) scanMVTableSide(
 	return nil
 }
 
+type mvChunkWorker struct {
+	trackChunk func(int64)
+	sc         *stmtctx.StatementContext
+	pass       mvScanPass
+	out        *mvScanResult
+	idx        table.Index
+	global     bool
+	handleCols plannerutil.HandleCols
+	idxVals    []types.Datum
+	keyBuf     []byte
+	hashBuf    []byte
+}
+
+func (w *mvChunkWorker) bucket(row chunk.Row, handle kv.Handle, phyID int64) (uint64, bool) {
+	if !w.pass.active {
+		return 0, true
+	}
+	var hash uint64
+	if w.pass.hashPushed {
+		hash = row.GetUint64(row.Len() - 1)
+	} else {
+		hash, w.hashBuf = mvIndexHandleHash(w.hashBuf, handle.Encoded(), phyID, w.global)
+		if hash%w.pass.mod != w.pass.offset {
+			return 0, false
+		}
+	}
+	if w.out.collectEntries {
+		return 0, true
+	}
+	return (hash / w.pass.mod) % uint64(len(w.out.buckets)), true
+}
+
+const mvRowSeenKeysMemBatch = 64 << 10
+
+type mvRowKeySet struct {
+	keys    map[string]struct{}
+	tracker *memory.Tracker
+	pending int64
+	charged int64
+}
+
+func newMVRowKeySet(tracker *memory.Tracker) mvRowKeySet {
+	return mvRowKeySet{keys: make(map[string]struct{}), tracker: tracker}
+}
+
+func (s *mvRowKeySet) add(key []byte) bool {
+	if _, dup := s.keys[string(key)]; dup {
+		return false
+	}
+	s.keys[string(key)] = struct{}{}
+	if s.tracker != nil {
+		s.pending += int64(len(key))
+		if s.pending >= mvRowSeenKeysMemBatch {
+			delta := s.pending
+			// Consume can panic after charging the tracker.
+			s.charged += delta
+			s.pending = 0
+			s.tracker.Consume(delta)
+		}
+	}
+	return true
+}
+
+func (s *mvRowKeySet) reset() {
+	// Avoid retaining oversized map buckets in every worker after a large array.
+	if len(s.keys) > 1024 {
+		s.keys = make(map[string]struct{})
+	} else {
+		clear(s.keys)
+	}
+	s.pending = 0
+	if s.charged != 0 {
+		s.tracker.Consume(-s.charged)
+		s.charged = 0
+	}
+}
+
+type mvTableChunkWorker struct {
+	mvChunkWorker
+	base        *copr.CopContextBase
+	phyID       int64
+	idxOffsets  []int
+	ectx        *exprstatic.ExprContext
+	cols        []*expression.Column
+	cond        expression.Expression
+	rowSeenKeys mvRowKeySet
+}
+
+func (w *mvTableChunkWorker) processChunk(chk *chunk.Chunk) error {
+	// Release the current row on early errors or quota panics.
+	defer w.rowSeenKeys.reset()
+
+	if err := table.FillVirtualColumnValue(
+		w.base.VirtualColumnsFieldTypes, w.base.VirtualColumnsOutputOffsets,
+		w.cols, w.base.ColumnInfos, w.ectx, chk,
+	); err != nil {
+		return err
+	}
+	if len(w.base.VirtualColumnsOutputOffsets) > 0 && w.trackChunk != nil {
+		w.trackChunk(chk.MemoryUsage())
+	}
+	iter := chunk.NewIterator4Chunk(chk)
+	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
+		if w.cond != nil {
+			v, isNull, err := w.cond.EvalInt(w.ectx.GetEvalCtx(), row)
+			if err != nil {
+				return err
+			}
+			if isNull || v == 0 {
+				continue
+			}
+		}
+
+		handle, err := w.handleCols.BuildHandle(w.sc, row)
+		if err != nil {
+			return err
+		}
+		if w.global {
+			handle = kv.NewPartitionHandle(w.phyID, handle)
+		}
+		bucket, keep := w.bucket(row, handle, w.phyID)
+		if !keep {
+			continue
+		}
+
+		for i, off := range w.idxOffsets {
+			val := row.GetDatum(off, w.base.FieldTypes[off])
+			val.Copy(&w.idxVals[i])
+		}
+
+		if err := w.processRowKeys(handle, bucket); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *mvTableChunkWorker) processRowKeys(handle kv.Handle, bucket uint64) error {
+	kvIter := w.idx.GenIndexKVIter(w.sc.ErrCtx(), w.sc.TimeZone(), w.idxVals, handle, nil)
+	for kvIter.Valid() {
+		var entryVals []types.Datum
+		if w.out.collectEntries {
+			entryVals = kvIter.PeekIndexedValues()
+		}
+		key, _, _, err := kvIter.Next(w.keyBuf[:0], nil)
+		if err != nil {
+			return err
+		}
+		w.keyBuf = key
+		// Distinct JSON values can encode to the same storage key within a row.
+		if !w.rowSeenKeys.add(key) {
+			continue
+		}
+		w.out.add(bucket, handle, key, entryVals, w.phyID, w.global)
+	}
+	w.rowSeenKeys.reset()
+	return nil
+}
+
 func (w *checkIndexWorker) scanMVIndexSide(
 	ctx context.Context,
-	se sessionctx.Context,
-	idxInfo *model.IndexInfo,
-	target mvCheckTarget,
-	startTS uint64,
-	needEntryVals bool,
-	cb mvEntryCallback,
+	target *mvScan,
+	pass mvScanPass,
+	out *mvScanResult,
 ) error {
+	se, idxInfo := target.se, target.idxInfo
 	tblMeta := w.table.Meta()
-	idxCols, handleCols, physTblIDOffset := buildMVIndexScanCols(tblMeta, idxInfo)
-
-	colFieldTypes := make([]*types.FieldType, len(idxCols))
-	for i, col := range idxCols {
-		colFieldTypes[i] = col.FieldType.ArrayType()
-	}
-
-	dagReq, err := buildMVIndexScanDAGPB(se, tblMeta, target.indexPhyID, idxInfo, idxCols)
+	dagReq, err := buildMVIndexScanDAGPB(se, tblMeta, target.indexPhyID, idxInfo, target.idxCols)
 	if err != nil {
 		return err
 	}
 
+	colFieldTypes := applyMVScanPushdown(dagReq, target.idxFields, nil, pass.indexHash)
 	var builder distsql.RequestBuilder
 	kvReq, err := builder.
 		SetIndexRanges(se.GetDistSQLCtx(), target.indexPhyID, idxInfo.ID, ranger.FullRange()).
 		SetDAGRequest(dagReq).
-		SetStartTS(startTS).
-		SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
+		SetStartTS(target.startTS).
+		SetMemTracker(target.memTracker).
 		SetKeepOrder(false).
-		SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
+		SetConcurrency(target.distSQLScanConcurrency()).
 		SetFromSessionVars(se.GetDistSQLCtx()).
 		SetFromInfoSchema(se.GetInfoSchema()).
 		SetConnIDAndConnAlias(se.GetSessionVars().ConnectionID, se.GetSessionVars().SessionAlias).
@@ -717,53 +1054,57 @@ func (w *checkIndexWorker) scanMVIndexSide(
 	if err != nil {
 		return err
 	}
-	defer terror.Call(result.Close)
+	return target.processChunks(ctx, result, colFieldTypes, pass, out, func(common mvChunkWorker) func(*chunk.Chunk) error {
+		common.handleCols = target.idxHandles.Clone()
+		worker := &mvIndexChunkWorker{
+			mvChunkWorker:   common,
+			indexPhyID:      target.indexPhyID,
+			physTblIDOffset: target.physTblIDOffset,
+			partition:       tblMeta.Partition,
+			colFieldTypes:   colFieldTypes,
+		}
+		return worker.processChunk
+	})
+}
 
-	sc := se.GetSessionVars().StmtCtx
-	chk := chunk.New(colFieldTypes, se.GetSessionVars().InitChunkSize, se.GetSessionVars().MaxChunkSize)
-	idxColLen := len(idxInfo.Columns)
-	idxVals := make([]types.Datum, idxColLen)
-	var keyBuf []byte
+type mvIndexChunkWorker struct {
+	mvChunkWorker
+	indexPhyID      int64
+	physTblIDOffset int
+	partition       *model.PartitionInfo
+	colFieldTypes   []*types.FieldType
+}
 
-	for {
-		if err := result.Next(ctx, chk); err != nil {
+func (w *mvIndexChunkWorker) processChunk(chk *chunk.Chunk) error {
+	iter := chunk.NewIterator4Chunk(chk)
+	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
+		handle, err := w.handleCols.BuildHandle(w.sc, row)
+		if err != nil {
 			return err
 		}
-		if chk.NumRows() == 0 {
-			return nil
+		phyID := w.indexPhyID
+		if w.global {
+			phyID = row.GetInt64(w.physTblIDOffset)
+			if w.partition != nil && slices.Contains(w.partition.IDsInDDLToIgnore(), phyID) {
+				continue
+			}
+			handle = kv.NewPartitionHandle(phyID, handle)
 		}
-		iter := chunk.NewIterator4Chunk(chk)
-		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-			handle, err := handleCols.BuildHandle(sc, row)
-			if err != nil {
-				return err
-			}
-			phyID := target.indexPhyID
-			if idxInfo.Global && physTblIDOffset >= 0 {
-				phyID = row.GetInt64(physTblIDOffset)
-				if tblMeta.Partition != nil && slices.Contains(tblMeta.Partition.IDsInDDLToIgnore(), phyID) {
-					continue
-				}
-				handle = kv.NewPartitionHandle(phyID, handle)
-			}
-			handleHash := mvIndexHandleHash(handle.Encoded(), phyID, idxInfo.Global)
-
-			idxVals = extractIdxVals(row, idxVals, colFieldTypes, idxColLen)
-			key, _, err := target.idx.GenIndexKey(sc.ErrCtx(), sc.TimeZone(), idxVals, handle, keyBuf[:0])
-			if err != nil {
-				return err
-			}
-			keyBuf = key
-
-			var entryVals []types.Datum
-			if needEntryVals {
-				entryVals = idxVals
-			}
-			if err := cb(handle, handleHash, key, entryVals); err != nil {
-				return err
-			}
+		bucket, keep := w.bucket(row, handle, phyID)
+		if !keep {
+			continue
 		}
+
+		w.idxVals = extractIdxVals(row, w.idxVals, w.colFieldTypes, len(w.idxVals))
+		key, _, err := w.idx.GenIndexKey(w.sc.ErrCtx(), w.sc.TimeZone(), w.idxVals, handle, w.keyBuf[:0])
+		if err != nil {
+			return err
+		}
+		w.keyBuf = key
+
+		w.out.add(bucket, handle, key, w.idxVals, phyID, w.global)
 	}
+	return nil
 }
 
 func buildMVHandleColsFromCopBase(tblInfo *model.TableInfo, base *copr.CopContextBase) plannerutil.HandleCols {
