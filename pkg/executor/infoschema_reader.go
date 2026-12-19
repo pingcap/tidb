@@ -52,6 +52,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	field_types "github.com/pingcap/tidb/pkg/parser/types"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/privilege"
@@ -1298,6 +1299,15 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		}
 		columnType := ft.InfoSchemaStr()
 		columnDesc := table.NewColDesc(table.ToColumn(col))
+		if tbl.IsView() && ft != &(col.FieldType) {
+			if field_types.HasCharset(ft) {
+				columnDesc.Charset = ft.GetCharset()
+				columnDesc.Collation = ft.GetCollate()
+			} else {
+				columnDesc.Charset = nil
+				columnDesc.Collation = nil
+			}
+		}
 		var columnDefault any
 		if columnDesc.DefaultValue != nil {
 			columnDefault = fmt.Sprintf("%v", columnDesc.DefaultValue)
