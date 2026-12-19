@@ -1013,10 +1013,11 @@ mod tests;
 pub(crate) struct ReaderPins {
     /// Made by the first pin, so a reader that pins nothing allocates nothing.
     shared: std::sync::OnceLock<Arc<PinSet>>,
-    /// The pins (by index, the first 64) this reader has revalidated: like
-    /// Go's `TableByName` per statement, a reader checks a shared pin against
-    /// the table cache at its first use of it, then serves it from the pin.
-    validated: std::sync::atomic::AtomicU64,
+    /// The pins (by index, one bit for each a set can hold) this reader has
+    /// revalidated: like Go's `TableByName` per statement, a reader checks a
+    /// shared pin against the table cache at its first use of it, then serves
+    /// it from the pin.
+    validated: [std::sync::atomic::AtomicU64; SHARED_PINS / 64],
 }
 
 /// The tables a V2 image's readers have looked up, shared by the clones of
@@ -1034,7 +1035,7 @@ struct PinSet {
 #[derive(Debug)]
 struct Pinned {
     table: Arc<CachedTable>,
-    /// Pin order, the bit of [`ReaderPins::validated`].
+    /// Pin order, its bit in [`ReaderPins::validated`].
     index: usize,
     /// The table's V2 cache key; none for the special schemas, which V2
     /// holds outside its cache.
@@ -1045,7 +1046,7 @@ const SHARED_PINS: usize = 256;
 
 impl Default for ReaderPins {
     fn default() -> Self {
-        Self { shared: std::sync::OnceLock::new(), validated: std::sync::atomic::AtomicU64::new(0) }
+        Self { shared: std::sync::OnceLock::new(), validated: Default::default() }
     }
 }
 impl std::fmt::Debug for ReaderPins {
@@ -1058,7 +1059,7 @@ impl Clone for ReaderPins {
         match self.shared.get() {
             Some(set) if set.pinned.load(std::sync::atomic::Ordering::Relaxed) < SHARED_PINS => Self {
                 shared: std::sync::OnceLock::from(Arc::clone(set)),
-                validated: std::sync::atomic::AtomicU64::new(0),
+                validated: Default::default(),
             },
             _ => Self::default(),
         }
@@ -1070,7 +1071,7 @@ impl ReaderPins {
     pub fn new(_: &InfoSchemaV2) -> Self {
         Self {
             shared: std::sync::OnceLock::from(Arc::<PinSet>::default()),
-            validated: std::sync::atomic::AtomicU64::new(0),
+            validated: Default::default(),
         }
     }
     /// A pinned table, revalidated against the V2 table cache (see
@@ -1083,8 +1084,7 @@ impl ReaderPins {
         refill: bool,
         (key, pinned): (&'a crate::CatalogTableKey, &'a Pinned),
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError> {
-        let bit = 1u64.checked_shl(pinned.index as u32).unwrap_or(0);
-        if bit != 0 && self.validated.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+        if self.is_validated(pinned.index) {
             return Ok(Some((key, &pinned.table)));
         }
         if let Some(cache_key) = &pinned.cache_key {
@@ -1094,8 +1094,22 @@ impl ReaderPins {
                 }
             }
         }
-        self.validated.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        self.mark_validated(pinned.index);
         Ok(Some((key, &pinned.table)))
+    }
+
+    /// Whether this reader revalidated pin `index` (none past a set's
+    /// `SHARED_PINS`, which a clone does not share).
+    fn is_validated(&self, index: usize) -> bool {
+        self.validated
+            .get(index / 64)
+            .is_some_and(|word| word.load(std::sync::atomic::Ordering::Relaxed) & (1 << (index % 64)) != 0)
+    }
+
+    fn mark_validated(&self, index: usize) {
+        if let Some(word) = self.validated.get(index / 64) {
+            word.fetch_or(1 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+        }
     }
     fn pin<'a>(
         &'a self,
@@ -1113,9 +1127,7 @@ impl ReaderPins {
         let index = set.pinned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (key, pinned) = set.entries.insert(key, Pinned { table, cache_key, index });
         // This reader just loaded it (or found it pinned by a racing one).
-        if let Some(bit) = 1u64.checked_shl(pinned.index as u32) {
-            self.validated.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.mark_validated(pinned.index);
         Ok((key, &pinned.table))
     }
     pub fn get_entry<'a>(
@@ -1338,5 +1350,27 @@ impl BuilderOrigin {
         }
         self.databases = current;
         self.tables = tables;
+    }
+}
+
+#[cfg(test)]
+mod reader_pin_validation_tests {
+    use super::{ReaderPins, SHARED_PINS};
+
+    /// Every pin a shared set can hold has a validation bit: a reader with
+    /// more than 64 pins revalidated one at its first use only (the mask
+    /// covered the first 64, so a later pin went to the node-wide table
+    /// cache on every lookup).
+    #[test]
+    fn a_reader_remembers_every_pin_it_revalidated() {
+        let reader = ReaderPins::default();
+        for index in [0, 63, 64, 80, SHARED_PINS - 1] {
+            assert!(!reader.is_validated(index));
+            reader.mark_validated(index);
+            assert!(reader.is_validated(index), "pin {index}");
+        }
+        assert!(!reader.is_validated(81));
+        reader.mark_validated(SHARED_PINS);
+        assert!(!reader.is_validated(SHARED_PINS), "past a set's pins there is no bit");
     }
 }
