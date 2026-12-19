@@ -9,6 +9,7 @@ pub use self::keyspace::EncodeKeyspace;
 pub use self::keyspace::KeyMode;
 pub use self::keyspace::Keyspace;
 pub use self::keyspace::TruncateKeyspace;
+pub(crate) use self::keyspace::KEYSPACE_PREFIX_LEN;
 pub use self::keyspace::{
     api_v1_excluded_prefixes, api_v2_prefixes, build_keyspace_name, decode_api_key,
     is_decode_error, parse_keyspace_id, ApiV1Codec, ApiV2Codec, DEFAULT_KEYSPACE_ID,

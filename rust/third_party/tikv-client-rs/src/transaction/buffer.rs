@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::kv::{BatchGetter, FlagsOp, GetOption, Getter, KeyFlags};
 use crate::proto::kvrpcpb;
-use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
+use crate::request::{EncodeKeyspace, KeyMode, Keyspace};
 use crate::BoundRange;
 use crate::Key;
 use crate::KvPair;
@@ -388,9 +388,19 @@ impl Buffer {
         self.primary_key = None;
     }
 
-    fn logical_key(&self, key: &Key) -> Vec<u8> {
-        let key = key.clone().truncate_keyspace(self.keyspace);
-        <&[u8]>::from(&key).to_vec()
+    /// The MemDB's key for the physical `key`: its bytes after the keyspace
+    /// prefix, borrowed (client-go's MemDB is keyed by the same bytes it is
+    /// handed; copying the key twice per lookup was an allocation and a free
+    /// per flag read or buffered write).
+    fn logical_key<'k>(&self, key: &'k Key) -> &'k [u8] {
+        let bytes: &[u8] = key.into();
+        match self.keyspace {
+            Keyspace::Enable { .. } => {
+                assert!(bytes.len() >= crate::request::KEYSPACE_PREFIX_LEN);
+                &bytes[crate::request::KEYSPACE_PREFIX_LEN..]
+            }
+            _ => bytes,
+        }
     }
 
     fn physical_key(&self, key: &[u8]) -> Key {
@@ -457,11 +467,11 @@ impl Buffer {
     ) {
         let keys = keys
             .into_iter()
-            .map(|key| self.logical_key(&key))
+            .map(|key| self.logical_key(&key).to_vec())
             .collect::<Vec<_>>();
         let values = values
             .iter()
-            .map(|(key, value)| (self.logical_key(key), value.clone()))
+            .map(|(key, value)| (self.logical_key(key).to_vec(), value.clone()))
             .collect::<BTreeMap<_, _>>();
         self.memdb.cache_managed_batch_get(keys, &values);
     }
