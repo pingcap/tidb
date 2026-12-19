@@ -311,7 +311,7 @@ func RestoreSchemaName(defaultSchema string, sqls s.Set[Query], ignoreErr bool) 
 func FilterInvalidQueries(opt Optimizer, sqls s.Set[Query], ignoreErr bool) (s.Set[Query], error) {
 	s := s.NewSet[Query]()
 	for _, sql := range sqls.ToList() {
-		_, err := opt.QueryPlanCost(sql.Text)
+		_, err := opt.QueryPlanCost(context.Background(), sql.Text)
 		if err != nil {
 			if ignoreErr {
 				continue
@@ -479,11 +479,11 @@ func advisorLogger() *zap.Logger {
 }
 
 // chooseBestIndexSet chooses the best index set from the given index sets.
-func chooseBestIndexSet(
-	querySet s.Set[Query], optimizer Optimizer,
+func (aa *autoAdmin) chooseBestIndexSet(
+	querySet s.Set[Query],
 	indexSets []s.Set[Index]) (bestSet s.Set[Index], bestCost IndexSetCost, err error) {
 	for i, indexSet := range indexSets {
-		cost, err := evaluateIndexSetCost(querySet, optimizer, indexSet)
+		cost, err := aa.evaluateIndexSetCost(querySet, indexSet)
 		if err != nil {
 			return nil, bestCost, err
 		}
@@ -496,8 +496,8 @@ func chooseBestIndexSet(
 }
 
 // evaluateIndexSetCost evaluates the workload cost under the given indexes.
-func evaluateIndexSetCost(
-	querySet s.Set[Query], optimizer Optimizer,
+func (aa *autoAdmin) evaluateIndexSetCost(
+	querySet s.Set[Query],
 	indexSet s.Set[Index]) (IndexSetCost, error) {
 	qs := querySet.ToList()
 	sqls := make([]string, 0, len(qs))
@@ -506,8 +506,14 @@ func evaluateIndexSetCost(
 	}
 	costs := make([]float64, 0, len(sqls))
 	for _, sql := range sqls {
-		cost, err := optimizer.QueryPlanCost(sql, indexSet.ToList()...)
+		if err := aa.checkInterrupted(); err != nil {
+			return IndexSetCost{}, err
+		}
+		cost, err := aa.optimizer.QueryPlanCost(aa.ctx, sql, indexSet.ToList()...)
 		if err != nil {
+			if cause := context.Cause(aa.ctx); cause != nil {
+				return IndexSetCost{}, cause
+			}
 			return IndexSetCost{}, err
 		}
 		costs = append(costs, cost)
