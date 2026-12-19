@@ -385,6 +385,13 @@ func (ds *DataSource) AppendKeysWithoutConstCols(schema *expression.Schema, cond
 	schema.NullableUK = ruleutil.AppendKeysWithoutConstCols(schema.NullableUK, ds.reducibleNullableKeys, conds)
 }
 
+// KeysWithoutConstCols returns the keys that AppendKeysWithoutConstCols adds
+// for conds: the non-null unique keys of the table without the columns that
+// conds fix to a constant.
+func (ds *DataSource) KeysWithoutConstCols(conds []expression.Expression) []expression.KeyInfo {
+	return ruleutil.AppendKeysWithoutConstCols(nil, ds.reducibleKeys, conds)
+}
+
 // PushDownTopN inherits BaseLogicalPlan.LogicalPlan.<5th> interface.
 
 // DeriveTopN inherits BaseLogicalPlan.LogicalPlan.<6th> implementation.
