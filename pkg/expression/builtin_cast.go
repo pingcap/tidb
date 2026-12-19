@@ -1773,7 +1773,7 @@ func (*builtinCastStringAsIntSig) handleOverflow(ctx EvalContext, origRes int64,
 			uval := uint64(math.MaxUint64)
 			res = int64(uval)
 		}
-		warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", origStr)
+		warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", strings.Clone(origStr))
 		err = ec.HandleErrorWithAlias(origErr, origErr, warnErr)
 	}
 	return
