@@ -384,8 +384,12 @@ pub struct ProcessPlanInfo {
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,
-    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`.
+    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`: empty for a row
+    /// without a plan (a binary EXECUTE's is nil).
     pub stats_info: std::collections::HashMap<String, u64>,
+    /// [`Self::stats_info`] of the last valid plan, which a row without a
+    /// plan of its own keeps ([`Self::previous_plan`]).
+    pub previous_stats_info: std::collections::HashMap<String, u64>,
     /// Go `ProcessInfo.MaxExecutionTime` as `ExecStmt.Exec` publishes it:
     /// the statement's `max_execution_time` in milliseconds, zero outside a
     /// SELECT.

@@ -357,6 +357,29 @@ fn process_stats_info_reports_the_get_stats_table_version() {
     assert_eq!(stats_info(&mut session), Some(0));
 }
 
+/// Go reads `StatsInfo(info.Plan)` from the process row's plan. A binary
+/// EXECUTE publishes none (`currentPlan` nil): its row reads no statistics
+/// of its own, and once a text statement left a valid plan the row keeps
+/// that plan (`SetProcessInfo`) and reports that plan's tables.
+#[test]
+fn a_binary_execute_row_reports_the_stats_of_the_plan_it_keeps() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE stats_kept (a BIGINT)").unwrap();
+    session.run("CREATE TABLE stats_binary (a BIGINT PRIMARY KEY)").unwrap();
+    let prepared = session.prepare_stmt("SELECT a FROM stats_binary WHERE a > ?").unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(1)];
+    let row = |session: &Session| session.process_plan_info.lock().unwrap().stats_info.clone();
+    session.execute_prepared_stmt(&prepared, &values).unwrap();
+    assert!(row(&session).is_empty(), "a binary EXECUTE's row has no plan: {:?}", row(&session));
+    session.run("SELECT * FROM stats_kept").unwrap();
+    session.execute_prepared_stmt(&prepared, &values).unwrap();
+    let stats = row(&session);
+    assert!(
+        stats.contains_key("stats_kept") && !stats.contains_key("stats_binary"),
+        "the row keeps the text statement's plan: {stats:?}"
+    );
+}
+
 /// Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes the
 /// process info: encoding it holds no lock that the statement's RPC
 /// taggers or a processlist reader take.

@@ -431,7 +431,12 @@ fn process_plan_info_over(
                 )
             });
     }
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    // Go evaluates `StatsInfo(info.Plan)` on the process row's plan, which
+    // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
+    // its own plan reads its tables' statistics.
+    if with_brief {
+        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    }
     info
 }
 

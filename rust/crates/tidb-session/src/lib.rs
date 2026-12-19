@@ -2413,6 +2413,8 @@ impl Session {
                 previous.previous_in_execute = previous.in_execute;
                 previous.previous_redact_plan_values = previous.redact_plan_values;
                 previous.previous_plan_explain_rows = previous.plan_explain_rows.take();
+                evicted.previous_stats_info =
+                    std::mem::replace(&mut previous.previous_stats_info, std::mem::take(&mut previous.stats_info));
             }
             cell.previous_plan = previous.previous_plan.take();
             cell.previous_brief_binary_plan = std::mem::take(&mut previous.previous_brief_binary_plan);
@@ -2420,6 +2422,7 @@ impl Session {
             cell.previous_redact_plan_values = previous.previous_redact_plan_values;
             cell.previous_plan_explain_rows = previous.previous_plan_explain_rows.take();
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll.take();
+            cell.previous_stats_info = std::mem::take(&mut previous.previous_stats_info);
             cell.previous_explain = previous.previous_explain;
             drop(cell);
             // A session no connection drives (an internal one) never

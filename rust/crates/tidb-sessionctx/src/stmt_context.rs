@@ -7078,6 +7078,7 @@ impl StmtContext {
                 plan.plan = cell.previous_plan.clone();
                 plan.brief_binary_plan = cell.previous_brief_binary_plan.clone();
                 plan.runtime_stats_coll = cell.previous_runtime_stats_coll.clone();
+                plan.stats_info = cell.previous_stats_info.clone();
                 plan.in_execute = cell.previous_in_execute;
                 plan.plan_retained = true;
             }
