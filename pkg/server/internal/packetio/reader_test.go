@@ -163,7 +163,11 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 	require.NoError(t, conn.Close())
 	select {
 	case err := <-result:
-		require.ErrorIs(t, err, net.ErrClosed)
+		// An in-flight net.Pipe read can return io.ErrClosedPipe before
+		// decoder shutdown reports net.ErrClosed.
+		if errors.Cause(err) != io.ErrClosedPipe {
+			require.ErrorIs(t, err, net.ErrClosed)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("Close did not stop the command reader")
 	}
