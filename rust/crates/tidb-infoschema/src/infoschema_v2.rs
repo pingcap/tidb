@@ -1087,7 +1087,10 @@ impl ReaderPins {
 #[derive(Debug)]
 pub(crate) struct BorrowCache<T> {
     root: std::sync::OnceLock<Box<BorrowNode<T>>>,
-    hash: std::collections::hash_map::RandomState,
+    /// Randomly seeded, as the catalog's own maps (foldhash): every name
+    /// lookup of every statement hashes here, and SipHash cost 0.06% of CPU
+    /// at 256 threads on the testbed.
+    hash: foldhash::quality::RandomState,
 }
 #[derive(Debug)]
 struct BorrowNode<T> {
