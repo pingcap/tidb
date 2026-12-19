@@ -58,8 +58,12 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
 		vars := sctx.GetSessionVars()
 		origRedactLog := vars.EnableRedactLog
+		origCurrentDB := vars.CurrentDB
 		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
+		defer func() {
+			vars.EnableRedactLog = origRedactLog
+			vars.CurrentDB = origCurrentDB
+		}()
 
 		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
 		if err != nil {
@@ -77,8 +81,11 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 				Source:      "generated",
 				PlanDigest:  genedPlan.planDigest,
 			}
-			sctx.GetSessionVars().CurrentDB = defaultSchema
+			if defaultSchema != "" {
+				vars.CurrentDB = defaultSchema
+			}
 			err := prepareHints(sctx, binding)
+			vars.CurrentDB = origCurrentDB
 			if err != nil {
 				return err
 			}
