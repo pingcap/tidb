@@ -1492,6 +1492,13 @@ struct MapInner {
     begin_time_for_cur_interval: i64,
 }
 
+thread_local! {
+    /// Go `StmtDigestKeyPool`: one digest-key buffer per thread, taken out
+    /// of the cell for an add and put back after it (never borrowed across
+    /// the add, which can park its goroutine).
+    static DIGEST_KEY_POOL: std::cell::Cell<StmtDigestKey> = std::cell::Cell::new(StmtDigestKey::new());
+}
+
 /// Go `stmtSummaryByDigestMap`: an LRU cache that stores statement summaries.
 pub struct StmtSummaryByDigestMap {
     inner: RwLock<MapInner>,
@@ -1619,12 +1626,15 @@ impl StmtSummaryByDigestMap {
             history_size = self.history_size();
         }
 
-        // Go `StmtDigestKeyPool`: the key is built in this thread's buffer
-        // (no allocation once it has grown to fit) and copied only on insert.
-        thread_local! {
-            static KEY: std::cell::RefCell<StmtDigestKey> = std::cell::RefCell::new(StmtDigestKey::new());
-        }
-        KEY.with(|key| self.add_statement_with_key(sei, now, interval_seconds, history_size, &mut key.borrow_mut()));
+        // Go `StmtDigestKeyPool`: the key is built in a buffer kept per
+        // thread (no allocation once it has grown to fit) and copied only on
+        // insert. The buffer is taken out for the add and put back after:
+        // the add can park its goroutine on the map's lock, and another
+        // goroutine on this thread then takes a buffer of its own rather
+        // than one still in use.
+        let mut key = DIGEST_KEY_POOL.take();
+        self.add_statement_with_key(sei, now, interval_seconds, history_size, &mut key);
+        DIGEST_KEY_POOL.set(key);
     }
 
     fn add_statement_with_key(
@@ -1726,12 +1736,10 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        thread_local! {
-            static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
-                std::cell::RefCell::new(StmtDigestKey::new());
-        }
-        let updated = REUSABLE_DIGEST_KEY.with(|cell| {
-            let mut key = cell.borrow_mut();
+        // The pooled key buffer, taken out for the add (see `add_statement`).
+        let mut pooled = DIGEST_KEY_POOL.take();
+        let updated = (|| {
+            let key = &mut pooled;
             // A hit on an existing digest in the current interval holds the
             // map shared (see `exclusive`). It leaves the window metrics as
             // they are: a hit changes neither the map's size nor the evicted
@@ -1799,7 +1807,8 @@ impl StmtSummaryByDigestMap {
             }
             self.update_metrics_locked(&inner);
             true
-        });
+        })();
+        DIGEST_KEY_POOL.set(pooled);
         if !updated {
             self.add_statement(&build_full());
         }
@@ -2378,6 +2387,38 @@ mod fast_update_tests {
         map.add_statement_lazy(&fast_of(&infos[0]), || panic!("the digest exists"));
         map.clear();
         assert!(digests_most_recent_first(&map).is_empty());
+    }
+
+    /// Statements run as goroutines, many on one worker thread: one that
+    /// parks while it waits for the map's lock lets another on the same
+    /// thread add its own statement. Their digest keys must not share a
+    /// per-thread buffer held across that wait (it panicked with "RefCell
+    /// already borrowed" on every connection under load).
+    #[test]
+    fn goroutines_that_park_inside_an_add_keep_their_own_keys() {
+        let map = std::sync::Arc::new(lru_map(64));
+        let infos: std::sync::Arc<Vec<_>> = std::sync::Arc::new((0..4).map(|i| digest_info(&format!("hot-{i}"))).collect());
+        for info in infos.iter() {
+            map.add_statement(info);
+        }
+        let handles: Vec<_> = (0..64)
+            .map(|goroutine| {
+                let (map, infos) = (std::sync::Arc::clone(&map), std::sync::Arc::clone(&infos));
+                tidb_goruntime::proc::go(256 << 10, move || {
+                    for i in 0..200 {
+                        map.add_statement_lazy(&fast_of(&infos[(goroutine + i) % infos.len()]), || unreachable!());
+                        if i % 8 == 0 {
+                            // An insert takes the map exclusively: the others park.
+                            map.add_statement(&digest_info(&format!("cold-{goroutine}-{i}")));
+                        }
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("no goroutine panicked");
+        }
     }
 
     /// Hits from many threads at once, on a few digests, under the shared
