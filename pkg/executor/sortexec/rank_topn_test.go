@@ -18,6 +18,7 @@ import (
 	crand "crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -212,5 +213,52 @@ func TestRankTopN(t *testing.T) {
 			count = uint64(rand.Intn(10000))
 		}
 		rankTopNBasicCase(t, testCase, schema, dataSource, offset, count)
+	}
+}
+
+// TestRankTopNHugeLimit checks that RankTopN returns all rows when
+// Offset+Count is larger than the largest signed int, e.g. LIMIT 18446744073709551615
+// which is the MySQL idiom for "no limit".
+func TestRankTopNHugeLimit(t *testing.T) {
+	ctx := mock.NewContext()
+	ctx.GetSessionVars().InitChunkSize = 32
+	ctx.GetSessionVars().MaxChunkSize = 32
+	ctx.GetSessionVars().StmtCtx.MemTracker = memory.NewTracker(memory.LabelForSQLText, -1)
+	ctx.GetSessionVars().StmtCtx.MemTracker.AttachTo(ctx.GetSessionVars().MemTracker)
+
+	truncateKeyField := types.NewFieldType(mysql.TypeVarString)
+	truncateKeyField.SetCharset("utf8mb4")
+	truncateKeyField.SetCollate("utf8mb4_bin")
+	newCase := func() *rankTopNCase {
+		return &rankTopNCase{
+			rowCount:   2000,
+			ctx:        ctx,
+			orderByIdx: []int{0},
+			truncateKeyExprs: []expression.Expression{
+				&expression.Column{RetType: truncateKeyField, Index: 0},
+			},
+			truncateKeyPrefixCharCounts: []int{14},
+			cols: []*expression.Column{
+				{Index: 0, RetType: truncateKeyField},
+				{Index: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}},
+		}
+	}
+
+	// The planner clamps count to MaxUint64-offset, so Offset+Count never wraps around.
+	for _, c := range []struct{ offset, count uint64 }{
+		{0, 100},
+		{10, 100},
+		{0, math.MaxInt64},
+		{0, math.MaxInt64 + 1},
+		{0, math.MaxUint64},
+		{1, math.MaxUint64 - 1},
+		{10, math.MaxUint64 - 10},
+	} {
+		t.Run(fmt.Sprintf("offset=%d,count=%d", c.offset, c.count), func(t *testing.T) {
+			testCase := newCase()
+			schema := expression.NewSchema(testCase.cols...)
+			dataSource := buildRankTopNDataSource(testCase, schema)
+			rankTopNBasicCase(t, testCase, schema, dataSource, c.offset, c.count)
+		})
 	}
 }

@@ -615,6 +615,74 @@ set @@tidb_opt_partial_ordered_index_for_topn = DEFAULT;
 select @@tidb_opt_partial_ordered_index_for_topn;
 @@tidb_opt_partial_ordered_index_for_topn
 DISABLE
+drop table if exists t_huge_limit;
+create table t_huge_limit (
+id int primary key,
+name varchar(255),
+index idx_name_prefix (name(10))
+);
+insert into t_huge_limit values (1,'aaaaaaaaaa'),(2,'bbbbbbbbbb'),(3,'cccccccccc'),(4,'dddddddddd'),(5,'eeeeeeeeee'),(6,'ffffffffff');
+set @@tidb_opt_partial_ordered_index_for_topn = 'COST';
+explain format='brief' select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+id	estRows	task	access object	operator info
+TopN	10000.00	root		planner__core__partial_order_topn.t_huge_limit.name, offset:0, count:18446744073709551615, prefix_col:planner__core__partial_order_topn.t_huge_limit.name, prefix_len:10
+└─IndexLookUp	10000.00	root		
+  ├─Limit(Build)	10000.00	cop[tikv]		offset:0, count:18446744073709551615, prefix_col:planner__core__partial_order_topn.t_huge_limit.name, prefix_len:10
+  │ └─IndexFullScan	10000.00	cop[tikv]	table:t_huge_limit, index:idx_name_prefix(name)	keep order:true, stats:pseudo
+  └─TableRowIDScan(Probe)	10000.00	cop[tikv]	table:t_huge_limit	keep order:false, stats:pseudo
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+id	name
+1	aaaaaaaaaa
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615 offset 1;
+id	name
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 9223372036854775808;
+id	name
+1	aaaaaaaaaa
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 9223372036854775807;
+id	name
+1	aaaaaaaaaa
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 2 offset 1;
+id	name
+2	bbbbbbbbbb
+3	cccccccccc
+set @@tidb_opt_partial_ordered_index_for_topn = 'DISABLE';
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615;
+id	name
+1	aaaaaaaaaa
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+select /*+ use_index(t_huge_limit, idx_name_prefix) */ id, name from t_huge_limit order by name limit 18446744073709551615 offset 1;
+id	name
+2	bbbbbbbbbb
+3	cccccccccc
+4	dddddddddd
+5	eeeeeeeeee
+6	ffffffffff
+set @@tidb_opt_partial_ordered_index_for_topn = DEFAULT;
+drop table if exists t_huge_limit;
 drop table if exists t_varchar, t_char, t_text, t_multi_col, t_no_prefix;
 drop table if exists t_join1, t_join2, t_empty, t_prefix_len, t_null;
 drop table if exists t12, t15;
