@@ -1442,8 +1442,7 @@ pub fn plan_cache_snapshot_versions(
 /// when policies exist. Deriving a cache key must not load policy metadata,
 /// so cold policy state also falls back to the global version."
 fn masking_policies_absent(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> bool {
-    catalog.masking_policies_loaded()
-        && matches!(catalog.has_masking_policies(&tidb_gocontext::Context::background()), Ok(false))
+    catalog.masking_policies_loaded_without_policies()
 }
 
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.

@@ -6962,6 +6962,7 @@ dependencies = [
 name = "tidb-domain-core"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "chrono",
  "flate2",
  "serde_json",
@@ -14312,6 +14313,7 @@ dependencies = [
 name = "tidb-sessionctx"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "chrono",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -17853,6 +17855,7 @@ dependencies = [
  "hyper-util",
  "iana-time-zone",
  "lazy_static",
+ "libc",
  "log",
  "openssl",
  "parking_lot",

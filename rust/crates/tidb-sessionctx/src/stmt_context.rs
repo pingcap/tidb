@@ -3801,6 +3801,14 @@ context_configuration! {
         self
     }
 
+    /// [`Self::with_pushdown_blacklists`] from `blacklists` as published now;
+    /// a reused context keeps its handles while nothing was published.
+    #[must_use]
+    pub fn refresh_pushdown_blacklists(mut self, blacklists: &crate::pushdown_blacklists::PushdownBlacklists) -> Self {
+        blacklists.refresh(&mut self.expr_pushdown_blacklist, &mut self.disabled_logical_rules);
+        self
+    }
+
     /// Sets whether `ONLY_FULL_GROUP_BY` is in effect, which a session reads
     /// off its `sql_mode`.
     #[must_use]

@@ -794,7 +794,7 @@ where
     /// so every statement used to clone the whole opener for its group. A
     /// session's group rarely changes, so the stamped clone is kept and
     /// shared. Bounded by the number of distinct groups this node serves.
-    group_openers: Arc<Mutex<Vec<GroupOpener<S>>>>,
+    group_openers: Arc<arc_swap::ArcSwap<Vec<GroupOpener<S>>>>,
 }
 
 /// One resource group's stamped opener; see `RealClusterTransactions::group_openers`.
@@ -826,7 +826,7 @@ where
         Self {
             opener: Arc::new(opener),
             timeout,
-            group_openers: Arc::new(Mutex::new(Vec::new())),
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
         }
     }
 
@@ -834,15 +834,16 @@ where
         &self,
         resource_group: &str,
     ) -> Arc<TikvStorage<S>> {
-        let mut cached = self
-            .group_openers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, opener)) = cached
-            .iter()
-            .find(|(name, _)| name.as_ref() == resource_group)
-        {
-            return Arc::clone(opener);
+        // Read by every statement without a lock; a new group's opener is
+        // published copy-on-write (groups are few and long-lived).
+        let find = |cached: &[GroupOpener<S>]| {
+            cached
+                .iter()
+                .find(|(name, _)| name.as_ref() == resource_group)
+                .map(|(_, opener)| Arc::clone(opener))
+        };
+        if let Some(opener) = find(&self.group_openers.load()) {
+            return opener;
         }
         let name = Arc::<str>::from(resource_group);
         let opener = Arc::new(
@@ -851,8 +852,21 @@ where
                 .clone()
                 .with_resource_group_name(Arc::clone(&name)),
         );
-        cached.push((name, Arc::clone(&opener)));
-        opener
+        let mut published = Arc::clone(&opener);
+        self.group_openers.rcu(|cached| {
+            // A racing statement may have published this group first: every
+            // statement of the group then shares that opener.
+            if let Some(existing) = find(cached) {
+                published = existing;
+                return Arc::clone(cached);
+            }
+            published = Arc::clone(&opener);
+            let mut next = Vec::with_capacity(cached.len() + 1);
+            next.extend(cached.iter().cloned());
+            next.push((Arc::clone(&name), Arc::clone(&opener)));
+            Arc::new(next)
+        });
+        published
     }
 }
 

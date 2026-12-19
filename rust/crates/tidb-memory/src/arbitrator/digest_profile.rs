@@ -31,7 +31,7 @@ impl MemArbitrator {
                 num: AtomicI64::new(0),
             }));
         }
-        *self.digest_shards.lock().unwrap() = shards;
+        self.digest_shards.store(Arc::new(shards));
         self.digest_shards_mask.store(shard_num - 1, SeqCst);
         self.digest_num.store(0, SeqCst);
         self.digest_limit
@@ -43,16 +43,22 @@ impl MemArbitrator {
         self.digest_limit.store(limit.clamp(0, DEF_MAX), SeqCst);
     }
 
+    #[cfg(test)]
     pub(super) fn digest_shard(&self, digest_id: u64) -> Arc<DigestShard> {
-        let shards = self.digest_shards.lock().unwrap();
-        let mask = self.digest_shards_mask.load(SeqCst);
-        Arc::clone(&shards[(digest_id & mask) as usize])
+        self.with_digest_shard(digest_id, |shard| Arc::clone(shard))
+    }
+
+    /// Go `&shards[digestID&shardsMask]`: the mask is the published shard
+    /// count's, so a reset racing the lookup never indexes past it.
+    fn with_digest_shard<R>(&self, digest_id: u64, f: impl FnOnce(&Arc<DigestShard>) -> R) -> R {
+        let shards = self.digest_shards.load();
+        let mask = (shards.len() as u64).wrapping_sub(1);
+        f(&shards[(digest_id & mask) as usize])
     }
 
     /// Go `GetDigestProfileCache`.
     pub fn get_digest_profile_cache(&self, digest_id: u64, utime_sec: i64) -> Option<i64> {
-        let shard = self.digest_shard(digest_id);
-        let pf = shard.map.lock().unwrap().get(&digest_id).cloned()?;
+        let pf = self.with_digest_shard(digest_id, |shard| shard.map.lock().unwrap().get(&digest_id).cloned())?;
         if utime_sec > pf.last_fetch_utime_sec.load(SeqCst) {
             pf.last_fetch_utime_sec.store(utime_sec, SeqCst);
         }
@@ -61,8 +67,7 @@ impl MemArbitrator {
 
     /// Go `UpdateDigestProfileCache`.
     pub fn update_digest_profile_cache(&self, digest_id: u64, mem_consumed: i64, utime_sec: i64) {
-        let shard = self.digest_shard(digest_id);
-        let pf = {
+        let pf = self.with_digest_shard(digest_id, |shard| {
             let mut map = shard.map.lock().unwrap();
             match map.get(&digest_id) {
                 Some(p) => Arc::clone(p),
@@ -74,7 +79,7 @@ impl MemArbitrator {
                     p
                 }
             }
-        };
+        });
 
         const MAX_NUM: i64 = (2 + DEF_REDUNDANCY) as i64;
         const MAX_DUR: i64 = MAX_NUM - DEF_REDUNDANCY as i64;
@@ -168,7 +173,7 @@ impl MemArbitrator {
         let mut val_map = [0i64; DEF_POOL_QUOTA_SHARDS];
         let small_pool_limit = self.pool_alloc_stats.read().unwrap().small_pool_limit;
 
-        let shards: Vec<Arc<DigestShard>> = self.digest_shards.lock().unwrap().clone();
+        let shards: Vec<Arc<DigestShard>> = self.digest_shards.load().as_ref().clone();
         for d in &shards {
             if d.num.load(SeqCst) == 0 {
                 continue;

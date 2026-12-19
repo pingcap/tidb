@@ -2034,7 +2034,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
-                    .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
+                    .refresh_pushdown_blacklists(self.pushdown_blacklists())
                     .with_request_source(session_request_source(self.session_vars()))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2193,7 +2193,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 // concurrency, store batch size, rate-limit action and TiFlash
                 // replica read, for every statement's plan and requests, a
                 // write's read among them.
-                .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
+                .refresh_pushdown_blacklists(self.pushdown_blacklists())
                 
                 
                 

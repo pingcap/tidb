@@ -1946,6 +1946,12 @@ impl SessionExtendedInfoSchema {
         self.schema.masking_policies.masking_policies_loaded()
     }
 
+    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
+    /// lock.
+    pub fn masking_policies_loaded_without_policies(&self) -> bool {
+        self.schema.masking_policies.loaded_without_policies()
+    }
+
     /// Go `PreloadMaskingPolicies`.
     ///
     /// # Errors

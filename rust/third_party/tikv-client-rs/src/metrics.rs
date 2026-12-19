@@ -321,7 +321,20 @@ impl Default for SummaryValue {
 }
 
 impl SummaryValue {
+    /// The shard of the CPU the caller runs on: two threads on one CPU never
+    /// update at once, so a shard's lines stay in that core's cache. A
+    /// per-thread shard (by creation order) put several of the process's
+    /// hundreds of observing threads on each of the 32 shards, and their
+    /// updates moved the shared lines between cores.
     fn shard_index() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `sched_getcpu` has no preconditions.
+            let cpu = unsafe { libc::sched_getcpu() };
+            if cpu >= 0 {
+                return cpu as usize & 31;
+            }
+        }
         thread_local! {
             static SHARD: usize = {
                 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
