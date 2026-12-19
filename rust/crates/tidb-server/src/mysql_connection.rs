@@ -2548,6 +2548,17 @@ fn run_connection_commands<S: QuerySession>(
             );
         }
         last_active = tidb_goruntime::time::Instant::now();
+        // A measurement setting (`TIDB_GOROUTINE_TXN_PRIORITY=1`, off by
+        // default): a connection inside a transaction runs ahead of the ones
+        // on its worker that are about to start one, so transactions in
+        // flight (which may hold locks) finish first.
+        if txn_priority_setting() {
+            tidb_goruntime::proc::set_priority(if engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0 {
+                tidb_goruntime::proc::Priority::High
+            } else {
+                tidb_goruntime::proc::Priority::Normal
+            });
+        }
         // Go `clientConn.dispatch`'s deferred `OnConnActive`.
         if let Some(controller) = crate::standby_node::server_standby_controller() {
             controller.on_conn_active();
@@ -5022,4 +5033,11 @@ mod extension_connection_info_tests {
         assert!(info.is_secure_transport());
         assert_eq!(info.auth_method, tidb_mysql::AuthNativePassword);
     }
+}
+
+/// Whether `TIDB_GOROUTINE_TXN_PRIORITY` asks for transactions in flight to
+/// run first (see the command loop).
+fn txn_priority_setting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TIDB_GOROUTINE_TXN_PRIORITY").is_ok_and(|value| value == "1"))
 }
