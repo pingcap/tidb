@@ -3080,7 +3080,7 @@ fn run_update_with_physical(
         return Err(DriverError::from(
             tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
                 (table_ref.partitions[0].clone()).into(),
-                name.clone().into(),
+                name.to_owned().into(),
             ]),
         ));
     }
@@ -3088,7 +3088,7 @@ fn run_update_with_physical(
         TableEntry::View(_) => {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                    .gen_with_stack_by_args(&[(name.clone()).into(), "UPDATE".into()]),
+                    .gen_with_stack_by_args(&[name.to_owned().into(), "UPDATE".into()]),
             ))
         }
         TableEntry::Sequence(_) => {
@@ -3159,7 +3159,7 @@ fn run_update_with_physical(
                     tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
                         &[
                             (table_ref.partitions[0].clone()).into(),
-                            name.clone().into(),
+                            name.to_owned().into(),
                         ],
                     ),
                 ));
@@ -3173,7 +3173,7 @@ fn run_update_with_physical(
                             tidb_table::table_errors::ERR_UNKNOWN_PARTITION
                                 .gen_with_stack_by_args(&[
                                     partition.into(),
-                                    name.clone().into(),
+                                    name.to_owned().into(),
                                 ]),
                         )
                     })?,
@@ -3193,7 +3193,7 @@ fn run_update_with_physical(
     // Go `buildUpdate`'s `wrapTableWithMLogIfExists`.
     let mlogs = MLogTables::wrap(
         catalog,
-        [(database.as_str(), name.as_str())],
+        [(database, name)],
         tidb_table::tables::mview_log::MLogSourceStmt::Update,
     )?;
     let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
@@ -3732,7 +3732,7 @@ fn run_delete_with_physical(
         return Err(DriverError::from(
             tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
                 (table_ref.partitions[0].clone()).into(),
-                name.clone().into(),
+                name.to_owned().into(),
             ]),
         ));
     }
@@ -3749,7 +3749,7 @@ fn run_delete_with_physical(
     // Go `buildDelete`'s `wrapTableWithMLogIfExists`.
     let mlogs = MLogTables::wrap(
         catalog,
-        [(database.as_str(), name.as_str())],
+        [(database, name)],
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = DeleteRecords::new(&fk).with_mlogs(&mlogs);

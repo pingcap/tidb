@@ -337,12 +337,13 @@ impl ColumnResolver for ScopeResolver<'_> {
 }
 
 /// The table a single-table `UPDATE`/`DELETE` targets.
-pub fn single_table_name(
-    table_ref: &tidb_ast::TableRef,
-    current_db: &str,
-) -> Result<(String, String), DriverError> {
-    let (database, name) = split_table_path(&table_ref.name, current_db)?;
-    Ok((database.to_owned(), name.to_owned()))
+/// Borrowed from the statement and the session: every caller only reads the
+/// names (a cached DML statement resolved them on every execution).
+pub fn single_table_name<'a>(
+    table_ref: &'a tidb_ast::TableRef,
+    current_db: &'a str,
+) -> Result<(&'a str, &'a str), DriverError> {
+    split_table_path(&table_ref.name, current_db)
 }
 
 /// Go `buildDataSource`'s extra handle column, for a table that has one.
