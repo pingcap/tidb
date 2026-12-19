@@ -341,7 +341,7 @@ impl CachedPlanFacts {
 
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.BriefBinaryPlan`.
     pub brief_binary_plan: BriefPlan,
@@ -441,6 +441,55 @@ pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.RunawayChecker`'s `CheckRuleKillAction`, set once the
     /// statement's checker is derived.
     pub runaway_rule_kill_action: Option<RunawayRuleKillAction>,
+}
+
+thread_local! {
+    // The empty shared values a default row starts with, one per thread:
+    // `Arc::<str>::default()` (and `<[T]>`) clones one process-wide static,
+    // whose count every core then writes for every statement's rows.
+    static EMPTY_TABLE_IDS: Arc<[i64]> = Arc::from(Vec::new());
+    static EMPTY_INDEX_NAMES: Arc<[String]> = Arc::from(Vec::new());
+}
+
+impl Default for ProcessPlanInfo {
+    fn default() -> Self {
+        Self {
+            brief_binary_plan: Default::default(),
+            brief_plan_source: Default::default(),
+            previous_brief_binary_plan: Default::default(),
+            redact_plan_values: Default::default(),
+            plan_explain_rows: Default::default(),
+            previous_redact_plan_values: Default::default(),
+            previous_plan_explain_rows: Default::default(),
+            in_execute: Default::default(),
+            previous_in_execute: Default::default(),
+            plan_retained: Default::default(),
+            normalized_plan: tidb_hack::shared::empty_str(),
+            plan_digest: tidb_hack::shared::empty_str(),
+            is_fast_plan: Default::default(),
+            table_ids: EMPTY_TABLE_IDS.with(Arc::clone),
+            index_names: EMPTY_INDEX_NAMES.with(Arc::clone),
+            is_ddl_job_in_queue: Default::default(),
+            stats_info: Default::default(),
+            previous_stats_info: Default::default(),
+            max_execution_time: Default::default(),
+            execution_started: Default::default(),
+            plan: Default::default(),
+            stmt_plan: Default::default(),
+            previous_plan: Default::default(),
+            runtime_stats_coll: Default::default(),
+            previous_runtime_stats_coll: Default::default(),
+            stmt_runtime_stats_coll: Default::default(),
+            statement_memory: Default::default(),
+            explain_marker: Default::default(),
+            previous_explain: Default::default(),
+            used_stats: Default::default(),
+            is_sync_stats_failed: Default::default(),
+            is_tiflash: Default::default(),
+            plan_source: Default::default(),
+            runaway_rule_kill_action: Default::default(),
+        }
+    }
 }
 
 /// Go `RunawayChecker.CheckRuleKillAction` as the process list calls it: the

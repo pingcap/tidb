@@ -1260,7 +1260,14 @@ impl StatementRunaway {
     /// `StatementContext.SQLDigest`), whose checker `deriver` derives.
     #[must_use]
     pub fn new(normalized_sql: Arc<str>, sql_digest: Arc<str>, deriver: Option<RunawayDeriver>) -> Self {
-        Self { sql_digest, normalized_sql, deriver, ..Self::default() }
+        Self {
+            sql_digest,
+            normalized_sql,
+            plan_digest: std::sync::OnceLock::new(),
+            deriver,
+            checker: std::sync::OnceLock::new(),
+            switch_group: std::sync::OnceLock::new(),
+        }
     }
 
     /// The derived checker, if any.

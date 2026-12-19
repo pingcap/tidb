@@ -245,3 +245,33 @@ mod shared_slice_tests {
         let _ = shared_slice(Short(2));
     }
 }
+
+thread_local! {
+    static EMPTY_STR: Arc<str> = Arc::from("");
+}
+
+/// An empty `Arc<str>` from this thread's own allocation.
+/// `Arc::<str>::default()` (like `Arc::<[T]>::default()`) clones one
+/// process-wide static, whose count every core writes on each clone and
+/// drop; a value made per statement takes this one instead.
+#[must_use]
+pub fn empty_str() -> Arc<str> {
+    EMPTY_STR.try_with(Arc::clone).unwrap_or_else(|_| Arc::from(""))
+}
+
+#[cfg(test)]
+mod empty_str_tests {
+    use std::sync::Arc;
+
+    /// One allocation per thread, never the process-wide static that
+    /// `Arc::<str>::default()` counts on.
+    #[test]
+    fn empty_str_is_this_threads_own() {
+        let first = super::empty_str();
+        assert!(first.is_empty());
+        assert!(Arc::ptr_eq(&first, &super::empty_str()));
+        assert!(!Arc::ptr_eq(&first, &Arc::<str>::default()));
+        let other = std::thread::spawn(super::empty_str).join().unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+}

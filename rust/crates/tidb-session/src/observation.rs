@@ -1592,7 +1592,7 @@ where
             }
             tidb_executor::exec_stmt_observation::TopProfilingPlan {
                 is_fast_plan: plan.is_fast_plan,
-                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { Arc::default() },
+                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { tidb_hack::shared::empty_str() },
                 plan_digest: Arc::clone(&plan.plan_digest),
             }
         };
