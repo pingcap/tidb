@@ -10001,6 +10001,7 @@ dependencies = [
 name = "tidb-infoschema"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "foldhash 0.2.0",
  "indexmap",
  "serde_json",

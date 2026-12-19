@@ -337,8 +337,8 @@ fn statements_stay_within_their_allocation_budgets() {
     let cases: [(&str, (u64, u64)); 5] = [
         ("select c1 from t where id = 3", budget((282, 35_200), (317, 43_400))),
         ("select * from t where id = 3", budget((333, 51_400), (370, 60_600))),
-        ("select c1 from t where c2 = 3", budget((1037, 244_400), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1662, 388_800), (1738, 398_800))),
+        ("select c1 from t where c2 = 3", budget((1027, 244_400), (1086, 246_600))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1652, 388_800), (1738, 398_800))),
         ("select * from w where id = 1", budget((796, 199_500), (833, 215_800))),
     ];
     let mut report = String::new();

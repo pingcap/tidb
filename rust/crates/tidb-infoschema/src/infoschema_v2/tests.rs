@@ -1295,10 +1295,11 @@ fn v2_loads_intermediate_table_states_but_plans_only_public_tables() {
 
 /// A V2 image builds its planner image (memory schemas, local temporary
 /// tables) once and shares it across statements, as Go plans every statement
-/// against the one immutable `InfoSchema` of a version; only the lazily
-/// converted stored tables are per statement. Rebuilding the image per
-/// statement made every internal statement slow enough to miss Go's 100 ms
-/// stats sync-load wait.
+/// against the one immutable `InfoSchema` of a version. Rebuilding the image
+/// per statement made every internal statement slow enough to miss Go's
+/// 100 ms stats sync-load wait. The lazily converted stored tables are
+/// shared too: a statement reuses a conversion while the V2 table cache
+/// holds its table.
 #[test]
 fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     use crate::table_source::TableSource;
@@ -1321,7 +1322,7 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     let first = schema.planner_schema_view();
     let second = schema.planner_schema_view();
     assert!(first.shares_image_with(&second));
-    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&first, &second), "statements share the lazy layer");
     for _ in 0..2 {
         assert!(schema
             .planner_catalog("testDB", None)
@@ -1329,6 +1330,44 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
             .unwrap()
             .is_some());
     }
+}
+
+/// A conversion is reused only while the V2 table cache holds its table, as
+/// Go's `TableByName` reads that cache every statement: a hit reads storage
+/// once, and a table the cache dropped is loaded again (here it fails, as
+/// Go's load of a vanished snapshot does). A layer that has converted
+/// `SHARED_LAZY_TABLES` tables hands later statements a fresh one.
+#[test]
+fn shared_planner_conversions_follow_the_v2_table_cache() {
+    use crate::table_source::TableSource;
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(data.clone(), store.clone(), 1 << 20);
+    let find = |schema: &crate::SessionExtendedInfoSchema| {
+        schema.planner_catalog("testDB", None).try_find_table("testDB", "test").map(|table| table.is_some())
+    };
+    for _ in 0..3 {
+        assert_eq!(find(&schema), Ok(true));
+    }
+    assert_eq!(store.reads.lock().unwrap().len(), 1, "loaded once, then reused while cached");
+    let hits = data.table_cache.status().hits;
+    assert_eq!(find(&schema), Ok(true));
+    assert_eq!(data.table_cache.status().hits, hits + 1, "a reuse is a cache hit, as Go's lookup");
+    data.table_cache.purge();
+    assert_eq!(find(&schema), Ok(true));
+    assert_eq!(store.reads.lock().unwrap().len(), 2, "a dropped table is loaded again");
+    store.tables.lock().unwrap().remove(&(1, 10));
+    data.table_cache.purge();
+    assert!(find(&schema).is_err(), "and its load error is the statement's");
+
+    let view = schema.planner_schema_view();
+    view.lazy.as_ref().unwrap().converted.store(crate::planner_view::SHARED_LAZY_TABLES, Ordering::Relaxed);
+    assert!(!Arc::ptr_eq(&view, &schema.planner_schema_view()), "a full layer is replaced");
 }
 
 /// Clones taken before the planner image is built share its cell: the

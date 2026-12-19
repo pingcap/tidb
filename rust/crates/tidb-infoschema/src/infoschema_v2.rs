@@ -663,6 +663,11 @@ impl InfoSchemaV2 {
             self.schema_meta_version,
         )
     }
+    /// Whether the table cache holds `key`, as a lookup: Go's
+    /// `TableByName` hit (it marks the entry and counts the hit).
+    pub(crate) fn table_cached(&self, key: &TableCacheKey) -> bool {
+        self.data.table_cache.get(key).is_some()
+    }
     /// Go `infoschemaV2.TableItemByID`.
     pub fn table_item_by_id(&self, id: i64) -> Option<TableItem> {
         if id <= 0 {
