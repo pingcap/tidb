@@ -63,9 +63,17 @@ use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVers
 /// Go records tables while the planner resolves them, including base tables
 /// behind views. This registry only blocks jobs for concrete table IDs; an
 /// unresolved name has no table ID and must not become an all-table pin.
+///
+/// Each connection's state is a [`ConnPinSlot`] behind its own lock: every
+/// statement of every connection holds, records and releases, and one
+/// registry-wide mutex made all of them take the same lock (0.3% of CPU at
+/// 256 threads on the testbed, most in its contended paths). The registry
+/// maps a connection to its slot (weakly: the slot lives while the
+/// connection's sink or a hold keeps it) for `hold` and for DDL's
+/// [`Self::blocks`] scan.
 #[derive(Debug, Default)]
 pub struct SchemaPinRegistry {
-    pins: Mutex<HashMap<u64, ConnPins>>,
+    conns: tidb_goruntime::sync::RwLock<HashMap<u64, std::sync::Weak<ConnPinSlot>>>,
 }
 
 /// One connection's live work.
@@ -83,55 +91,144 @@ struct ConnPins {
     skipped: HashMap<i64, bool>,
 }
 
+/// One connection's pins, under a lock of its own ([`SchemaPinRegistry`]).
+/// With no live hold (`count == 0`) it holds nothing: the maps die with the
+/// transaction (Go `TransactionContext.Cleanup`, `session.go:451`), and a
+/// record with no live hold is dropped, as Go has no map to store into.
+#[derive(Debug, Default)]
+pub struct ConnPinSlot {
+    pins: Mutex<ConnPins>,
+}
+
+impl ConnPinSlot {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, ConnPins> {
+        self.pins.lock().expect("schema pin slot poisoned")
+    }
+
+    fn hold(&self, version: i64) {
+        let mut entry = self.lock();
+        if entry.count == 0 {
+            entry.version = version;
+        } else {
+            // Nested holds keep the OLDER bound: an explicit transaction's
+            // pin must not be masked by a statement re-pinning after a
+            // rebuild that cannot have happened while it was open.
+            entry.version = entry.version.min(version);
+        }
+        entry.count += 1;
+    }
+
+    fn release(&self) {
+        let mut entry = self.lock();
+        entry.count = entry.count.saturating_sub(1);
+        if entry.count == 0 {
+            // Go `TransactionContext.Cleanup` (`session.go:451`): the
+            // related-table map dies with the transaction.
+            entry.tables = HashMap::new();
+            entry.skipped = HashMap::new();
+        }
+    }
+
+    /// Go `GetRelatedTableForMDL().Load(tableID)`.
+    #[must_use]
+    pub fn table_use(&self, table_id: i64) -> Option<i64> {
+        let entry = self.lock();
+        if entry.count == 0 {
+            return None;
+        }
+        entry.tables.get(&table_id).copied()
+    }
+
+    /// Go `preprocess.go:2270`'s store: first use wins.
+    pub fn record_table_use(&self, table_id: i64, version: i64) {
+        let mut entry = self.lock();
+        if entry.count > 0 {
+            entry.tables.entry(table_id).or_insert(version);
+        }
+    }
+
+    /// Go `SessionVars.RecordSkippedMDL`: a read-only skip is sticky.
+    pub fn record_skipped_mdl(&self, table_id: i64, read_only: bool) {
+        let mut entry = self.lock();
+        if entry.count > 0 {
+            let skipped = entry.skipped.entry(table_id).or_insert(false);
+            *skipped = *skipped || read_only;
+        }
+    }
+
+    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+        let entry = self.lock();
+        if entry.count == 0 {
+            return Vec::new();
+        }
+        let mut skipped: Vec<(i64, bool)> = entry.skipped.iter().map(|(id, read_only)| (*id, *read_only)).collect();
+        skipped.sort_unstable();
+        skipped
+    }
+
+    fn blocks(&self, job_version: i64, job_table_ids: &[i64]) -> bool {
+        let entry = self.lock();
+        entry.count > 0
+            && job_table_ids
+                .iter()
+                .any(|table| entry.tables.get(table).is_some_and(|&used| used < job_version))
+    }
+}
+
 impl SchemaPinRegistry {
+    /// The connection's slot, registered on its first use. A connection's
+    /// sink keeps it for the connection's life ([`Self::connection`] is how
+    /// it gets it), so its records never touch the registry's map.
+    pub fn connection(&self, connection_id: u64) -> Arc<ConnPinSlot> {
+        if let Some(slot) = self.existing(connection_id) {
+            return slot;
+        }
+        let mut conns = self.conns.write().expect("schema pin registry poisoned");
+        if let Some(slot) = conns.get(&connection_id).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        conns.retain(|_, slot| slot.strong_count() > 0);
+        let slot = Arc::new(ConnPinSlot::default());
+        conns.insert(connection_id, Arc::downgrade(&slot));
+        slot
+    }
+
+    fn existing(&self, connection_id: u64) -> Option<Arc<ConnPinSlot>> {
+        self.conns
+            .read()
+            .expect("schema pin registry poisoned")
+            .get(&connection_id)
+            .and_then(std::sync::Weak::upgrade)
+    }
+
     /// Registers one unit of live work at `version`; released by dropping
     /// the guard.
     pub fn hold(self: &Arc<Self>, connection_id: u64, version: i64) -> SchemaPinGuard {
-        {
-            let mut pins = self.pins.lock().expect("schema pin registry poisoned");
-            let entry = pins.entry(connection_id).or_default();
-            if entry.count == 0 {
-                entry.version = version;
-            } else {
-                // Nested holds keep the OLDER bound: an explicit
-                // transaction's pin must not be masked by a statement
-                // re-pinning after a rebuild that cannot have happened while
-                // it was open.
-                entry.version = entry.version.min(version);
-            }
-            entry.count += 1;
-        }
-        SchemaPinGuard {
-            registry: Arc::clone(self),
-            connection_id,
-        }
+        let slot = self.connection(connection_id);
+        slot.hold(version);
+        SchemaPinGuard { slot }
     }
 
     /// Go `GetRelatedTableForMDL().Load(tableID)`: the version this
     /// connection's live statement or transaction first bound the table at.
     #[must_use]
     pub fn table_use(&self, connection_id: u64, table_id: i64) -> Option<i64> {
-        let pins = self.pins.lock().expect("schema pin registry poisoned");
-        pins.get(&connection_id)
-            .and_then(|entry| entry.tables.get(&table_id).copied())
+        self.existing(connection_id)?.table_use(table_id)
     }
 
     /// Go `preprocess.go:2270`'s store: the table was bound at `version`;
     /// first use wins, exactly as Go only stores on a `Load` miss.
     pub fn record_table_use(&self, connection_id: u64, table_id: i64, version: i64) {
-        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
-        if let Some(entry) = pins.get_mut(&connection_id) {
-            entry.tables.entry(table_id).or_insert(version);
+        if let Some(slot) = self.existing(connection_id) {
+            slot.record_table_use(table_id, version);
         }
     }
 
     /// Go `SessionVars.RecordSkippedMDL` (fd418040e3b): the connection's live
     /// transaction skipped MDL on `table_id`; a read-only skip is sticky.
     pub fn record_skipped_mdl(&self, connection_id: u64, table_id: i64, read_only: bool) {
-        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
-        if let Some(entry) = pins.get_mut(&connection_id) {
-            let skipped = entry.skipped.entry(table_id).or_insert(false);
-            *skipped = *skipped || read_only;
+        if let Some(slot) = self.existing(connection_id) {
+            slot.record_skipped_mdl(table_id, read_only);
         }
     }
 
@@ -140,13 +237,7 @@ impl SchemaPinRegistry {
     /// transaction skipped MDL on.
     #[must_use]
     pub fn skipped_mdl_tables(&self, connection_id: u64) -> Vec<(i64, bool)> {
-        let pins = self.pins.lock().expect("schema pin registry poisoned");
-        let mut skipped: Vec<(i64, bool)> = pins
-            .get(&connection_id)
-            .map(|entry| entry.skipped.iter().map(|(id, read_only)| (*id, *read_only)).collect())
-            .unwrap_or_default();
-        skipped.sort_unstable();
-        skipped
+        self.existing(connection_id).map(|slot| slot.skipped_mdl_tables()).unwrap_or_default()
     }
 
     /// Go `RemoveLockDDLJobs`'s per-session test, over every live
@@ -154,41 +245,26 @@ impl SchemaPinRegistry {
     /// at a version below the job's.
     #[must_use]
     pub fn blocks(&self, job_version: i64, job_table_ids: &[i64]) -> bool {
-        let pins = self.pins.lock().expect("schema pin registry poisoned");
-        pins.values().any(|entry| {
-            entry.count > 0
-                && job_table_ids.iter().any(|table| {
-                    entry
-                        .tables
-                        .get(table)
-                        .is_some_and(|&used| used < job_version)
-                })
-        })
-    }
-
-    fn release(&self, connection_id: u64) {
-        let mut pins = self.pins.lock().expect("schema pin registry poisoned");
-        if let Some(entry) = pins.get_mut(&connection_id) {
-            entry.count = entry.count.saturating_sub(1);
-            if entry.count == 0 {
-                // Go `TransactionContext.Cleanup` (`session.go:451`): the
-                // related-table map dies with the transaction.
-                pins.remove(&connection_id);
-            }
-        }
+        let slots: Vec<Arc<ConnPinSlot>> = self
+            .conns
+            .read()
+            .expect("schema pin registry poisoned")
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        slots.iter().any(|slot| slot.blocks(job_version, job_table_ids))
     }
 }
 
 /// One held pin; dropping it releases the hold, disconnects included.
 #[derive(Debug)]
 pub struct SchemaPinGuard {
-    registry: Arc<SchemaPinRegistry>,
-    connection_id: u64,
+    slot: Arc<ConnPinSlot>,
 }
 
 impl Drop for SchemaPinGuard {
     fn drop(&mut self) {
-        self.registry.release(self.connection_id);
+        self.slot.release();
     }
 }
 
@@ -793,6 +869,35 @@ fn sleep_sliced(total: Duration, stop: &AtomicBool) {
 
 #[cfg(test)]
 mod tests {
+    /// A connection's pins live in its own slot: records with no live hold
+    /// are dropped (Go has no map then), the maps die with the last hold,
+    /// DDL's scan sees every live slot, and a slot no one keeps leaves the
+    /// registry.
+    #[test]
+    fn a_connections_pins_live_in_its_own_slot() {
+        let registry = std::sync::Arc::new(super::SchemaPinRegistry::default());
+        let slot = registry.connection(7);
+        slot.record_table_use(100, 5);
+        assert_eq!(slot.table_use(100), None, "no live hold: nothing recorded");
+        let statement = registry.hold(7, 5);
+        slot.record_table_use(100, 5);
+        slot.record_table_use(100, 9);
+        assert_eq!(registry.table_use(7, 100), Some(5), "first use wins, seen through the registry too");
+        assert!(registry.blocks(6, &[100]));
+        assert!(!registry.blocks(5, &[100]));
+        assert!(!registry.blocks(6, &[101]));
+        // Another connection's hold with no tables blocks nothing.
+        let other = registry.hold(8, 3);
+        assert!(!registry.blocks(6, &[101]));
+        drop(statement);
+        assert_eq!(slot.table_use(100), None, "the map dies with the last hold");
+        assert!(!registry.blocks(6, &[100]));
+        drop(other);
+        drop(slot);
+        let _ = registry.connection(9);
+        assert!(registry.conns.read().unwrap().get(&7).is_none(), "an unkept slot left the registry");
+    }
+
     use super::*;
     use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, Syncer};
     use tidb_infoschema::SessionExtendedInfoSchema;
