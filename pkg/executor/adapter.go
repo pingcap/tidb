@@ -411,6 +411,7 @@ type ExecStmt struct {
 	// or a test hook installs it. It must be installed before the ExecStmt
 	// is published and must not be replaced after execution begins.
 	statementRUOwner *statementRUOwner
+	writeRunaway     *runaway.WriteChecker
 
 	StmtNode ast.StmtNode
 
@@ -785,17 +786,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		rm = dom.RunawayManager()
 	}
 	if vardef.EnableResourceControl.Load() && rm != nil {
-		sessionVars := sctx.GetSessionVars()
-		stmtCtx := sessionVars.StmtCtx
-		_, planDigest := GetPlanDigest(stmtCtx)
-		_, sqlDigest := stmtCtx.SQLDigest()
-		stmtCtx.RunawayChecker = rm.DeriveChecker(stmtCtx.ResourceGroupName, stmtCtx.OriginalSQL, sqlDigest.String(), planDigest.String(), sessionVars.StartTime)
-		switchGroupName, err := stmtCtx.RunawayChecker.BeforeExecutor()
+		ctx, err = a.prepareRunaway(ctx, rm)
 		if err != nil {
 			return nil, err
-		}
-		if len(switchGroupName) > 0 {
-			stmtCtx.ResourceGroupName = switchGroupName
 		}
 	}
 	ctx = a.observeStmtBeginForTopProfiling(ctx)
@@ -883,7 +876,9 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 	if err == nil || terror.ErrResultUndetermined.Equal(err) {
 		return err
 	}
-	if sessVars.SQLKiller.GetKillSignal() == sqlkiller.UnspecifiedKillSignal {
+	hasSignal := sessVars.SQLKiller.GetKillSignal() != sqlkiller.UnspecifiedKillSignal
+	w, _ := sessVars.StmtCtx.RunawayChecker.(*runaway.WriteChecker)
+	if !hasSignal && w == nil {
 		return err
 	}
 	cause := errors.Cause(err)
@@ -892,8 +887,17 @@ func NormalizeStmtCancellationError(sessVars *variable.SessionVars, err error) e
 		code != codes.Canceled && code != codes.DeadlineExceeded {
 		return err
 	}
-	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
-		return killErr
+	if hasSignal {
+		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
+			return killErr
+		}
+	}
+	// Exec detaches trackers before autocommit, which can clear the session
+	// signal while the write attempt is still canceled.
+	if w != nil {
+		if killErr := w.ExecutionError(); killErr != nil {
+			return killErr
+		}
 	}
 	return err
 }
@@ -1787,6 +1791,7 @@ func (a *ExecStmt) observePhaseDurations(internal bool, commitDetails *util.Comm
 // 4. update the `PrevStmt` in session variable.
 // 5. reset `DurationParse` in session variable.
 func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults bool) {
+	a.FinishWriteRunaway()
 	a.checkPlanReplayerCapture(txnTS)
 
 	sessVars := a.Ctx.GetSessionVars()
@@ -2859,4 +2864,85 @@ func sendPlanReplayerDumpTask(key replayer.PlanReplayerTaskKey, sctx sessionctx.
 		}
 	}
 	domain.GetDomain(sctx).GetPlanReplayerHandle().SendTask(dumpTask)
+}
+
+// supportsWriteRunaway limits the new commit policy to a single buffered DML statement.
+func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
+	vars := a.Ctx.GetSessionVars()
+	if !vars.IsAutocommit() || vars.InTxn() || vars.TxnCtx.IsExplicit || vars.InRestrictedSQL || vars.InNonTransactionalDML || vars.StmtCtx.InExplainStmt {
+		return false
+	}
+	if vars.BulkDMLEnabled {
+		mode, ok := a.Ctx.(interface{ IsPipelinedDML(context.Context) bool })
+		if !ok || mode.IsPipelinedDML(ctx) {
+			return false
+		}
+	}
+	batch := vardef.EnableBatchDML.Load() && vars.DMLBatchSize > 0
+	switch a.Plan.(type) {
+	case *physicalop.Insert:
+		return !(batch && vars.BatchInsert)
+	case *physicalop.Update:
+		return true
+	case *physicalop.Delete:
+		return !(batch && vars.BatchDelete)
+	}
+	return false
+}
+
+// FinishWriteRunaway detaches this attempt from the connection before it can run another statement.
+func (a *ExecStmt) FinishWriteRunaway() {
+	if a.writeRunaway != nil {
+		a.writeRunaway.Finish()
+	}
+}
+
+func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (context.Context, error) {
+	vars := a.Ctx.GetSessionVars()
+	sc := vars.StmtCtx
+	var checker *runaway.Checker
+	var switchGroup string
+	var ru *util.RUDetails
+	write := a.supportsWriteRunaway(ctx)
+	if previous := a.writeRunaway; previous != nil && vars.RetryInfo.Retrying {
+		previous.Finish()
+		write, checker, switchGroup, ru = true, previous.Checker, previous.WatchSwitchGroup(), previous.RUDetails
+	} else {
+		_, plan := GetPlanDigest(sc)
+		normalizedSQL, sql := sc.SQLDigest()
+		if sc.InInsertStmt || sc.InUpdateStmt || sc.InDeleteStmt {
+			checker = rm.DeriveWriteChecker(sc.ResourceGroupName, sc.OriginalSQL, normalizedSQL, sql.String(), plan.String(), vars.StartTime, write)
+		} else {
+			checker = rm.DeriveChecker(sc.ResourceGroupName, sc.OriginalSQL, sql.String(), plan.String(), vars.StartTime)
+		}
+		var err error
+		switchGroup, err = checker.BeforeExecutor()
+		if err != nil {
+			return ctx, err
+		}
+	}
+	if switchGroup != "" {
+		sc.ResourceGroupName = switchGroup
+	}
+	if !write || checker == nil {
+		sc.RunawayChecker = checker
+		return ctx, nil
+	}
+	if ru == nil {
+		ru, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+	}
+	if ru == nil {
+		ru = util.NewRUDetails()
+	}
+	w := checker.NewWriteChecker(ctx, ru, func() {
+		// The background monitor runs in a separate goroutine, so it cannot
+		// return an error to the executor. Context cancellation alone won't
+		// interrupt SLEEP(), which polls SQLKiller.
+		vars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
+	}, switchGroup)
+	a.writeRunaway, sc.RunawayChecker = w, w
+	if txn, e := a.Ctx.Txn(false); e == nil && txn.Valid() {
+		w.InstallResourceOptions(txn)
+	}
+	return w.ExecutionContext(), nil
 }

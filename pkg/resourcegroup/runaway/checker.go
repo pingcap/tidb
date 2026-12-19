@@ -26,6 +26,7 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/tikv"
@@ -34,11 +35,17 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	noPriorityOverride uint64 = 0
+	cooldownPriority   uint64 = ast.LowPriorityValue
+)
+
 // Checker is used to check if the query is runaway.
 type Checker struct {
 	manager           *Manager
 	resourceGroupName string
 	originalSQL       string
+	sampleSQL         string // Normalized for writes to keep SQL literals out of runaway event records.
 	sqlDigest         string
 	planDigest        string
 
@@ -72,6 +79,7 @@ func NewChecker(
 		manager:                           manager,
 		resourceGroupName:                 resourceGroupName,
 		originalSQL:                       originalSQL,
+		sampleSQL:                         originalSQL,
 		sqlDigest:                         sqlDigest,
 		planDigest:                        planDigest,
 		settings:                          settings,
@@ -92,6 +100,19 @@ func NewChecker(
 
 // DeriveChecker derives a RunawayChecker from the given resource group
 func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest string, startTime time.Time) *Checker {
+	return rm.deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest, startTime, false)
+}
+
+// DeriveWriteChecker uses the original DML text for EXACT watches and normalized text for event samples.
+func (rm *Manager) DeriveWriteChecker(resourceGroupName, originalSQL, normalizedSQL, sqlDigest, planDigest string, startTime time.Time, buffered bool) *Checker {
+	checker := rm.deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest, startTime, buffered)
+	if checker != nil {
+		checker.sampleSQL = normalizedSQL
+	}
+	return checker
+}
+
+func (rm *Manager) deriveChecker(resourceGroupName, originalSQL, sqlDigest, planDigest string, startTime time.Time, write bool) *Checker {
 	// Diagnostic queries must not enforce runaway rules or produce records for
 	// the disabled background flush loop.
 	if diagnosticmode.Enabled() {
@@ -103,7 +124,7 @@ func (rm *Manager) DeriveChecker(resourceGroupName, originalSQL, sqlDigest, plan
 		return nil
 	}
 	// Only check the normal statement.
-	if len(planDigest) == 0 {
+	if len(planDigest) == 0 && !write {
 		return nil
 	}
 	if group.RunawaySettings == nil && rm.getActiveWatchCount(resourceGroupName) == 0 {
@@ -138,6 +159,9 @@ func (r *Checker) BeforeExecutor() (string, error) {
 	)
 	// Check if the query matches any specified watch rules.
 	for _, convict := range r.getConvictIdentifiers() {
+		if convict == "" {
+			continue
+		}
 		watched, action, switchGroupName, exceedCause = r.manager.examineWatchList(r.resourceGroupName, convict)
 		if !watched {
 			continue
@@ -182,15 +206,28 @@ func (r *Checker) checkSwitchGroupName(groupName string) string {
 	return groupName
 }
 
+func (r *Checker) setCopDeadline(req *tikvrpc.Request, now time.Time) {
+	if r.settings == nil || r.settings.Action != rmpb.RunawayAction_Kill || r.deadline.IsZero() {
+		return
+	}
+	remaining := r.deadline.Sub(now)
+	if remaining > 0 && remaining < tikv.ReadTimeoutMedium {
+		// Zero means no deadline to client-go. Keep any tighter request limit.
+		ms := uint64(max(1, remaining.Milliseconds()))
+		if req.MaxExecutionDurationMs == 0 || ms < req.MaxExecutionDurationMs {
+			req.MaxExecutionDurationMs = ms
+		}
+	}
+}
+
 // BeforeCopRequest checks runaway and modifies the request if necessary before sending coprocessor request.
 func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 	if r == nil {
 		return nil
 	}
-	// If it's marked by watch and the action is cooldown, override the priority.
-	// Other watch actions should already been handled in `BeforeExecutor` before.
+	// BeforeExecutor handles the other watch actions.
 	if r.markedByQueryWatchRule && r.watchAction == rmpb.RunawayAction_CoolDown {
-		req.ResourceControlContext.OverridePriority = 1 // set priority to lowest
+		req.ResourceControlContext.OverridePriority = cooldownPriority
 	}
 	// If group settings are available, verify if it matches any rules in the settings.
 	if r.settings != nil {
@@ -199,13 +236,7 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 		exceedCause := r.exceedsThresholds(now, nil, 0)
 		// Only set timeout when the query has not been marked as runaway yet.
 		if !r.isMarkedByIdentifyInRunawaySettings() && len(exceedCause) == 0 {
-			if r.settings.Action == rmpb.RunawayAction_Kill {
-				until := r.deadline.Sub(now)
-				// if the execution time is close to the threshold, set a timeout
-				if !r.deadline.IsZero() && until < tikv.ReadTimeoutMedium {
-					req.Context.MaxExecutionDurationMs = uint64(until.Milliseconds())
-				}
-			}
+			r.setCopDeadline(req, now)
 			return nil
 		}
 		// Try to mark the query as runaway, it's safe to call this method concurrently.
@@ -216,7 +247,7 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 		case rmpb.RunawayAction_Kill:
 			return exeerrors.ErrResourceGroupQueryRunawayInterrupted.FastGenByArgs(exceedCause)
 		case rmpb.RunawayAction_CoolDown:
-			req.ResourceControlContext.OverridePriority = 1 // set priority to lowest
+			req.ResourceControlContext.OverridePriority = cooldownPriority
 			return nil
 		case rmpb.RunawayAction_SwitchGroup:
 			if switchGroupName := r.checkSwitchGroupName(r.settings.SwitchGroupName); len(switchGroupName) != 0 {
@@ -268,6 +299,11 @@ func (r *Checker) markQuarantine(now *time.Time, exceedCause string) {
 	if r.settings == nil || r.settings.Watch == nil {
 		return
 	}
+	convict := r.getSettingConvictIdentifier()
+	// An EXACT watch must round-trip without truncation to avoid matching a prefix.
+	if convict == "" || len(convict) > maxRunawayTextBytes {
+		return
+	}
 	// If the latest group settings have been changed, do not mark quarantine.
 	group, err := r.manager.ResourceGroupCtl.GetResourceGroup(r.resourceGroupName)
 	if err != nil || group == nil || !proto.Equal(r.settings, group.RunawaySettings) {
@@ -275,17 +311,20 @@ func (r *Checker) markQuarantine(now *time.Time, exceedCause string) {
 	}
 	ttl := time.Duration(r.settings.Watch.LastingDurationMs) * time.Millisecond
 
-	r.manager.markQuarantine(r.resourceGroupName, r.getSettingConvictIdentifier(), r.settings.Watch.Type,
+	r.manager.markQuarantine(r.resourceGroupName, convict, r.settings.Watch.Type,
 		r.settings.Action, r.settings.SwitchGroupName, ttl, now, exceedCause)
 }
 
 func (r *Checker) markRunawayByIdentifyInRunawaySettings(now *time.Time, exceedCause string) {
-	swapped := r.markedByIdentifyInRunawaySettings.CompareAndSwap(false, true)
-	if swapped {
-		r.markRunaway("identify", r.settings.Action, r.settings.SwitchGroupName, now, exceedCause)
-		if !r.markedByQueryWatchRule {
-			r.markQuarantine(now, exceedCause)
-		}
+	if r.markedByIdentifyInRunawaySettings.CompareAndSwap(false, true) {
+		r.recordIdentification(now, exceedCause)
+	}
+}
+
+func (r *Checker) recordIdentification(now *time.Time, exceedCause string) {
+	r.markRunaway("identify", r.settings.Action, r.settings.SwitchGroupName, now, exceedCause)
+	if !r.markedByQueryWatchRule {
+		r.markQuarantine(now, exceedCause)
 	}
 }
 
@@ -330,6 +369,10 @@ func (r *Checker) getConvictIdentifiers() []string {
 	return []string{r.originalSQL, r.sqlDigest, r.planDigest}
 }
 
+func isCopDeadlineError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "Coprocessor task terminated due to exceeding the deadline")
+}
+
 // CheckThresholds checks error after receiving coprocessor response.
 func (r *Checker) CheckThresholds(ruDetail *util.RUDetails, processKeys int64, err error) error {
 	if r == nil {
@@ -355,7 +398,7 @@ func (r *Checker) CheckThresholds(ruDetail *util.RUDetails, processKeys int64, e
 
 	checkTime, now := NullTime, time.Now()
 	// decide whether to check the time.
-	if err != nil && strings.HasPrefix(err.Error(), "Coprocessor task terminated due to exceeding the deadline") {
+	if isCopDeadlineError(err) {
 		checkTime = now
 	}
 	failpoint.InjectCall("mockRunawayCheckTime", r.resourceGroupName, r.deadline, &checkTime)
