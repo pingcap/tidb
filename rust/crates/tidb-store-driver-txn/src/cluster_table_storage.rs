@@ -673,12 +673,15 @@ impl<S: StoreClient> TxnShared<S> {
 /// keep the current one (`optimizeForNotFetchingLatestTS`).
 pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<Option<u64>, String> + Send + Sync>;
 
+/// The open transaction is boxed where it opens, so the commit takes it out
+/// of the shared state ([`SessionTransaction::commit_with`]) by moving a
+/// pointer while readers see `Finished`.
 enum SessionTransactionState<S: StoreClient> {
-    Optimistic(TikvTxn<S>),
+    Optimistic(Box<TikvTxn<S>>),
     /// A transaction in pessimistic mode (Go's `onTxnActiveFunc` sets
     /// `kv.Pessimistic` when the transaction activates).
     Pessimistic {
-        transaction: TikvTxn<S>,
+        transaction: Box<TikvTxn<S>>,
     },
     Finished,
 }
@@ -828,7 +831,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Optimistic(transaction)
             | SessionTransactionState::Pessimistic { transaction, .. } => {
-                tidb_kv::set_txn_resource_group(transaction, name);
+                tidb_kv::set_txn_resource_group(&mut **transaction, name);
             }
             SessionTransactionState::Finished => {
                 return Err(invalid_txn());
@@ -874,7 +877,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -919,7 +922,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -942,7 +945,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -966,7 +969,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction,
+                transaction: Box::new(transaction),
             }),
             start_ts,
             timeout,
@@ -995,7 +998,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction,
+                transaction: Box::new(transaction),
             }),
             start_ts,
             timeout,

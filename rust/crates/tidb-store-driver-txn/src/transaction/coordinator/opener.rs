@@ -448,10 +448,10 @@ where
     }
 
     fn commit(
-        self: Box<Self>,
+        mut self: Box<Self>,
         call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        TikvTxn::commit(*self, call)
+        TikvTxn::commit(&mut self, call)
     }
 
     fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {

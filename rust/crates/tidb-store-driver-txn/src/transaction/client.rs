@@ -56,7 +56,9 @@ pub struct TikvTxn<S: PdClient> {
     /// Go `tikvTxn.idxNameCache`: the tables the transaction wrote, which
     /// `extractKeyExistsErr` names a duplicate from (the SQL buffer's cache,
     /// shared).
-    idx_name_cache: crate::cluster_storage::TableInfoCache,
+    /// Go `tikvTxn.idxNameCache`, installed by the statements that write
+    /// (`None` until one does: an empty cache, kept unallocated).
+    idx_name_cache: Option<crate::cluster_storage::TableInfoCache>,
     snapshot_read_options: Option<tidb_kv::SnapshotReadOptions>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
@@ -273,7 +275,7 @@ impl<S: PdClient> TikvTxn<S> {
         let mut txn = Self {
             snapshot,
             ts_snapshot: None,
-            idx_name_cache: Default::default(),
+            idx_name_cache: None,
             kv_txn,
             pipelined_dml,
             read_only,
@@ -833,13 +835,13 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
     /// executors fill.
     pub fn set_idx_name_cache(&mut self, cache: crate::cluster_storage::TableInfoCache) {
-        self.idx_name_cache = cache;
+        self.idx_name_cache = Some(cache);
     }
     /// Go `tikvTxn.Commit(ctx)`: client-go's commit of the staged buffer, its
     /// error through `tikvTxn.extractKeyErr`; then `CommitTS()` (0 when
     /// nothing was committed).
     pub fn commit(
-        mut self,
+        &mut self,
         call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.finish_statement(true)?;
@@ -869,7 +871,10 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             crate::cluster_storage::select_staged_value(self.kv_txn.get_mem_buffer(), key)
         };
-        let hint = self.idx_name_cache.extract_key_exists_err(key, &value);
+        let hint = self
+            .idx_name_cache
+            .get_or_insert_with(Default::default)
+            .extract_key_exists_err(key, &value);
         tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()])
     }
     /// Go `KVTxn.Rollback`: ends the transaction and releases its locks
