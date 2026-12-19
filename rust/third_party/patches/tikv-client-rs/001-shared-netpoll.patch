@@ -1503,9 +1503,18 @@ index 7337551..bb8dd21 100644
  #[doc(hidden)]
  pub struct ReplicaSelectorState {
 diff --git a/src/metrics.rs b/src/metrics.rs
-index 8cf322b..109b73e 100644
+index 8cf322b..74981ba 100644
 --- a/src/metrics.rs
 +++ b/src/metrics.rs
+@@ -16,7 +16,7 @@ use prometheus::{
+ };
+ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+ use std::fmt;
+-use std::sync::{Arc, Mutex, RwLock};
++use std::sync::{Arc, Mutex};
+ 
+ mod shortcuts;
+ pub use shortcuts::{ShortcutKind, ShortcutSpec, CLIENT_GO_SHORTCUT_SPECS};
 @@ -536,19 +536,49 @@ impl SummaryObserver {
  struct HistogramShard {
      count: std::sync::atomic::AtomicU64,
@@ -1571,7 +1580,46 @@ index 8cf322b..109b73e 100644
              }
          }
          let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
-@@ -1545,6 +1575,30 @@ pub fn find_next_stale_store_id(
+@@ -1300,8 +1330,10 @@ static GLOBAL_CLIENT_GO_METRICS_GENERATION: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(1);
+ 
+ lazy_static::lazy_static! {
+-    static ref GLOBAL_CLIENT_GO_METRICS: RwLock<Arc<ClientGoMetrics>> =
+-        RwLock::new(Arc::new(ClientGoMetrics::default()));
++    /// Loaded by every request's metric updates: a load writes only the
++    /// loading thread's slot, not a lock or count every core shares.
++    static ref GLOBAL_CLIENT_GO_METRICS: arc_swap::ArcSwap<ClientGoMetrics> =
++        arc_swap::ArcSwap::from_pointee(ClientGoMetrics::default());
+ }
+ 
+ pub(crate) fn global_metrics_generation() -> u64 {
+@@ -1309,11 +1341,8 @@ pub(crate) fn global_metrics_generation() -> u64 {
+ }
+ 
+ /// Returns the process-wide metrics initialization used by client operations.
+-pub fn global_metrics() -> Arc<ClientGoMetrics> {
+-    GLOBAL_CLIENT_GO_METRICS
+-        .read()
+-        .expect("global client-go metrics lock poisoned")
+-        .clone()
++pub fn global_metrics() -> arc_swap::Guard<Arc<ClientGoMetrics>> {
++    GLOBAL_CLIENT_GO_METRICS.load()
+ }
+ 
+ /// Reinitializes process-wide metrics with a namespace and subsystem.
+@@ -1331,10 +1360,7 @@ pub fn init_metrics_with_const_labels(
+     const_labels: HashMap<String, String>,
+ ) -> prometheus::Result<()> {
+     let metrics = Arc::new(ClientGoMetrics::new(namespace, subsystem, const_labels)?);
+-    let mut guard = GLOBAL_CLIENT_GO_METRICS
+-        .write()
+-        .expect("global client-go metrics lock poisoned");
+-    *guard = metrics;
++    GLOBAL_CLIENT_GO_METRICS.store(metrics);
+     GLOBAL_CLIENT_GO_METRICS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+     Ok(())
+ }
+@@ -1545,6 +1571,30 @@ pub fn find_next_stale_store_id(
  
  #[cfg(test)]
  mod tests {
@@ -6537,10 +6585,20 @@ index fe86c87..26f0795 100644
  
          async fn region_for_id(&self, id: crate::region::RegionId) -> Result<RegionWithLeader> {
 diff --git a/src/transaction/sync_transaction.rs b/src/transaction/sync_transaction.rs
-index 1226c19..9a6d3be 100644
+index 1226c19..bc5801d 100644
 --- a/src/transaction/sync_transaction.rs
 +++ b/src/transaction/sync_transaction.rs
-@@ -287,22 +287,21 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
+@@ -68,8 +68,7 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
+     where
+         F: std::future::Future<Output = Result<T>> + 'a,
+     {
+-        let runtime = self.runtime.clone();
+-        safe_block_on(&runtime, operation(&mut self.inner))
++        safe_block_on(&self.runtime, operation(&mut self.inner))
+     }
+ 
+     /// Set the priority for subsequent read and write requests.
+@@ -287,22 +286,21 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
      /// (`KVSnapshot.SetSnapshotTS`) under the store's other readers.
      pub fn with_snapshot(&self, snapshot: Arc<crate::transaction::KvSnapshot<PdC>>) -> Self {
          Self {
