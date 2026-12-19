@@ -532,7 +532,7 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
-        scan_memdb_and_fetch(&self.memdb, self.keyspace, range, limit, reverse, f).await
+        scan_memdb_and_fetch(Some(&self.memdb), self.keyspace, range, limit, reverse, f).await
     }
 
     /// Lock the given key if necessary.
@@ -878,9 +878,10 @@ enum MutationValue {
 
 /// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
 /// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
-/// fetches, asked for as many more pairs as the MemDB deleted.
+/// fetches, asked for as many more pairs as the MemDB deleted. A reader with
+/// no MemDB (`None`) sees what `f` fetches alone.
 pub(crate) async fn scan_memdb_and_fetch<F, Fut>(
-    memdb: &MemDb,
+    memdb: Option<&MemDb>,
     keyspace: Keyspace,
     range: BoundRange,
     limit: u32,
@@ -891,7 +892,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_managed_pipelined() {
+    if memdb.is_some_and(MemDb::is_managed_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));
@@ -900,17 +901,19 @@ where
     // fetch. The owned ART iterator includes tombstones and direct writes
     // made through Transaction::get_mem_buffer().
     let mut local_mutations = Vec::new();
-    let mut iterator = memdb.iter_with_flags(None, None);
-    while iterator.valid() {
-        if iterator.has_value() {
-            let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
-            if key_in_range(&key, &range) {
-                local_mutations.push((key, iterator.value().to_vec()));
+    if let Some(memdb) = memdb {
+        let mut iterator = memdb.iter_with_flags(None, None);
+        while iterator.valid() {
+            if iterator.has_value() {
+                let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+                if key_in_range(&key, &range) {
+                    local_mutations.push((key, iterator.value().to_vec()));
+                }
             }
+            iterator
+                .next()
+                .expect("owned MemDB iterator advances deterministically");
         }
-        iterator
-            .next()
-            .expect("owned MemDB iterator advances deterministically");
     }
 
     // fetch from TiKV

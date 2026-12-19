@@ -20,7 +20,9 @@ use crate::{BoundRange, Key, KvPair, Result, Value, ValueEntry};
 /// rest. Both halves are shared, so readers clone the store and read through
 /// `&self`.
 pub struct UnionStore<PdC: PdClient = PdRpcClient> {
-    memdb: Arc<MemDb>,
+    /// The transaction's buffer; none for a reader that buffers no writes,
+    /// which reads its snapshot alone (client-go `KVSnapshot`).
+    memdb: Option<Arc<MemDb>>,
     snapshot: Arc<KvSnapshot<PdC>>,
     keyspace: Keyspace,
 }
@@ -28,7 +30,7 @@ pub struct UnionStore<PdC: PdClient = PdRpcClient> {
 impl<PdC: PdClient> Clone for UnionStore<PdC> {
     fn clone(&self) -> Self {
         Self {
-            memdb: Arc::clone(&self.memdb),
+            memdb: self.memdb.clone(),
             snapshot: Arc::clone(&self.snapshot),
             keyspace: self.keyspace,
         }
@@ -39,15 +41,25 @@ impl<PdC: PdClient> UnionStore<PdC> {
     /// client-go `NewUnionStore`.
     pub(crate) fn new(memdb: Arc<MemDb>, snapshot: Arc<KvSnapshot<PdC>>, keyspace: Keyspace) -> Self {
         Self {
-            memdb,
+            memdb: Some(memdb),
             snapshot,
             keyspace,
         }
     }
 
-    /// client-go `KVUnionStore.GetMemBuffer`.
-    pub fn get_mem_buffer(&self) -> &Arc<MemDb> {
-        &self.memdb
+    /// `snapshot` read alone, as by a reader that buffers no writes
+    /// (client-go `KVStore.GetSnapshot`): no MemDB to build or consult.
+    pub(crate) fn over_snapshot(snapshot: Arc<KvSnapshot<PdC>>, keyspace: Keyspace) -> Self {
+        Self {
+            memdb: None,
+            snapshot,
+            keyspace,
+        }
+    }
+
+    /// client-go `KVUnionStore.GetMemBuffer`: none for a snapshot reader.
+    pub fn get_mem_buffer(&self) -> Option<&Arc<MemDb>> {
+        self.memdb.as_ref()
     }
 
     /// The snapshot the store reads through.
@@ -62,7 +74,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
     /// The MemDB's answer for the logical `key`: `None` when it holds none,
     /// else its value (`Some(None)` for a deletion).
     fn buffered(&self, key: &Key) -> Result<Option<Option<Value>>> {
-        match self.memdb.get(<&[u8]>::from(key)) {
+        let Some(memdb) = &self.memdb else {
+            return Ok(None);
+        };
+        match memdb.get(<&[u8]>::from(key)) {
             Ok(value) => Ok(Some((!value.is_empty()).then_some(value))),
             Err(StaticError::NotExist) => Ok(None),
             Err(error) => Err(error.into()),
@@ -125,19 +140,26 @@ impl<PdC: PdClient> UnionStore<PdC> {
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
         let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
-        let buffered = self.memdb.batch_get(&raw_keys)?;
         let mut entries = BTreeMap::new();
-        let mut missing = Vec::new();
-        for key in keys {
-            match buffered.get(<&[u8]>::from(&key)) {
-                Some(value) if value.is_empty() => {}
-                Some(value) => {
-                    entries.insert(key, ValueEntry::new(value.clone(), 0));
+        // A snapshot reader (no MemDB) asks the snapshot for every key.
+        let missing = match &self.memdb {
+            None => keys,
+            Some(memdb) => {
+                let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
+                let buffered = memdb.batch_get(&raw_keys)?;
+                let mut missing = Vec::new();
+                for key in keys {
+                    match buffered.get(<&[u8]>::from(&key)) {
+                        Some(value) if value.is_empty() => {}
+                        Some(value) => {
+                            entries.insert(key, ValueEntry::new(value.clone(), 0));
+                        }
+                        None => missing.push(key),
+                    }
                 }
-                None => missing.push(key),
+                missing
             }
-        }
+        };
         if !missing.is_empty() {
             entries.extend(self.snapshot.batch_get_with_options(missing, options).await?);
         }
@@ -165,7 +187,7 @@ impl<PdC: PdClient> UnionStore<PdC> {
         let keyspace = self.keyspace;
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
         let snapshot = &self.snapshot;
-        let pairs = scan_memdb_and_fetch(&self.memdb, keyspace, range, limit, reverse, |range, limit| {
+        let pairs = scan_memdb_and_fetch(self.memdb.as_deref(), keyspace, range, limit, reverse, |range, limit| {
             snapshot.scan_physical(range, limit, key_only, reverse)
         })
         .await?;

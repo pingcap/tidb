@@ -287,22 +287,21 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
     /// (`KVSnapshot.SetSnapshotTS`) under the store's other readers.
     pub fn with_snapshot(&self, snapshot: Arc<crate::transaction::KvSnapshot<PdC>>) -> Self {
         Self {
-            store: crate::UnionStore::new(
-                Arc::clone(self.store.get_mem_buffer()),
-                snapshot,
-                self.store.keyspace(),
-            ),
+            store: match self.store.get_mem_buffer() {
+                Some(memdb) => crate::UnionStore::new(Arc::clone(memdb), snapshot, self.store.keyspace()),
+                None => crate::UnionStore::over_snapshot(snapshot, self.store.keyspace()),
+            },
             runtime: Arc::clone(&self.runtime),
         }
     }
 
     /// client-go `KVStore.GetSnapshot` read through a union store: `snapshot`
-    /// under an empty MemDB, for a reader that buffers no writes (a MaxTS
+    /// with no MemDB, for a reader that buffers no writes (a MaxTS
     /// point read needs no transaction).
     pub fn over_snapshot(snapshot: Arc<crate::transaction::KvSnapshot<PdC>>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
         let keyspace = snapshot.keyspace;
         Self {
-            store: crate::UnionStore::new(Arc::new(crate::transaction::unionstore::MemDb::new()), snapshot, keyspace),
+            store: crate::UnionStore::over_snapshot(snapshot, keyspace),
             runtime,
         }
     }
