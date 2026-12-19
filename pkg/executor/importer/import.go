@@ -1253,6 +1253,51 @@ func checkDataSourceGlob(fileNameKey string) error {
 	return nil
 }
 
+// matchDataSourceGlob reports whether path matches the glob pattern. The pattern
+// has '?' already escaped. Cloud storage lists every object under the common
+// prefix, including those in subdirectories, and a character range such as
+// [.-0] can match '/'. Every '/' of the path must be matched by a '/' of the
+// pattern outside a character class, so also require the same number of
+// separators.
+func matchDataSourceGlob(pattern, path string) bool {
+	if countPatternSeparators(pattern) != strings.Count(path, "/") {
+		return false
+	}
+	// the pattern is checked in checkDataSourceGlob, ignore the error here.
+	//nolint: errcheck
+	match, _ := filepath.Match(pattern, path)
+	return match
+}
+
+// countPatternSeparators counts the '/' in a filepath.Match pattern that are
+// outside character classes. A backslash escapes the next character, both
+// inside and outside a class.
+func countPatternSeparators(pattern string) int {
+	cnt := 0
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case c == '\\':
+			i++
+			if !inClass && i < len(pattern) && pattern[i] == '/' {
+				cnt++
+			}
+		case inClass:
+			if c == ']' {
+				inClass = false
+			}
+		case c == '[':
+			inClass = true
+			if i+1 < len(pattern) && pattern[i+1] == '^' {
+				i++
+			}
+		case c == '/':
+			cnt++
+		}
+	}
+	return cnt
+}
+
 // CheckDataSourceAccess checks whether the data source can be accessed without
 // discovering all matching files. It is used before submitting a task whose
 // full file discovery runs asynchronously.
@@ -1599,9 +1644,7 @@ func (e *LoadDataController) InitDataFiles(ctx context.Context) error {
 		if processedFiles, err = mydump.ParallelProcess(ctx, allFiles, e.ThreadCnt*2,
 			func(ctx context.Context, f mydump.RawFile) (*mydump.SourceFileMeta, error) {
 				// we have checked in LoadDataExec.Next
-				//nolint: errcheck
-				match, _ := filepath.Match(escapedPath, f.Path)
-				if !match {
+				if !matchDataSourceGlob(escapedPath, f.Path) {
 					return nil, nil
 				}
 				path, size := f.Path, f.Size
