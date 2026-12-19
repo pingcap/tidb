@@ -926,7 +926,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            observation.cop_stats.merge_commit_details(&commit_details);
+            observation.cop_stats.merge_commit_details(commit_details);
         }
         observation.cop_stats.with_exec_details(|details| match details {
             Some(details) => {

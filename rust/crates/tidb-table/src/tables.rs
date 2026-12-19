@@ -4651,11 +4651,9 @@ impl TableCommon {
         // when the update changes a partitioning column -- into a different
         // partition. Both are the same move, because both change the record
         // KEY, so the old key is removed whenever the new one differs from it
-        // and there is no "did the partition change" branch.
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            new_physical_id,
-            &new_handle.record_handle(),
-        ));
+        // and there is no "did the partition change" branch. It is the
+        // destination key encoded above.
+        let key = destination_key;
         let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key)
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
