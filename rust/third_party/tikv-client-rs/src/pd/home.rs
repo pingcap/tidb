@@ -149,7 +149,6 @@ mod tests {
             },
             gosched: || {},
             sleep: |wait| Box::pin(crate::go::transport::sleep(wait)),
-            set_priority: |_| {},
         });
         let handle = tokio::runtime::Handle::current();
         let before = LOCAL_SPAWNS.load(Ordering::SeqCst);

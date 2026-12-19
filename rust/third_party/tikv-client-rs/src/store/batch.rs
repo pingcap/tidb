@@ -1788,8 +1788,6 @@ where
     S: futures::Stream<Item = std::result::Result<tikvpb::BatchCommandsResponse, tonic::Status>>
         + Unpin,
 {
-    // client-go `batchRecvLoop`: its callers wait for what it reads.
-    crate::go::set_priority(crate::go::Priority::High);
     loop {
         let result = AssertUnwindSafe(run_batch_receive_loop_generation(
             &mut responses,
@@ -4984,7 +4982,6 @@ mod tests {
             },
             gosched: || {},
             sleep: |wait| Box::pin(tokio::time::sleep(wait)),
-            set_priority: |_| {},
         });
         let (mut server, _) = crate::store::mockserver::start_mock_tikv_service()
             .await
