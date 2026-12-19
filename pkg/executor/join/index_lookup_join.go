@@ -969,6 +969,9 @@ func (e *IndexLookUpJoin) Close() error {
 	e.WorkerWg.Wait()
 	e.memTracker = nil
 	e.task = nil
+	// Apply reopens this executor for each correlated row. Drop the iterator so
+	// matches left over from an early stop (e.g. Limit) don't leak into the next Open.
+	e.innerIter = nil
 	e.Finished.Store(false)
 	e.prepared = false
 	return e.BaseExecutor.Close()
