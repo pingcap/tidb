@@ -374,6 +374,11 @@ func (w *GCWorker) runKeyspaceDeleteRange(ctx context.Context, concurrency gcCon
 		return nil
 	}
 
+	ok, err := w.saveUnifiedGCSafePoint(ctx, safePoint)
+	if err != nil || !ok {
+		return errors.Trace(err)
+	}
+
 	keyspaceID := w.store.GetCodec().GetKeyspaceID()
 	logutil.Logger(ctx).Info("start keyspace delete range", zap.String("category", "gc worker"),
 		zap.String("uuid", w.uuid),
@@ -402,6 +407,63 @@ func (w *GCWorker) runKeyspaceDeleteRange(ctx context.Context, concurrency gcCon
 	}
 
 	return nil
+}
+
+// saveUnifiedGCSafePoint saves the safe point the keyspace deletes ranges with as tikv_gc_safe_point,
+// unless GC is disabled. Like prepare, it keeps the gcEnable row locked until the safe point is saved,
+// so FLASHBACK and RECOVER, which disable GC and then check tikv_gc_safe_point, either stop the delete
+// ranges or see the safe point they use.
+func (w *GCWorker) saveUnifiedGCSafePoint(ctx context.Context, safePoint uint64) (bool, error) {
+	se := createSession(w.store)
+	defer se.Close()
+	_, err := se.ExecuteInternal(ctx, "BEGIN PESSIMISTIC")
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	ok, err := checkUnifiedGCSafePoint(ctx, se, safePoint)
+	if ok {
+		err = se.CommitTxn(ctx)
+		if err != nil {
+			return false, errors.Trace(err)
+		}
+	} else {
+		se.RollbackTxn(ctx)
+	}
+	return ok, errors.Trace(err)
+}
+
+func checkUnifiedGCSafePoint(ctx context.Context, se sessionapi.Session, safePoint uint64) (bool, error) {
+	enable, err := loadBooleanWithDefaultWithSession(ctx, se, gcEnableKey, gcDefaultEnableValue)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	failpoint.InjectCall("afterCheckGCEnableInUnifiedGC")
+	if !enable {
+		logutil.Logger(ctx).Warn("gc status is disabled, skip keyspace delete range", zap.String("category", "gc worker"))
+		return false, nil
+	}
+	newSafePoint := oracle.GetTimeFromTS(safePoint)
+	if oracle.ExtractLogical(safePoint) > 0 {
+		newSafePoint = newSafePoint.Add(time.Millisecond)
+	}
+	str, err := loadValueFromSysTableWithSession(ctx, se, gcSafePointKey)
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	if str != "" {
+		oldSafePoint, parseErr := tikvutil.CompatibleParseGCTime(str)
+		if parseErr != nil {
+			return false, errors.Trace(parseErr)
+		}
+		if !oldSafePoint.Before(newSafePoint) {
+			return true, nil
+		}
+	}
+	err = saveValueToSysTableWithSession(ctx, se, gcSafePointKey, newSafePoint.Format(tikvutil.GCTimeFormat))
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	return true, nil
 }
 
 // leaderTick of GC worker checks if it should start a GC job every tick.
@@ -499,13 +561,14 @@ func (w *GCWorker) prepare(ctx context.Context) (bool, uint64, error) {
 	// 3. The user gets `tikv_gc_safe_point` value is t1, then the user thinks the data after time t1 won't be clean by GC.
 	// 4. GC update `tikv_gc_safe_point` value to t2, continue do GC in this round.
 	// Then the data record that has been dropped between time t1 and t2, will be cleaned by GC, but the user thinks the data after t1 won't be clean by GC.
+	// The transaction is pessimistic and locks the gcEnable row, so the user can't set gcEnable until the new safe point is saved.
 	se := createSession(w.store)
 	defer se.Close()
-	_, err := se.ExecuteInternal(ctx, "BEGIN")
+	_, err := se.ExecuteInternal(ctx, "BEGIN PESSIMISTIC")
 	if err != nil {
 		return false, 0, errors.Trace(err)
 	}
-	doGC, safePoint, err := w.checkPrepare(ctx)
+	doGC, safePoint, err := w.checkPrepare(ctx, se)
 	if doGC {
 		err = se.CommitTxn(ctx)
 		if err != nil {
@@ -517,11 +580,12 @@ func (w *GCWorker) prepare(ctx context.Context) (bool, uint64, error) {
 	return doGC, safePoint, errors.Trace(err)
 }
 
-func (w *GCWorker) checkPrepare(ctx context.Context) (bool, uint64, error) {
-	enable, err := w.checkGCEnable()
+func (w *GCWorker) checkPrepare(ctx context.Context, se sessionapi.Session) (bool, uint64, error) {
+	enable, err := w.checkGCEnable(ctx, se)
 	if err != nil {
 		return false, 0, errors.Trace(err)
 	}
+	failpoint.InjectCall("afterCheckGCEnableInPrepare")
 
 	if !enable {
 		reason := vardef.TiDBGCEnable
@@ -562,11 +626,11 @@ func (w *GCWorker) getOracleTime() (time.Time, error) {
 	return oracle.GetTimeFromTS(currentVer.Ver), nil
 }
 
-func (w *GCWorker) checkGCEnable() (bool, error) {
+func (w *GCWorker) checkGCEnable(ctx context.Context, se sessionapi.Session) (bool, error) {
 	if w.disableGC {
 		return false, nil
 	}
-	return w.loadBooleanWithDefault(gcEnableKey, gcDefaultEnableValue)
+	return loadBooleanWithDefaultWithSession(ctx, se, gcEnableKey, gcDefaultEnableValue)
 }
 
 func (w *GCWorker) checkUseAutoConcurrency() (bool, error) {
@@ -574,7 +638,14 @@ func (w *GCWorker) checkUseAutoConcurrency() (bool, error) {
 }
 
 func (w *GCWorker) loadBooleanWithDefault(key string, defaultValue bool) (bool, error) {
-	str, err := w.loadValueFromSysTable(key)
+	se := createSession(w.store)
+	defer se.Close()
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnGC)
+	return loadBooleanWithDefaultWithSession(ctx, se, key, defaultValue)
+}
+
+func loadBooleanWithDefaultWithSession(ctx context.Context, se sessionapi.Session, key string, defaultValue bool) (bool, error) {
+	str, err := loadValueFromSysTableWithSession(ctx, se, key)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -584,7 +655,7 @@ func (w *GCWorker) loadBooleanWithDefault(key string, defaultValue bool) (bool, 
 		if defaultValue {
 			defaultValueStr = booleanTrue
 		}
-		err = w.saveValueToSysTable(key, defaultValueStr)
+		err = saveValueToSysTableWithSession(ctx, se, key, defaultValueStr)
 		if err != nil {
 			return defaultValue, errors.Trace(err)
 		}
@@ -1639,6 +1710,10 @@ func (w *GCWorker) loadValueFromSysTable(key string) (string, error) {
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnGC)
 	se := createSession(w.store)
 	defer se.Close()
+	return loadValueFromSysTableWithSession(ctx, se, key)
+}
+
+func loadValueFromSysTableWithSession(ctx context.Context, se sessionapi.Session, key string) (string, error) {
 	rs, err := se.ExecuteInternal(ctx, `SELECT HIGH_PRIORITY (variable_value) FROM mysql.tidb WHERE variable_name=%? FOR UPDATE`, key)
 	if rs != nil {
 		defer terror.Call(rs.Close)
@@ -1664,12 +1739,16 @@ func (w *GCWorker) loadValueFromSysTable(key string) (string, error) {
 }
 
 func (w *GCWorker) saveValueToSysTable(key, value string) error {
-	const stmt = `INSERT HIGH_PRIORITY INTO mysql.tidb VALUES (%?, %?, %?)
-			       ON DUPLICATE KEY
-			       UPDATE variable_value = %?, comment = %?`
 	se := createSession(w.store)
 	defer se.Close()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnGC)
+	return saveValueToSysTableWithSession(ctx, se, key, value)
+}
+
+func saveValueToSysTableWithSession(ctx context.Context, se sessionapi.Session, key, value string) error {
+	const stmt = `INSERT HIGH_PRIORITY INTO mysql.tidb VALUES (%?, %?, %?)
+			       ON DUPLICATE KEY
+			       UPDATE variable_value = %?, comment = %?`
 	_, err := se.ExecuteInternal(ctx, stmt,
 		key, value, gcVariableComments[key],
 		value, gcVariableComments[key])
