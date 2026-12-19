@@ -76,12 +76,15 @@ pub(crate) fn observe_statement_tables_in<'a>(
         if db.is_empty() && table.is_empty() {
             continue;
         }
-        let entry = tidb_stmtsummary::statement_summary::TableEntry {
-            db: db.to_owned(),
-            table: table.to_owned(),
-        };
-        if !tables.contains(&entry) {
-            tables.push(entry);
+        // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
+        if !tables
+            .iter()
+            .any(|entry: &tidb_stmtsummary::statement_summary::TableEntry| entry.db == db && entry.table == table)
+        {
+            tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+                db: db.to_owned(),
+                table: table.to_owned(),
+            });
         }
     }
     phases
