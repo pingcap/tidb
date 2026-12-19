@@ -154,12 +154,61 @@ pub trait PreprocessContext {
     }
 }
 
+/// [`PreprocessorReturn::table_names`]: the list a walk builds, or the one
+/// a kept walk of the same statement shares with each of its executions.
+#[derive(Clone, Debug)]
+pub enum TableNames {
+    /// Built by this walk.
+    Walked(Vec<(String, String)>),
+    /// A kept walk's, shared rather than copied.
+    Shared(std::sync::Arc<[(String, String)]>),
+}
+
+impl Default for TableNames {
+    fn default() -> Self {
+        Self::Walked(Vec::new())
+    }
+}
+
+impl std::ops::Deref for TableNames {
+    type Target = [(String, String)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Walked(names) => names,
+            Self::Shared(names) => names,
+        }
+    }
+}
+
+impl TableNames {
+    fn push(&mut self, name: (String, String)) {
+        if let Self::Shared(shared) = self {
+            *self = Self::Walked(shared.to_vec());
+        }
+        if let Self::Walked(names) = self {
+            names.push(name);
+        }
+    }
+
+    /// The list as one a kept walk shares: converted once, then shared.
+    pub fn share(&mut self) -> std::sync::Arc<[(String, String)]> {
+        if let Self::Walked(names) = self {
+            *self = Self::Shared(std::mem::take(names).into());
+        }
+        match self {
+            Self::Shared(names) => std::sync::Arc::clone(names),
+            Self::Walked(_) => unreachable!("shared above"),
+        }
+    }
+}
+
 /// Go `PreprocessorReturn` and what the walk learns for its callers.
 #[derive(Debug, Default)]
 pub struct PreprocessorReturn {
     /// `(schema, table)` of every table reference and an INSERT's target,
     /// lowercased, in walk order (an unqualified name has an empty schema).
-    pub table_names: Vec<(String, String)>,
+    pub table_names: TableNames,
     /// Whether a table reference reads `AS OF TIMESTAMP`.
     pub has_as_of: bool,
     /// Go `preprocessor.varsReadonly`: the user variables a SELECT reads and
@@ -2592,8 +2641,8 @@ mod preprocessor_tests {
         let names = run("select @a, @b := 1, @b from t1 join db.t2 as of timestamp now()")
             .expect("preprocesses");
         assert_eq!(
-            names.table_names,
-            vec![
+            names.table_names[..],
+            [
                 (String::new(), "t1".to_owned()),
                 ("db".to_owned(), "t2".to_owned())
             ]

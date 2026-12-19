@@ -1245,7 +1245,7 @@ impl Session {
                 let mut walked = kept.tree();
                 if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
                     let scan = tidb_planner::preprocess::PreprocessorReturn {
-                        table_names: kept.table_names.clone(),
+                        table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
                         has_as_of: kept.has_as_of,
                         ignore_calc_found_rows: kept.ignore_calc_found_rows,
                         ..Default::default()
@@ -1259,7 +1259,7 @@ impl Session {
         // the one it would have walked.
         let mut walked = statement.clone();
         let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
-        let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
+        let Ok(mut scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
             // The funnel walks it again and reports the error.
             return None;
         };
@@ -1271,7 +1271,7 @@ impl Session {
                     generation,
                     current_db: self.vars.current_db.clone(),
                     walked: walked.clone(),
-                    table_names: scan.table_names.clone(),
+                    table_names: scan.table_names.share(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
                     recyclable: !crate::variables::binds_system_variables(&mut rebound),
@@ -1383,13 +1383,10 @@ impl Session {
             return self.record_mdl_related_tables(template, &names);
         }
         let mut stmt = template.clone();
-        let names: std::sync::Arc<[(String, String)]> = tidb_planner::preprocess::preprocess(
-            &mut stmt,
-            &*self,
-        )
-        .map_err(tidb_executor::driver::planner_error_to_driver)?
-        .table_names
-        .into();
+        let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+            .map_err(tidb_executor::driver::planner_error_to_driver)?
+            .table_names
+            .share();
         if let Some(kept) = kept {
             kept.set(schema_version, std::sync::Arc::clone(&names));
         }
@@ -3616,7 +3613,7 @@ struct CachedDmlPreprocess {
     generation: u64,
     current_db: String,
     walked: Stmt,
-    table_names: Vec<(String, String)>,
+    table_names: std::sync::Arc<[(String, String)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
     /// Whether the funnel leaves the walked tree as it is handed it, so an
