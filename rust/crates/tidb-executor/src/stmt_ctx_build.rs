@@ -2009,10 +2009,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
-                    .with_statement_hooks(self.statement_hooks())
                     .with_request_source(session_request_source(self.session_vars()))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
-                    .with_cop_response_sink(cop_response_sink.clone())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(&self.statement_keys_read_ref()),
                         self.session_vars().max_keys_read(*self.statement_in_select_ref()),
@@ -2132,7 +2130,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
             })
-            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()));
+            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
+            .with_statement_hooks(self.statement_hooks())
+            .with_cop_response_sink(cop_response_sink.clone());
             // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
             // which Rust runs as a projection query:
             // `WithIgnoreTruncateErr(true)`, so a truncation in its
@@ -2173,10 +2173,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 
                 
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                .with_statement_hooks(self.statement_hooks())
                 .with_request_source(session_request_source(self.session_vars()))
                 .with_kv_exec_counter(self.statement_kv_exec_counter())
-                .with_cop_response_sink(cop_response_sink.clone())
                 .with_keys_read(crate::KeysReadBudget::new(
                     Arc::clone(&self.statement_keys_read_ref()),
                     self.session_vars().max_keys_read(*self.statement_in_select_ref()),
@@ -2359,6 +2357,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         })
         .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
+        .with_statement_hooks(self.statement_hooks())
+        .with_cop_response_sink(cop_response_sink.clone())
     }
 
     /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.

@@ -284,7 +284,10 @@ pub fn process_plan_info_with_brief(
 /// runtime statistics, the brief plan the process list shows while the
 /// statement runs.
 struct StatementPlanRenderer {
-    /// The statement's context, without its process-plan cell.
+    /// The statement's context, without its process-plan cell and its
+    /// handles into the session's observation: the process row keeps a
+    /// renderer past the statement, and the session's next statement resets
+    /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
     catalog: SessionExtendedInfoSchema,
@@ -328,7 +331,7 @@ fn process_plan_info_over(
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
-        ctx: statement_context.clone().without_process_plan_info(),
+        ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
         plan: std::sync::Arc::clone(&stored),
         catalog: catalog.clone(),
         brief: std::sync::OnceLock::new(),
@@ -367,6 +370,7 @@ fn process_plan_info_over(
                     ctx: statement_context
                         .clone()
                         .without_process_plan_info()
+                        .without_statement_handles()
                         .with_executor_runtime_stats_source(None),
                     plan: std::sync::Arc::clone(&stored),
                     catalog: catalog.clone(),

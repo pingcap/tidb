@@ -821,8 +821,9 @@ impl CachedStmtCtx {
         strict_sql_mode: bool,
         statement_class: StatementClass,
         memory: StatementMemory,
-        session: StmtContextSessionState,
+        mut session: StmtContextSessionState,
     ) -> StmtContext {
+        let handles = StatementHandles::of_session(&mut session);
         if !self.pool.ref_count.try_freeze() {
             return Self::build_fresh(
                 division_by_zero,
@@ -834,6 +835,7 @@ impl CachedStmtCtx {
                 memory,
                 session,
                 RecycleTarget(None),
+                handles,
             );
         }
         let _freeze = FreezeGuard(&self.pool.ref_count);
@@ -875,7 +877,7 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, target, None);
+                return StmtContext(arc_data, target, None, handles);
             }
         }
 
@@ -889,6 +891,7 @@ impl CachedStmtCtx {
             memory,
             session,
             target,
+            handles,
         )
     }
 
@@ -903,6 +906,7 @@ impl CachedStmtCtx {
         memory: StatementMemory,
         session: StmtContextSessionState,
         recycle_target: RecycleTarget,
+        handles: StatementHandles,
     ) -> StmtContext {
         let mut data = StmtContext::build_data(
             ReusableStmtCells::new(),
@@ -917,7 +921,7 @@ impl CachedStmtCtx {
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Arc::new(data), recycle_target, None)
+        StmtContext(Arc::new(data), recycle_target, None, handles)
     }
 }
 
@@ -1139,7 +1143,32 @@ impl ReusableStmtCells {
 /// sources the cell keeps hold a handle without it, so neither owns the other
 /// and leaving it out copies nothing.
 #[derive(Clone, Default)]
-pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<ProcessPlanInfo>>>);
+pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<ProcessPlanInfo>>>, StatementHandles);
+
+/// The statement's handles into the session's observation of it (Go keeps
+/// them on `StmtCtx`). They are the handle's, beside the process-info cell,
+/// not the data's: a context kept past its statement (a plan rendered when
+/// the process list is read) leaves them
+/// ([`StmtContext::without_statement_handles`]), so the session resets
+/// them in place for its next statement.
+#[derive(Clone, Default)]
+struct StatementHandles {
+    /// The session's observation of this statement ([`StatementHooks`]).
+    statement_hooks: Option<Arc<dyn StatementHooks>>,
+    /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
+    /// coprocessor response this statement reads; `None` unless the
+    /// statement collects execution info.
+    cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
+    /// no session transaction.
+    session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
+}
+
+impl StatementHandles {
+    fn of_session(session: &mut StmtContextSessionState) -> Self {
+        Self { session_txn_future: session.session_txn_future.take(), ..Self::default() }
+    }
+}
 
 impl Drop for StmtContext {
     fn drop(&mut self) {
@@ -2400,9 +2429,6 @@ pub struct StmtContextData {
     /// The session-lifetime cells and callbacks, shared with the session
     /// ([`StmtSessionHandles`]).
     handles: Arc<StmtSessionHandles>,
-    /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
-    /// no session transaction.
-    session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
     mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
     tiflash_compute_dispatch_policy: Arc<str>,
@@ -2839,8 +2865,6 @@ pub struct StmtContextData {
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
     cached_plan_digest: Option<Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
-    /// The session's observation of this statement ([`StatementHooks`]).
-    statement_hooks: Option<Arc<dyn StatementHooks>>,
     /// Go `StmtCtx.IsTiFlash` as `buildDataSource` sets it: MPP is allowed
     /// and a table the statement reads has an available TiFlash replica.
     is_tiflash: Arc<AtomicBool>,
@@ -2852,10 +2876,6 @@ pub struct StmtContextData {
     /// request the statement configures runs the same interceptor.
     rpc_interceptor: tidb_kv::RpcInterceptorOption,
     keys_read: KeysReadBudget,
-    /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
-    /// coprocessor response this statement reads; `None` unless the
-    /// statement collects execution info.
-    cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
     /// Go `expression.DefaultExprPushDownBlacklist`, the map
     /// `IsPushDownEnabled` reads. Empty until an `ADMIN RELOAD
     /// EXPR_PUSHDOWN_BLACKLIST` publishes one, and every decision that
@@ -3163,7 +3183,6 @@ impl StmtContextData {
         self.shared = empty_stmt_ctx_shared();
         self.runaway = empty_statement_runaway();
         self.mpp_query_info = empty_mpp_query_info();
-        self.session_txn_future = None;
         self.breakpoint_notify_func = None;
         self.connection_info = None;
         self.table_lock_context = None;
@@ -3193,8 +3212,6 @@ impl StmtContextData {
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
-        self.statement_hooks = None;
-        self.cop_response_sink = None;
         self.sequences = None;
         self.column_stats_usage = None;
         self.index_usage_collector = None;
@@ -3717,22 +3734,6 @@ context_configuration! {
         self
     }
 
-    /// Routes every coprocessor response this statement reads to `sink`
-    /// (Go `selectResult.fetchResp` merging `CopRuntimeStats`).
-    #[must_use]
-    pub fn with_cop_response_sink(
-        mut self,
-        sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
-    ) -> Self {
-        self.cop_response_sink = sink;
-        self
-    }
-
-    /// Installs the session's observation of this statement.
-    pub fn with_statement_hooks(mut self, hooks: Option<Arc<dyn StatementHooks>>) -> Self {
-        self.statement_hooks = hooks;
-        self
-    }
 
     /// Shares the session's planning-phase clocks (Go `SessionVars`'
     /// `RewritePhaseInfo` and `DurationOptimizer`) with this statement.
@@ -4844,7 +4845,6 @@ impl StmtContext {
         StmtContextData {
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
             handles: session.handles,
-            session_txn_future: session.session_txn_future,
             mpp_query_info: session.mpp_query_info,
             mpp_server_id: session.mpp_server_id,
             tiflash_compute_dispatch_policy: session.tiflash_compute_dispatch_policy,
@@ -4994,13 +4994,11 @@ impl StmtContext {
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
-            statement_hooks: None,
             is_tiflash: cells.is_tiflash,
             fts_function_is_used: cells.fts_function_is_used,
             kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
             keys_read: KeysReadBudget::default(),
-            cop_response_sink: None,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
             disabled_logical_rules: empty_string_set(),
             dynamic_prune_disabled: cells.dynamic_prune_disabled,
@@ -5063,8 +5061,9 @@ impl StmtContext {
         strict: bool,
         ignore_err: bool,
         memory: StatementMemory,
-        session: StmtContextSessionState,
+        mut session: StmtContextSessionState,
     ) -> Self {
+        let handles = StatementHandles::of_session(&mut session);
         Self(
             Arc::new(StmtContext::build_data(
                 ReusableStmtCells::new(),
@@ -5077,6 +5076,7 @@ impl StmtContext {
             )),
             RecycleTarget(None),
             None,
+            handles,
         )
     }
 
@@ -6959,7 +6959,7 @@ impl StmtContext {
     pub fn claim_before_executor_first_run(&self) -> bool {
         // A cluster pre-lock may have consumed the breakpoint latch already;
         // statement counters have their own once-only lifecycle.
-        if let Some(hooks) = &self.statement_hooks {
+        if let Some(hooks) = &self.3.statement_hooks {
             hooks.phase(StatementPhase::ExecutorReady);
         }
         !self.handles.before_executor_first_run.swap(true, Ordering::AcqRel)
@@ -7033,7 +7033,7 @@ impl StmtContext {
         if self.2.is_none() {
             return None;
         }
-        if let Some(hooks) = &self.statement_hooks {
+        if let Some(hooks) = &self.3.statement_hooks {
             hooks.phase(StatementPhase::PlanReady);
         }
         // Go records the start before `buildExecutor`, so the timeout covers
@@ -7058,6 +7058,34 @@ impl StmtContext {
     #[must_use]
     pub fn without_process_plan_info(mut self) -> Self {
         self.2 = None;
+        self
+    }
+
+    /// This context without the statement's handles into the session's
+    /// observation ([`StatementHandles`]): what a value kept past the
+    /// statement (a deferred plan rendering) holds, so the session's next
+    /// statement resets that observation in place.
+    #[must_use]
+    pub fn without_statement_handles(mut self) -> Self {
+        self.3 = StatementHandles::default();
+        self
+    }
+
+    /// Routes every coprocessor response this statement reads to `sink`
+    /// (Go `selectResult.fetchResp` merging `CopRuntimeStats`).
+    #[must_use]
+    pub fn with_cop_response_sink(
+        mut self,
+        sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    ) -> Self {
+        self.3.cop_response_sink = sink;
+        self
+    }
+
+    /// Installs the session's observation of this statement.
+    #[must_use]
+    pub fn with_statement_hooks(mut self, hooks: Option<Arc<dyn StatementHooks>>) -> Self {
+        self.3.statement_hooks = hooks;
         self
     }
 
@@ -7301,7 +7329,7 @@ impl StmtContext {
     /// [`SessionTxnFuture`]).
     #[must_use]
     pub fn session_txn_future(&self) -> Option<&Arc<dyn SessionTxnFuture>> {
-        self.session_txn_future.as_ref()
+        self.3.session_txn_future.as_ref()
     }
 
     /// The pessimistic provider that takes this statement's
@@ -7570,7 +7598,7 @@ impl StmtContext {
     /// ([`StatementHooks::register_top_profiling`]).
     #[must_use]
     pub fn statement_hooks(&self) -> Option<Arc<dyn StatementHooks>> {
-        self.statement_hooks.clone()
+        self.3.statement_hooks.clone()
     }
 
     /// The source the statement's DistSQL requests carry.
@@ -7867,7 +7895,7 @@ impl StmtContext {
     /// The statement's consumer of coprocessor response details.
     #[must_use]
     pub fn cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        self.cop_response_sink.clone()
+        self.3.cop_response_sink.clone()
     }
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
