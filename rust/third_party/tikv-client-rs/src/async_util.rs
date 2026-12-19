@@ -223,15 +223,20 @@ pub enum RunLoopError {
     Cancelled,
 }
 
-/// A cancellation scope's waiters, kept in one list per thread shard: the
-/// store's background scope is waited on by every request in flight, and one
-/// `Notify` made every worker take the same mutex to register and leave.
-/// A waiter registers on its own thread's shard; a cancel sets the flag and
-/// then wakes every shard, so a waiter that registered before checking the
-/// flag is woken whichever shard it used.
+/// A cancellation scope's waiters. A scope waited on from one thread (a
+/// transaction's, a request's) keeps one list; a scope waited on from
+/// several (the store's background scope, which every request in flight
+/// waits on) grows one list per thread shard on the second thread's first
+/// wait, so the workers stop sharing one `Notify` mutex. A cancel sets the
+/// flag, then wakes the first list and every shard; a waiter registers, then
+/// checks the flag. The SeqCst fences on both sides make a cancel that does
+/// not see the shards one whose flag the waiter sees.
 #[derive(Default)]
 struct ShardedNotify {
-    shards: [CachePadded<Notify>; NOTIFY_SHARDS],
+    first: Notify,
+    /// The thread token of the first waiter (0: none yet).
+    owner: std::sync::atomic::AtomicUsize,
+    shards: std::sync::OnceLock<Box<[CachePadded<Notify>; NOTIFY_SHARDS]>>,
 }
 
 const NOTIFY_SHARDS: usize = 8;
@@ -241,19 +246,30 @@ const NOTIFY_SHARDS: usize = 8;
 struct CachePadded<T>(T);
 
 impl ShardedNotify {
-    fn shard(&self) -> &Notify {
+    fn waiters(&self) -> &Notify {
         thread_local! {
-            static SHARD: usize = {
-                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                NEXT.fetch_add(1, Ordering::Relaxed) % NOTIFY_SHARDS
+            static TOKEN: usize = {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
             };
         }
-        &self.shards[SHARD.with(|shard| *shard)].0
+        let me = TOKEN.with(|token| *token);
+        match self.owner.compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => &self.first,
+            Err(owner) if owner == me => &self.first,
+            Err(_) => &self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())))
+                [me % NOTIFY_SHARDS]
+                .0,
+        }
     }
 
     fn notify_waiters(&self) {
-        for shard in &self.shards {
-            shard.0.notify_waiters();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.first.notify_waiters();
+        if let Some(shards) = self.shards.get() {
+            for shard in shards.iter() {
+                shard.0.notify_waiters();
+            }
         }
     }
 }
@@ -368,9 +384,10 @@ impl Cancellation {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
             // the gap between the check and suspending this task.
-            let notified = self.inner.notify.shard().notified();
+            let notified = self.inner.notify.waiters().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
             if self.is_cancel_requested() {
                 return;
             }
