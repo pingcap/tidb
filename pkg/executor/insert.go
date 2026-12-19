@@ -150,6 +150,11 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 		}
 		for _, k := range r.uniqueKeys {
 			batchKeys = append(batchKeys, k.newKey)
+			if tablecodec.IsTempIndexKey(k.newKey) {
+				originKey := k.newKey.Clone()
+				tablecodec.TempIndexKey2IndexKey(originKey)
+				batchKeys = append(batchKeys, originKey)
+			}
 		}
 	}
 	return txn.BatchGet(ctx, batchKeys)

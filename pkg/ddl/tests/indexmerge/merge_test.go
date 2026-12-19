@@ -1274,3 +1274,308 @@ func TestAddIndexDeleteOnlyReinsertAfterWriteOnlyDelete(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 }
+
+func TestInsertIgnoreWithUniqueTempIndex(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+
+	execSQL := func(tk *testkit.TestKit, sql string) error {
+		rs, err := tk.Exec(sql)
+		if rs != nil {
+			if closeErr := rs.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		return err
+	}
+
+	runCase := func(
+		t *testing.T,
+		onRunning func(tk2 *testkit.TestKit) error,
+		onReadyToMerge func(tk2 *testkit.TestKit) error,
+	) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			ranRunning  atomic.Bool
+			ranReady    atomic.Bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState != model.StateWriteReorganization {
+				return
+			}
+			idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+			if idx == nil {
+				return
+			}
+			if idx.BackfillState == model.BackfillStateRunning && job.SnapshotVer != 0 && onRunning != nil && !ranRunning.Swap(true) {
+				recordErr(onRunning(tk2))
+			} else if idx.BackfillState == model.BackfillStateReadyToMerge && onReadyToMerge != nil && !ranReady.Swap(true) {
+				recordErr(onReadyToMerge(tk2))
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		if onRunning != nil {
+			require.True(t, ranRunning.Load())
+		}
+		if onReadyToMerge != nil {
+			require.True(t, ranReady.Load())
+		}
+		return tk
+	}
+
+	t.Run("delete-then-insert-ignore", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (2, 1)")
+		}, nil)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("2 1"))
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("delete-insert-ignore-then-delete-in-ready-to-merge", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (2, 1)")
+		}, func(tk2 *testkit.TestKit) error {
+			return execSQL(tk2, "delete from t where a = 2")
+		})
+		tk.MustQuery("select * from t").Check(testkit.Rows())
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows())
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("real-duplicate-ignored", func(t *testing.T) {
+		tk := runCase(t, func(tk2 *testkit.TestKit) error {
+			if err := execSQL(tk2, "insert into t values (2, 2)"); err != nil {
+				return err
+			}
+			return execSQL(tk2, "insert ignore into t values (3, 2)")
+		}, nil)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "2 2"))
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("stale-pre-reorg-delete-marker-ignored", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			wroteStale  atomic.Bool
+			checkedDup  atomic.Bool
+			affected    uint64
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState == model.StateDeleteOnly && !wroteStale.Swap(true) {
+				// Delete and reinsert on delete-only leaves a stale 'd' delete marker
+				// while row (1, 1) still exists in the table.
+				if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+					recordErr(err)
+					return
+				}
+				recordErr(execSQL(tk2, "insert into t values (1, 1)"))
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && !checkedDup.Load() {
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx != nil && idx.BackfillState == model.BackfillStateReadyToMerge && !checkedDup.Swap(true) {
+					if err := execSQL(tk2, "insert ignore into t values (3, 1)"); err != nil {
+						recordErr(err)
+						return
+					}
+					mu.Lock()
+					affected = tk2.Session().GetSessionVars().StmtCtx.AffectedRows()
+					mu.Unlock()
+				}
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		gotAffected := affected
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, wroteStale.Load())
+		require.True(t, checkedDup.Load())
+		require.Equal(t, uint64(0), gotAffected)
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1"))
+		tk.MustQuery("select b from t use index (idx)").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("delete-only-update-then-replace-in-reorg", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int primary key, b int)")
+		tk.MustExec("insert into t values (1, 1)")
+
+		var (
+			mu          sync.Mutex
+			callbackErr error
+			updated     atomic.Bool
+			replaced    atomic.Bool
+		)
+		recordErr := func(err error) {
+			if err == nil {
+				return
+			}
+			mu.Lock()
+			if callbackErr == nil {
+				callbackErr = err
+			}
+			mu.Unlock()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if job.SchemaState == model.StateDeleteOnly && !updated.Swap(true) {
+				// Updating (1, 1) -> (1, 2) in DeleteOnly leaves a 'd' delete marker
+				// for b=1 pointing at handle 1 while handle 1 still exists with b=2.
+				recordErr(execSQL(tk2, "update t set b = 2 where a = 1"))
+				return
+			}
+			if job.SchemaState == model.StateWriteReorganization && !replaced.Load() {
+				idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+				if idx != nil && idx.BackfillState == model.BackfillStateRunning && !replaced.Swap(true) {
+					recordErr(execSQL(tk2, "replace into t values (3, 1)"))
+				}
+			}
+		})
+
+		tk.MustExec("alter table t add unique index idx(b)")
+		mu.Lock()
+		err := callbackErr
+		mu.Unlock()
+		require.NoError(t, err)
+		require.True(t, updated.Load())
+		require.True(t, replaced.Load())
+		tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 2", "3 1"))
+		tk.MustQuery("select b from t use index (idx) order by b").Check(testkit.Rows("1", "2"))
+		tk.MustExec("admin check table t")
+	})
+
+	for _, tc := range []struct {
+		name string
+		dml  string
+	}{
+		{name: "stale-pre-reorg-delete-marker-before-backfill-insert-ignore", dml: "insert ignore into t values (3, 1)"},
+		{name: "stale-pre-reorg-delete-marker-before-backfill-replace", dml: "replace into t values (3, 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk2 := testkit.NewTestKit(t, store)
+			tk2.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int primary key, b int)")
+			tk.MustExec("insert into t values (1, 1)")
+
+			var (
+				mu          sync.Mutex
+				callbackErr error
+				wroteStale  atomic.Bool
+				ranDML      atomic.Bool
+				affected    uint64
+			)
+			recordErr := func(err error) {
+				if err == nil {
+					return
+				}
+				mu.Lock()
+				if callbackErr == nil {
+					callbackErr = err
+				}
+				mu.Unlock()
+			}
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+				if job.SchemaState == model.StateDeleteOnly && !wroteStale.Swap(true) {
+					if err := execSQL(tk2, "delete from t where a = 1"); err != nil {
+						recordErr(err)
+						return
+					}
+					recordErr(execSQL(tk2, "insert into t values (1, 1)"))
+					return
+				}
+				if job.SchemaState == model.StateWriteReorganization && !ranDML.Load() {
+					idx := testutil.FindIdxInfo(dom, "test", "t", "idx")
+					if idx != nil && idx.BackfillState == model.BackfillStateRunning && !ranDML.Swap(true) {
+						// Before backfill writes originKey, a stale 'd' delete marker is treated
+						// the same as an absent entry: DML inserts (3, 1) and backfill + merge
+						// detects the duplicate and fails ADD UNIQUE INDEX.
+						if err := execSQL(tk2, tc.dml); err != nil {
+							recordErr(err)
+							return
+						}
+						mu.Lock()
+						affected = tk2.Session().GetSessionVars().StmtCtx.AffectedRows()
+						mu.Unlock()
+					}
+				}
+			})
+
+			tk.MustGetErrCode("alter table t add unique index idx(b)", errno.ErrDupEntry)
+			mu.Lock()
+			err := callbackErr
+			gotAffected := affected
+			mu.Unlock()
+			require.NoError(t, err)
+			require.True(t, wroteStale.Load())
+			require.True(t, ranDML.Load())
+			require.Equal(t, uint64(1), gotAffected)
+			tk.MustQuery("select * from t order by a").Check(testkit.Rows("1 1", "3 1"))
+			tk.MustExec("admin check table t")
+		})
+	}
+}
