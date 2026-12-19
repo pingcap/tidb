@@ -228,8 +228,11 @@ type PlanBuilder struct {
 	// colMapper stores the column that must be pre-resolved.
 	colMapper map[*ast.ColumnNameExpr]int
 	// visitInfo is used for privilege check.
-	visitInfo     []visitInfo
-	tableHintInfo []*hint.PlanHints
+	visitInfo []visitInfo
+	// forShareLockVisitInfo holds exclusive lock privileges for FOR SHARE targets,
+	// enforced only when FOR SHARE is promoted to exclusive locking.
+	forShareLockVisitInfo []visitInfo
+	tableHintInfo         []*hint.PlanHints
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// foundRowsPlan counts the unlimited output of the top-level SELECT.
@@ -478,9 +481,33 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 	return hch.id2HandleMapStack[hch.stackTail-1]
 }
 
+func isForSharePromoted(vars *variable.SessionVars) bool {
+	return vars != nil && !vars.EnableSelectForShare && vars.SharedLockPromotion
+}
+
+func requiresExclusiveLockPrivilege(vars *variable.SessionVars, lock *ast.SelectLockInfo) bool {
+	if lock == nil {
+		return false
+	}
+	if logicalop.IsSelectForUpdateLockType(lock.LockType) {
+		return true
+	}
+	return lock.IsForShare() && isForSharePromoted(vars)
+}
+
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
-	return b.visitInfo
+	if b.ctx == nil {
+		return b.visitInfo
+	}
+	return effectiveVisitInfos(b.ctx.GetSessionVars(), b.visitInfo, b.forShareLockVisitInfo)
+}
+
+func effectiveVisitInfos(vars *variable.SessionVars, visits, promoted []visitInfo) []visitInfo {
+	if len(promoted) > 0 && isForSharePromoted(vars) {
+		return slices.Concat(visits, promoted)
+	}
+	return visits
 }
 
 // GetTableModeCheckTables returns tables resolved outside ResolveContext (such
@@ -1368,13 +1395,11 @@ func fillContentForTablePath(tablePath *util.AccessPath, tblInfo *model.TableInf
 }
 
 // isForUpdateReadSelectLock checks if the lock type need to use forUpdateRead
-func isForUpdateReadSelectLock(lock *ast.SelectLockInfo) bool {
+func isForUpdateReadSelectLock(ctx base.PlanContext, lock *ast.SelectLockInfo) bool {
 	if lock == nil {
 		return false
 	}
-	return lock.LockType == ast.SelectLockForUpdate ||
-		lock.LockType == ast.SelectLockForUpdateNoWait ||
-		lock.LockType == ast.SelectLockForUpdateWaitN
+	return ctx.GetSessionVars().UseSelectForShare(lock) || logicalop.IsSelectForUpdateLockType(lock.LockType)
 }
 
 func isTiKVIndexByName(idxName ast.CIStr, indexInfo *model.IndexInfo, tblInfo *model.TableInfo) bool {
@@ -1723,40 +1748,152 @@ func removeGlobalIndexPaths(paths []*util.AccessPath) []*util.AccessPath {
 }
 
 func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLockInfo) (*logicalop.LogicalLock, error) {
-	var tblID2PhysTblIDCol map[int64]*expression.Column
-	if len(b.partitionedTable) > 0 {
-		tblID2PhysTblIDCol = make(map[int64]*expression.Column)
-		// If a chunk row is read from a partitioned table, which partition the row
-		// comes from is unknown. With the existence of Join, the situation could be
-		// even worse: SelectLock have to know the `pid` to construct the lock key.
-		// To solve the problem, an extra `pid` column is added to the schema, and the
-		// DataSource need to return the `pid` information in the chunk row.
-		// For dynamic prune mode, it is filled in from the tableID in the key by storage.
-		// For static prune mode it is also filled in from the tableID in the key by storage.
-		// since it would otherwise be lost in the PartitionUnion executor.
-		setExtraPhysTblIDColsOnDataSource(src, tblID2PhysTblIDCol)
+	handles := b.handleHelper.tailMap()
+	if len(lock.Tables) != 0 {
+		handleTargetName := make(map[int64]string)
+		collectHandleTargetNames(src, handleTargetName)
+		selected := make(map[int64][]util.HandleCols)
+		foundTarget := false
+		for _, target := range lock.Tables {
+			ref := b.resolveCtx.GetTableName(target)
+			if ref == nil {
+				continue
+			}
+			foundTarget = true
+			id := ref.TableInfo.ID
+			for _, hc := range handles[id] {
+				if hc == nil {
+					continue
+				}
+				var targetName string
+				if i := src.Schema().ColumnIndex(hc.GetCol(0)); i >= 0 {
+					targetName = src.OutputNames()[i].TblName.L
+				} else {
+					// JOIN ... USING / NATURAL JOIN can coalesce a side's key column
+					// out of the visible schema while keeping it in FullSchema/DataSource.
+					targetName = handleTargetName[hc.GetCol(0).UniqueID]
+				}
+				if targetName == ref.LockTargetName.L && !slices.Contains(selected[id], hc) {
+					selected[id] = append(selected[id], hc)
+				}
+			}
+		}
+		// Retain the existing fallback when OF contains only CTE references.
+		if foundTarget {
+			handles = selected
+		}
+	}
+	var physIDColByHandle map[int64]*expression.Column
+	if len(handles) > 0 {
+		lockedHandles := make(map[int64]struct{}, len(handles))
+		for _, hcs := range handles {
+			for _, hc := range hcs {
+				if hc != nil {
+					lockedHandles[hc.GetCol(0).UniqueID] = struct{}{}
+				}
+			}
+		}
+		if len(lockedHandles) > 0 {
+			if len(b.partitionedTable) > 0 {
+				physIDColByHandle = make(map[int64]*expression.Column)
+			}
+			// Carry coalesced handles and physical partition IDs through projections.
+			prepareLockChildCols(src, lockedHandles, physIDColByHandle)
+		}
 	}
 	selectLock := logicalop.LogicalLock{
-		Lock:               lock,
-		TblID2Handle:       b.handleHelper.tailMap(),
-		TblID2PhysTblIDCol: tblID2PhysTblIDCol,
+		Lock:              lock,
+		TblID2Handle:      handles,
+		PhysIDColByHandle: physIDColByHandle,
 	}.Init(b.ctx)
 	selectLock.SetChildren(src)
 	return selectLock, nil
 }
 
-func setExtraPhysTblIDColsOnDataSource(p base.LogicalPlan, tblID2PhysTblIDCol map[int64]*expression.Column) {
-	switch ds := p.(type) {
-	case *logicalop.DataSource:
-		if ds.TableInfo.GetPartitionInfo() == nil {
-			return
-		}
-		tblID2PhysTblIDCol[ds.TableInfo.ID] = addExtraPhysTblIDColumn4DS(ds)
-	default:
-		for _, child := range p.Children() {
-			setExtraPhysTblIDColsOnDataSource(child, tblID2PhysTblIDCol)
+func collectDirectFromTables(node ast.ResultSetNode) []*ast.TableName {
+	var tables []*ast.TableName
+	var visit func(ast.ResultSetNode)
+	visit = func(n ast.ResultSetNode) {
+		switch x := n.(type) {
+		case *ast.Join:
+			visit(x.Left)
+			visit(x.Right)
+		case *ast.TableSource:
+			if tn, ok := x.Source.(*ast.TableName); ok {
+				tables = append(tables, tn)
+			}
 		}
 	}
+	visit(node)
+	return tables
+}
+
+func collectHandleTargetNames(p base.LogicalPlan, handleTargetName map[int64]string) {
+	switch ds := p.(type) {
+	case *logicalop.DataSource:
+		if ds.HandleCols == nil {
+			return
+		}
+		targetName := ds.TableInfo.Name.L
+		if ds.TableAsName != nil && ds.TableAsName.L != "" {
+			targetName = ds.TableAsName.L
+		}
+		handleTargetName[ds.HandleCols.GetCol(0).UniqueID] = targetName
+	default:
+		for _, child := range p.Children() {
+			collectHandleTargetNames(child, handleTargetName)
+		}
+	}
+}
+
+func prepareLockChildCols(
+	p base.LogicalPlan,
+	lockedHandles map[int64]struct{},
+	physIDColByHandle map[int64]*expression.Column,
+) []*expression.Column {
+	switch x := p.(type) {
+	case *logicalop.DataSource:
+		if x.HandleCols == nil {
+			return nil
+		}
+		handleUID := x.HandleCols.GetCol(0).UniqueID
+		if _, ok := lockedHandles[handleUID]; !ok {
+			return nil
+		}
+		needed := make([]*expression.Column, 0, x.HandleCols.NumCols()+1)
+		for i := range x.HandleCols.NumCols() {
+			needed = append(needed, x.HandleCols.GetCol(i))
+		}
+		if physIDColByHandle != nil && x.TableInfo.GetPartitionInfo() != nil {
+			pidCol := addExtraPhysTblIDColumn4DS(x)
+			physIDColByHandle[handleUID] = pidCol
+			needed = append(needed, pidCol)
+		}
+		return needed
+	case *logicalop.LogicalProjection:
+		needed := prepareLockChildCols(x.Children()[0], lockedHandles, physIDColByHandle)
+		for _, col := range needed {
+			if !x.Schema().Contains(col) {
+				x.Exprs = append(x.Exprs, col.Clone().(*expression.Column))
+				x.Schema().Append(col.Clone().(*expression.Column))
+				x.SetOutputNames(append(x.OutputNames(), &types.FieldName{Hidden: true}))
+			}
+		}
+		return needed
+	case *logicalop.LogicalJoin:
+		if x.JoinType.IsSemiJoin() {
+			return prepareLockChildCols(x.Children()[0], lockedHandles, physIDColByHandle)
+		}
+	case *logicalop.LogicalApply:
+		if x.JoinType.IsSemiJoin() {
+			return prepareLockChildCols(x.Children()[0], lockedHandles, physIDColByHandle)
+		}
+	}
+	var needed []*expression.Column
+	for _, child := range p.Children() {
+		needed = append(needed, prepareLockChildCols(child, lockedHandles, physIDColByHandle)...)
+	}
+	return needed
 }
 
 func (b *PlanBuilder) buildPrepare(x *ast.PrepareStmt) base.Plan {

@@ -1209,11 +1209,14 @@ func eliminateUnionScanAndLock(sctx base.PlanContext, p base.PhysicalPlan) base.
 	if physLock != nil {
 		lock, waitTime := getLockWaitTime(sctx, physLock.Lock)
 		if lock {
-			if pointGet != nil {
+			// Only direct lock targets have handles, keyed by logical table ID even for partitions.
+			if pointGet != nil && len(physLock.TblID2Handle[pointGet.TblInfo.ID]) > 0 {
 				pointGet.Lock = lock
+				pointGet.InShareMode = sctx.GetSessionVars().UseSelectForShare(physLock.Lock)
 				pointGet.LockWaitTime = waitTime
-			} else {
+			} else if batchPointGet != nil && len(physLock.TblID2Handle[batchPointGet.TblInfo.ID]) > 0 {
 				batchPointGet.Lock = lock
+				batchPointGet.InShareMode = sctx.GetSessionVars().UseSelectForShare(physLock.Lock)
 				batchPointGet.LockWaitTime = waitTime
 			}
 		}

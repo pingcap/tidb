@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"hash"
-	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -237,7 +236,8 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		ResolveCtx:          nodeW.GetResolveContext(),
 		StmtDB:              vars.CurrentDB,
 		StmtText:            paramSQL,
-		VisitInfos:          destBuilder.GetVisitInfo(),
+		VisitInfos:          destBuilder.visitInfo,
+		PromotedVisitInfos:  destBuilder.forShareLockVisitInfo,
 		NormalizedSQL:       normalizedSQL,
 		SQLDigest:           digest,
 		ForUpdateRead:       destBuilder.GetIsForUpdateRead(),
@@ -269,7 +269,7 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 	stmtProcessor := &planCacheStmtProcessor{ctx: ctx, is: is, stmt: preparedObj}
 	ast.Walk(paramStmt, stmtProcessor)
 
-	if err = checkPreparedPriv(ctx, sctx, preparedObj, ret.InfoSchema); err != nil {
+	if err = CheckPreparedPriv(ctx, sctx, preparedObj, ret.InfoSchema); err != nil {
 		return nil, nil, 0, err
 	}
 	return preparedObj, p, paramCount, nil
@@ -367,7 +367,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	// In rc or for update read, we need the latest schema version to decide whether we need to
 	// rebuild the plan. So we set this value in rc or for update read. In other cases, let it be 0.
 	var latestSchemaVersion int64
-	if sctx.GetSessionVars().IsIsolation(ast.ReadCommitted) || stmt.ForUpdateRead {
+	if sctx.GetSessionVars().IsIsolation(ast.ReadCommitted) || stmt.isForUpdateRead(sctx.GetSessionVars()) {
 		// In Rc or ForUpdateRead, we should check if the information schema has been changed since
 		// last time. If it changed, we should rebuild the plan. Here, we use a different and more
 		// up-to-date schema version which can lead plan cache miss and thus, the plan will be rebuilt.
@@ -448,8 +448,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	}
 	// dirty tables
 	hashLen += 8 * len(vars.StmtCtx.TblInfo2UnionScan)
-	// txn status
-	hashLen += 6
+	// txn status and locking read mode
+	hashLen += 7
 	// Skip Scan enablement.
 	hashLen++
 
@@ -578,6 +578,7 @@ func newPlanCacheKeyWithMatchedBinding(
 	hash = append(hash, bool2Byte(vars.StmtCtx.ForShareLockEnabledByNoop))
 	hash = append(hash, bool2Byte(vars.SharedLockPromotion))
 	hash = append(hash, bool2Byte(vars.GetEnableSkipScan()))
+	hash = append(hash, bool2Byte(vars.EnableSelectForShare))
 
 	if intest.InTest {
 		if cap(hash) != hashInitCap {
@@ -614,9 +615,6 @@ type PlanCacheValue struct {
 	OutputColumns    types.NameSlice    // output column names of this plan
 	ParamTypes       []*types.FieldType // all parameters' types, different parameters may share same plan
 	StmtHints        *hint.StmtHints    // related hints of this plan, like 'max_execution_time'.
-
-	// Resolved OF targets must outlive the statement context, which is reset before every execution.
-	lockTableIDs map[int64]struct{}
 
 	// Parameter indexes requiring exact DECIMAL precision and scale.
 	// Only COALESCE arguments are included; immutable once the plan is cached.
@@ -680,7 +678,6 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 	sum += size.SizeOfInterface + size.SizeOfSlice*2 + int64(cap(v.OutputColumns))*size.SizeOfPointer +
 		size.SizeOfMap + size.SizeOfInt64*2
 	sum += size.SizeOfSlice + int64(cap(v.exactDecimalParamOffsets))*size.SizeOfInt
-	sum += size.SizeOfMap + int64(len(v.lockTableIDs))*size.SizeOfInt64
 	if v.ParamTypes != nil {
 		sum += int64(cap(v.ParamTypes)) * size.SizeOfPointer
 		for _, ft := range v.ParamTypes {
@@ -767,9 +764,6 @@ func NewPlanCacheValue(
 		exactDecimalParamOffsets: slices.Clone(stmt.exactDecimalParamOffsets),
 		maskingPolicyChecks:      slices.Clone(sctx.GetSessionVars().StmtCtx.MaskingPolicyChecks),
 	}
-	if lockTableIDs := sctx.GetSessionVars().StmtCtx.LockTableIDs; len(lockTableIDs) > 0 {
-		pcv.lockTableIDs = maps.Clone(lockTableIDs)
-	}
 	pcv.MemoryUsage() // initialize the memory usage field
 	return pcv
 }
@@ -786,6 +780,10 @@ func (f *planCacheStmtProcessor) Enter(in ast.Node) (skipChildren bool) {
 	switch node := in.(type) {
 	case *ast.Limit:
 		f.stmt.limits = append(f.stmt.limits, node)
+	case *ast.SelectStmt:
+		if node.LockInfo.IsForShare() {
+			f.stmt.hasForShare = true
+		}
 	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr:
 		f.stmt.hasSubquery = true
 	case *ast.TableName:
@@ -829,11 +827,12 @@ const (
 
 // PlanCacheStmt store prepared ast from PrepareExec and other related fields
 type PlanCacheStmt struct {
-	PreparedAst *ast.Prepared
-	ResolveCtx  *resolve.Context
-	StmtDB      string // which DB the statement will be processed over
-	VisitInfos  []visitInfo
-	Params      []ast.ParamMarkerExpr
+	PreparedAst        *ast.Prepared
+	ResolveCtx         *resolve.Context
+	StmtDB             string // which DB the statement will be processed over
+	VisitInfos         []visitInfo
+	PromotedVisitInfos []visitInfo
+	Params             []ast.ParamMarkerExpr
 
 	// exactDecimalParamOffsets indexes Params for arguments of COALESCE in
 	// eligible non-prepared UPDATE assignments. Other parameters keep the
@@ -858,6 +857,7 @@ type PlanCacheStmt struct {
 
 	limits      []*ast.Limit
 	hasSubquery bool
+	hasForShare bool
 	// schemaReadOnlyTarget caches whether the statement has a node that may
 	// need a database read-only check. It depends only on the statement.
 	schemaReadOnlyTarget schemaReadOnlyTargetState
@@ -912,6 +912,10 @@ func ExtractAndSortParamMarkers(stmtNode ast.StmtNode) []ast.ParamMarkerExpr {
 		p.InExecute = false
 	}
 	return extractor.markers
+}
+
+func (stmt *PlanCacheStmt) isForUpdateRead(vars *variable.SessionVars) bool {
+	return stmt.ForUpdateRead || (stmt.hasForShare && vars.EnableSelectForShare)
 }
 
 // CollectPlanCacheStmtInfo walks the AST to populate the limits, hasSubquery,
