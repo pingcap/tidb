@@ -954,6 +954,19 @@ index 99a71d3..2ddeca9 100644
              _: std::time::Duration,
          ) -> Result<Box<dyn Any>> {
              unreachable!("interceptor unit test does not use transport dispatch")
+diff --git a/src/lib.rs b/src/lib.rs
+index 855a951..e8a85ac 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -247,6 +247,8 @@ mod resource_control;
+ mod stats;
+ mod store;
+ pub use store::connection_thread;
++#[doc(hidden)]
++pub use store::raw_batch_streams_opened;
+ pub use pd::home as pd_home;
+ mod timestamp;
+ pub mod util;
 diff --git a/src/locate.rs b/src/locate.rs
 index 7337551..bb8dd21 100644
 --- a/src/locate.rs
@@ -4124,7 +4137,7 @@ index e39d368..d33db13 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 5fe4d45..59b019f 100644
+index 5fe4d45..3a875a2 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -4421,10 +4434,23 @@ index 5fe4d45..59b019f 100644
              Duration::from_secs(1),
          );
  
-@@ -1545,6 +1555,13 @@ pub trait ClientEventListener: Send + Sync {
+@@ -1545,6 +1555,26 @@ pub trait ClientEventListener: Send + Sync {
  
  /// This client handles requests for a single TiKV node. It converts the data
  /// types and abstractions of the client program into the grpc data types.
++/// BatchCommands streams opened on the embedder's connections directly
++/// ([`KvRpcClient::open_raw_batch_commands_on`]).
++static RAW_BATCH_STREAMS: AtomicUsize = AtomicUsize::new(0);
++
++/// How many BatchCommands streams this process opened as raw streams on the
++/// embedder's connections, for an embedder's tests: the other kind goes
++/// through tonic's body and codec.
++#[doc(hidden)]
++#[must_use]
++pub fn raw_batch_streams_opened() -> usize {
++    RAW_BATCH_STREAMS.load(Ordering::Relaxed)
++}
++
 +/// What [`KvRpcClient::stream_settings`] keeps.
 +#[derive(Clone, Copy, Debug)]
 +struct StreamSettings {
@@ -4435,7 +4461,7 @@ index 5fe4d45..59b019f 100644
  #[derive(Clone)]
  pub struct KvRpcClient {
      read_connector: Option<Arc<TikvConnect>>,
-@@ -1552,6 +1569,10 @@ pub struct KvRpcClient {
+@@ -1552,6 +1582,10 @@ pub struct KvRpcClient {
      /// The pool's channels, for client-go's `waitConnReady`; absent for a
      /// pool built from clients alone.
      channels: Option<Arc<[Channel]>>,
@@ -4446,7 +4472,7 @@ index 5fe4d45..59b019f 100644
      debug_clients: Option<Arc<[DebugClient<Channel>]>>,
      connection_states: Arc<[AtomicU8]>,
      next_client: Arc<AtomicUsize>,
-@@ -1560,11 +1581,33 @@ pub struct KvRpcClient {
+@@ -1560,11 +1594,33 @@ pub struct KvRpcClient {
      event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
      connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
      open_tracing_enable: bool,
@@ -4482,7 +4508,7 @@ index 5fe4d45..59b019f 100644
  /// client-go `storeMetrics`: one store's send-request and BatchCommands
  /// request-stage observers, resolved once for the store.
  struct StoreMetrics {
-@@ -1672,6 +1715,7 @@ impl KvRpcClient {
+@@ -1672,6 +1728,7 @@ impl KvRpcClient {
              read_connector: None,
              rpc_clients: rpc_clients.into(),
              channels: None,
@@ -4490,7 +4516,7 @@ index 5fe4d45..59b019f 100644
              debug_clients,
              connection_states,
              next_client: Arc::new(AtomicUsize::new(0)),
-@@ -1679,6 +1723,7 @@ impl KvRpcClient {
+@@ -1679,6 +1736,7 @@ impl KvRpcClient {
              batch_worker: None,
              event_listener: Arc::new(RwLock::new(None)),
              connection: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -4498,7 +4524,7 @@ index 5fe4d45..59b019f 100644
              store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
              open_tracing_enable: false,
          }
-@@ -1745,19 +1790,31 @@ impl KvRpcClient {
+@@ -1745,19 +1803,31 @@ impl KvRpcClient {
      /// `request` names. The pool is selected by address, so a request may
      /// name another store than the last one; its observers then replace the
      /// cached ones.
@@ -4533,7 +4559,7 @@ index 5fe4d45..59b019f 100644
      }
  
      pub(crate) fn batch_metric_target(&self) -> String {
-@@ -1904,6 +1961,126 @@ impl KvRpcClient {
+@@ -1904,6 +1974,130 @@ impl KvRpcClient {
          result
      }
  
@@ -4622,12 +4648,16 @@ index 5fe4d45..59b019f 100644
 +            > + Send
 +            + 'static,
 +    > {
-+        let connector = self.read_connector.as_ref()?;
-+        if connector.send_gzip_requests {
++        // The pool's own settings: a per-worker pool has no connector of its
++        // own, and those pools carry the requests of a server that is not
++        // saturated.
++        let settings = self.stream_settings?;
++        if settings.send_gzip {
 +            return None;
 +        }
 +        let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
-+        let max_message_size = connector.grpc_max_decoding_message_size;
++        RAW_BATCH_STREAMS.fetch_add(1, Ordering::Relaxed);
++        let max_message_size = settings.max_decoding_message_size;
 +        let request = Self::batch_commands_request((), forwarded_host, connection_index);
 +        let client = self.clone();
 +        Some(async move {
@@ -4660,7 +4690,7 @@ index 5fe4d45..59b019f 100644
      /// Dispatches a source request through a forwarding store. This is the
      /// transport counterpart to client-go's `Request.ForwardedHost`; callers
      /// that own a request wrapper can select a forwarded target without
-@@ -1935,21 +2112,21 @@ impl KvRpcClient {
+@@ -1935,21 +2129,21 @@ impl KvRpcClient {
          timeout: Option<Duration>,
          forwarded_host: &str,
      ) -> Result<Box<dyn Any>> {
@@ -4696,7 +4726,7 @@ index 5fe4d45..59b019f 100644
      }
  
      async fn dispatch_without_bg_cancel(
-@@ -2025,7 +2202,7 @@ impl KvRpcClient {
+@@ -2025,7 +2219,7 @@ impl KvRpcClient {
              let forwarded_host = forwarded_host.to_owned();
              let collapser = RESOLVE_LOCK_COLLAPSER.clone();
              let spawned_flight = flight.clone();
@@ -4705,7 +4735,7 @@ index 5fe4d45..59b019f 100644
                  let result = client
                      .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                      .await
-@@ -2052,7 +2229,7 @@ impl KvRpcClient {
+@@ -2052,7 +2246,7 @@ impl KvRpcClient {
              });
          }
  
@@ -4714,7 +4744,7 @@ index 5fe4d45..59b019f 100644
              .await
              .map_err(|_| {
                  crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-@@ -2099,7 +2276,7 @@ impl KvRpcClient {
+@@ -2099,7 +2293,7 @@ impl KvRpcClient {
          &self,
          request: &crate::proto::debugpb::GetRegionPropertiesRequest,
          timeout: Option<Duration>,
@@ -4723,7 +4753,7 @@ index 5fe4d45..59b019f 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2153,7 +2330,7 @@ impl KvRpcClient {
+@@ -2153,7 +2347,7 @@ impl KvRpcClient {
          request: &dyn Request,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -4732,7 +4762,7 @@ index 5fe4d45..59b019f 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2211,12 +2388,12 @@ impl KvRpcClient {
+@@ -2211,12 +2405,12 @@ impl KvRpcClient {
              return Box::pin(self.send_debug_region_properties_request(
                  request,
                  timeout,
@@ -4747,7 +4777,7 @@ index 5fe4d45..59b019f 100644
          // never captured inside `send_request`'s async Future state machine.
          let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
              return Box::pin(self.send_unpatched_unary_request(
-@@ -2224,7 +2401,7 @@ impl KvRpcClient {
+@@ -2224,7 +2418,7 @@ impl KvRpcClient {
                  patch,
                  timeout,
                  forwarded_host,
@@ -4756,7 +4786,7 @@ index 5fe4d45..59b019f 100644
                  started_at,
              ))
              .await;
-@@ -2263,7 +2440,7 @@ impl KvRpcClient {
+@@ -2263,7 +2457,7 @@ impl KvRpcClient {
          &self,
          request: &dyn Request,
          timeout: Option<Duration>,
@@ -4765,7 +4795,7 @@ index 5fe4d45..59b019f 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let debug_req = request
-@@ -2283,10 +2460,10 @@ impl KvRpcClient {
+@@ -2283,10 +2477,10 @@ impl KvRpcClient {
          request: &dyn Request,
          patch: Option<&ResourceControlPatch>,
          forwarded_host: &str,
@@ -4778,7 +4808,7 @@ index 5fe4d45..59b019f 100644
          Some(worker.try_submit_with_stage_metrics(
              batch_request,
              request.batch_priority(),
-@@ -2389,7 +2566,7 @@ impl KvRpcClient {
+@@ -2389,7 +2583,7 @@ impl KvRpcClient {
          patch: Option<&ResourceControlPatch>,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -5187,6 +5217,18 @@ index 1897bec..5e4b88f 100644
 +    }
 +    EncodedBatchCommand { framed, store_id }
 +}
+diff --git a/src/store/mod.rs b/src/store/mod.rs
+index af09e43..2510d9e 100644
+--- a/src/store/mod.rs
++++ b/src/store/mod.rs
+@@ -4,6 +4,7 @@ mod addr;
+ mod batch;
+ mod client;
+ pub use client::connection_thread;
++pub use client::raw_batch_streams_opened;
+ mod command;
+ mod endpoint;
+ mod errors;
 diff --git a/src/store/request.rs b/src/store/request.rs
 index f61fb82..1a09a67 100644
 --- a/src/store/request.rs
