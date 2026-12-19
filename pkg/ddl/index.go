@@ -627,6 +627,9 @@ func buildFullTextInfoWithCheck(
 	indexOption *ast.IndexOption,
 	tblInfo *model.TableInfo,
 ) (*ast.FullTextIndexInfo, error) {
+	if indexOption != nil && indexOption.Condition != nil {
+		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index does not support a WHERE clause")
+	}
 	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.

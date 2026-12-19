@@ -955,6 +955,18 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, ds.SCtx().GetSessionVars().StmtCtx.GetWarnings(), warningCount)
 	})
 
+	t.Run("skip partial full-text indexes from older versions", func(t *testing.T) {
+		ds, partial, columnInfo := newDataSource()
+		partial.Index.ConditionExprString = "title is not null"
+		require.ErrorContains(t, resolveFTS(ds), "matching current TiFlash full-text index path")
+
+		full := newIndex(columnInfo, 22, "ft_full", ast.FullTextParserTypeStandardV1)
+		ds.TableInfo.Indices = append(ds.TableInfo.Indices, full)
+		ds.PossibleAccessPaths = append(ds.PossibleAccessPaths, newPath(full))
+		require.NoError(t, resolveFTS(ds))
+		require.Equal(t, full.ID, ds.FTSQueryInfo().IndexId)
+	})
+
 	t.Run("metadata order wins over current path order", func(t *testing.T) {
 		ds, pathA, columnInfo := newDataSource()
 		indexA := ds.TableInfo.Indices[0]

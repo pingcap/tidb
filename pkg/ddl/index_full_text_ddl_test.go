@@ -53,6 +53,9 @@ func TestFullTextIndexCreateTableEndToEnd(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
+	tk.MustContainErrMsg("create table docs (id int, body text, fulltext index p(body) where id is not null, fulltext index f(body))",
+		"fulltext index does not support a WHERE clause")
+
 	tk.MustExec("create table docs (" +
 		"id int primary key, " +
 		"title varchar(200), " +
@@ -124,6 +127,10 @@ func TestFullTextIndexAddAndCreateEndToEnd(t *testing.T) {
 	tk.MustExec("create table t (id int primary key, title varchar(200), body text)")
 	tk.MustContainErrMsg("alter table t add fulltext index ft_body (body)", "columnar replica must exist")
 	tk.MustExec("alter table t set tiflash replica 1")
+	tk.MustContainErrMsg("create fulltext index p on t (body) where title is not null",
+		"fulltext index does not support a WHERE clause")
+	tk.MustContainErrMsg("alter table t add fulltext index p (body) where title is not null",
+		"fulltext index does not support a WHERE clause")
 	tk.MustExec("alter table t add fulltext index ft_body (body)")
 	tk.MustExec("create fulltext index ft_title on t (title with (MULTILINGUAL))")
 	tk.MustExec("create fulltext index ft_multi on t (title, body)")
