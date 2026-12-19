@@ -234,7 +234,7 @@ pub struct Dispatch<Req: KvRequest> {
     /// request is routed, it would otherwise be moved through every builder
     /// step and into the boxed execution future. This remains internal so public
     /// replica-read configuration stays stable across independent requests.
-    pub(crate) replica_selector_state: Box<ReplicaSelectorState>,
+    pub(crate) replica_selector_state: crate::locate::ReplicaSelectorSlot,
     pub(crate) store_health: Option<Arc<crate::locate::StoreHealthStatus>>,
     pub(crate) record_client_side_slow_score: bool,
     /// Physical endpoint classification used by transport-side accounting.
@@ -334,7 +334,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.replica_read_config = config;
         // client-go creates a new RegionRequestSender for every reconstructed
         // BatchGet request, including a locked-key-only retry.
-        *self.replica_selector_state = ReplicaSelectorState::default();
+        self.replica_selector_state.reset();
     }
 }
 

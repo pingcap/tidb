@@ -91,7 +91,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 snapshot_replica_read_base_config: None,
                 snapshot_replica_read_adjuster: None,
                 region_with_leader: None,
-                replica_selector_state: Box::default(),
+                replica_selector_state: Default::default(),
                 store_health: None,
                 record_client_side_slow_score: false,
                 physical_endpoint_type: crate::store::EndpointType::TiKv,

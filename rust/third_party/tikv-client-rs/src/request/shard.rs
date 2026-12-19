@@ -709,7 +709,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn reset_replica_selector_state(&mut self) {
-        *self.replica_selector_state = ReplicaSelectorState::default();
+        self.replica_selector_state.reset();
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
@@ -1388,7 +1388,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: Box::default(),
+            replica_selector_state: Default::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1450,7 +1450,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: Box::default(),
+            replica_selector_state: Default::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1526,7 +1526,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: Box::default(),
+            replica_selector_state: Default::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,
@@ -1598,7 +1598,7 @@ mod test {
             snapshot_replica_read_base_config: None,
             snapshot_replica_read_adjuster: None,
             region_with_leader: None,
-            replica_selector_state: Box::default(),
+            replica_selector_state: Default::default(),
             store_health: None,
             record_client_side_slow_score: false,
             physical_endpoint_type: crate::store::EndpointType::TiKv,

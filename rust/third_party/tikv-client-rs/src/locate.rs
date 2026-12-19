@@ -494,6 +494,39 @@ pub struct ReplicaCandidate {
 /// Per-request state kept by client-go's `replicaSelector`. It is distinct
 /// from the stable user configuration: retry-plan clones retain it for one
 /// logical request, while the next user request starts empty.
+/// A request's [`ReplicaSelectorState`], allocated only once a send
+/// records something in it (a retry, a busy or exhausted replica). A plan
+/// and each of its region shards start with none: client-go builds its
+/// `replicaSelector` per `SendReqCtx`, and a request answered cleanly the
+/// first time never writes to it, so it no longer pays an allocation and a
+/// free (and the copy of six sets) per plan and per shard.
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct ReplicaSelectorSlot(Option<Box<ReplicaSelectorState>>);
+
+impl ReplicaSelectorSlot {
+    /// Forgets every recorded attempt: a new selector.
+    pub(crate) fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for ReplicaSelectorSlot {
+    type Target = ReplicaSelectorState;
+
+    fn deref(&self) -> &ReplicaSelectorState {
+        static EMPTY: std::sync::LazyLock<ReplicaSelectorState> =
+            std::sync::LazyLock::new(ReplicaSelectorState::default);
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for ReplicaSelectorSlot {
+    fn deref_mut(&mut self) -> &mut ReplicaSelectorState {
+        self.0.get_or_insert_with(Box::default)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct ReplicaSelectorState {
