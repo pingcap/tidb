@@ -1293,31 +1293,40 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
-        let Some(gc) = self.cached_untombstoned(resource_group_name) else {
-            return false;
-        };
-        let meta = gc.get_meta();
-        if meta.background_settings.is_some() {
-            return background_job_types_contain(
-                meta.background_settings.as_ref(),
-                request_resource,
-            );
-        }
-        let Some(default_gc) = self.cached_untombstoned(DEFAULT_RESOURCE_GROUP_NAME) else {
-            return false;
-        };
-        let default_meta = default_gc.get_meta();
-        background_job_types_contain(default_meta.background_settings.as_ref(), request_resource)
-    }
-
-    fn cached_untombstoned(&self, name: &str) -> Option<Arc<GroupCostController>> {
-        match self.load_group_controller(name) {
-            Some(gc) if gc.tombstone.load(Ordering::SeqCst) => None,
-            Some(gc) => Some(gc),
+        // The group's controller and metadata are borrowed, not cloned: every
+        // request of every session asks, and an `Arc` clone writes the line
+        // they all share. `None`: not cached; `Some(None)`: tombstoned.
+        let own = self.with_group_controller(resource_group_name, |gc| {
+            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
+                gc.with_meta(|meta| {
+                    meta.background_settings.is_some().then(|| {
+                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                    })
+                })
+            })
+        });
+        match own {
             None => {
-                self.prefetch_resource_group(name);
-                None
+                self.prefetch_resource_group(resource_group_name);
+                return false;
             }
+            Some(None) => return false,
+            Some(Some(Some(decided))) => return decided,
+            Some(Some(None)) => {}
+        }
+        let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
+            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
+                gc.with_meta(|meta| {
+                    background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                })
+            })
+        });
+        match default {
+            None => {
+                self.prefetch_resource_group(DEFAULT_RESOURCE_GROUP_NAME);
+                false
+            }
+            Some(answer) => answer.unwrap_or(false),
         }
     }
 

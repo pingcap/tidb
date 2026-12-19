@@ -952,3 +952,41 @@ async fn interceptor_settles_through_go_on_response() {
         .unwrap();
     assert_eq!(settled.wait_duration, Duration::ZERO);
 }
+
+/// Go `IsBackgroundRequest` over the cached groups (the synchronous hook):
+/// a group's own background settings decide when it has them, otherwise
+/// the default group's; a group not yet cached answers false and starts
+/// its fetch.
+#[tokio::test]
+#[serial]
+async fn cached_background_requests_follow_the_group_then_the_default() {
+    use crate::proto::resource_manager::BackgroundSettings;
+    let mock_provider = new_mock_resource_group_provider();
+    let controller = new_controller(&mock_provider, NULL_KEYSPACE_ID, vec![]).await;
+    controller.start();
+    let mut default_group = ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0);
+    default_group.background_settings = Some(BackgroundSettings {
+        job_types: vec!["br".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    let mut own = ru_group("own-settings", 1000000, 0);
+    own.background_settings = Some(BackgroundSettings {
+        job_types: vec!["ddl".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    let plain = ru_group("plain", 1000000, 0);
+    mock_provider.on_get_resource_group(DEFAULT_RESOURCE_GROUP_NAME, Some(default_group));
+    mock_provider.on_get_resource_group("own-settings", Some(own));
+    mock_provider.on_get_resource_group("plain", Some(plain));
+    for name in [DEFAULT_RESOURCE_GROUP_NAME, "own-settings", "plain"] {
+        controller.try_get_resource_group_controller(name, false).await.unwrap();
+    }
+    // Its own settings decide; the default's are not consulted.
+    assert!(controller.is_background_request_cached("own-settings", "internal_ddl"));
+    assert!(!controller.is_background_request_cached("own-settings", "internal_br"));
+    // No settings of its own: the default group's.
+    assert!(controller.is_background_request_cached("plain", "internal_br"));
+    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
+    // Not cached: false (and the fetch starts).
+    assert!(!controller.is_background_request_cached("not-cached", "internal_br"));
+}
