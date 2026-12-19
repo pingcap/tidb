@@ -739,6 +739,9 @@ mod tests {
         stop.send(()).unwrap();
         // One store connection plus one worker connection for both Gets.
         assert_eq!(peer.join().unwrap(), 2);
+        // The worker's pool writes its batch stream on the connection
+        // itself (a raw stream), not through tonic's.
+        assert_eq!(tikv_client::raw_batch_streams_opened(), 1);
     }
 
     #[test]

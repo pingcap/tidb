@@ -1555,6 +1555,19 @@ pub trait ClientEventListener: Send + Sync {
 
 /// This client handles requests for a single TiKV node. It converts the data
 /// types and abstractions of the client program into the grpc data types.
+/// BatchCommands streams opened on the embedder's connections directly
+/// ([`KvRpcClient::open_raw_batch_commands_on`]).
+static RAW_BATCH_STREAMS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many BatchCommands streams this process opened as raw streams on the
+/// embedder's connections, for an embedder's tests: the other kind goes
+/// through tonic's body and codec.
+#[doc(hidden)]
+#[must_use]
+pub fn raw_batch_streams_opened() -> usize {
+    RAW_BATCH_STREAMS.load(Ordering::Relaxed)
+}
+
 /// What [`KvRpcClient::stream_settings`] keeps.
 #[derive(Clone, Copy, Debug)]
 struct StreamSettings {
@@ -2046,12 +2059,16 @@ impl KvRpcClient {
             > + Send
             + 'static,
     > {
-        let connector = self.read_connector.as_ref()?;
-        if connector.send_gzip_requests {
+        // The pool's own settings: a per-worker pool has no connector of its
+        // own, and those pools carry the requests of a server that is not
+        // saturated.
+        let settings = self.stream_settings?;
+        if settings.send_gzip {
             return None;
         }
         let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
-        let max_message_size = connector.grpc_max_decoding_message_size;
+        RAW_BATCH_STREAMS.fetch_add(1, Ordering::Relaxed);
+        let max_message_size = settings.max_decoding_message_size;
         let request = Self::batch_commands_request((), forwarded_host, connection_index);
         let client = self.clone();
         Some(async move {

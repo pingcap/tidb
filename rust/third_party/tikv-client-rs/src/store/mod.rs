@@ -4,6 +4,7 @@ mod addr;
 mod batch;
 mod client;
 pub use client::connection_thread;
+pub use client::raw_batch_streams_opened;
 mod command;
 mod endpoint;
 mod errors;
