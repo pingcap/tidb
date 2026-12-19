@@ -4242,41 +4242,39 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     /// Lock keys with the complete client-go pessimistic-lock context.
-    pub async fn lock_keys_with_context(
-        &mut self,
-        context: &mut LockContext,
+    ///
+    /// This and [`Self::lock_keys_with_context_and_callback`] return the
+    /// lock's future rather than wrapping it in one of their own, which held
+    /// and copied it whole (client-go's `LockKeys` takes `*kv.LockCtx` and
+    /// copies nothing large).
+    pub fn lock_keys_with_context<'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> + 'a {
         self.lock_keys_with_context_and_callback(context, keys, || {})
-            .await
     }
 
     /// Lock keys and invoke `callback` after the source aggressive-lock
     /// applicability preflight, including any later error.
-    pub async fn lock_keys_with_context_and_callback(
-        &mut self,
-        context: &mut LockContext,
+    pub fn lock_keys_with_context_and_callback<'a, F: FnOnce() + 'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-        callback: impl FnOnce(),
-    ) -> Result<()> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
+        callback: F,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        // The statement ctx's path boxes the operation, so the common path
+        // keeps the operation's own size.
         match self.statement_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(
-                        self.lock_keys_with_context_and_callback_in_statement(
-                            context, keys, callback,
-                        ),
-                    ),
-                )
-                .await
-            }
-            None => {
-                self.lock_keys_with_context_and_callback_in_statement(context, keys, callback)
-                    .await
-            }
+            Some(statement) => futures::future::Either::Left(crate::trace::with_trace_context(
+                statement,
+                Box::pin(self.lock_keys_with_context_and_callback_in_statement(
+                    context, keys, callback,
+                )),
+            )),
+            None => futures::future::Either::Right(
+                self.lock_keys_with_context_and_callback_in_statement(context, keys, callback),
+            ),
         }
     }
 
