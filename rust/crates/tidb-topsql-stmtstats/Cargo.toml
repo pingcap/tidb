@@ -18,6 +18,7 @@ tidb-topsql-state = { path = "../tidb-topsql-state" }
 indexmap = "2"
 tikv-client.workspace = true
 hashbrown.workspace = true
+arc-swap = "1.9.2"
 foldhash.workspace = true
 
 [dev-dependencies]
