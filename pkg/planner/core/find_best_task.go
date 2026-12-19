@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
+	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
 	"github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/planner/property"
@@ -1162,6 +1163,73 @@ func isFullIndexMatch(candidate *candidatePath) bool {
 	}
 	// Check if the index covers all access conditions for non-DNF conditions
 	return candidate.path.EqOrInCondCount > 0 && len(candidate.indexCondsColMap) >= len(candidate.path.Index.Columns)
+}
+
+// orderByTrimEnabled reports whether fix-control 72585 allows dropping the ORDER BY items after a unique key.
+func orderByTrimEnabled(sctx base.PlanContext) bool {
+	vars := sctx.GetSessionVars()
+	vars.RecordRelevantOptFix(fixcontrol.Fix72585, "ON")
+	return fixcontrol.GetBoolWithDefault(vars.OptimizerFixControl, fixcontrol.Fix72585, true)
+}
+
+// uniqueKeyPrefixLen returns the length of the shortest prefix of items whose columns
+// include every column of one of keys, or len(items) if no prefix does.
+func uniqueKeyPrefixLen(items []property.SortItem, keys []expression.KeyInfo) int {
+	for n := 1; n < len(items); n++ {
+		for _, key := range keys {
+			covered := len(key) > 0
+			for _, keyCol := range key {
+				if !slices.ContainsFunc(items[:n], func(item property.SortItem) bool {
+					return item.Col.EqualColumn(keyCol)
+				}) {
+					covered = false
+					break
+				}
+			}
+			if covered {
+				return n
+			}
+		}
+	}
+	return len(items)
+}
+
+// uniqueKeysForOrder returns the NOT NULL unique keys of ds that can end a sort order.
+// Prefix indexes are skipped: under a collation like utf8mb4_unicode_ci equal values can have
+// different prefixes. Under READ COMMITTED or FOR UPDATE a secondary index may have been dropped
+// since the schema was loaded, so only the primary key that holds the rows is used. The same holds
+// while tidb_enable_shared_lock_promotion is on (the data source doesn't see the lock type, so this
+// covers FOR SHARE), FOR SHARE runs under noop functions, or the statement has SKIP LOCKED: all read at the
+// for-update ts.
+// A table read through a UnionScan (pending writes, local temporary or cached table) has no keys: a UnionScan
+// merges rows in an order that can differ from the collation order of a clustered primary key, and lazy unique
+// checks can leave duplicates in a secondary unique key, so no key can end the sort.
+func uniqueKeysForOrder(ds *logicalop.DataSource) []expression.KeyInfo {
+	// Memory tables can declare keys their rows don't hold; a UnionScan can merge rows out of key order.
+	if !ds.Table.Type().IsNormalTable() || ds.TableInfo.TempTableType == model.TempTableLocal ||
+		ds.TableInfo.TableCacheStatusType == model.TableCacheStatusEnable ||
+		util.TableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
+		return nil
+	}
+	vars := ds.SCtx().GetSessionVars()
+	handleOnly := vars.IsIsolation(ast.ReadCommitted) || ds.IsForUpdateRead || vars.SharedLockPromotion ||
+		vars.StmtCtx.ForShareLockEnabledByNoop || vars.StmtCtx.HasSkipLockedRead
+	var keys []expression.KeyInfo
+	if col := ds.GetPKIsHandleCol(); ds.TableInfo.PKIsHandle && col != nil {
+		keys = append(keys, expression.KeyInfo{col})
+	}
+	for _, idx := range ds.TableInfo.Indices {
+		if idx.State != model.StatePublic || (handleOnly && !(idx.Primary && ds.TableInfo.IsCommonHandle)) {
+			continue
+		}
+		if idx.HasPrefixIndex() {
+			continue
+		}
+		if _, key := ruleutil.CheckIndexCanBeKey(idx, ds.Columns, ds.Schema()); key != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // matchProperty also returns the index columns satisfying SortItems, in sort-item order.
@@ -2646,6 +2714,28 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		// indexJoinProp-specific range logic instead of the normal EQ/IN range path,
 		// because the runtime constants are filled by the outer side at execution time.
 		return getBestIndexJoinInnerTaskByProp(ds, prop)
+	}
+	// Sort items after a prefix that covers a NOT NULL unique key can't change the order.
+	// An MPP window needs SortItems to stay equal to SortItemsForPartition, so it is left alone.
+	if len(prop.SortItems) > 1 && len(prop.SortItemsForPartition) == 0 &&
+		prop.SkipScanInfo == nil && prop.VectorProp.VSInfo == nil {
+		// An index orders a TIMESTAMP by UTC and a virtual column by its write-time value, while a Sort compares the
+		// session-time-zone value and the read-time value, so a kept item of either type blocks the trim.
+		// A FLOAT/DOUBLE item may stand for ORDER BY k + const, where rounding makes distinct keys tie.
+		n := uniqueKeyPrefixLen(prop.SortItems, uniqueKeysForOrder(ds))
+		if n < len(prop.SortItems) && !slices.ContainsFunc(prop.SortItems[:n], func(item property.SortItem) bool {
+			tp := item.Col.RetType.GetType()
+			return tp == mysql.TypeTimestamp || tp == mysql.TypeFloat || tp == mysql.TypeDouble || item.Col.VirtualExpr != nil
+		}) && orderByTrimEnabled(ds.SCtx()) {
+			trimmed := prop.CloneEssentialFields() // a struct copy would keep prop's cached hash code
+			trimmed.SortItems = prop.SortItems[:n:n]
+			trimmed.CanAddEnforcer = prop.CanAddEnforcer
+			t, err = findBestTask4LogicalDataSource(super, trimmed)
+			if err == nil && ge == nil {
+				ds.StoreTask(prop, t)
+			}
+			return t, err
+		}
 	}
 	var unenforcedTask base.Task
 	// If prop.CanAddEnforcer is true, the prop.SortItems need to be set nil for ds.findBestTask.

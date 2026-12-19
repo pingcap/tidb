@@ -19,10 +19,11 @@ go_test(
         "rule_outer_to_semi_join_test.go",
         "rule_predicate_pushdown_test.go",
         "rule_predicate_simplification_test.go",
+        "rule_unique_key_ordering_test.go",
     ],
     data = glob(["testdata/**"]),
     flaky = True,
-    shard_count = 29,
+    shard_count = 31,
     deps = [
         "//pkg/config",
         "//pkg/domain",
