@@ -85,7 +85,9 @@ pub trait SequenceTable: std::fmt::Debug + Send + Sync {
 /// Go `util.GetSequenceByName` over a statement's infoschema: the
 /// sequences its `NEXTVAL` / `LASTVAL` / `SETVAL` resolve by name.
 pub trait SequenceSchema: std::fmt::Debug + Send + Sync {
-    /// The session's current database, lowercase: the schema of a bare name.
+    /// The session's current database as the session holds it: the schema
+    /// of a bare name, lowercased where a name is resolved (Go
+    /// `strings.ToLower(ctx.CurrentDB())` in the sequence builtins).
     fn current_db(&self) -> &str;
 
     /// Go `infoschema.GetSequenceByName`: the sequence `schema.sequence`
@@ -115,7 +117,7 @@ impl dyn SequenceSchema + '_ {
     pub fn key<S: AsRef<str>>(&self, path: &[S]) -> (String, String) {
         use tidb_hack::GoToLower;
         match path {
-            [name] => (self.current_db().to_string(), name.go_to_lower()),
+            [name] => (self.current_db().go_to_lower(), name.go_to_lower()),
             [database, name] => (database.go_to_lower(), name.go_to_lower()),
             [] => (String::new(), String::new()),
             [leading @ .., name] => (

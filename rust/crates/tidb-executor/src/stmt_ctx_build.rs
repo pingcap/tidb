@@ -771,7 +771,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let snapshot = |catalog: &crate::SessionExtendedInfoSchema| {
             Arc::new(tidb_infoschema::SequenceSnapshot::new(
                 catalog,
-                &self.session_vars().current_db,
+                self.current_db_shared(),
             ))
         };
         // The statement itself reports a poisoned catalog.

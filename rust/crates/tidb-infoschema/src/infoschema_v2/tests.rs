@@ -1058,7 +1058,7 @@ fn v2_sequence_snapshot_loads_sequences_lazily() {
         },
     );
     let schema = build_catalog(data, store.clone(), 2, vec![GoShared::new(info)], vec![]);
-    let snapshot = crate::sequence::SequenceSnapshot::new(&schema, "testDB");
+    let snapshot = crate::sequence::SequenceSnapshot::new(&schema, Some("testDB".into()));
     assert!(store.reads.lock().unwrap().is_empty());
     assert_eq!(
         snapshot
