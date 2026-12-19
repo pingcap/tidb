@@ -125,6 +125,136 @@ fn statements_stay_within_their_stack_budgets() {
     assert!(!over, "a statement exceeds its stack budget:\n{report}");
 }
 
+/// The locks each statement shape takes on the session's thread
+/// (`tidb_goruntime::lock_count`): mutex, read, write and try locks.
+///
+/// Go reaches the state its goroutine owns with no lock. Here interior
+/// mutability behind `&self` is a lock, and one that nobody else wants
+/// still costs two atomic writes; where the lock is shared by every session
+/// (schema objects, registries, caches) the writes also move its cache line
+/// between the cores. On the testbed the lock primitives took 4.8% of a
+/// write transaction's CPU, spread over hundreds of sites none of which a
+/// profile shows. A budget here fails when a change adds locks to a
+/// statement; `lock_sites_of_a_statement` lists a statement's by source line.
+#[test]
+fn statements_stay_within_their_lock_budgets() {
+    tidb_logutil::set_level("info").unwrap();
+    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 9] } else { LOCK_BUDGETS };
+    let mut session = Session::new();
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let mut report = String::new();
+    let mut over = false;
+    let mut check = |session: &mut Session, what: &str, budget: u64, run: &mut dyn FnMut(&mut Session)| {
+        for _ in 0..3 {
+            run(session);
+        }
+        const RUNS: u64 = 20;
+        let before = tidb_goruntime::lock_count::thread_locks();
+        for _ in 0..RUNS {
+            run(session);
+        }
+        let used = (tidb_goruntime::lock_count::thread_locks() - before) / RUNS;
+        over |= used > budget;
+        report.push_str(&format!("{used:>8} locks (budget {budget}) {what}\n"));
+    };
+    let cases: [(&str, u64); 6] = [
+        ("select c1 from t where id = 3", budgets[0]),
+        ("select c1 from t where c2 = 3", budgets[1]),
+        ("select count(*) from t where c2 between 1 and 4", budgets[2]),
+        ("update t set c1 = c1 + 1 where id = 4", budgets[3]),
+        ("update t set c2 = c2 + 1 where id = 5", budgets[4]),
+        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", budgets[5]),
+    ];
+    for (sql, budget) in cases {
+        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
+    }
+    check(&mut session, "begin; update (index); update; delete; insert; commit", budgets[6], &mut |session| {
+        for sql in [
+            "begin",
+            "update t set c2 = c2 + 1 where id = 6",
+            "update t set c3 = c3 + 1 where id = 7",
+            "delete from t where id = 8",
+            "insert into t values (8, 8, 1, 8, 8, 8)",
+            "commit",
+        ] {
+            session.run(sql).unwrap();
+        }
+    });
+    for (sql, budget) in [
+        ("select c1 from t where id = ?", budgets[7]),
+        ("update t set c1 = c1 + 1 where id = ?", budgets[8]),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        });
+    }
+    eprintln!("{report}");
+    assert!(!over, "a statement exceeds its lock budget:\n{report}");
+}
+
+/// Locks per statement shape, in the order
+/// `statements_stay_within_their_lock_budgets` runs them. They only move
+/// down: lower one when a change lowers its statement's count.
+///
+/// Measured 2026-12-19 (238, 987, 1162, 604, 659, 772, 2259, 203 and 395
+/// locks), with 2% of room. The NextGen build takes other paths and only
+/// prints.
+const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 617, 673, 788, 2305, 208, 403];
+
+/// The locks of a statement by the source line that takes them (not run by
+/// default):
+///
+///     TRACE_SQL='update t set c1 = c1 + 1 where id = 4' cargo nextest run -p tidb-session --lib \
+///         --cargo-profile gate --run-ignored only -E 'test(lock_sites_of_a_statement)' --no-capture
+///
+/// `TRACE_SQL` is the measured unit, statements separated by `;`;
+/// `TRACE_PREPARED=1` prepares it and executes it over the binary protocol
+/// with the parameter 3.
+#[test]
+#[ignore = "diagnostic: lists a statement's locks by source line"]
+fn lock_sites_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    let mut run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
+        None => {
+            for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+                session.run(statement).unwrap();
+            }
+        }
+    };
+    for _ in 0..3 {
+        run(&mut session);
+    }
+    const RUNS: u64 = 10;
+    let ((), sites) = tidb_goruntime::lock_count::sites(|| {
+        for _ in 0..RUNS {
+            run(&mut session);
+        }
+    });
+    let total: u64 = sites.iter().map(|(_, count)| count).sum();
+    eprintln!("{} locks per run at {} sites: {sql}", total / RUNS, sites.len());
+    for (site, count) in sites {
+        eprintln!("{:>8.1}  {site}", count as f64 / RUNS as f64);
+    }
+}
+
 /// The frames of a statement's deepest call chain (not run by default):
 ///
 ///     rust/scripts/stack-chain.sh 'update t set c1 = c1 + 1 where id = 4'

@@ -40,7 +40,7 @@ tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
 tikv-client.workspace = true
-tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-parser = { path = "../tidb-parser" }

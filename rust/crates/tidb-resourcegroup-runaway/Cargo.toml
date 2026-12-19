@@ -43,6 +43,7 @@ tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest", "jemalloc"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }

@@ -43,6 +43,7 @@ tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-executor = { path = "../tidb-executor", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }

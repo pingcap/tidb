@@ -128,6 +128,8 @@ impl RawMutex {
 
     /// Go `Mutex.lockSlow`.
     pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
+        #[cfg(feature = "lock-count")]
+        count::note(site);
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
@@ -209,6 +211,8 @@ unsafe impl lock_api::RawMutex for RawMutex {
     #[inline]
     #[track_caller]
     fn lock(&self) {
+        #[cfg(feature = "lock-count")]
+        count::note(Location::caller());
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
@@ -216,7 +220,10 @@ unsafe impl lock_api::RawMutex for RawMutex {
     }
 
     #[inline]
+    #[track_caller]
     fn try_lock(&self) -> bool {
+        #[cfg(feature = "lock-count")]
+        count::note(Location::caller());
         self.try_acquire()
     }
 
@@ -293,6 +300,8 @@ impl RawRwLock {
 
     /// Go `RWMutex.RLock`'s wait.
     pub(crate) fn lock_shared_at(&self, site: &'static Location<'static>) {
+        #[cfg(feature = "lock-count")]
+        count::note(site);
         if self.try_shared() {
             return;
         }
@@ -324,6 +333,8 @@ impl RawRwLock {
 
     /// Go `RWMutex.Lock`'s wait: new readers wait behind a waiting writer.
     pub(crate) fn lock_exclusive_at(&self, site: &'static Location<'static>) {
+        #[cfg(feature = "lock-count")]
+        count::note(site);
         if self.try_exclusive() {
             return;
         }
@@ -393,7 +404,10 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         self.lock_shared_at(Location::caller());
     }
 
+    #[track_caller]
     fn try_lock_shared(&self) -> bool {
+        #[cfg(feature = "lock-count")]
+        count::note(Location::caller());
         self.try_shared()
     }
 
@@ -409,7 +423,10 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
         self.lock_exclusive_at(Location::caller());
     }
 
+    #[track_caller]
     fn try_lock_exclusive(&self) -> bool {
+        #[cfg(feature = "lock-count")]
+        count::note(Location::caller());
         self.try_exclusive()
     }
 
@@ -525,5 +542,68 @@ mod tests {
         let writer = Arc::clone(&lock);
         returns_soon(move || writer.lock_exclusive());
         assert_eq!(lock.state.load(Ordering::SeqCst) & (WRITER | WRITER_HANDED_OFF | WRITER_WAITING), WRITER);
+    }
+}
+
+/// Lock acquisitions by the calling thread, in builds with the `lock-count`
+/// feature (the test builds): what a statement's lock budget counts
+/// (tidb-session's `statements_stay_within_their_lock_budgets`).
+///
+/// Go takes no lock to reach state its goroutine owns; here interior
+/// mutability behind `&self` is a `Mutex`, and every acquisition is two
+/// atomic writes whether or not anyone else wants the lock (4.8% of a
+/// write transaction's CPU on the testbed, over hundreds of sites none of
+/// which shows in a profile). The count makes them visible per statement.
+#[cfg(feature = "lock-count")]
+pub mod count {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::panic::Location;
+
+    thread_local! {
+        static LOCKS: Cell<u64> = const { Cell::new(0) };
+        static TRACING: Cell<bool> = const { Cell::new(false) };
+        static SITES: RefCell<HashMap<&'static Location<'static>, u64>> = RefCell::new(HashMap::new());
+    }
+
+    // Not inlined: the count must not grow the frames of the functions
+    // that take locks (the stack budgets measure the same test builds).
+    #[inline(never)]
+    pub(crate) fn note(site: &'static Location<'static>) {
+        LOCKS.with(|locks| locks.set(locks.get() + 1));
+        if TRACING.with(Cell::get) {
+            note_site(site);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_site(site: &'static Location<'static>) {
+        SITES.with(|sites| {
+            if let Ok(mut sites) = sites.try_borrow_mut() {
+                *sites.entry(site).or_default() += 1;
+            }
+        });
+    }
+
+    /// The locks this thread has taken so far (read, write and try locks
+    /// included).
+    #[must_use]
+    pub fn thread_locks() -> u64 {
+        LOCKS.with(Cell::get)
+    }
+
+    /// Runs `run` and returns the locks this thread took in it by the source
+    /// line that took them, most first.
+    pub fn sites<R>(run: impl FnOnce() -> R) -> (R, Vec<(String, u64)>) {
+        SITES.with(|sites| sites.borrow_mut().clear());
+        TRACING.with(|tracing| tracing.set(true));
+        let result = run();
+        TRACING.with(|tracing| tracing.set(false));
+        let taken = SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()));
+        let mut taken: Vec<(String, u64)> =
+            taken.into_iter().map(|(site, count)| (format!("{}:{}", site.file(), site.line()), count)).collect();
+        taken.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (result, taken)
     }
 }
