@@ -1489,6 +1489,22 @@ const SHORT_BUDGET: u32 = 4;
 /// one of them readied to wait for them ([`LocalSched::transport_readied`]).
 const BATCHING_BACKLOG: usize = 2;
 
+/// [`BATCHING_BACKLOG`], or `TIDB_GOROUTINE_BATCHING_BACKLOG` when it is
+/// set (0: a transport never waits for its worker's goroutines).
+fn batching_backlog() -> usize {
+    static BACKLOG: OnceLock<usize> = OnceLock::new();
+    *BACKLOG.get_or_init(|| {
+        match std::env::var("TIDB_GOROUTINE_BATCHING_BACKLOG")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(backlog) => backlog,
+            None => BATCHING_BACKLOG,
+        }
+    })
+}
+
 /// A start-up setting in microseconds, as nanoseconds.
 fn env_us(name: &str, default_ns: u64) -> u64 {
     std::env::var(name).ok().and_then(|value| value.trim().parse::<u64>().ok()).map_or(default_ns, |us| us.saturating_mul(1000))
@@ -1980,7 +1996,7 @@ impl LocalSched {
             return;
         }
         let runnable = self.runnable();
-        if runnable >= BATCHING_BACKLOG {
+        if runnable >= batching_backlog() {
             self.goroutines_first.set(self.goroutines_first.get().max(runnable));
         }
     }
