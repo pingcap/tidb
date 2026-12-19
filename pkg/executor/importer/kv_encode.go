@@ -32,7 +32,13 @@ import (
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 )
 
-// TableKVEncoder encodes a row of data into a KV pair.
+// KVEncoder encodes one worker's input rows into record and index KVs.
+type KVEncoder interface {
+	Encode(row []types.Datum, rowID int64) (*kv.Pairs, error)
+	Close() error
+}
+
+// TableKVEncoder uses the table implementation to generate record and index KVs.
 type TableKVEncoder struct {
 	*kv.BaseKVEncoder
 	// see import.go
@@ -49,12 +55,20 @@ type simpleColAssignExprCreator interface {
 	CreateColAssignSimpleExprs(expression.BuildContext) ([]expression.Expression, []contextutil.SQLWarn, error)
 }
 
-// NewTableKVEncoder creates a new TableKVEncoder.
-// exported for test.
-func NewTableKVEncoder(
-	config *encode.EncodingConfig,
-	ctrl *LoadDataController,
-) (*TableKVEncoder, error) {
+// NewKVEncoder selects the encoder for an import worker.
+func NewKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (KVEncoder, error) {
+	tableEncoder, err := NewTableKVEncoder(config, ctrl)
+	if err != nil {
+		return nil, err
+	}
+	if canUseDirectKVEncoder(tableEncoder, config.Table) {
+		return newDirectKVEncoder(tableEncoder, config.Table), nil
+	}
+	return tableEncoder, nil
+}
+
+// NewTableKVEncoder creates a general table encoder using the controller's input mappings.
+func NewTableKVEncoder(config *encode.EncodingConfig, ctrl *LoadDataController) (*TableKVEncoder, error) {
 	return newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
 }
 
@@ -101,7 +115,6 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	if err != nil {
 		return nil, err
 	}
-
 	return en.Record2KV(record, row, rowID)
 }
 
@@ -175,13 +188,7 @@ func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID i
 		row = append(row, d)
 	}
 
-	// a new row buffer will be allocated in getRow
-	newRow, err := en.getRow(row, hasValue, rowID)
-	if err != nil {
-		return nil, err
-	}
-
-	return newRow, nil
+	return en.getRow(row, hasValue, rowID)
 }
 
 // getRow gets the row which from `insert into select from` or `load data`.

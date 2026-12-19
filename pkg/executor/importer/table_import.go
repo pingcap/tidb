@@ -431,11 +431,11 @@ func (e *LoadDataController) getParser(ctx context.Context, chunk *Chunk) (mydum
 	return parser, nil
 }
 
-func (ti *TableImporter) getKVEncoder(chunk *Chunk) (*TableKVEncoder, error) {
+func (ti *TableImporter) getKVEncoder(chunk *Chunk) (KVEncoder, error) {
 	return ti.LoadDataController.getKVEncoder(ti.logger, chunk, ti.encTable)
 }
 
-func (e *LoadDataController) getKVEncoder(logger *zap.Logger, chunk *Chunk, encTable table.Table) (*TableKVEncoder, error) {
+func (e *LoadDataController) getKVEncoder(logger *zap.Logger, chunk *Chunk, encTable table.Table) (KVEncoder, error) {
 	cfg := &encode.EncodingConfig{
 		SessionOptions: encode.SessionOptions{
 			SQLMode:        e.SQLMode,
@@ -447,7 +447,7 @@ func (e *LoadDataController) getKVEncoder(logger *zap.Logger, chunk *Chunk, encT
 		Table:  encTable,
 		Logger: log.Logger{Logger: logger.With(zap.String("path", chunk.Path))},
 	}
-	return NewTableKVEncoder(cfg, e)
+	return NewKVEncoder(cfg, e)
 }
 
 // GetKVEncoderForDupResolve get the KV encoder for duplicate resolution.

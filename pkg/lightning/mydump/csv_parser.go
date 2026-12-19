@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 )
 
@@ -82,13 +83,15 @@ type CSVParser struct {
 
 	lastRecord []field
 
-	escFlavor escapeFlavor
+	escapedNull string
+	escFlavor   escapeFlavor
 	// if set to true, csv parser will treat the first non-empty line as header line
 	shouldParseHeader bool
 	// in LOAD DATA, empty line should be treated as a valid record
-	allowEmptyLine   bool
-	quotedNullIsText bool
-	unescapedQuote   bool
+	allowEmptyLine    bool
+	quotedNullIsText  bool
+	unescapedQuote    bool
+	reuseRecordBuffer bool
 }
 
 type field struct {
@@ -142,6 +145,7 @@ func NewCSVParser(
 	}
 
 	escFlavor := escapeFlavorNone
+	var escapedNull string
 	if len(cfg.FieldsEscapedBy) > 0 {
 		escFlavor = escapeFlavorMySQL
 		quoteStopSet = append(quoteStopSet, cfg.FieldsEscapedBy[0])
@@ -149,6 +153,7 @@ func NewCSVParser(
 		// we need special treatment of the NULL value \N, used by MySQL.
 		if !cfg.NotNull && slices.Contains(cfg.FieldNullDefinedBy, cfg.FieldsEscapedBy+`N`) {
 			escFlavor = escapeFlavorMySQLWithNull
+			escapedNull = cfg.FieldsEscapedBy + `N`
 		}
 	}
 	metrics, _ := metric.FromContext(ctx)
@@ -164,6 +169,7 @@ func NewCSVParser(
 		newLine:           []byte(lineTerminator),
 		startingBy:        []byte(cfg.LinesStartingBy),
 		escapedBy:         cfg.FieldsEscapedBy,
+		escapedNull:       escapedNull,
 		escFlavor:         escFlavor,
 		quoteByteSet:      makeByteSet(quoteStopSet),
 		unquoteByteSet:    makeByteSet(unquoteStopSet),
@@ -172,6 +178,7 @@ func NewCSVParser(
 		allowEmptyLine:    cfg.AllowEmptyLine,
 		quotedNullIsText:  cfg.QuotedNullIsText,
 		unescapedQuote:    cfg.UnescapedQuote,
+		reuseRecordBuffer: cfg.ReuseRecordBuffer,
 	}, nil
 }
 
@@ -201,7 +208,7 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 	if unescaped, err = parser.charsetConvertor.Decode(input.content); err != nil {
 		return
 	}
-	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedNull {
 		return input.content, true, nil
 	}
 	if len(parser.escapedBy) > 0 {
@@ -213,7 +220,7 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 		isNull = !parser.cfg.NotNull &&
 			slices.Contains(parser.cfg.FieldNullDefinedBy, unescaped)
 		// avoid \\N becomes NULL
-		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedNull {
 			isNull = false
 		}
 	}
@@ -534,9 +541,13 @@ outside:
 		prevToken = firstToken
 		isEmptyLine = false
 	}
-	// Create a single string and create slices out of it.
-	// This pins the memory of the fields together, but allocates once.
-	str := string(parser.recordBuffer) // Convert to string once to batch allocations
+	// Create a single string (zero-copy when reuseRecordBuffer is set) and slice fields out of it.
+	var str string
+	if parser.reuseRecordBuffer {
+		str = string(hack.String(parser.recordBuffer))
+	} else {
+		str = string(parser.recordBuffer) // Convert to string once to batch allocations
+	}
 	dst = dst[:0]
 	if cap(dst) < len(parser.fieldIndexes) {
 		dst = make([]field, len(parser.fieldIndexes))
@@ -693,7 +704,8 @@ func (parser *CSVParser) ReadColumns() error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+		// Clone to detach lowercase header names from recordBuffer.
+		parser.columns = append(parser.columns, strings.Clone(strings.ToLower(colNameStr)))
 	}
 	return nil
 }
