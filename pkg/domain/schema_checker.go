@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	atomicutil "go.uber.org/atomic"
@@ -25,10 +26,23 @@ import (
 
 // SchemaChecker is used for checking schema-validity.
 type SchemaChecker struct {
+<<<<<<< HEAD
 	SchemaValidator
 	schemaVer       int64
 	relatedTableIDs []int64
 	needCheckSchema bool
+=======
+	validatorapi.Validator
+	schemaVer int64
+	// relatedTableIDs holds all non-temporary written and MDL-skipped physical IDs,
+	// used when MDL is off or toggled off before commit validation runs.
+	relatedTableIDs []int64
+	// skippedMDLTableIDs is the subset of physical IDs whose MDL lock was skipped and
+	// therefore still require commit-time schema-delta validation while MDL is enabled.
+	skippedMDLTableIDs     []int64
+	hasSkippedMDLTableIDs  bool
+	needCheckSchemaByDelta bool
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
 }
 
 type intSchemaVer int64
@@ -54,6 +68,21 @@ func NewSchemaChecker(do *Domain, schemaVer int64, relatedTableIDs []int64, need
 	}
 }
 
+// NewSchemaCheckerWithSkippedMDL creates a schema checker that validates only
+// skippedMDLTableIDs while MDL is enabled, while retaining relatedTableIDs as the
+// fallback set if MDL is disabled before the commit check runs.
+func NewSchemaCheckerWithSkippedMDL(validator validatorapi.Validator, schemaVer int64, relatedTableIDs, skippedMDLTableIDs []int64) *SchemaChecker {
+	hasSkipped := len(skippedMDLTableIDs) > 0
+	return &SchemaChecker{
+		Validator:              validator,
+		schemaVer:              schemaVer,
+		relatedTableIDs:        relatedTableIDs,
+		skippedMDLTableIDs:     skippedMDLTableIDs,
+		hasSkippedMDLTableIDs:  hasSkipped,
+		needCheckSchemaByDelta: hasSkipped,
+	}
+}
+
 // Check checks the validity of the schema version.
 func (s *SchemaChecker) Check(txnTS uint64) (*transaction.RelatedSchemaChange, error) {
 	return s.CheckBySchemaVer(txnTS, intSchemaVer(s.schemaVer))
@@ -63,8 +92,17 @@ func (s *SchemaChecker) Check(txnTS uint64) (*transaction.RelatedSchemaChange, e
 func (s *SchemaChecker) CheckBySchemaVer(txnTS uint64, startSchemaVer tikv.SchemaVer) (*transaction.RelatedSchemaChange, error) {
 	schemaOutOfDateRetryInterval := SchemaOutOfDateRetryInterval.Load()
 	schemaOutOfDateRetryTimes := int(SchemaOutOfDateRetryTimes.Load())
+<<<<<<< HEAD
 	for i := 0; i < schemaOutOfDateRetryTimes; i++ {
 		relatedChange, checkResult := s.SchemaValidator.Check(txnTS, startSchemaVer.SchemaMetaVersion(), s.relatedTableIDs, s.needCheckSchema)
+=======
+	for range schemaOutOfDateRetryTimes {
+		checkIDs := s.relatedTableIDs
+		if s.hasSkippedMDLTableIDs && vardef.IsMDLEnabled() {
+			checkIDs = s.skippedMDLTableIDs
+		}
+		relatedChange, checkResult := s.Validator.Check(txnTS, startSchemaVer.SchemaMetaVersion(), checkIDs, s.needCheckSchemaByDelta)
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
 		switch checkResult {
 		case ResultSucc:
 			return nil, nil
