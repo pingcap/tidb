@@ -127,9 +127,16 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 	if isNull || err != nil {
 		return nil, isNull, err
 	}
+	bare, err := readBare(ctx, fn, arg, val)
+	return bare, false, err
+}
+
+// readBare is evalBare for a value already evaluated.
+func readBare(ctx EvalContext, fn string, arg Expression, val string) ([]byte, error) {
 	b := hack.Slice(val)
 	stored := IsGeometry(ctx, arg)
 	var bare []byte
+	var err error
 	if stored {
 		// Callers read the root header.
 		if bare, err = geocodec.StoredToBare(b); err == nil {
@@ -139,9 +146,9 @@ func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte
 		bare, _, _, err = geocodec.ParseColumnValue(b)
 	}
 	if err != nil {
-		return nil, false, errGeometryBytes(fn, b, stored)
+		return nil, errGeometryBytes(fn, b, stored)
 	}
-	return bare, false, nil
+	return bare, nil
 }
 
 // errGeometryBytes is 1416 for a stored value, 3055 for a bare value of 13+ bytes with a root

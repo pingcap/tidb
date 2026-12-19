@@ -212,23 +212,6 @@ func (b *builtinStSRIDSetSig) evalString(ctx EvalContext, row chunk.Row) (string
 	return string(hack.String(geocodec.WithSRID(bare, srid))), false, nil
 }
 
-// readBare reads a GEOMETRY value as stored, and other bytes as a geometry column takes them.
-func readBare(ctx EvalContext, fn string, arg Expression, val string) ([]byte, error) {
-	b := hack.Slice(val)
-	stored := IsGeometry(ctx, arg)
-	var bare []byte
-	var err error
-	if stored {
-		bare, err = geocodec.StoredToBare(b)
-	} else {
-		bare, _, _, err = geocodec.ParseColumnValue(b)
-	}
-	if err != nil {
-		return nil, errGeometryBytes(fn, b, stored)
-	}
-	return bare, nil
-}
-
 // checkGeometryRange: on a geographic SRS the first position out of range, its longitude before
 // its latitude, is ERROR 3731 or 3732.
 func checkGeometryRange(fn string, srid uint32, bare []byte) error {
