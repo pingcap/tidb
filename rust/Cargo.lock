@@ -16948,6 +16948,8 @@ name = "tidb-topsql-stmtstats"
 version = "0.0.0"
 dependencies = [
  "fastrand",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "indexmap",
  "tidb-dev-unify",
  "tidb-goruntime",
