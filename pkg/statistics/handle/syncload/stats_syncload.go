@@ -406,13 +406,6 @@ func (s *Loader) handleOneItemTaskWithSCtx(sctx sessionctx.Context, task *statst
 			// so we have to get the column info from the domain.
 			wrapper.colInfo = tblInfo.GetColumnByID(item.ID)
 		}
-		if skipTypes != nil {
-			_, skip := skipTypes[types.TypeToStr(wrapper.colInfo.FieldType.GetType(), wrapper.colInfo.FieldType.GetCharset())]
-			if skip {
-				return nil
-			}
-		}
-
 		// If this column is not analyzed yet and we don't have it in memory.
 		// We create a fake one for the pseudo estimation.
 		// Otherwise, it will trigger the sync/async load again, even if the column has not been analyzed.
@@ -420,6 +413,16 @@ func (s *Loader) handleOneItemTaskWithSCtx(sctx sessionctx.Context, task *statst
 			wrapper.col = statistics.EmptyColumn(item.TableID, isPkIsHandle, wrapper.colInfo)
 			s.updateCachedItem(item, wrapper.col, wrapper.idx, task.Item.FullLoad)
 			return nil
+		}
+
+		// A column of a skipped type is never analyzed by default, so it only gets here when it has stats from before the
+		// variable was set. Check it after the fake column above, otherwise a skipped column that was never analyzed keeps
+		// being reported as needing a load and every query that touches it triggers another sync load.
+		if skipTypes != nil {
+			_, skip := skipTypes[types.TypeToStr(wrapper.colInfo.FieldType.GetType(), wrapper.colInfo.FieldType.GetCharset())]
+			if skip {
+				return nil
+			}
 		}
 	}
 	failpoint.Inject("handleOneItemTaskPanic", nil)
