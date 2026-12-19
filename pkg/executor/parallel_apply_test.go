@@ -466,6 +466,58 @@ func TestApplyCacheRatio(t *testing.T) {
 	require.False(t, checkRatio(""))
 }
 
+// TestApplyCacheKeyIgnoresOuterCollation checks that the Apply cache doesn't
+// share an entry between outer values that are only equal under the outer
+// column's collation. See https://github.com/pingcap/tidb/issues/74157.
+func TestApplyCacheKeyIgnoresOuterCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists co, ci")
+	// 'a' and 'A' are equal under the outer column's collation, not under the inner one.
+	tk.MustExec("create table co (id int primary key, k varchar(8) collate utf8mb4_general_ci)")
+	tk.MustExec("create table ci (k varchar(8) collate utf8mb4_bin, key (k))")
+	tk.MustExec("insert into ci values ('a')")
+	// Use enough outer rows that parallel Apply workers also look up values
+	// after other rows have filled the cache.
+	var outerRows, matchedIDs, returnedRows []string
+	for id := 1; id <= 40; id++ {
+		k := "a"
+		if id%2 == 0 {
+			k = "A"
+		} else {
+			matchedIDs = append(matchedIDs, fmt.Sprint(id))
+		}
+		outerRows = append(outerRows, fmt.Sprintf("(%d, '%s')", id, k))
+		returnedRows = append(returnedRows, fmt.Sprintf("%d %sa", id, k))
+	}
+	tk.MustExec("insert into co values " + strings.Join(outerRows, ", "))
+	tk.MustExec("analyze table co, ci")
+
+	// The inner side compares the outer value with another collation.
+	compareSQL := "select co.id from co where exists (select /*+ NO_DECORRELATE() */ 1 from ci where ci.k = co.k) order by co.id"
+	// The inner side returns the outer value unchanged.
+	returnSQL := "select co.id, (select /*+ NO_DECORRELATE() */ concat(co.k, ci.k) from ci) from co order by co.id"
+
+	applyExecInfo := func(sql string) string {
+		for _, row := range tk.MustQuery("explain analyze " + sql).Rows() {
+			if line := fmt.Sprintf("%v", row); strings.Contains(line, "Apply") {
+				return line
+			}
+		}
+		return ""
+	}
+	for _, parallel := range []int{0, 1} {
+		tk.MustExec(fmt.Sprintf("set tidb_enable_parallel_apply = %v", parallel > 0))
+		for _, sql := range []string{compareSQL, returnSQL} {
+			checkApplyPlan(t, tk, sql, parallel)
+			require.Contains(t, applyExecInfo(sql), "cache:ON", sql)
+		}
+		tk.MustQuery(compareSQL).Check(testkit.Rows(matchedIDs...))
+		tk.MustQuery(returnSQL).Check(testkit.Rows(returnedRows...))
+	}
+}
+
 func TestApplyGoroutinePanic(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
