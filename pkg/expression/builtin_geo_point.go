@@ -190,8 +190,8 @@ func (b *builtinStSRIDSetSig) Clone() builtinFunc {
 	return newSig
 }
 
-// evalString checks the SRID before the geometry, as MySQL does. An SRID outside the catalog is
-// accepted and not range-checked, since no axis order applies.
+// evalString checks the SRID before the geometry, as MySQL does; one outside the catalog is
+// ERROR 3548.
 func (b *builtinStSRIDSetSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
 	const fn = ast.StSRID
 	val, isNull, err := b.args[0].EvalString(ctx, row)
@@ -201,6 +201,9 @@ func (b *builtinStSRIDSetSig) evalString(ctx EvalContext, row chunk.Row) (string
 	srid, isNull, err := evalSRID(ctx, fn, b.args[1], row)
 	if isNull || err != nil {
 		return "", isNull, err
+	}
+	if !geosrs.Supported(srid) {
+		return "", false, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 	}
 	bare, err := readBare(ctx, fn, b.args[0], val)
 	if err != nil {
@@ -557,6 +560,9 @@ func (b *builtinStPointSig) evalString(ctx EvalContext, row chunk.Row) (string, 
 	srid, isNull, err := evalSRID(ctx, fn, b.args[2], row)
 	if isNull || err != nil {
 		return "", isNull, err
+	}
+	if !geosrs.Supported(srid) {
+		return "", false, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 	}
 	if err := checkGeometryRange(fn, srid, stored[1:]); err != nil {
 		return "", false, err
