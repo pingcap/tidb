@@ -499,7 +499,7 @@ func adjustRetFtForCastString(retFt, argFt *types.FieldType) {
 				retFt.SetFlen(castBlobFlen)
 			case mysql.TypeMediumBlob:
 				retFt.SetFlen(castMediumBlobFlen)
-			case mysql.TypeLongBlob:
+			case mysql.TypeLongBlob, mysql.TypeGeometry:
 				retFt.SetFlen(maxLongBlobSize)
 			default:
 				intest.Assert(false, "unknown type %d for String", argFt.GetType())
@@ -2618,6 +2618,9 @@ func BuildCastFunctionWithCheck(ctx BuildContext, expr Expression, tp *types.Fie
 		tp.DelFlag(mysql.NotNullFlag)
 	}
 	expr = TryPushCastIntoControlFunctionForHybridType(ctx, expr, tp)
+	if argType.GetType() == mysql.TypeGeometry && tp.GetType() != mysql.TypeGeometry {
+		expr = BuildGeometryToBareFunction(ctx, expr)
+	}
 	var fc functionClass
 	switch tp.EvalType() {
 	case types.ETInt:

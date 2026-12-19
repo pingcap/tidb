@@ -1301,6 +1301,11 @@ error = '''
 Expression of expression index '%s' contains a disallowed function
 '''
 
+["ddl:3760"]
+error = '''
+Spatial expression index is not supported
+'''
+
 ["ddl:3761"]
 error = '''
 The used storage engine cannot index the expression '%s'
@@ -3306,6 +3311,11 @@ error = '''
 Found a row not matching the given partition set
 '''
 
+["table:3673"]
+error = '''
+Column '%-.192s' cannot be null
+'''
+
 ["table:3819"]
 error = '''
 Check constraint '%s' is violated.
@@ -3536,6 +3546,11 @@ error = '''
 Incorrect %-.32s value: '%-.128s' for function %-.32s
 '''
 
+["types:1416"]
+error = '''
+Cannot get geometry object from data you send to the GEOMETRY field
+'''
+
 ["types:1425"]
 error = '''
 Too big scale %d specified for column '%-.192s'. Maximum is %d.
@@ -3584,6 +3599,16 @@ The path expression '$' is not allowed in this context.
 ["types:3154"]
 error = '''
 The oneOrAll argument to %s may take these values: 'one' or 'all'.
+'''
+
+["types:3548"]
+error = '''
+There's no spatial reference system with SRID %d.
+'''
+
+["types:3643"]
+error = '''
+The SRID of the geometry does not match the SRID of the column '%.64s'. The SRID of the geometry is %d, but the SRID of the column is %d. Consider changing the SRID of the geometry or the SRID property of the column.
 '''
 
 ["types:8029"]
