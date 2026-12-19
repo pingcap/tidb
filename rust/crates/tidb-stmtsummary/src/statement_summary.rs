@@ -1645,6 +1645,43 @@ impl StmtSummaryByDigestMap {
         history_size: usize,
         key: &mut StmtDigestKey,
     ) {
+        // A statement of an existing digest in the current interval holds the
+        // map shared (see `exclusive`): its digest's mutex orders it with the
+        // digest's other statements, and the LRU promotion is recorded for
+        // the next exclusive holder. Inserts and the interval rollover stay
+        // exclusive.
+        {
+            let inner = self.inner.read().unwrap();
+            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                sei.user.as_ref()
+            } else {
+                ""
+            };
+            key.init(
+                &sei.schema_name,
+                &sei.digest,
+                &sei.prev_sql_digest,
+                &sei.plan_digest,
+                &sei.resource_group_name,
+                user_for_key,
+            );
+            if !self.enabled() || (sei.is_internal && !self.enabled_internal()) {
+                return;
+            }
+            let begin_time = inner.begin_time_for_cur_interval;
+            if begin_time + interval_seconds > now {
+                if let Some(summary) = inner.summary_map.peek(&*key) {
+                    let mut digest = summary.lock().unwrap();
+                    if digest.initialized {
+                        digest.is_internal = digest.is_internal && sei.is_internal;
+                    }
+                    digest.add(sei, begin_time, interval_seconds, history_size);
+                    self.touch(key, summary, &mut digest);
+                    return;
+                }
+            }
+        }
+
         // Using a global lock here instead of fine-grained locks because the
         // critical sections are very short and layered locks contended badly.
         let mut inner = self.exclusive();
@@ -2387,6 +2424,43 @@ mod fast_update_tests {
         map.add_statement_lazy(&fast_of(&infos[0]), || panic!("the digest exists"));
         map.clear();
         assert!(digests_most_recent_first(&map).is_empty());
+    }
+
+    /// The full add (the one the executor calls) takes the shared hit path
+    /// too: hits keep Go's LRU order and every statement is counted.
+    #[test]
+    fn full_adds_on_existing_digests_keep_go_lru_order_and_counts() {
+        let map = lru_map(4);
+        let infos: Vec<_> = ["aaaa", "bbbb", "cccc", "dddd"].into_iter().map(digest_info).collect();
+        for info in &infos {
+            map.add_statement(info);
+        }
+        for i in [2, 0, 3, 1, 2, 0] {
+            map.add_statement(&infos[i]);
+        }
+        assert_eq!(digests_most_recent_first(&map), ["aaaa", "cccc", "bbbb", "dddd"]);
+        map.add_statement(&digest_info("eeee"));
+        assert_eq!(digests_most_recent_first(&map), ["eeee", "aaaa", "cccc", "bbbb"]);
+
+        let map = std::sync::Arc::new(lru_map(16));
+        let infos: std::sync::Arc<Vec<_>> = std::sync::Arc::new((0..4).map(|i| digest_info(&format!("d-{i}"))).collect());
+        for info in infos.iter() {
+            map.add_statement(info);
+        }
+        std::thread::scope(|scope| {
+            for thread in 0..16 {
+                let (map, infos) = (&map, &infos);
+                scope.spawn(move || {
+                    for i in 0..500 {
+                        map.add_statement(&infos[(thread + i) % infos.len()]);
+                    }
+                });
+            }
+        });
+        for entry in map.summary_map_values() {
+            let digest = entry.lock().unwrap();
+            assert_eq!(digest.cumulative.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+        }
     }
 
     /// Statements run as goroutines, many on one worker thread: one that
