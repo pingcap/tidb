@@ -630,6 +630,10 @@ struct Timers {
     queue: parking_lot::Mutex<std::collections::BTreeMap<TimerKey, Waker>>,
     // Zero for the empty queue. A scheduler turn usually needs just this load.
     first: AtomicU64,
+    /// Tells apart timers of one queue that share a deadline. Per queue, not
+    /// global: every request's timeout registers a timer, and one counter
+    /// for all workers was a line they all wrote.
+    next: AtomicU64,
 }
 
 impl Timers {
@@ -659,7 +663,10 @@ impl Timers {
 /// A cancellable scheduler timer for I/O drivers.
 pub struct WorkerSleep {
     deadline: u64,
-    registration: Option<(Arc<Timers>, TimerKey)>,
+    /// The queue holding this timer. The workers' timer queues live for the
+    /// process (`workers()` is never torn down), so a registration borrows
+    /// one: no reference count to write and drop per timer.
+    registration: Option<(&'static Timers, TimerKey)>,
 }
 
 impl WorkerSleep {
@@ -690,17 +697,16 @@ impl Future for WorkerSleep {
                 drop(old);
             }
         } else {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let key = (self.deadline, NEXT.fetch_add(1, Ordering::Relaxed));
-            let shared = WORKER.with(|w| w.get().map(|w| Arc::clone(&w.shared)));
-            let owner = shared.as_ref().unwrap_or_else(|| &workers().shared[0]);
-            let timers = &owner.timers;
+            let index = WORKER.with(|w| w.get().map(|w| w.shared.index));
+            let owner: &'static Arc<Shared> = &workers().shared[index.unwrap_or(0)];
+            let timers: &'static Timers = &owner.timers;
+            let key = (self.deadline, timers.next.fetch_add(1, Ordering::Relaxed));
             let mut queue = timers.queue.lock();
             queue.insert(key, cx.waker().clone());
             timers.update(&queue);
             drop(queue);
-            self.registration = Some((Arc::clone(timers), key));
-            if shared.is_none() {
+            self.registration = Some((timers, key));
+            if index.is_none() {
                 owner.wake_worker();
             }
         }
