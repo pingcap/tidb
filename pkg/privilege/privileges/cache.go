@@ -2169,6 +2169,8 @@ type Handle struct {
 	activeUsers sync.Map
 	fullData    atomic.Bool
 	globalVars  variable.GlobalVarAccessor
+
+	cachingSha2FastAuth *cachingSha2FastAuthCache
 }
 
 // NewHandle returns a Handle.
@@ -2178,6 +2180,7 @@ func NewHandle(sctx util.SessionPool, globalVars variable.GlobalVarAccessor) *Ha
 	ret.sctx = sctx
 	ret.globalVars = globalVars
 	ret.priv.Store(priv)
+	ret.cachingSha2FastAuth = newCachingSha2FastAuthCache()
 	return ret
 }
 
@@ -2210,6 +2213,7 @@ func (h *Handle) merge(data *MySQLPrivilege, userList map[string]struct{}) {
 	for user := range userList {
 		h.activeUsers.Store(user, struct{}{})
 	}
+	h.cachingSha2FastAuth.prune(h.Get, userList)
 }
 
 // Get the MySQLPrivilege for read.
@@ -2240,6 +2244,7 @@ func (h *Handle) UpdateAll() error {
 	}
 	h.priv.Store(priv)
 	h.fullData.Store(true)
+	h.cachingSha2FastAuth.prune(h.Get, nil)
 	return nil
 }
 
