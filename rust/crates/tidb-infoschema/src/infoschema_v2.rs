@@ -5,7 +5,7 @@ use crate::{cluster_catalog::ClusterCatalogError, sieve::Sieve, TableEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::Mutex;
 use tidb_ast::CiString;
 use tidb_hack::GoToLower;
 use tidb_model::db::DBInfo;
@@ -283,7 +283,8 @@ struct Indexes {
 /// Go `Data`: shared by current and historical InfoSchemaV2 images.
 #[derive(Debug)]
 pub struct Data {
-    indexes: RwLock<Indexes>,
+    /// Read by every statement's table lookups, written by schema changes.
+    indexes: tidb_goruntime::sync::ShardedRwLock<Indexes>,
     /// Go `tableCache`.
     pub table_cache: Sieve<TableCacheKey, Arc<CachedTable>>,
     /// Go `recentMinTS`: the minimum ts of the recent used infoschema
@@ -311,7 +312,7 @@ impl Data {
         let table_cache = Sieve::new(1024 * 1024 * 1024);
         table_cache.set_status_hook(Arc::new(crate::sieve::MetricsHook::new()));
         Self {
-            indexes: RwLock::new(Indexes::default()),
+            indexes: tidb_goruntime::sync::ShardedRwLock::new(Indexes::default()),
             table_cache,
             recent_min_ts: AtomicU64::new(0),
             recent_min_ts_lower_limit: AtomicU64::new(0),

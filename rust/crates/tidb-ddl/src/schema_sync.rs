@@ -73,7 +73,8 @@ use tidb_schemaver::{Context as SchemaVersionContext, Recv, Syncer as SchemaVers
 /// [`Self::blocks`] scan.
 #[derive(Debug, Default)]
 pub struct SchemaPinRegistry {
-    conns: tidb_goruntime::sync::RwLock<HashMap<u64, std::sync::Weak<ConnPinSlot>>>,
+    /// Read by every statement (its connection's slot), written as connections come and go.
+    conns: tidb_goruntime::sync::ShardedRwLock<HashMap<u64, std::sync::Weak<ConnPinSlot>>>,
 }
 
 /// One connection's live work.

@@ -894,3 +894,6 @@ mod tests {
         assert_eq!(cell.get(), Some(&42));
     }
 }
+
+
+pub use crate::golock::{ShardedRwLock, ShardedRwLockReadGuard, ShardedRwLockWriteGuard, SHARDED_RWLOCK_SHARDS};

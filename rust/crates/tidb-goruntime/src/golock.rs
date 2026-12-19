@@ -607,3 +607,160 @@ pub mod count {
         (result, taken)
     }
 }
+
+/// A [`RwLock`] whose readers each take one of [`SHARDED_RWLOCK_SHARDS`]
+/// shard locks (by thread) and whose writers take them all: a read writes
+/// only its thread's shard, not a reader count every core shares. For a
+/// value read on every statement and written rarely (Go reads such data
+/// lock-free through an atomic copy-on-write pointer).
+pub struct ShardedRwLock<T: ?Sized> {
+    shards: Box<[ShardLock]>,
+    value: std::cell::UnsafeCell<T>,
+}
+
+/// One shard on its own cache lines.
+#[repr(align(128))]
+struct ShardLock(crate::sync::RwLock<()>);
+
+/// How many shard locks a [`ShardedRwLock`] spreads its readers over.
+pub const SHARDED_RWLOCK_SHARDS: usize = 32;
+
+// SAFETY: the value is reached only through the guards, which hold a shard's
+// read lock (shared access) or every shard's write lock (exclusive access),
+// as an `RwLock<T>` would.
+unsafe impl<T: ?Sized + Send> Send for ShardedRwLock<T> {}
+// SAFETY: as above; readers on several threads share `&T`, so `T: Sync`.
+unsafe impl<T: ?Sized + Send + Sync> Sync for ShardedRwLock<T> {}
+
+fn sharded_rwlock_shard() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SHARDED_RWLOCK_SHARDS;
+    }
+    SHARD.try_with(|shard| *shard).unwrap_or(0)
+}
+
+impl<T> ShardedRwLock<T> {
+    /// A lock over `value`.
+    pub fn new(value: T) -> Self {
+        Self {
+            shards: (0..SHARDED_RWLOCK_SHARDS).map(|_| ShardLock(crate::sync::RwLock::new(()))).collect(),
+            value: std::cell::UnsafeCell::new(value),
+        }
+    }
+}
+
+impl<T: Default> Default for ShardedRwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for ShardedRwLock<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ShardedRwLock").finish_non_exhaustive()
+    }
+}
+
+impl<T: ?Sized> ShardedRwLock<T> {
+    /// Go `RWMutex.RLock`: this thread's shard, shared.
+    ///
+    /// # Errors
+    ///
+    /// Never (no poisoning).
+    #[track_caller]
+    pub fn read(&self) -> std::sync::LockResult<ShardedRwLockReadGuard<'_, T>> {
+        let shard = self.shards[sharded_rwlock_shard()].0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: a shard's read lock excludes every writer (a writer holds
+        // all shards), so shared access is sound while the guard lives.
+        Ok(ShardedRwLockReadGuard { _shard: shard, value: unsafe { &*self.value.get() } })
+    }
+
+    /// Go `RWMutex.Lock`: every shard, in order.
+    ///
+    /// # Errors
+    ///
+    /// Never (no poisoning).
+    #[track_caller]
+    pub fn write(&self) -> std::sync::LockResult<ShardedRwLockWriteGuard<'_, T>> {
+        let shards = self
+            .shards
+            .iter()
+            .map(|shard| shard.0.write().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect();
+        // SAFETY: every shard's write lock excludes every reader and writer.
+        Ok(ShardedRwLockWriteGuard { _shards: shards, value: unsafe { &mut *self.value.get() } })
+    }
+}
+
+/// [`ShardedRwLock::read`]'s guard.
+pub struct ShardedRwLockReadGuard<'a, T: ?Sized> {
+    _shard: crate::sync::RwLockReadGuard<'a, ()>,
+    value: &'a T,
+}
+
+impl<T: ?Sized> std::ops::Deref for ShardedRwLockReadGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+/// [`ShardedRwLock::write`]'s guard.
+pub struct ShardedRwLockWriteGuard<'a, T: ?Sized> {
+    _shards: Vec<crate::sync::RwLockWriteGuard<'a, ()>>,
+    value: &'a mut T,
+}
+
+impl<T: ?Sized> std::ops::Deref for ShardedRwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<T: ?Sized> std::ops::DerefMut for ShardedRwLockWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+    }
+}
+
+#[cfg(test)]
+mod sharded_rwlock_tests {
+    use super::ShardedRwLock;
+    use std::sync::Arc;
+
+    /// Readers on many threads see a writer's whole update or none of it.
+    #[test]
+    fn readers_never_see_half_a_write() {
+        let lock = Arc::new(ShardedRwLock::new((0u64, 0u64)));
+        let writer = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                for i in 1..=2000 {
+                    let mut value = lock.write().unwrap();
+                    value.0 = i;
+                    value.1 = i;
+                }
+            })
+        };
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let lock = Arc::clone(&lock);
+                std::thread::spawn(move || {
+                    for _ in 0..20000 {
+                        let value = lock.read().unwrap();
+                        assert_eq!(value.0, value.1);
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(*lock.read().unwrap(), (2000, 2000));
+    }
+}
