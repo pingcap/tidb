@@ -2299,7 +2299,7 @@ index d224ce0..905ebfd 100644
  
              async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
 diff --git a/src/request/plan.rs b/src/request/plan.rs
-index 9ae3eee..a2794db 100644
+index 9ae3eee..f64cadf 100644
 --- a/src/request/plan.rs
 +++ b/src/request/plan.rs
 @@ -45,7 +45,6 @@ use crate::retry::{
@@ -2466,7 +2466,7 @@ index 9ae3eee..a2794db 100644
              }
          }
      }
-@@ -445,17 +459,16 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
+@@ -445,40 +459,50 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
      fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
          Box::pin(async move {
              let _store_token = self.acquire_dispatch_token().await?;
@@ -2492,28 +2492,353 @@ index 9ae3eee..a2794db 100644
 +            let result = {
                  let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
                  let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
-                 if self.request.dispatch_context_matches(trace_id, trace_flags) {
-@@ -615,7 +628,7 @@ impl<Req: KvRequest> Dispatch<Req> {
+-                if self.request.dispatch_context_matches(trace_id, trace_flags) {
+-                    self.send_physical(Cow::Borrowed(&self.request), Some(&mut dispatched_target))
+-                        .await
+-                } else if self.request.tikv_context_mut().is_some() {
+-                    // The attempt's context differs from the request's own
+-                    // only in the fields `dispatch_context` sets: they are
+-                    // set in place for this send and restored after it,
+-                    // rather than the whole context copied.
+-                    let attempt = DispatchContextAttempt::begin(self, trace_flags);
+-                    attempt
+-                        .dispatch
+-                        .send_physical(
+-                            Cow::Borrowed(&attempt.dispatch.request),
+-                            Some(&mut dispatched_target),
+-                        )
+-                        .await
++                let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
++                if !own_context && self.request.tikv_context_mut().is_none() {
++                    self.send_copy(&mut dispatched_target).await
+                 } else {
+-                    let mut request = self.request.clone();
+-                    let context = self.dispatch_context(&request);
+-                    request.attach_context(context);
+-                    self.send_physical(Cow::Owned(request), Some(&mut dispatched_target))
++                    // Where the attempt's context differs from the request's
++                    // own, it differs only in the fields `dispatch_context`
++                    // sets: they are set in place for this send and restored
++                    // after it, rather than the whole context copied.
++                    let attempt = if own_context {
++                        DispatchContextAttempt::own(self)
++                    } else {
++                        DispatchContextAttempt::begin(self, trace_flags)
++                    };
++                    // client-go's interceptor writes the penalty and the
++                    // priority into the request it sends; the attempt owns
++                    // its request, so they are written there and the
++                    // transport encodes it once, as it is. One admission
++                    // and one send here, not one for each case and not
++                    // behind a function of their own: each copy of them in
++                    // this boxed future is memory every KV request
++                    // allocates, and each level of polling is stack.
++                    let dispatch = &mut *attempt.dispatch;
++                    let mut admission = dispatch.admit(&dispatch.request);
++                    if admission.waits {
++                        Box::pin(dispatch.admit_wait(&dispatch.request, &mut admission)).await;
++                    }
++                    if let Some(patch) = admission.patch.take() {
++                        dispatch.request.apply_resource_control_patch(&patch);
++                        admission.applied = true;
++                    }
++                    dispatch
++                        .send_admitted(&dispatch.request, &mut admission, Some(&mut dispatched_target))
+                         .await
+                 }
+             };
+@@ -499,6 +523,27 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
+     }
+ }
+ 
++/// What [`Dispatch::admit`] leaves for [`Dispatch::send_admitted`].
++struct Admission {
++    /// The process's controller, for a plan with none of its own.
++    global_rc: Option<Arc<ResourceGroupControllerHandle>>,
++    /// The request as its resource group is charged for it; `None` for a
++    /// request resource control does not charge.
++    charged: Option<crate::resource_control::RequestInfo>,
++    /// The interceptor's writes into the request, until they are made.
++    patch: Option<crate::store::ResourceControlPatch>,
++    /// They were made: the request is larger than the one charged.
++    applied: bool,
++    /// The controller could not grant the tokens at once: the caller waits
++    /// for them ([`Dispatch::admit_wait`]).
++    waits: bool,
++    result: Result<()>,
++    async_first_send: bool,
++    trace_kv_request: bool,
++    started_at: Instant,
++    stats: crate::stats::RequestStats,
++}
++
+ /// Restores the logical context after each attempt, including cancellation.
+ /// One send of a plan's own request under the attempt's dispatch context
+ /// ([`Dispatch::dispatch_context`]): its trace id, trace control flags and
+@@ -506,6 +551,9 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
+ /// request's own values come back when the attempt ends.
+ struct DispatchContextAttempt<'a, Req: KvRequest> {
+     dispatch: &'a mut Dispatch<Req>,
++    /// The request's own context is already the attempt's: nothing was
++    /// written, nothing comes back.
++    own: bool,
+     /// The request had no context of its own.
+     had_none: bool,
+     trace_id: Option<Vec<u8>>,
+@@ -514,6 +562,20 @@ struct DispatchContextAttempt<'a, Req: KvRequest> {
+ }
+ 
+ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
++    /// The attempt on a request whose context already is the attempt's
++    /// ([`KvRequest::dispatch_context_matches`]): the same value, so one
++    /// send serves both cases, and it writes and restores nothing.
++    fn own(dispatch: &'a mut Dispatch<Req>) -> Self {
++        Self {
++            dispatch,
++            own: true,
++            had_none: false,
++            trace_id: None,
++            trace_control_flags: 0,
++            request_origin: 0,
++        }
++    }
++
+     fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
+         let trace_id = dispatch
+             .trace_context
+@@ -534,6 +596,7 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
+         }
+         Self {
+             dispatch,
++            own: false,
+             had_none,
+             trace_id,
+             trace_control_flags,
+@@ -544,6 +607,9 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
+ 
+ impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
+     fn drop(&mut self) {
++        if self.own {
++            return;
++        }
+         let Some(slot) = self.dispatch.request.tikv_context_mut() else {
+             return;
+         };
+@@ -605,23 +671,61 @@ impl<Req: KvRequest> Dispatch<Req> {
+         context
+     }
+ 
++    /// One send of `request`: client-go's resource-control interceptor
++    /// ([`Self::admit`]), its writes into the request, then the transport
++    /// ([`Self::send_admitted`]). A caller that sends the plan's own request
++    /// runs the three itself, so the writes land in that request in place.
+     async fn send_physical(
+         &self,
+-        request: Cow<'_, Req>,
+-        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
++        mut request: Cow<'_, Req>,
++        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+     ) -> Result<Req::Response> {
+-        let global_rc;
++        let mut admission = self.admit(request.as_ref());
++        if admission.waits {
++            Box::pin(self.admit_wait(request.as_ref(), &mut admission)).await;
++        }
++        if let Some(patch) = admission.patch.take() {
++            request.to_mut().apply_resource_control_patch(&patch);
++            admission.applied = true;
++        }
++        self.send_admitted(request.as_ref(), &mut admission, dispatched_target).await
++    }
++
++    /// The send of a request with no context of its own: a copy that has
++    /// one. Boxed: the copy and its send are larger than the attempt's own
++    /// send, and would set the size of every attempt's future.
++    #[inline(never)]
++    fn send_copy<'a>(
++        &'a self,
++        dispatched_target: &'a mut Option<crate::store::StoreAddr>,
++    ) -> futures::future::BoxFuture<'a, Result<Req::Response>> {
++        let mut request = self.request.clone();
++        let context = self.dispatch_context(&request);
++        request.attach_context(context);
++        Box::pin(self.send_physical(Cow::Owned(request), Some(dispatched_target)))
++    }
++
++    /// client-go's resource-control interceptor before the send: the request
++    /// as its group is charged for it, and the tokens the controller grants
++    /// at once. The penalty and priority it answers with are for the caller
++    /// to write into the request (`req.ResourceControlContext.Penalty` and
++    /// `OverridePriority`, which Go writes into the request it sends).
++    // Not inlined, like `admitted` and `send_copy`: what they keep on the
++    // stack is theirs for the call, not the attempt's for the whole send.
++    #[inline(never)]
++    fn admit(&self, request: &Req) -> Admission {
++        let global_rc = match self.resource_control {
++            Some(_) => None,
++            None => crate::resource_control::global_controller(),
++        };
+         let resource_control = match self.resource_control.as_ref() {
              Some(controller) => Some(controller),
-             None => {
-                 global_rc = crate::resource_control::global_controller();
+-            None => {
+-                global_rc = crate::resource_control::global_controller();
 -                global_rc.as_ref()
-+                global_rc.as_deref()
-             }
+-            }
++            None => global_rc.as_deref(),
          };
          let selected_resource_control = resource_control.and_then(|controller| {
-@@ -654,7 +667,9 @@ impl<Req: KvRequest> Dispatch<Req> {
+             crate::resource_control::select(
+                 controller,
+-                request.as_ref(),
++                request,
+                 self.resource_control_replica_number,
+                 self.resource_control_access_location,
+                 self.predicted_read_bytes,
+@@ -650,42 +754,113 @@ impl<Req: KvRequest> Dispatch<Req> {
+                 &self.trace_context,
+                 crate::trace::Category::KvRequest,
+                 "kv.request.send",
+-                &request_trace_fields(self, request.as_ref()),
++                &request_trace_fields(self, request),
              );
          }
          let started_at = Instant::now();
 -        let stats = tikv_stats(self.request.label());
+-        // client-go's resource-control interceptor writes the penalty and
+-        // priority into the request it sends; the transport applies them to
+-        // the one copy it makes, so the plan's request is not copied here.
+-        let mut patch = None;
+-        let admission_result = match &selected_resource_control {
+-            Some(selected) => {
+-                let wait_result = match selected
+-                    .controller
+-                    .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+-                {
+-                    Some(res) => res,
+-                    None => {
+-                        selected
+-                            .controller
+-                            .on_request_wait(&selected.resource_group_name, selected.request)
+-                            .await
+-                    }
+-                };
+-                wait_result.map(|result| {
+-                    if let Some(ru_details) = self.ru_details() {
+-                        ru_details.update(&result.consumption, result.wait_duration);
+-                    }
+-                    patch = Some(crate::store::ResourceControlPatch {
+-                        penalty: result.penalty,
+-                        priority: result.priority,
+-                    });
 +        // The request's own counter and timer share the send's clock reads
 +        // (`started_at`, `rpc_duration`) rather than taking their own.
 +        let stats = crate::stats::tikv_stats_with_start(self.request.label(), started_at);
-         // client-go's resource-control interceptor writes the penalty and
-         // priority into the request it sends; the transport applies them to
-         // the one copy it makes, so the plan's request is not copied here.
-@@ -742,7 +757,9 @@ impl<Req: KvRequest> Dispatch<Req> {
++        // The tokens the controller grants at once (a burstable group, or
++        // one within its fill rate); a group that must wait is left to
++        // `admit_wait`.
++        let granted = selected_resource_control.as_ref().map(|selected| {
++            selected
++                .controller
++                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
++        });
++        let charged = selected_resource_control.map(|selected| selected.request);
++        let mut admission = Admission {
++            global_rc,
++            charged,
++            patch: None,
++            applied: false,
++            waits: false,
++            result: Ok(()),
++            async_first_send,
++            trace_kv_request,
++            started_at,
++            stats,
++        };
++        match granted {
++            Some(Some(wait_result)) => self.admitted(&mut admission, wait_result),
++            Some(None) => admission.waits = true,
++            None => {}
++        }
++        admission
++    }
++
++    /// The controller's answer to `OnRequestWait`: the request units it
++    /// consumed, and the penalty and priority to write into the request.
++    #[inline(never)]
++    fn admitted(
++        &self,
++        admission: &mut Admission,
++        wait_result: Result<crate::resource_control::RequestWaitResult>,
++    ) {
++        match wait_result {
++            Ok(result) => {
++                if let Some(ru_details) = self.ru_details() {
++                    ru_details.update(&result.consumption, result.wait_duration);
++                }
++                admission.patch = Some(crate::store::ResourceControlPatch {
++                    penalty: result.penalty,
++                    priority: result.priority,
++                });
++            }
++            Err(error) => admission.result = Err(error),
++        }
++    }
++
++    /// The wait for tokens the controller could not grant at once. Its
++    /// caller boxes it: a send that waits is not the common one, and the
++    /// wait's state would otherwise sit in every send's future.
++    async fn admit_wait(&self, request: &Req, admission: &mut Admission) {
++        let controller = match self.resource_control.as_ref() {
++            Some(controller) => Some(controller),
++            None => admission.global_rc.as_deref(),
++        };
++        let (Some(controller), Some(name), Some(charged)) =
++            (controller, request.resource_group_name(), admission.charged)
++        else {
++            return;
++        };
++        let wait_result = controller.on_request_wait(name, charged).await;
++        self.admitted(admission, wait_result);
++    }
++
++    /// The send after [`Self::admit`]: `request` already carries the
++    /// interceptor's writes, so the transport encodes it as it is, with no
++    /// copy of it or of its context.
++    async fn send_admitted(
++        &self,
++        request: &Req,
++        admission: &mut Admission,
++        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
++    ) -> Result<Req::Response> {
++        let admission_result = std::mem::replace(&mut admission.result, Ok(()));
++        let (charged, applied) = (admission.charged, admission.applied);
++        let (async_first_send, trace_kv_request, started_at) =
++            (admission.async_first_send, admission.trace_kv_request, admission.started_at);
++        let stats = &admission.stats;
++        let request: Cow<'_, Req> = Cow::Borrowed(request);
++        let controller = match self.resource_control.as_ref() {
++            Some(controller) => Some(controller),
++            None => admission.global_rc.as_deref(),
++        };
++        // The group's name is the request's own, read again here: the
++        // admission holds no borrow of the request, which its caller wrote to.
++        let selected_resource_control = match (charged, controller, request.resource_group_name()) {
++            (Some(charged), Some(controller), Some(name)) => {
++                Some(crate::resource_control::SelectedResourceControl {
++                    resource_group_name: Cow::Borrowed(name),
++                    controller: controller.as_ref(),
++                    request: charged,
+                 })
+             }
+-            None => Ok(()),
++            _ => None,
+         };
+-        let patch = patch.as_ref();
++        let patch: Option<&crate::store::ResourceControlPatch> = None;
+         let client = self
+             .kv_client
+             .as_ref()
+@@ -742,7 +917,9 @@ impl<Req: KvRequest> Dispatch<Req> {
                      (None, Some(own)) => own.clone(),
                      (None, None) => unreachable!("active interceptor checked above"),
                  };
@@ -2524,7 +2849,25 @@ index 9ae3eee..a2794db 100644
                  let reached_transport = std::sync::atomic::AtomicBool::new(false);
                  let next = Arc::new(|| {
                      reached_transport.store(true, std::sync::atomic::Ordering::Relaxed);
-@@ -945,7 +962,7 @@ impl<Req: KvRequest> Dispatch<Req> {
+@@ -832,12 +1009,11 @@ impl<Req: KvRequest> Dispatch<Req> {
+             .as_ref()
+             .map(|selected| selected.request.request_size);
+         let request_size = if network_collector.observes_traffic() {
+-            match patch {
+-                Some(patch) => network_collector.on_request_with_size(
+-                    request.as_ref(),
+-                    Some(request.network_request_size_with_patch(patch)),
+-                ),
+-                None => network_collector.on_request_with_size(request.as_ref(), base_request_size),
++            if applied {
++                network_collector
++                    .on_request_with_size(request.as_ref(), Some(request.network_request_size()))
++            } else {
++                network_collector.on_request_with_size(request.as_ref(), base_request_size)
+             }
+         } else {
+             None
+@@ -945,7 +1121,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                  health_status.record_client_side_latency(rpc_duration);
              }
          }
@@ -2533,7 +2876,7 @@ index 9ae3eee..a2794db 100644
          result.and_then(|r| {
              let mut response = *r
                  .downcast()
-@@ -2250,8 +2267,6 @@ where
+@@ -2250,8 +2426,6 @@ where
          }
          let region_ver_id = region.ver_id();
          let store_id = region.get_store_id().ok();
@@ -2542,7 +2885,7 @@ index 9ae3eee..a2794db 100644
          let is_read_request = plan.is_read_request();
          let routed = match first.as_ref() {
              // Routed, and applied to the request, by the caller.
-@@ -2259,8 +2274,8 @@ where
+@@ -2259,8 +2433,8 @@ where
              None => pd_client
                  .map_region_to_store_with_replica(
                      region,
@@ -2553,7 +2896,7 @@ index 9ae3eee..a2794db 100644
                      is_read_request,
                  )
                  .await
-@@ -3447,12 +3462,12 @@ where
+@@ -3447,12 +3621,12 @@ where
              let backoff = self.backoff.clone();
              let concurrency_permits = concurrency_permits.clone();
              join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
@@ -2568,7 +2911,7 @@ index 9ae3eee..a2794db 100644
              )));
          }
  
-@@ -3565,7 +3580,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
+@@ -3565,7 +3739,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
              let timeout = self.timeout;
              let (store_id, store_addr) = (store.id, store.target.clone());
              join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
@@ -2577,7 +2920,7 @@ index 9ae3eee..a2794db 100644
                      let _permit = permits.acquire_owned().await;
                      let result = match tokio::time::timeout(timeout, plan.execute()).await {
                          Ok(result) => result,
-@@ -3581,7 +3596,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
+@@ -3581,7 +3755,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
                              result,
                          },
                      )
@@ -2586,7 +2929,7 @@ index 9ae3eee..a2794db 100644
              )));
          }
          collect_join_set_results(join_set, stores_len, "broadcast_tikv_store").await
-@@ -3917,8 +3932,11 @@ where
+@@ -3917,8 +4091,11 @@ where
          // client-go sends the request it was given and copies nothing unless
          // the response reports a lock. Boxed: lock resolution is the cold
          // path, and inline its future is most of every request's plan future.
@@ -2600,7 +2943,7 @@ index 9ae3eee..a2794db 100644
      }
  
      fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
-@@ -3939,8 +3957,11 @@ where
+@@ -3939,8 +4116,11 @@ where
              if locks.is_empty() {
                  return Ok(result);
              }
@@ -2614,7 +2957,7 @@ index 9ae3eee..a2794db 100644
          })
      }
  
-@@ -3966,8 +3987,11 @@ where
+@@ -3966,8 +4146,11 @@ where
              if locks.is_empty() {
                  return Ok(result);
              }
@@ -2628,7 +2971,7 @@ index 9ae3eee..a2794db 100644
          })
      }
  
-@@ -4295,7 +4319,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
+@@ -4295,7 +4478,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
                  .map_region_to_store_with_replica(
                      region,
                      self.inner.replica_read_config(),
@@ -2637,6 +2980,92 @@ index 9ae3eee..a2794db 100644
                      self.inner.is_read_request(),
                  )
                  .await
+@@ -8106,4 +8289,85 @@ mod test {
+             "original GetRequest context must be restored after execute_attempt"
+         );
+     }
++
++    /// client-go's resource-control interceptor writes the penalty and the
++    /// priority into the request it sends (`req.ResourceControlContext`). An
++    /// attempt owns its request, so they are written there: the transport is
++    /// handed that request as it is, not a copy with them applied.
++    #[tokio::test]
++    async fn an_attempt_takes_the_resource_control_writes_in_its_own_request() {
++        struct Admitting;
++        #[async_trait::async_trait]
++        impl crate::resource_control::ResourceGroupController for Admitting {
++            async fn on_request_wait(
++                &self,
++                _: &str,
++                _: crate::ResourceControlRequestInfo,
++            ) -> crate::Result<crate::resource_control::RequestWaitResult> {
++                Ok(crate::resource_control::RequestWaitResult {
++                    consumption: Default::default(),
++                    penalty: Some(crate::proto::resource_manager::Consumption {
++                        r_r_u: 1.0,
++                        ..Default::default()
++                    }),
++                    wait_duration: Duration::ZERO,
++                    priority: 7,
++                })
++            }
++
++            fn on_response_wait(
++                &self,
++                _: &str,
++                _: crate::ResourceControlRequestInfo,
++                _: crate::ResourceControlResponseInfo,
++            ) -> crate::Result<crate::resource_control::ResponseWaitResult> {
++                Ok(crate::resource_control::ResponseWaitResult {
++                    consumption: Default::default(),
++                    wait_duration: Duration::ZERO,
++                })
++            }
++        }
++        // (key buffer, override priority, penalty read RU) of what was sent.
++        let sent = Arc::new(std::sync::Mutex::new(None));
++        let seen = Arc::clone(&sent);
++        let client = MockKvClient::with_dispatch_hook(move |request: &dyn std::any::Any| {
++            let get = request.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
++            let control = get.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
++            *seen.lock().unwrap() = Some((
++                get.key.as_ptr().addr(),
++                control.override_priority,
++                control.penalty.as_ref().map(|penalty| penalty.r_r_u),
++            ));
++            Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
++        });
++        let pd = Arc::new(MockPdClient::new(client.clone()));
++        let mut req = kvrpcpb::GetRequest {
++            key: b"the-attempts-own-key".to_vec(),
++            version: 1,
++            context: Some(kvrpcpb::Context {
++                region_id: 7,
++                resource_control_context: Some(kvrpcpb::ResourceControlContext {
++                    resource_group_name: "test-rg".to_owned(),
++                    ..Default::default()
++                }),
++                ..Default::default()
++            }),
++            ..Default::default()
++        };
++        let key_ptr = req.key.as_ptr().addr();
++        req.set_api_version(kvrpcpb::ApiVersion::V1);
++        let mut plan = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
++            .retry_multi_region(Backoff::no_backoff())
++            .plan();
++        plan.inner.kv_client = Some(Arc::new(client));
++        plan.inner.resource_control = Some(Arc::new(Admitting));
++        plan.inner.execute_attempt().await.unwrap();
++        assert_eq!(
++            *sent.lock().unwrap(),
++            Some((key_ptr, 7, Some(1.0))),
++            "the attempt's own request, carrying the interceptor's writes"
++        );
++        let control = plan.inner.request.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
++        assert_eq!(control.override_priority, 7, "written into the request, as Go's interceptor does");
++    }
+ }
 diff --git a/src/request/plan_builder.rs b/src/request/plan_builder.rs
 index e1c54e4..cecf5d6 100644
 --- a/src/request/plan_builder.rs
@@ -3688,7 +4117,7 @@ index e39d368..a96b920 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 5fe4d45..a76c1d7 100644
+index 5fe4d45..6199063 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -3700,15 +4129,15 @@ index 5fe4d45..a76c1d7 100644
  use tonic::IntoRequest;
  use tonic::Request as TonicRequest;
  
-@@ -19,6 +19,7 @@ use super::batch::{
+@@ -19,7 +19,6 @@ use super::batch::{
      BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
      BatchRequestStageMetrics,
  };
-+#[cfg(test)]
- use super::BatchCommandRequest;
+-use super::BatchCommandRequest;
  use super::Request;
  use super::ResourceControlPatch;
-@@ -197,36 +198,46 @@ impl TikvConnect {
+ use crate::proto::debugpb::debug_client::DebugClient;
+@@ -197,36 +196,46 @@ impl TikvConnect {
          let mut debug_clients = Vec::with_capacity(connection_count);
          let mut channels = Vec::with_capacity(connection_count);
          for _ in 0..connection_count {
@@ -3785,7 +4214,7 @@ index 5fe4d45..a76c1d7 100644
              clients.push(client);
              debug_clients.push(debug_client);
              channels.push(channel);
-@@ -365,6 +376,11 @@ impl KvConnect for TikvConnect {
+@@ -365,6 +374,11 @@ impl KvConnect for TikvConnect {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -3797,7 +4226,7 @@ index 5fe4d45..a76c1d7 100644
      use serial_test::serial;
      use std::convert::Infallible;
      use std::sync::atomic::AtomicUsize;
-@@ -509,7 +525,7 @@ mod tests {
+@@ -509,7 +523,7 @@ mod tests {
      async fn a_pool_resolves_a_stores_metrics_once() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -3806,7 +4235,7 @@ index 5fe4d45..a76c1d7 100644
              )],
              Duration::from_secs(1),
          );
-@@ -524,14 +540,23 @@ mod tests {
+@@ -524,14 +538,23 @@ mod tests {
              ..Default::default()
          };
          let first = client.store_metrics(&request(7));
@@ -3836,7 +4265,7 @@ index 5fe4d45..a76c1d7 100644
      }
  
      #[tokio::test]
-@@ -554,7 +579,7 @@ mod tests {
+@@ -554,7 +577,7 @@ mod tests {
              .connect()
              .await
              .unwrap();
@@ -3845,7 +4274,7 @@ index 5fe4d45..a76c1d7 100644
              .with_open_tracing(true);
  
          client
-@@ -691,9 +716,7 @@ mod tests {
+@@ -691,9 +714,7 @@ mod tests {
              Ok(())
          })));
          let rpc = KvRpcClient::new(
@@ -3856,7 +4285,7 @@ index 5fe4d45..a76c1d7 100644
              Duration::from_secs(1),
          );
          rpc.dispatch_with_forwarded_host(
-@@ -731,9 +754,7 @@ mod tests {
+@@ -731,9 +752,7 @@ mod tests {
          })));
          let client = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -3867,7 +4296,7 @@ index 5fe4d45..a76c1d7 100644
                  Duration::from_secs(1),
              ),
              "store-stream".to_owned(),
-@@ -813,9 +834,7 @@ mod tests {
+@@ -813,9 +832,7 @@ mod tests {
          })));
          let rpc = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -3878,7 +4307,7 @@ index 5fe4d45..a76c1d7 100644
                  Duration::from_secs(1),
              ),
              "store-a".to_owned(),
-@@ -871,7 +890,7 @@ mod tests {
+@@ -871,7 +888,7 @@ mod tests {
      async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -3887,7 +4316,7 @@ index 5fe4d45..a76c1d7 100644
              )],
              Duration::from_secs(1),
          );
-@@ -900,7 +919,7 @@ mod tests {
+@@ -900,7 +917,7 @@ mod tests {
          for batch in [false, true] {
              let client = KvRpcClient::new(
                  vec![TikvClient::new(
@@ -3896,7 +4325,7 @@ index 5fe4d45..a76c1d7 100644
                  )],
                  Duration::from_secs(1),
              );
-@@ -961,9 +980,7 @@ mod tests {
+@@ -961,9 +978,7 @@ mod tests {
          })));
          let client = KvRpcClient::new(
              vec![
@@ -3907,7 +4336,7 @@ index 5fe4d45..a76c1d7 100644
              ],
              Duration::from_secs(5),
          )
-@@ -994,7 +1011,7 @@ mod tests {
+@@ -994,7 +1009,7 @@ mod tests {
      #[tokio::test]
      async fn source_test_conn() {
          let clients = (0..3)
@@ -3916,7 +4345,7 @@ index 5fe4d45..a76c1d7 100644
              .collect();
          let client = KvRpcClient::new(clients, Duration::from_secs(2));
          assert_eq!(
-@@ -1037,16 +1054,12 @@ mod tests {
+@@ -1037,16 +1052,12 @@ mod tests {
          let mut config = crate::config::TiKvClient::default();
          config.max_batch_size = 8;
          let client = KvRpcClient::new(
@@ -3935,7 +4364,7 @@ index 5fe4d45..a76c1d7 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&config);
-@@ -1181,9 +1194,7 @@ mod tests {
+@@ -1181,9 +1192,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -3946,7 +4375,7 @@ index 5fe4d45..a76c1d7 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1247,9 +1258,7 @@ mod tests {
+@@ -1247,9 +1256,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -3957,7 +4386,7 @@ index 5fe4d45..a76c1d7 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1367,8 +1376,8 @@ mod tests {
+@@ -1367,8 +1374,8 @@ mod tests {
              .await
              .unwrap();
          let client = KvRpcClient::new_with_debug_clients(
@@ -3968,7 +4397,7 @@ index 5fe4d45..a76c1d7 100644
              Duration::from_secs(1),
          );
  
-@@ -1560,11 +1569,33 @@ pub struct KvRpcClient {
+@@ -1560,11 +1567,33 @@ pub struct KvRpcClient {
      event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
      connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
      open_tracing_enable: bool,
@@ -4004,7 +4433,7 @@ index 5fe4d45..a76c1d7 100644
  /// client-go `storeMetrics`: one store's send-request and BatchCommands
  /// request-stage observers, resolved once for the store.
  struct StoreMetrics {
-@@ -1679,6 +1710,7 @@ impl KvRpcClient {
+@@ -1679,6 +1708,7 @@ impl KvRpcClient {
              batch_worker: None,
              event_listener: Arc::new(RwLock::new(None)),
              connection: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -4012,7 +4441,7 @@ index 5fe4d45..a76c1d7 100644
              store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
              open_tracing_enable: false,
          }
-@@ -1745,19 +1777,31 @@ impl KvRpcClient {
+@@ -1745,19 +1775,31 @@ impl KvRpcClient {
      /// `request` names. The pool is selected by address, so a request may
      /// name another store than the last one; its observers then replace the
      /// cached ones.
@@ -4047,7 +4476,7 @@ index 5fe4d45..a76c1d7 100644
      }
  
      pub(crate) fn batch_metric_target(&self) -> String {
-@@ -1904,6 +1948,58 @@ impl KvRpcClient {
+@@ -1904,6 +1946,58 @@ impl KvRpcClient {
          result
      }
  
@@ -4106,7 +4535,7 @@ index 5fe4d45..a76c1d7 100644
      /// Dispatches a source request through a forwarding store. This is the
      /// transport counterpart to client-go's `Request.ForwardedHost`; callers
      /// that own a request wrapper can select a forwarded target without
-@@ -1935,21 +2031,21 @@ impl KvRpcClient {
+@@ -1935,21 +2029,21 @@ impl KvRpcClient {
          timeout: Option<Duration>,
          forwarded_host: &str,
      ) -> Result<Box<dyn Any>> {
@@ -4142,7 +4571,7 @@ index 5fe4d45..a76c1d7 100644
      }
  
      async fn dispatch_without_bg_cancel(
-@@ -2025,7 +2121,7 @@ impl KvRpcClient {
+@@ -2025,7 +2119,7 @@ impl KvRpcClient {
              let forwarded_host = forwarded_host.to_owned();
              let collapser = RESOLVE_LOCK_COLLAPSER.clone();
              let spawned_flight = flight.clone();
@@ -4151,7 +4580,7 @@ index 5fe4d45..a76c1d7 100644
                  let result = client
                      .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                      .await
-@@ -2052,7 +2148,7 @@ impl KvRpcClient {
+@@ -2052,7 +2146,7 @@ impl KvRpcClient {
              });
          }
  
@@ -4160,7 +4589,7 @@ index 5fe4d45..a76c1d7 100644
              .await
              .map_err(|_| {
                  crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-@@ -2099,7 +2195,7 @@ impl KvRpcClient {
+@@ -2099,7 +2193,7 @@ impl KvRpcClient {
          &self,
          request: &crate::proto::debugpb::GetRegionPropertiesRequest,
          timeout: Option<Duration>,
@@ -4169,7 +4598,7 @@ index 5fe4d45..a76c1d7 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2153,7 +2249,7 @@ impl KvRpcClient {
+@@ -2153,7 +2247,7 @@ impl KvRpcClient {
          request: &dyn Request,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -4178,7 +4607,7 @@ index 5fe4d45..a76c1d7 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2211,12 +2307,12 @@ impl KvRpcClient {
+@@ -2211,12 +2305,12 @@ impl KvRpcClient {
              return Box::pin(self.send_debug_region_properties_request(
                  request,
                  timeout,
@@ -4193,7 +4622,7 @@ index 5fe4d45..a76c1d7 100644
          // never captured inside `send_request`'s async Future state machine.
          let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
              return Box::pin(self.send_unpatched_unary_request(
-@@ -2224,7 +2320,7 @@ impl KvRpcClient {
+@@ -2224,7 +2318,7 @@ impl KvRpcClient {
                  patch,
                  timeout,
                  forwarded_host,
@@ -4202,7 +4631,7 @@ index 5fe4d45..a76c1d7 100644
                  started_at,
              ))
              .await;
-@@ -2263,7 +2359,7 @@ impl KvRpcClient {
+@@ -2263,7 +2357,7 @@ impl KvRpcClient {
          &self,
          request: &dyn Request,
          timeout: Option<Duration>,
@@ -4211,7 +4640,7 @@ index 5fe4d45..a76c1d7 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let debug_req = request
-@@ -2283,10 +2379,10 @@ impl KvRpcClient {
+@@ -2283,10 +2377,10 @@ impl KvRpcClient {
          request: &dyn Request,
          patch: Option<&ResourceControlPatch>,
          forwarded_host: &str,
@@ -4224,7 +4653,7 @@ index 5fe4d45..a76c1d7 100644
          Some(worker.try_submit_with_stage_metrics(
              batch_request,
              request.batch_priority(),
-@@ -2389,7 +2485,7 @@ impl KvRpcClient {
+@@ -2389,7 +2483,7 @@ impl KvRpcClient {
          patch: Option<&ResourceControlPatch>,
          timeout: Option<Duration>,
          forwarded_host: &str,
