@@ -253,6 +253,9 @@ struct ProcessEntry {
     info: String,
     info_active: bool,
     digest: String,
+    /// The last transaction's `current_sql_digest` buffer, which the next
+    /// transaction fills instead of allocating (Go's string header copy).
+    spare_txn_digest: String,
     /// When the current command started, which `Time` counts from.
     since: Instant,
     started_at: DateTime<Utc>,
@@ -425,7 +428,12 @@ impl ProcessEntry {
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: if has_digest { self.digest.clone() } else { String::new() },
+            current_sql_digest: {
+                let mut digest = std::mem::take(&mut self.spare_txn_digest);
+                digest.clear();
+                digest.push_str(&self.digest);
+                digest
+            },
             current_sql_digest_active: has_digest,
             state: "Idle",
             waiting_start: None,
@@ -439,6 +447,7 @@ impl ProcessEntry {
 
     fn finish_transaction(&mut self) {
         if let Some(transaction) = self.transaction.take() {
+            self.spare_txn_digest = transaction.current_sql_digest;
             self.transaction_history
                 .on_transaction_end(transaction.start_ts, transaction.all_sql_digests);
         }
@@ -656,6 +665,7 @@ impl ProcessRegistry {
             info: String::new(),
             info_active: false,
             digest: String::new(),
+            spare_txn_digest: String::new(),
             since: Instant::now(),
             started_at: Utc::now(),
             mem_tracker: None,
