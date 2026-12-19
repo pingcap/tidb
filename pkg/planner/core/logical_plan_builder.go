@@ -7431,8 +7431,14 @@ func (b *PlanBuilder) buildWindowFunctions(ctx context.Context, p base.LogicalPl
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
 	// Deriving a TopN needs a window function; the rule itself only visits the plan when the
-	// variable is on, so record it here to cover the default OFF case as well.
-	b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDeriveTopN)
+	// variable is on, so record it here to cover the default OFF case as well. A WINDOW clause
+	// that no function refers to builds no window operator.
+	for _, funcs := range groupedFuncs {
+		if len(funcs) > 0 {
+			b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDeriveTopN)
+			break
+		}
+	}
 	args := make([]ast.ExprNode, 0, 4)
 	windowMap := make(map[*ast.WindowFuncExpr]int)
 	for _, window := range sortWindowSpecs(groupedFuncs, orderedSpec) {

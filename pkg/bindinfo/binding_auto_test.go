@@ -428,6 +428,16 @@ func TestExplainFormatVars(t *testing.T) {
 	got = explainVars("select sum(t1.a) from t1 join t2 on t1.a = t2.a")
 	require.Contains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
 
+	// A variable that a hint overrides, or whose code path builds nothing, is not relevant.
+	got = explainVars("select * from t1 where a in (select a from t2)")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptInSubqToJoinAndAgg)
+	got = explainVars("select /*+ use_toja(false) */ * from t1 where a in (select a from t2)")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptInSubqToJoinAndAgg)
+	got = explainVars("select a, row_number() over w from t1 window w as (partition by a)")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
+	got = explainVars("select a from t1 window w as (partition by a)")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
+
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
 }

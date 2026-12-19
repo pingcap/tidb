@@ -532,8 +532,11 @@ var exploreVars = map[string]exploreVar{
 	},
 	vardef.TiDBOptEnableNoDecorrelateInSelect:   switchVar(vardef.DefOptEnableNoDecorrelateInSelect, func(v *variable.SessionVars) *bool { return &v.EnableNoDecorrelateInSelect }),
 	vardef.TiDBOptEnableSemiJoinRewrite:         switchVar(vardef.DefOptEnableSemiJoinRewrite, func(v *variable.SessionVars) *bool { return &v.EnableSemiJoinRewrite }),
-	vardef.TiDBOptAlwaysKeepJoinKey:             switchVar(vardef.DefOptAlwaysKeepJoinKey, func(v *variable.SessionVars) *bool { return &v.AlwaysKeepJoinKey }),
 	vardef.TiDBOptEnableAlternativeLogicalPlans: switchVar(vardef.DefOptEnableAlternativeLogicalPlans, func(v *variable.SessionVars) *bool { return &v.EnableAlternativeLogicalPlans }),
+
+	// tidb_opt_always_keep_join_key is recorded as relevant but deliberately not explored: it
+	// changes which join conditions the plan keeps, and the hints of a generated binding cannot
+	// reproduce that.
 
 	// Kept at its default: plan generation has no adjustment step for it yet.
 	vardef.TiDBOptCartesianJoinOrderThreshold: {
