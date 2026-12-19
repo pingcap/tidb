@@ -434,7 +434,7 @@ impl TableReaderExecutor {
             .with_estimated_net_bytes(reader.net_data_size);
         let result = reader.select_result(
             &statement,
-            KvReq { dag: e.dag, key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: std::borrow::Cow::Owned(e.dag), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         reader.results.push(ReaderResult::One(result));
@@ -726,7 +726,7 @@ impl TableReaderExecutor {
         self.cur = 0;
         let result = self.select_result(
             &statement,
-            KvReq { dag, key_ranges: kv_ranges, key_range_hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges: kv_ranges, key_range_hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         self.results.push(ReaderResult::One(result));
@@ -782,7 +782,7 @@ impl TableReaderExecutor {
     fn select_result(
         &mut self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        KvReq { dag, key_ranges, key_range_hints, partition_id_and_ranges }: KvReq,
+        KvReq { dag, key_ranges, key_range_hints, partition_id_and_ranges }: KvReq<'_>,
         retain_ranges: bool,
     ) -> Result<SelectResponseIter, ExecError> {
         // Go `buildKVReq`: a table read on the DDL owner names its server.
@@ -881,7 +881,7 @@ impl TableReaderExecutor {
     fn select_sorted_requests<T>(
         &mut self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        mut requests: Vec<KvReq>,
+        mut requests: Vec<KvReq<'_>>,
         mut map_result: impl FnMut(SelectResponseIter) -> T,
     ) -> Result<Vec<T>, ExecError> {
         if matches!(requests.as_slice(), [request] if request.partition_id_and_ranges.is_empty()) {
@@ -902,12 +902,12 @@ impl TableReaderExecutor {
     }
 
     /// Go `buildKVReqSeparatelyForGroupedRanges`.
-    fn build_kv_req_separately_for_grouped_ranges(
+    fn build_kv_req_separately_for_grouped_ranges<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &tipb::DagRequest,
+        dag: &'d tipb::DagRequest,
         grouped_ranges: &[Vec<tidb_ranger::types::Range>],
-    ) -> Result<Vec<KvReq>, ExecError> {
+    ) -> Result<Vec<KvReq<'d>>, ExecError> {
         let mut kv_reqs = Vec::new();
         for ranges in grouped_ranges {
             if self.partitions.is_some() && !self.by_items.is_empty() {
@@ -921,12 +921,12 @@ impl TableReaderExecutor {
 
     /// Go `buildKVReqSeparately`: one request a partition, its DAG's table
     /// scan reading that partition.
-    fn build_kv_req_separately(
+    fn build_kv_req_separately<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &tipb::DagRequest,
+        dag: &'d tipb::DagRequest,
         ranges: &[tidb_ranger::types::Range],
-    ) -> Result<Vec<KvReq>, ExecError> {
+    ) -> Result<Vec<KvReq<'d>>, ExecError> {
         let zone = &statement.time_zone;
         let partitions = self.partitions.as_deref().unwrap_or_default();
         let mut kv_reqs = Vec::with_capacity(partitions.len());
@@ -934,19 +934,19 @@ impl TableReaderExecutor {
             let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             let mut dag = dag.clone();
             update_executor_table_id(&mut dag, &[pid])?;
-            kv_reqs.push(KvReq { dag, key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
+            kv_reqs.push(KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
         }
         Ok(kv_reqs)
     }
 
     /// Go `buildKVReqForPartitionTableScan`: one batch request over every
     /// partition's ranges.
-    fn build_kv_req_for_partition_table_scan(
+    fn build_kv_req_for_partition_table_scan<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &tipb::DagRequest,
+        dag: &'d tipb::DagRequest,
         ranges: &[tidb_ranger::types::Range],
-    ) -> Result<KvReq, ExecError> {
+    ) -> Result<KvReq<'d>, ExecError> {
         let zone = &statement.time_zone;
         let pids = self.partitions.clone().unwrap_or_default();
         let mut partition_id_and_ranges = Vec::with_capacity(pids.len());
@@ -956,30 +956,32 @@ impl TableReaderExecutor {
         }
         let mut dag = dag.clone();
         update_executor_table_id(&mut dag, &pids)?;
-        Ok(KvReq { dag, key_ranges: Vec::new(), key_range_hints: Vec::new(), partition_id_and_ranges })
+        Ok(KvReq { dag: std::borrow::Cow::Owned(dag), key_ranges: Vec::new(), key_range_hints: Vec::new(), partition_id_and_ranges })
     }
 
     /// Go `buildKVReq`: one request over the ranges, of every partition
     /// (`kvRangeBuilder`) or of the table.
-    fn build_kv_req(
+    fn build_kv_req<'d>(
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        dag: &tipb::DagRequest,
+        dag: &'d tipb::DagRequest,
         ranges: &[tidb_ranger::types::Range],
-    ) -> Result<KvReq, ExecError> {
+    ) -> Result<KvReq<'d>, ExecError> {
         let zone = &statement.time_zone;
         let mut key_ranges = Vec::new();
         for &pid in self.partitions.as_deref().unwrap_or(std::slice::from_ref(&self.physical_table_id)) {
             key_ranges.extend(table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
         }
-        Ok(KvReq { dag: dag.clone(), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
+        Ok(KvReq { dag: std::borrow::Cow::Borrowed(dag), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
     }
 }
 
 /// Go `kv.Request` as the reader builds it: its DAG over its ranges (with
 /// `SetTableHandles`' hints), or a batch request's partitions.
-struct KvReq {
-    dag: tipb::DagRequest,
+struct KvReq<'a> {
+    /// The reader's DAG, borrowed when the request sends it unchanged (Go
+    /// encodes `dagPB` into each request; nothing is copied before that).
+    dag: std::borrow::Cow<'a, tipb::DagRequest>,
     key_ranges: Vec<tidb_kv::KeyRange>,
     key_range_hints: Vec<usize>,
     partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
@@ -987,7 +989,7 @@ struct KvReq {
 
 /// Go `sortAndGetKVRangesFromReqs`: each request's ranges sorted in place,
 /// then all of them, sorted.
-fn sort_and_get_kv_ranges_from_reqs(kv_reqs: &mut [KvReq]) -> Vec<tidb_kv::KeyRange> {
+fn sort_and_get_kv_ranges_from_reqs(kv_reqs: &mut [KvReq<'_>]) -> Vec<tidb_kv::KeyRange> {
     let mut kv_ranges = Vec::new();
     for kv_req in kv_reqs {
         kv_req.key_ranges.sort_by(compare_range_start);
