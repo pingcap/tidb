@@ -30,6 +30,8 @@ var vecGeneratedBuiltinStringCases = map[string][]vecExprBenchCase{
 
 		{retEvalType: types.ETInt, childrenTypes: []types.EvalType{types.ETReal, types.ETReal, types.ETReal, types.ETReal}},
 
+		{retEvalType: types.ETInt, childrenTypes: []types.EvalType{types.ETDecimal, types.ETDecimal, types.ETDecimal, types.ETDecimal}},
+
 		{retEvalType: types.ETInt, childrenTypes: []types.EvalType{types.ETString, types.ETString, types.ETString, types.ETString}},
 	},
 }
