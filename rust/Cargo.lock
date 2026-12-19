@@ -9793,6 +9793,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-go-httpproxy"
+version = "0.0.0"
+dependencies = [
+ "ipnet",
+ "reqwest",
+ "tidb-dev-unify",
+ "tidb-go-net",
+ "tidb-jemalloc",
+ "url",
+]
+
+[[package]]
 name = "tidb-go-net"
 version = "0.0.0"
 dependencies = [
@@ -11511,6 +11523,7 @@ dependencies = [
  "tidb-azure-sdk",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-go-httpproxy",
  "tidb-go-url",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -15953,6 +15966,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-httpproxy",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
