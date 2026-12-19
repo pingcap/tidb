@@ -769,7 +769,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "strict,write",
 			sqlMode: mysql.ModeStrictAllTables | mysql.ModeErrorForDivisionByZero,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelError
 				l[errctx.ErrGroupDupKey] = errctx.LevelError
@@ -784,7 +784,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "non-strict,write",
 			sqlMode: mysql.ModeErrorForDivisionByZero,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelWarn
 				l[errctx.ErrGroupDupKey] = errctx.LevelError
@@ -844,7 +844,7 @@ func TestErrLevelsForResetStmtContext(t *testing.T) {
 		{
 			name:    "strict without error_for_division_by_zero,write",
 			sqlMode: mysql.ModeStrictAllTables,
-			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}},
+			stmt:    []ast.StmtNode{&ast.InsertStmt{}, &ast.UpdateStmt{}, &ast.DeleteStmt{}, &ast.RefreshMaterializedViewImplementStmt{}},
 			levels: func() (l errctx.LevelMap) {
 				l[errctx.ErrGroupTruncate] = errctx.LevelError
 				l[errctx.ErrGroupDupKey] = errctx.LevelError

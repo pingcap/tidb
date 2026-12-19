@@ -37,16 +37,12 @@ import (
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
-	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
-	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -117,7 +113,8 @@ type Engine struct {
 	seqLock sync.Mutex
 	// seq number for incoming sst meta
 	nextSeq int32
-	// max seq of sst metas ingested into pebble
+	// Highest raw SST sequence in the contiguous prefix of ingested batches.
+	// Published only by sstIngestProgress while holding its mutex.
 	finishedMetaSeq atomic.Int32
 
 	config    backend.LocalEngineConfig
@@ -391,66 +388,13 @@ type metaOrFlush struct {
 	flushCh chan struct{}
 }
 
-type metaSeq struct {
-	// the sequence for this flush message, a flush call can return only if
-	// all the other flush will lower `flushSeq` are done
-	flushSeq int32
-	// the max sstMeta sequence number in this flush, after the flush is done (all SSTs are ingested),
-	// we can save chunks will a lower meta sequence number safely.
-	metaSeq int32
-}
-
-type metaSeqHeap struct {
-	arr []metaSeq
-}
-
-// Len returns the number of items in the priority queue.
-func (h *metaSeqHeap) Len() int {
-	return len(h.arr)
-}
-
-// Less reports whether the item in the priority queue with
-func (h *metaSeqHeap) Less(i, j int) bool {
-	return h.arr[i].flushSeq < h.arr[j].flushSeq
-}
-
-// Swap swaps the items at the passed indices.
-func (h *metaSeqHeap) Swap(i, j int) {
-	h.arr[i], h.arr[j] = h.arr[j], h.arr[i]
-}
-
-// Push pushes the item onto the priority queue.
-func (h *metaSeqHeap) Push(x any) {
-	h.arr = append(h.arr, x.(metaSeq))
-}
-
-// Pop removes the minimum item (according to Less) from the priority queue
-func (h *metaSeqHeap) Pop() any {
-	item := h.arr[len(h.arr)-1]
-	h.arr = h.arr[:len(h.arr)-1]
-	return item
-}
-
 func (e *Engine) ingestSSTLoop() {
 	defer e.wg.Done()
+	progress := newSSTIngestProgress(&e.finishedMetaSeq)
 
-	type flushSeq struct {
-		seq int32
-		ch  chan struct{}
-	}
-
-	seq := atomic.NewInt32(0)
-	finishedSeq := atomic.NewInt32(0)
-	var seqLock sync.Mutex
-	// a flush is finished iff all the compaction&ingest tasks with a lower seq number are finished.
-	flushQueue := make([]flushSeq, 0)
-	// inSyncSeqs is a heap that stores all the finished compaction tasks whose seq is bigger than `finishedSeq + 1`
-	// this mean there are still at lease one compaction task with a lower seq unfinished.
-	inSyncSeqs := &metaSeqHeap{arr: make([]metaSeq, 0)}
-
-	type metaAndSeq struct {
-		metas []*sstMeta
-		seq   int32
+	type sstIngestBatch struct {
+		metas    []*sstMeta
+		batchSeq int32
 	}
 
 	concurrency := e.config.CompactConcurrency
@@ -458,18 +402,13 @@ func (e *Engine) ingestSSTLoop() {
 	if !e.config.Compact {
 		concurrency = 1
 	}
-	metaChan := make(chan metaAndSeq, concurrency)
+	metaChan := make(chan sstIngestBatch, concurrency)
 	for range concurrency {
 		e.wg.Add(1)
 		go func() {
 			defer func() {
 				if e.ingestErr.Get() != nil {
-					seqLock.Lock()
-					for _, f := range flushQueue {
-						f.ch <- struct{}{}
-					}
-					flushQueue = flushQueue[:0]
-					seqLock.Unlock()
+					progress.abort()
 				}
 				e.wg.Done()
 			}()
@@ -477,13 +416,13 @@ func (e *Engine) ingestSSTLoop() {
 				select {
 				case <-e.ctx.Done():
 					return
-				case metas, ok := <-metaChan:
+				case batch, ok := <-metaChan:
 					if !ok {
 						return
 					}
-					ingestMetas := metas.metas
+					ingestMetas := batch.metas
 					if e.config.Compact {
-						newMeta, err := e.sstIngester.mergeSSTs(metas.metas, e.sstDir, e.config.BlockSize)
+						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
@@ -491,44 +430,13 @@ func (e *Engine) ingestSSTLoop() {
 						ingestMetas = []*sstMeta{newMeta}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
-					metasMaxSeq := ingestMetas[len(ingestMetas)-1].seq
+					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
 					if err := e.batchIngestSSTs(ingestMetas); err != nil {
 						e.setError(err)
 						return
 					}
-					seqLock.Lock()
-					finSeq := finishedSeq.Load()
-					if metas.seq == finSeq+1 {
-						finSeq = metas.seq
-						finMetaSeq := metasMaxSeq
-						for len(inSyncSeqs.arr) > 0 {
-							if inSyncSeqs.arr[0].flushSeq != finSeq+1 {
-								break
-							}
-							finSeq++
-							finMetaSeq = inSyncSeqs.arr[0].metaSeq
-							heap.Remove(inSyncSeqs, 0)
-						}
-
-						var flushChans []chan struct{}
-						for _, seq := range flushQueue {
-							if seq.seq > finSeq {
-								break
-							}
-							flushChans = append(flushChans, seq.ch)
-						}
-						flushQueue = flushQueue[len(flushChans):]
-						finishedSeq.Store(finSeq)
-						e.finishedMetaSeq.Store(finMetaSeq)
-						seqLock.Unlock()
-						for _, c := range flushChans {
-							c <- struct{}{}
-						}
-					} else {
-						heap.Push(inSyncSeqs, metaSeq{flushSeq: metas.seq, metaSeq: metasMaxSeq})
-						seqLock.Unlock()
-					}
+					progress.completeBatch(batch.batchSeq, maxMetaSeq)
 				}
 			}
 		}()
@@ -536,12 +444,10 @@ func (e *Engine) ingestSSTLoop() {
 
 	compactAndIngestSSTs := func(metas []*sstMeta) {
 		if len(metas) > 0 {
-			seqLock.Lock()
-			metaSeq := seq.Add(1)
-			seqLock.Unlock()
+			batchSeq := progress.allocateBatch()
 			select {
 			case <-e.ctx.Done():
-			case metaChan <- metaAndSeq{metas: metas, seq: metaSeq}:
+			case metaChan <- sstIngestBatch{metas: metas, batchSeq: batchSeq}:
 			}
 		}
 	}
@@ -591,12 +497,10 @@ readMetaLoop:
 					addMetas()
 				}
 				if len(pendingMetas) > 0 {
-					seqLock.Lock()
-					metaSeq := seq.Add(1)
-					flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: metaSeq})
-					seqLock.Unlock()
+					batchSeq := progress.allocateBatch()
+					progress.registerFlush(m.flushCh)
 					select {
-					case metaChan <- metaAndSeq{metas: pendingMetas, seq: metaSeq}:
+					case metaChan <- sstIngestBatch{metas: pendingMetas, batchSeq: batchSeq}:
 					case <-e.ctx.Done():
 						close(metaChan)
 						return
@@ -605,19 +509,7 @@ readMetaLoop:
 					pendingMetas = make([]*sstMeta, 0, len(pendingMetas))
 					totalSize = 0
 				} else {
-					// none remaining metas needed to be ingested
-					seqLock.Lock()
-					curSeq := seq.Load()
-					finSeq := finishedSeq.Load()
-					// if all pending SST files are written, directly do a db.Flush
-					if curSeq == finSeq {
-						seqLock.Unlock()
-						m.flushCh <- struct{}{}
-					} else {
-						// waiting for pending compaction tasks
-						flushQueue = append(flushQueue, flushSeq{ch: m.flushCh, seq: curSeq})
-						seqLock.Unlock()
-					}
+					progress.registerFlush(m.flushCh)
 				}
 				continue readMetaLoop
 			}
@@ -960,268 +852,6 @@ type sstMeta struct {
 	// used for calculate disk-quota
 	fileSize int64
 	seq      int32
-}
-
-// Writer is used to write data into a SST file.
-type Writer struct {
-	sync.Mutex
-	engine            *Engine
-	memtableSizeLimit int64
-
-	// if the KVs are append in order, we can directly write the into SST file,
-	// else we must first store them in writeBatch and then batch flush into SST file.
-	isKVSorted bool
-	writer     atomic.Pointer[sstWriter]
-	writerSize atomic.Uint64
-
-	// bytes buffer for writeBatch
-	kvBuffer   *membuf.Buffer
-	writeBatch []common.KvPair
-	// if the kvs in writeBatch are in order, we can avoid doing a `sort.Slice` which
-	// is quite slow. in our bench, the sort operation eats about 5% of total CPU
-	isWriteBatchSorted bool
-	sortedKeyBuf       []byte
-
-	batchCount int
-	batchSize  atomic.Int64
-
-	lastMetaSeq int32
-
-	tikvCodec tikv.Codec
-}
-
-func (w *Writer) appendRowsSorted(kvs []common.KvPair) (err error) {
-	writer := w.writer.Load()
-	if writer == nil {
-		writer, err = w.createSSTWriter()
-		if err != nil {
-			return errors.Trace(err)
-		}
-		w.writer.Store(writer)
-	}
-
-	keyAdapter := w.engine.keyAdapter
-	totalKeySize := 0
-	for i := range kvs {
-		keySize := keyAdapter.EncodedLen(kvs[i].Key, kvs[i].RowID)
-		w.batchSize.Add(int64(keySize + len(kvs[i].Val)))
-		totalKeySize += keySize
-	}
-	w.batchCount += len(kvs)
-	// NoopKeyAdapter doesn't really change the key,
-	// skipping the encoding to avoid unnecessary alloc and copy.
-	if _, ok := keyAdapter.(common.NoopKeyAdapter); !ok {
-		if cap(w.sortedKeyBuf) < totalKeySize {
-			w.sortedKeyBuf = make([]byte, totalKeySize)
-		}
-		buf := w.sortedKeyBuf[:0]
-		newKvs := make([]common.KvPair, len(kvs))
-		for i := range kvs {
-			buf = keyAdapter.Encode(buf, kvs[i].Key, kvs[i].RowID)
-			newKvs[i] = common.KvPair{Key: buf, Val: kvs[i].Val}
-			buf = buf[len(buf):]
-		}
-		kvs = newKvs
-	}
-	if err := writer.writeKVs(kvs); err != nil {
-		return err
-	}
-	w.writerSize.Store(writer.writer.EstimatedSize())
-	return nil
-}
-
-func (w *Writer) appendRowsUnsorted(ctx context.Context, kvs []common.KvPair) error {
-	l := len(w.writeBatch)
-	cnt := w.batchCount
-	var lastKey []byte
-	if cnt > 0 {
-		lastKey = w.writeBatch[cnt-1].Key
-	}
-	keyAdapter := w.engine.keyAdapter
-	for _, pair := range kvs {
-		if w.isWriteBatchSorted && bytes.Compare(lastKey, pair.Key) > 0 {
-			w.isWriteBatchSorted = false
-		}
-		lastKey = pair.Key
-		w.batchSize.Add(int64(len(pair.Key) + len(pair.Val)))
-		buf := w.kvBuffer.AllocBytes(keyAdapter.EncodedLen(pair.Key, pair.RowID))
-		key := keyAdapter.Encode(buf[:0], pair.Key, pair.RowID)
-		val := w.kvBuffer.AddBytes(pair.Val)
-		if cnt < l {
-			w.writeBatch[cnt].Key = key
-			w.writeBatch[cnt].Val = val
-		} else {
-			w.writeBatch = append(w.writeBatch, common.KvPair{Key: key, Val: val})
-		}
-		cnt++
-	}
-	w.batchCount = cnt
-
-	if w.batchSize.Load() > w.memtableSizeLimit {
-		if err := w.flushKVs(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// AppendRows appends rows to the SST file.
-func (w *Writer) AppendRows(ctx context.Context, columnNames []string, rows encode.Rows) error {
-	kvs := kv.Rows2KvPairs(rows)
-	if len(kvs) == 0 {
-		return nil
-	}
-
-	if w.engine.closed.Load() {
-		return errorEngineClosed
-	}
-
-	for i := range kvs {
-		kvs[i].Key = w.tikvCodec.EncodeKey(kvs[i].Key)
-	}
-
-	w.Lock()
-	defer w.Unlock()
-
-	// if chunk has _tidb_rowid field, we can't ensure that the rows are sorted.
-	if w.isKVSorted && w.writer.Load() == nil {
-		for _, c := range columnNames {
-			if c == model.ExtraHandleName.L {
-				w.isKVSorted = false
-			}
-		}
-	}
-
-	if w.isKVSorted {
-		return w.appendRowsSorted(kvs)
-	}
-	return w.appendRowsUnsorted(ctx, kvs)
-}
-
-func (w *Writer) flush(ctx context.Context) error {
-	w.Lock()
-	defer w.Unlock()
-	if w.batchCount == 0 {
-		return nil
-	}
-
-	if len(w.writeBatch) > 0 {
-		if err := w.flushKVs(ctx); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
-	writer := w.writer.Load()
-	if writer != nil {
-		meta, err := writer.close()
-		if err != nil {
-			return errors.Trace(err)
-		}
-		w.writer.Store(nil)
-		w.writerSize.Store(0)
-		w.batchCount = 0
-		if meta != nil && meta.totalSize > 0 {
-			return w.addSST(ctx, meta)
-		}
-	}
-
-	return nil
-}
-
-// EstimatedSize returns the estimated size of the SST file.
-func (w *Writer) EstimatedSize() uint64 {
-	if size := w.writerSize.Load(); size > 0 {
-		return size
-	}
-	// if kvs are still in memory, only calculate half of the total size
-	// in our tests, SST file size is about 50% of the raw kv size
-	return uint64(w.batchSize.Load()) / 2
-}
-
-type flushStatus struct {
-	local *Engine
-	seq   int32
-}
-
-// Flushed implements common.ChunkFlushStatus.
-func (f flushStatus) Flushed() bool {
-	return f.seq <= f.local.finishedMetaSeq.Load()
-}
-
-// Close implements common.ChunkFlushStatus.
-func (w *Writer) Close(ctx context.Context) (common.ChunkFlushStatus, error) {
-	defer w.kvBuffer.Destroy()
-	defer w.engine.localWriters.Delete(w)
-	err := w.flush(ctx)
-	// FIXME: in theory this line is useless, but In our benchmark with go1.15
-	// this can resolve the memory consistently increasing issue.
-	// maybe this is a bug related to go GC mechanism.
-	w.writeBatch = nil
-	return flushStatus{local: w.engine, seq: w.lastMetaSeq}, err
-}
-
-// IsSynced implements common.ChunkFlushStatus.
-func (w *Writer) IsSynced() bool {
-	return w.batchCount == 0 && w.lastMetaSeq <= w.engine.finishedMetaSeq.Load()
-}
-
-func (w *Writer) flushKVs(ctx context.Context) error {
-	writer, err := w.createSSTWriter()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if !w.isWriteBatchSorted {
-		slices.SortFunc(w.writeBatch[:w.batchCount], func(i, j common.KvPair) int {
-			return bytes.Compare(i.Key, j.Key)
-		})
-		w.isWriteBatchSorted = true
-	}
-
-	err = writer.writeKVs(w.writeBatch[:w.batchCount])
-	if err != nil {
-		return errors.Trace(err)
-	}
-	meta, err := writer.close()
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	failpoint.Inject("orphanWriterGoRoutine", func() {
-		_ = common.KillMySelf()
-		// mimic we meet context cancel error when `addSST`
-		<-ctx.Done()
-		time.Sleep(5 * time.Second)
-		failpoint.Return(errors.Trace(ctx.Err()))
-	})
-
-	err = w.addSST(ctx, meta)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	w.batchSize.Store(0)
-	w.batchCount = 0
-	w.kvBuffer.Reset()
-	return nil
-}
-
-func (w *Writer) addSST(ctx context.Context, meta *sstMeta) error {
-	seq, err := w.engine.addSST(ctx, meta)
-	if err != nil {
-		return err
-	}
-	w.lastMetaSeq = seq
-	return nil
-}
-
-func (w *Writer) createSSTWriter() (*sstWriter, error) {
-	path := filepath.Join(w.engine.sstDir, uuid.New().String()+".sst")
-	writer, err := newSSTWriter(path, w.engine.config.BlockSize)
-	if err != nil {
-		return nil, err
-	}
-	sw := &sstWriter{sstMeta: &sstMeta{path: path}, writer: writer, logger: w.engine.logger}
-	return sw, nil
 }
 
 var errorUnorderedSSTInsertion = errors.New("inserting KVs into SST without order")
