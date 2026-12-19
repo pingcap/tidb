@@ -943,3 +943,31 @@ func TestModifyColumnWithIndex(t *testing.T) {
 	tk.MustExec("alter table t modify column a varchar(2), modify column b int")
 	require.Equal(t, 18, cnt)
 }
+
+func TestRenameColumnCaseOnly(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	tk.MustExec("create table t1 (id int primary key, field int not null)")
+
+	tk.MustExec("alter table t1 rename column field to FiElD")
+	tk.MustExec("alter table t1 rename column FIELD to FiElD")
+
+	tk.MustQuery("show columns from t1").Check(testkit.Rows(
+		"id int(11) NO PRI <nil> ",
+		"FiElD int(11) NO  <nil> ",
+	))
+
+	tk.MustExec("create table t2 (a int, b int generated always as (a + 1))")
+	tk.MustExec("alter table t2 rename column a to A")
+	tk.MustExec("insert into t2 (A) values (1)")
+	tk.MustQuery("select b from t2").Check(testkit.Rows("2"))
+	tk.MustGetErrMsg("alter table t2 rename column a to x", "[ddl:3108]Column 'a' has a generated column dependency.")
+	tk.MustExec("create table t3 (a int) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20))")
+	tk.MustExec("alter table t3 rename column a to A")
+	tk.MustExec("insert into t3 (A) values (5), (15)")
+	tk.MustQuery("select A from t3 order by A").Check(testkit.Rows("5", "15"))
+	tk.MustGetErrMsg("alter table t3 rename column A to x", "[ddl:3855]Column 'a' has a partitioning function dependency and cannot be dropped or renamed")
+	tk.MustExec("alter table t1 rename column FiElD to FiElD")
+}

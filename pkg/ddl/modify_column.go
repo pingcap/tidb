@@ -1063,7 +1063,7 @@ func adjustTableInfoAfterModifyColumn(
 }
 
 func updateFKInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
-	if oldCol.L == newCol.L {
+	if oldCol.O == newCol.O {
 		return
 	}
 	for _, fk := range tblInfo.ForeignKeys {
@@ -1076,7 +1076,7 @@ func updateFKInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.C
 }
 
 func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.CIStr) {
-	if oldCol.L == newCol.L {
+	if oldCol.O == newCol.O {
 		return
 	}
 	if tblInfo.TTLInfo != nil {
@@ -1087,7 +1087,7 @@ func updateTTLInfoWhenModifyColumn(tblInfo *model.TableInfo, oldCol, newCol ast.
 }
 
 func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoCache, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, newCol, oldCol *model.ColumnInfo) ([]schemaIDAndTableInfo, error) {
-	if !vardef.EnableForeignKey.Load() || newCol.Name.L == oldCol.Name.L {
+	if !vardef.EnableForeignKey.Load() || newCol.Name.O == oldCol.Name.O {
 		return nil, nil
 	}
 	is := infoCache.GetLatest()
