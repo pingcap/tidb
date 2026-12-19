@@ -1727,19 +1727,14 @@ func TestMergeAnalyzeOptionsWithResets(t *testing.T) {
 }
 
 func TestAnalyzeBucketAndTopNDefaultsFromGlobalVars(t *testing.T) {
-	origBuckets := vardef.AnalyzeDefaultNumBuckets.Load()
-	origTopN := vardef.AnalyzeDefaultNumTopN.Load()
-	defer func() {
-		vardef.AnalyzeDefaultNumBuckets.Store(origBuckets)
-		vardef.AnalyzeDefaultNumTopN.Store(origTopN)
-	}()
-
-	vardef.AnalyzeDefaultNumBuckets.Store(512)
-	vardef.AnalyzeDefaultNumTopN.Store(150)
-	settings := loadAnalyzeSettings()
+	vars := variable.NewMockGlobalAccessor4Tests()
+	require.NoError(t, vars.SetGlobalSysVarOnly(t.Context(), vardef.TiDBAnalyzeDefaultNumBuckets, "512", false))
+	require.NoError(t, vars.SetGlobalSysVarOnly(t.Context(), vardef.TiDBAnalyzeDefaultNumTopN, "150", false))
+	settings, err := loadAnalyzeSettings(vars)
+	require.NoError(t, err)
 
 	// A later change must not affect a statement that already read its defaults.
-	vardef.AnalyzeDefaultNumTopN.Store(100)
+	require.NoError(t, vars.SetGlobalSysVarOnly(t.Context(), vardef.TiDBAnalyzeDefaultNumTopN, "100", false))
 	hist := settings.resolve(nil).Histogram
 	require.Equal(t, uint64(512), hist.NumBuckets)
 	require.Equal(t, uint64(150), hist.NumTopN)

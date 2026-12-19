@@ -23,16 +23,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
+	statsautoanalyze "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -128,14 +131,15 @@ func runAsTask(
 		// DXF is not ready on this node yet. The priority queue analyzes the table again later.
 		return errors.Trace(err)
 	}
-	meta, err := json.Marshal(taskMeta)
-	if err != nil {
-		return errors.Trace(err)
-	}
 
 	sessVars := sctx.GetSessionVars()
 	procID := procIDs.AutoAnalyzeProcID()
 	defer procIDs.ReleaseAutoAnalyzeProcID(procID)
+	taskMeta.ProcessID = procID
+	meta, err := json.Marshal(taskMeta)
+	if err != nil {
+		return errors.Trace(err)
+	}
 	// The session still holds the runaway checker of its last statement, whose old deadline would
 	// get the waiting process killed. Drop it before Track makes the session visible.
 	forgetLastStatement(sctx)
@@ -157,6 +161,13 @@ func runAsTask(
 
 	keyspace := sctx.GetStore().GetKeyspace()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)
+	if kv.IsUserKS(sctx.GetStore()) {
+		// A DXF service node cannot ask the nodes of this keyspace to flush their
+		// stats deltas, so flush them before submitting, as ANALYZE does.
+		if err := flushStatsDelta(sctx, taskMeta); err != nil {
+			return errors.Annotate(err, "flush stats delta before dispatching auto analyze")
+		}
+	}
 	// The task keys of a table share a prefix, by which activeTask finds them,
 	// and end in a UUID: DXF refuses a key that an earlier task has used.
 	keyPrefix := fmt.Sprintf("%s/%s/%d/", keyspace, proto.AutoAnalyze, taskMeta.TableID)
@@ -170,8 +181,10 @@ func runAsTask(
 	failpoint.InjectCall("afterFindActiveTask")
 	adopted := task != nil
 	if adopted {
-		adopted = waitTask(ctx, task, killed, killedByShutdown) == nil
+		_, waitErr := waitTask(ctx, task, killed, killedByShutdown)
+		adopted = waitErr == nil
 	}
+	stopped := false
 	if !adopted {
 		// A kill up to here ends the statement before it has a task of its own.
 		if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
@@ -181,7 +194,7 @@ func runAsTask(
 		if err != nil {
 			return err
 		}
-		err = waitTask(ctx, task, killed, killedByShutdown)
+		stopped, err = waitTask(ctx, task, killed, killedByShutdown)
 	}
 	if err == nil {
 		// The statement ran on another node, which does not update the stats cache of this node.
@@ -191,11 +204,25 @@ func runAsTask(
 	if killErr := sessVars.SQLKiller.HandleSignal(); killErr != nil {
 		err = killErr
 	}
+	if stopped && kerneltype.IsNextGen() {
+		failLeftJobs(sctx, taskMeta, procID)
+	}
 	statslogutil.StatsLogger().Info("auto analyze dispatched through DXF",
 		zap.Int64("taskID", task.ID), zap.String("taskKey", task.Key), zap.Bool("adopted", adopted),
 		zap.String("sql", taskMeta.SQL), zap.Strings("params", taskMeta.Params),
 		zap.Duration("cost", time.Since(start)), zap.Error(err))
 	return err
+}
+
+// flushStatsDelta makes the TiDB nodes of this keyspace flush their stats deltas of the table.
+func flushStatsDelta(sctx sessionctx.Context, meta *TaskMeta) error {
+	is := sctx.GetLatestInfoSchema()
+	dbInfo, dbExists := is.SchemaByID(meta.DBID)
+	tblInfo, tblExists := is.TableInfoByID(meta.TableID)
+	if !dbExists || !tblExists {
+		return errors.Errorf("table %d does not exist", meta.TableID)
+	}
+	return executor.FlushTableStatsDeltaForAnalyze(statsutil.StatsCtx, sctx, dbInfo.Name, tblInfo.Name)
 }
 
 // loadTableStats loads the stats of the table and its partitions from the
@@ -246,6 +273,7 @@ func newTaskMeta(tblInfo *model.TableInfo, sql string, params []any) (*TaskMeta,
 	meta := &TaskMeta{
 		SQL:     sql,
 		Params:  make([]string, 0, len(params)),
+		DBID:    tblInfo.DBID,
 		TableID: tblInfo.ID,
 	}
 	for _, p := range params {
@@ -294,13 +322,16 @@ func submitTask(ctx context.Context, taskKey, keyspace string, meta []byte) (*pr
 // targetScope returns the scope of the nodes that run the tasks. On the classic kernel it is empty:
 // DXF then prefers the background nodes, and the scope of the stats owner does not limit the tasks.
 func targetScope() string {
+	if kerneltype.IsNextGen() {
+		return handle.NextGenTargetScope
+	}
 	return ""
 }
 
-// waitTask waits until the task succeeds. A kill also cancels the task and waits for its end,
-// at most cancelWaitTimeout. If the kill comes from the shutdown of this node, the task is not
-// cancelled, and only the wait ends.
-func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, killedByShutdown func() bool) error {
+// waitTask waits until the task succeeds, and reports whether the task has stopped. A kill also
+// cancels the task and waits for its end, at most cancelWaitTimeout. If the kill comes from the
+// shutdown of this node, the task is not cancelled, and only the wait ends.
+func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{}, killedByShutdown func() bool) (stopped bool, _ error) {
 	waitCtx, stopWaiting := context.WithCancel(ctx)
 	defer stopWaiting()
 	// The wait blocks this goroutine, so a helper goroutine ends it at a kill.
@@ -311,22 +342,38 @@ func waitTask(ctx context.Context, task *proto.TaskBase, killed <-chan struct{},
 		case <-waitCtx.Done():
 		}
 	}()
-	found, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
+	stoppedTask, err := handle.WaitTaskDoneOrPausedWithResult(waitCtx, task.ID)
 	// At a shutdown, keep the task: the next stats owner waits for it. The task fails only if
 	// this node runs the subtask, because the shutdown also kills that statement.
 	if err != nil && waitCtx.Err() != nil && !killedByShutdown() {
 		cancelCtx, cancel := context.WithTimeout(ctx, cancelWaitTimeout)
 		defer cancel()
 		cancelTask(cancelCtx, task.Key)
-		found, err = handle.WaitTaskDoneOrPausedWithResult(cancelCtx, task.ID)
+		stoppedTask, err = handle.WaitTaskDoneOrPausedWithResult(cancelCtx, task.ID)
 	}
 	if err != nil {
-		return errors.Trace(err)
+		// A task that did not succeed comes with an error.
+		return stoppedTask != nil, errors.Trace(err)
 	}
-	if found.State != proto.TaskStateSucceed {
-		return errors.Errorf("auto analyze task %d stopped with state %s", task.ID, found.State)
+	if stoppedTask.State != proto.TaskStateSucceed {
+		return true, errors.Errorf("auto analyze task %d stopped with state %s", task.ID, stoppedTask.State)
 	}
-	return nil
+	return true, nil
+}
+
+// failLeftJobs fails the unfinished jobs that a crashed next-gen DXF service node leaves. The
+// periodic cleanup skips them if the node restarts with the same IP:Port.
+func failLeftJobs(sctx sessionctx.Context, meta *TaskMeta, procID uint64) {
+	is := sctx.GetLatestInfoSchema()
+	dbInfo, dbExists := is.SchemaByID(meta.DBID)
+	tblInfo, tblExists := is.TableInfoByID(meta.TableID)
+	if !dbExists || !tblExists {
+		return
+	}
+	if err := statsautoanalyze.FailUnfinishedAnalyzeJobs(sctx, dbInfo.Name.O, tblInfo.Name.O, procID); err != nil {
+		statslogutil.StatsLogger().Warn("fail the jobs left by an auto analyze task failed",
+			zap.Int64("tableID", meta.TableID), zap.Error(err))
+	}
 }
 
 // cancelTask cancels the task, and tries again on failure until ctx is done.

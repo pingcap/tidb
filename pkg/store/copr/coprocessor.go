@@ -926,8 +926,9 @@ func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error
 			continue
 		}
 		// Skip processes that register server info but cannot receive TiDB RPC,
-		// such as standalone BR.
-		if ser.IsDisableRPC() {
+		// such as standalone BR. Also skip the entries of cross keyspace runtimes:
+		// their address is a node of another keyspace, which runs the request there.
+		if ser.IsDisableRPC() || ser.IsAssumed() {
 			continue
 		}
 
