@@ -19,6 +19,7 @@ use super::batch::{
     BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
     BatchRequestStageMetrics,
 };
+#[cfg(test)]
 use super::BatchCommandRequest;
 use super::Request;
 use super::ResourceControlPatch;
@@ -2311,7 +2312,7 @@ impl KvRpcClient {
             ))
             .await;
         }
-        // Submit synchronously before any `.await` so `BatchCommandRequest` is
+        // Submit synchronously before any `.await` so the encoded request is
         // never captured inside `send_request`'s async Future state machine.
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
             return Box::pin(self.send_unpatched_unary_request(
@@ -2381,7 +2382,7 @@ impl KvRpcClient {
         store_metrics: &StoreMetrics,
     ) -> Option<std::result::Result<BatchCommandSubmission, BatchSubmitWaiting>> {
         let worker = self.batch_worker.as_ref()?;
-        let batch_request = BatchCommandRequest::from_store_request(request, patch)?;
+        let batch_request = super::command::EncodedBatchCommand::from_store_request(request, patch)?;
         Some(worker.try_submit_with_stage_metrics(
             batch_request,
             request.batch_priority(),

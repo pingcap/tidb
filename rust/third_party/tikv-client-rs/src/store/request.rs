@@ -57,7 +57,7 @@ pub fn get_default_request_origin() -> kvrpcpb::RequestOrigin {
         .unwrap_or(kvrpcpb::RequestOrigin::Unknown)
 }
 
-fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
+pub(super) fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
     if context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
         context.request_origin = get_default_request_origin() as i32;
     }
