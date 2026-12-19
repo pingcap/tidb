@@ -147,6 +147,11 @@ impl<'a> UpdateRecords<'a> {
         // place).
         if let TableEntry::Kv(kv) = entry {
             for (value, column) in new.iter_mut().zip(kv.columns()) {
+                // Only a NULL can be a bad NULL: the column's metadata (read
+                // under its lock) is needed for that value alone.
+                if !value.is_null() {
+                    continue;
+                }
                 let column = column.read();
                 crate::bad_null::handle_bad_null(value, &column.field_type, column.name.original(), level, ctx)?;
             }
