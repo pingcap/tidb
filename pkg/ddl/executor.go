@@ -4091,7 +4091,7 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 		return err
 	}
 
-	if oldColName.O == newColName.O {
+	if oldCol.Name.O == newColName.O {
 		return nil
 	}
 	if newColName.L == model.ExtraHandleName.L {
@@ -4106,14 +4106,16 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 		}
 	}
 
-	// Check generated expression.
-	err = checkModifyColumnWithGeneratedColumnsConstraint(allCols, oldColName)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	err = checkDropColumnWithPartitionConstraint(tbl, oldColName)
-	if err != nil {
-		return errors.Trace(err)
+	// Check dependencies only when the column name changes beyond casing.
+	if oldCol.Name.L != newColName.L {
+		err = checkModifyColumnWithGeneratedColumnsConstraint(allCols, oldColName)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		err = checkDropColumnWithPartitionConstraint(tbl, oldColName)
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 
 	newCol := oldCol.Clone()

@@ -421,4 +421,15 @@ func TestExternalWorkloadTTLDDLIntegration(t *testing.T) {
 		tk.MustExec("drop table t")
 		require.Equal(t, []int64{tbl.Meta().ID}, mgr.deletedTTLTables())
 	})
+
+	t.Run("case-only column rename updates ttl metadata", func(t *testing.T) {
+		mgr := &recordingExternalWorkloadManager{role: config.RoleMaster}
+		tk, _ := createTTLExternalWorkloadTestKit(t, mgr)
+
+		tk.MustExec(ttlTableSQL)
+		tk.MustExec("alter table t rename column created_at to Created_At")
+
+		tbl := external.GetTableByName(t, tk, "test", "t")
+		require.Equal(t, "Created_At", tbl.Meta().TTLInfo.ColumnName.O)
+	})
 }
