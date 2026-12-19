@@ -421,7 +421,7 @@ func (sv *SysVar) SetSessionFromHook(s *SessionVars, val string) error {
 			return err
 		}
 	}
-	s.systems[sv.Name] = val
+	s.setSystemVal(sv.Name, val)
 
 	// Call the Set function on all the aliases for this sysVar
 	// Skipping the validation function, and not calling aliases of
@@ -436,7 +436,7 @@ func (sv *SysVar) SetSessionFromHook(s *SessionVars, val string) error {
 					return err
 				}
 			}
-			s.systems[aliasSv.Name] = val
+			s.setSystemVal(aliasSv.Name, val)
 		}
 	}
 	return nil
