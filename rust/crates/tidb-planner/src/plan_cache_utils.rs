@@ -32,11 +32,15 @@ pub fn get_latest_version_from_stats_table(
     table_id: i64,
     opt_objective_determinate: bool,
 ) -> u64 {
-    let Some(statistics) =
-        handle.table_statistics(table_id, || catalog.statistics_schema(table_id))
-    else {
-        return 0;
-    };
+    // Read in place: every execute of a cached plan checks this.
+    handle
+        .with_table_statistics(table_id, || catalog.statistics_schema(table_id), |statistics| {
+            latest_version_of(statistics, opt_objective_determinate)
+        })
+        .unwrap_or(0)
+}
+
+fn latest_version_of(statistics: &tidb_stats::Table, opt_objective_determinate: bool) -> u64 {
     let realtime_row_count = if opt_objective_determinate {
         statistics.hist_coll.analyze_row_count().max(0.0) as i64
     } else {

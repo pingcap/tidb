@@ -15577,6 +15577,7 @@ dependencies = [
 name = "tidb-stats-handle-syncload"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "serde_json",
  "tidb-allocator-stats",
  "tidb-ast",

@@ -118,11 +118,27 @@ pub(crate) struct ClusterStatisticsSource(Arc<SharedStats>);
 
 impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
     fn table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.0
-            .load()
-            .get(&physical_id)
-            .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-            .cloned()
+        self.0.with_loaded_table(physical_id, Arc::clone)
+    }
+
+    fn with_physical_table_stats(
+        &self,
+        physical_id: i64,
+        table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
+        f: &mut dyn FnMut(&tidb_stats::Table),
+    ) -> bool {
+        // A hit is read where the snapshot holds it; only a miss builds or
+        // takes a table.
+        if self.0.with_loaded_table(physical_id, |statistics| f(statistics)).is_some() {
+            return true;
+        }
+        match self.get_physical_table_stats(physical_id, table) {
+            Some(statistics) => {
+                f(&statistics);
+                true
+            }
+            None => false,
+        }
     }
 
     fn get_physical_table_stats(

@@ -208,7 +208,7 @@ fn statements_stay_within_their_lock_budgets() {
 /// Measured 2026-12-19 (238, 987, 1162, 555, 610, 675, 2076, 203 and 370
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 567, 623, 689, 2118, 208, 378];
+const LOCK_BUDGETS: [u64; 9] = [243, 989, 1168, 567, 623, 689, 2118, 206, 376];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):

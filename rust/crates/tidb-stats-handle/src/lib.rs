@@ -141,6 +141,32 @@ impl StatsHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
     }
 
+    /// [`Self::table_statistics`] read in place: `f` over the table, with no
+    /// reference to the view or the table taken.
+    pub fn with_table_statistics<R>(
+        &self,
+        table_id: i64,
+        schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
+        f: impl FnOnce(&tidb_stats::Table) -> R,
+    ) -> Option<R> {
+        let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(view) = view.as_ref() {
+            let mut schema = Some(schema);
+            let mut f = Some(f);
+            let mut result = None;
+            view.with_table(table_id, &mut || schema.take().and_then(|schema| schema()), &mut |table| {
+                result = f.take().map(|f| f(table));
+            });
+            return result;
+        }
+        drop(view);
+        self.values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&table_id)
+            .map(|table| f(table))
+    }
+
     /// Go `Handle.GetPhysicalTableStats`: one table's cached statistics;
     /// `None` is Go's `PseudoTable`. `schema` supplies the `TableInfo` facts a
     /// domain view's cache miss reads, and is not called otherwise.
