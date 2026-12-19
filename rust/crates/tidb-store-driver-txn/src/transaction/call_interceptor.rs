@@ -47,10 +47,22 @@ pub(crate) struct ScanPage {
 /// The transaction's current call and scan-page capture, shared with its
 /// interceptor.
 #[derive(Clone, Default)]
-pub(crate) struct CallSlot {
-    call: Arc<Mutex<Option<tidb_gocontext::Context>>>,
-    pages: Arc<Mutex<Option<Vec<ScanPage>>>>,
-    capturing_pages: Arc<AtomicBool>,
+pub(crate) struct CallSlot(Arc<CallSlotState>);
+
+/// What [`CallSlot`]'s handles share: one allocation per transaction.
+#[derive(Default)]
+pub(crate) struct CallSlotState {
+    call: Mutex<Option<tidb_gocontext::Context>>,
+    pages: Mutex<Option<Vec<ScanPage>>>,
+    capturing_pages: AtomicBool,
+}
+
+impl std::ops::Deref for CallSlot {
+    type Target = CallSlotState;
+
+    fn deref(&self) -> &CallSlotState {
+        &self.0
+    }
 }
 
 impl CallSlot {
