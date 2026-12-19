@@ -4561,6 +4561,9 @@ pub(crate) struct StatementHandles {
     /// A cached DML plan's statement tree, which the funnel hands back for
     /// the plan's next execution to rebind ([`ReturnedStatement`]).
     pub(crate) returned_statement: ReturnedStatement,
+    /// The last statement's per-statement state, which the next statement
+    /// resets in place where nothing else holds it.
+    pub(crate) spent_observation: Option<SpentObservation>,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4597,6 +4600,7 @@ impl Default for StatementHandles {
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
             returned_statement: ReturnedStatement::Off,
+            spent_observation: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
@@ -4625,6 +4629,13 @@ impl StatementHandles {
     }
 }
 
+
+/// The allocations of a finished statement's observation that the next
+/// statement reuses ([`StatementHandles::spent_observation`]).
+pub(crate) struct SpentObservation {
+    pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
+    pub(crate) cop_stats: std::sync::Arc<tidb_executor::statement_cop_stats::StatementCopStats>,
+}
 
 /// The statement tree of a cached DML execution, which Go keeps on its
 /// `PlanCacheStmt` and rebinds for every execution: the execution asks for

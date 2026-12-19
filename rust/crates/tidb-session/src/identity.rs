@@ -2024,7 +2024,7 @@ pub(crate) struct PrivilegeExtras {
     plan_check: tidb_goruntime::sync::Mutex<Option<CachedPlanPrivilegeCheck>>,
     /// The running statement's observation, which the kept plan privilege
     /// check files the tables it checked with.
-    statement_phases: Arc<
+    pub(crate) statement_phases: Arc<
         tidb_goruntime::sync::Mutex<
             Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
         >,

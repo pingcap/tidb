@@ -350,11 +350,18 @@ impl Session {
         // statement's group and plan digest complete them once it is planned.
         // Go `SessionVars.StartTime`, which `DeriveChecker` receives too.
         let start_time = chrono::Utc::now();
-        self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
+        let runaway = tidb_sessionctx::StatementRunaway::new(
             Arc::clone(&normalized),
             digest.shared_str(),
             self.runaway_deriver(&text, start_time),
-        ));
+        );
+        match Arc::get_mut(&mut self.statement_runaway) {
+            Some(slot) => *slot = runaway,
+            None => self.statement_runaway = Arc::new(runaway),
+        }
+        // The previous statement's per-statement state, reset in place where
+        // nothing else holds it any more.
+        let mut spent = self.statement_handles.spent_observation.take();
         self.statement_observation = Some(StatementObservation {
             sql: shared_sql,
             text,
@@ -370,10 +377,9 @@ impl Session {
             original_table_hints: Vec::new(),
             binding: Default::default(),
             kv_exec_counter: Default::default(),
-            cop_stats: Arc::new(
-                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
-                    &ru_details,
-                )),
+            cop_stats: reset_or_new(
+                spent.as_mut().map(|spent| &mut spent.cop_stats),
+                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(&ru_details)),
             ),
             ru_details,
             exec_details,
@@ -381,11 +387,14 @@ impl Session {
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: Arc::new(Mutex::new(StatementPhases {
-                parse,
-                parse_before_start: parse,
-                ..StatementPhases::default()
-            })),
+            phases: reset_or_new(
+                spent.as_mut().map(|spent| &mut spent.phases),
+                Mutex::new(StatementPhases {
+                    parse,
+                    parse_before_start: parse,
+                    ..StatementPhases::default()
+                }),
+            ),
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
@@ -877,9 +886,33 @@ impl Session {
         let Some(observation) = self.statement_observation.take() else {
             return;
         };
+        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, error);
+        // The statement is over: its privilege check's slot lets go of its
+        // phases, and the next statement resets them in place once nothing
+        // else holds them (Go resets its cached `StmtCtx`).
+        *self
+            .privilege_extras
+            .statement_phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.statement_handles.spent_observation = Some(crate::SpentObservation {
+            phases: observation.phases,
+            cop_stats: observation.cop_stats,
+        });
+    }
+
+    fn publish_observation_records(
+        &mut self,
+        observation: &StatementObservation,
+        detached: bool,
+        succeeded: bool,
+        affected_rows: u64,
+        result_rows: i64,
+        error: Option<String>,
+    ) {
         if self.session_extensions.has_stmt_event_listeners() {
             self.extension_statement = Some(crate::extension::StatementFacts::from_observation(
-                &observation,
+                observation,
                 self.prepared_params.as_deref().unwrap_or_default(),
                 affected_rows,
             ));
@@ -929,7 +962,7 @@ impl Session {
         let compiled = phases.compile_finished || phases.execution_started;
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
-            &observation,
+            observation,
             &mut phases,
             elapsed,
             succeeded,
@@ -939,7 +972,7 @@ impl Session {
         );
         // Go `runStmt`'s `logStmt`, which only a compiled statement reaches.
         if compiled {
-            self.log_stmt(&observation);
+            self.log_stmt(observation);
         }
     }
 }
@@ -1639,5 +1672,20 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());
         tagger.encode_tag_with_key(key)
+    }
+}
+
+/// `value` in the previous statement's allocation when nothing else holds it
+/// (Go resets its cached `StmtCtx`), else in a new one.
+fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
+    match previous {
+        Some(previous) => match Arc::get_mut(previous) {
+            Some(slot) => {
+                *slot = value;
+                Arc::clone(previous)
+            }
+            None => Arc::new(value),
+        },
+        None => Arc::new(value),
     }
 }
