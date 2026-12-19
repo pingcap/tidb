@@ -139,7 +139,11 @@ go_test(
     ],
     embed = [":physicalop"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 8,
+=======
+    shard_count = 11,
+>>>>>>> 36e8a30ec43 (planner, executor: avoid the sort for ORDER BY col IS NULL, col and CASE WHEN col IS NULL with an index (#72700))
     deps = [
         "//pkg/expression",
         "//pkg/expression/aggregation",
