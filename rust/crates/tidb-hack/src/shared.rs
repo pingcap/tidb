@@ -126,6 +126,27 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
 
 #[cfg(test)]
 mod tests {
+    /// `unique_mut` writes through a sole holder, refuses while another
+    /// strong or weak reference exists, and allows again once it is gone.
+    #[test]
+    fn unique_mut_is_get_mut_without_its_swap() {
+        let mut only = std::sync::Arc::new(1);
+        *super::unique_mut(&mut only).unwrap() += 1;
+        assert_eq!(*only, 2);
+        let other = std::sync::Arc::clone(&only);
+        assert!(super::unique_mut(&mut only).is_none());
+        drop(other);
+        let weak = std::sync::Arc::downgrade(&only);
+        assert!(super::unique_mut(&mut only).is_none());
+        drop(weak);
+        *super::unique_mut(&mut only).unwrap() += 1;
+        assert_eq!(*only, 3);
+        // Another thread's last clone dropped: its writes are seen.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mine = std::sync::Arc::clone(&shared);
+        std::thread::spawn(move || shared.lock().unwrap().push(7)).join().unwrap();
+        assert_eq!(super::unique_mut(&mut mine).unwrap().get_mut().unwrap(), &[7]);
+    }
     use super::Shared;
 
     #[test]
@@ -141,6 +162,27 @@ mod tests {
         let before = std::ptr::from_ref(&*only);
         only.push(2);
         assert_eq!(std::ptr::from_ref(&*only), before, "a sole holder writes in place");
+    }
+}
+
+/// `Arc::get_mut` decided by two loads: a holder of `&mut Arc<T>` whose
+/// allocation has one strong reference and no `Weak` is its only holder, and
+/// no other can appear (a clone or a downgrade needs a reference this one
+/// excludes). `Arc::get_mut` proves the same with a compare-and-swap on the
+/// weak count, which a statement context paid once per reused cell.
+/// Allocations that do have a `Weak` take `Arc::get_mut`.
+pub fn unique_mut<T: ?Sized>(arc: &mut Arc<T>) -> Option<&mut T> {
+    if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
+        // The last other holder's drop (a release decrement) happens before
+        // this holder's writes, as `Arc::get_mut`'s acquire orders it.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        debug_assert!(Arc::get_mut(arc).is_some(), "unique_mut on a shared Arc");
+        // SAFETY: the counts above make `arc` the allocation's only
+        // reference, strong or weak, and the `&mut` borrow keeps it so for the
+        // returned borrow's lifetime: no other thread can read or write `T`.
+        Some(unsafe { &mut *Arc::as_ptr(arc).cast_mut() })
+    } else {
+        Arc::get_mut(arc)
     }
 }
 

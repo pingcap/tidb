@@ -866,7 +866,7 @@ impl CachedStmtCtx {
             None => RecycleTarget(None),
         };
         if let Some(mut arc_data) = recycled {
-            if let Some(data) = Arc::get_mut(&mut arc_data) {
+            if let Some(data) = tidb_hack::shared::unique_mut(&mut arc_data) {
                 data.reset_for_reuse(
                     division_by_zero,
                     truncate,
@@ -1013,36 +1013,37 @@ fn empty_cached_tables() -> tidb_tblctx::temporary_table::CachedTables {
     EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
-fn reuse_arc<T: Default>(slot: &mut Arc<T>, reset: impl FnOnce(&mut T)) -> Arc<T> {
-    if let Some(inner) = Arc::get_mut(slot) {
-        reset(inner);
-        Arc::clone(slot)
-    } else {
-        Arc::default()
+
+/// A reusable cell reset in place: it keeps its allocation when this context
+/// alone holds it (two loads, no reference-count write), else it is replaced.
+fn reset_arc<T: Default>(slot: &mut Arc<T>, reset: impl FnOnce(&mut T)) {
+    match tidb_hack::shared::unique_mut(slot) {
+        Some(inner) => reset(inner),
+        None => *slot = Arc::default(),
     }
 }
 
-fn reuse_atomic_bool(slot: &mut Arc<AtomicBool>) -> Arc<AtomicBool> {
-    reuse_arc(slot, |b| *b.get_mut() = false)
+fn reset_atomic_bool(slot: &mut Arc<AtomicBool>) {
+    reset_arc(slot, |b| *b.get_mut() = false);
 }
 
-fn reuse_atomic_u64(slot: &mut Arc<AtomicU64>) -> Arc<AtomicU64> {
-    reuse_arc(slot, |v| *v.get_mut() = 0)
+fn reset_atomic_u64(slot: &mut Arc<AtomicU64>) {
+    reset_arc(slot, |v| *v.get_mut() = 0);
 }
 
-fn reuse_mutex_vec<T>(slot: &mut Arc<Mutex<Vec<T>>>) -> Arc<Mutex<Vec<T>>> {
-    reuse_arc(slot, |m| {
+fn reset_mutex_vec<T>(slot: &mut Arc<Mutex<Vec<T>>>) {
+    reset_arc(slot, |m| {
         m.get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-    })
+    });
 }
 
-fn reuse_mutex_option<T>(slot: &mut Arc<Mutex<Option<T>>>) -> Arc<Mutex<Option<T>>> {
-    reuse_arc(slot, |m| {
+fn reset_mutex_option<T>(slot: &mut Arc<Mutex<Option<T>>>) {
+    reset_arc(slot, |m| {
         *m.get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    })
+    });
 }
 
 struct ReusableStmtCells {
@@ -1185,7 +1186,7 @@ impl Drop for StmtContext {
         else {
             return;
         };
-        if let Some(data) = Arc::get_mut(&mut self.0) {
+        if let Some(data) = tidb_hack::shared::unique_mut(&mut self.0) {
             data.clear_for_pool();
             pool.return_slot(slot_idx, Arc::clone(&self.0));
         }
@@ -3070,92 +3071,95 @@ impl StmtContextData {
     /// Reclaims uniquely-owned internal `Arc` cells in place for reuse,
     /// allocating a fresh cell for any field whose inner `Arc` is still shared
     /// externally.
-    fn take_reusable_cells(&mut self) -> ReusableStmtCells {
-        ReusableStmtCells {
-            warnings: reuse_mutex_vec(&mut self.warnings),
-            extra_warnings: reuse_mutex_vec(&mut self.extra_warnings),
-            message: reuse_arc(&mut self.message, |m| {
-                m.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }),
-            block_as_names: reuse_mutex_vec(&mut self.block_as_names),
-            mem_table_retrieval: reuse_arc(&mut self.mem_table_retrieval, |lock| {
-                let _ = lock.take();
-            }),
-            show_retrieval: reuse_arc(&mut self.show_retrieval, |s| s.clear()),
-            cop_batch_warnings: reuse_mutex_vec(&mut self.cop_batch_warnings),
-            cop_eval_depth: reuse_arc(&mut self.cop_eval_depth, |d| *d.get_mut() = 0),
-            used_stats_info: reuse_arc(&mut self.used_stats_info, |m| {
-                m.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }),
-            index_force: reuse_atomic_bool(&mut self.index_force),
-            statement_priority: reuse_arc(&mut self.statement_priority, |p| {
-                *p.get_mut() = priority_code(tidb_ast::StatementPriority::None);
-            }),
-            stmt_safe_ts: reuse_arc(&mut self.stmt_safe_ts, |lock| {
-                let _ = lock.take();
-            }),
-            current_insert_values: reuse_mutex_option(&mut self.current_insert_values),
-            rand_seeded: reuse_arc(&mut self.rand_seeded, |m| {
-                m.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }),
-            given_insert_id: reuse_atomic_u64(&mut self.given_insert_id),
-            reserved_row_id_alloc: reuse_arc(&mut self.reserved_row_id_alloc, |m| {
-                m.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reset(0, 0);
-            }),
-            fk_cascades: reuse_atomic_bool(&mut self.fk_cascades),
-            in_handle_foreign_key_trigger: reuse_atomic_bool(
-                &mut self.in_handle_foreign_key_trigger,
-            ),
-            updated_rows: reuse_atomic_u64(&mut self.updated_rows),
-            plans_fk_cascade: reuse_atomic_bool(&mut self.plans_fk_cascade),
-            affected_rows: reuse_atomic_u64(&mut self.affected_rows),
-            is_tiflash: reuse_atomic_bool(&mut self.is_tiflash),
-            fts_function_is_used: reuse_atomic_bool(&mut self.fts_function_is_used),
-            dynamic_prune_disabled: reuse_atomic_bool(&mut self.dynamic_prune_disabled),
-            ddl_query_rewrite: reuse_mutex_option(&mut self.ddl_query_rewrite),
-            hypo_tiflash_replica_writes: reuse_mutex_vec(&mut self.hypo_tiflash_replica_writes),
-            hypo_index_writes: reuse_mutex_option(&mut self.hypo_index_writes),
-            allocator_runtime_stats: reuse_mutex_option(&mut self.allocator_runtime_stats),
-            alternative_logical_plan_signals: reuse_arc(
-                &mut self.alternative_logical_plan_signals,
-                |signals| *signals = tidb_exprctx::context::AlternativeLogicalPlanSignals::default(),
-            ),
-            sync_stats_failed: reuse_atomic_bool(&mut self.sync_stats_failed),
-            operator_num: reuse_atomic_u64(&mut self.operator_num),
-            table_runtime_statistics: reuse_arc(&mut self.table_runtime_statistics, |m| {
-                m.get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }),
-            skip_plan_cache_reason: reuse_mutex_option(&mut self.skip_plan_cache_reason),
-            range_fallback: reuse_arc(&mut self.range_fallback, |lock| {
-                let _ = lock.take();
-            }),
-            pending_statistics_load: reuse_mutex_option(&mut self.pending_statistics_load),
-            has_physical_table_reader: reuse_atomic_bool(&mut self.has_physical_table_reader),
-            chunk_alloc_valid: reuse_atomic_bool(&mut self.chunk_alloc_valid),
-            cop_warnings: self.cop_warnings.reuse_or_new(),
-            cop_lite_worker: reuse_atomic_bool(&mut self.cop_lite_worker),
-            paging_size_bytes: reuse_arc(&mut self.paging_size_bytes, |cell| *cell = OnceLock::new()),
-            // The statement installs its own budget (`with_keys_read`); until
-            // then the previous statement's counter stands in, unlimited,
-            // instead of a new one allocated only to be replaced.
-            keys_read: {
-                let counter = self.keys_read.counter();
-                if Arc::strong_count(&counter) == 2 {
-                    counter.store(0, Ordering::Relaxed);
-                }
-                KeysReadBudget::new(counter, 0)
-            },
+    /// The reusable cells reset where they are: a cell this context alone
+    /// holds is cleared in place, one shared with a holder that outlived the
+    /// statement is replaced by a fresh one.
+    fn reset_cells_in_place(&mut self) {
+        reset_mutex_vec(&mut self.warnings);
+        reset_mutex_vec(&mut self.extra_warnings);
+        reset_arc(&mut self.message, |m| {
+            m.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        });
+        reset_mutex_vec(&mut self.block_as_names);
+        reset_arc(&mut self.mem_table_retrieval, |lock| {
+            let _ = lock.take();
+        });
+        reset_arc(&mut self.show_retrieval, |s| s.clear());
+        reset_mutex_vec(&mut self.cop_batch_warnings);
+        reset_arc(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
+        reset_arc(&mut self.used_stats_info, |m| {
+            m.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        });
+        reset_atomic_bool(&mut self.index_force);
+        reset_arc(&mut self.statement_priority, |p| {
+            *p.get_mut() = priority_code(tidb_ast::StatementPriority::None);
+        });
+        reset_arc(&mut self.stmt_safe_ts, |lock| {
+            let _ = lock.take();
+        });
+        reset_mutex_option(&mut self.current_insert_values);
+        reset_arc(&mut self.rand_seeded, |m| {
+            m.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        });
+        reset_atomic_u64(&mut self.given_insert_id);
+        reset_arc(&mut self.reserved_row_id_alloc, |m| {
+            m.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset(0, 0);
+        });
+        reset_atomic_bool(&mut self.fk_cascades);
+        reset_atomic_bool(
+            &mut self.in_handle_foreign_key_trigger,
+        );
+        reset_atomic_u64(&mut self.updated_rows);
+        reset_atomic_bool(&mut self.plans_fk_cascade);
+        reset_atomic_u64(&mut self.affected_rows);
+        reset_atomic_bool(&mut self.is_tiflash);
+        reset_atomic_bool(&mut self.fts_function_is_used);
+        reset_atomic_bool(&mut self.dynamic_prune_disabled);
+        reset_mutex_option(&mut self.ddl_query_rewrite);
+        reset_mutex_vec(&mut self.hypo_tiflash_replica_writes);
+        reset_mutex_option(&mut self.hypo_index_writes);
+        reset_mutex_option(&mut self.allocator_runtime_stats);
+        reset_arc(
+            &mut self.alternative_logical_plan_signals,
+            |signals| *signals = tidb_exprctx::context::AlternativeLogicalPlanSignals::default(),
+        );
+        reset_atomic_bool(&mut self.sync_stats_failed);
+        reset_atomic_u64(&mut self.operator_num);
+        reset_arc(&mut self.table_runtime_statistics, |m| {
+            m.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        });
+        reset_mutex_option(&mut self.skip_plan_cache_reason);
+        reset_arc(&mut self.range_fallback, |lock| {
+            let _ = lock.take();
+        });
+        reset_mutex_option(&mut self.pending_statistics_load);
+        reset_atomic_bool(&mut self.has_physical_table_reader);
+        reset_atomic_bool(&mut self.chunk_alloc_valid);
+        if !self.cop_warnings.try_reset_in_place() {
+            self.cop_warnings = WarningCollector::new();
         }
+        reset_atomic_bool(&mut self.cop_lite_worker);
+        reset_arc(&mut self.paging_size_bytes, |cell| *cell = OnceLock::new());
+        // The statement installs its own budget (`with_keys_read`); until
+        // then the previous statement's counter stands in, unlimited,
+        // instead of a new one allocated only to be replaced.
+        self.keys_read = {
+            let counter = self.keys_read.counter();
+            if Arc::strong_count(&counter) == 2 {
+                counter.store(0, Ordering::Relaxed);
+            }
+            KeysReadBudget::new(counter, 0)
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3170,21 +3174,12 @@ impl StmtContextData {
         memory: StatementMemory,
         session: StmtContextSessionState,
     ) {
-        let cells = self.take_reusable_cells();
-        let mut rebuilt = StmtContext::build_data(
-            cells,
-            division_by_zero,
-            truncate,
-            strict,
-            ignore_err,
-            memory,
-            session,
-        );
-        rebuilt.statement_class = statement_class;
+        self.reset_cells_in_place();
+        self.reset_fields(division_by_zero, truncate, strict, ignore_err, memory, session);
+        self.statement_class = statement_class;
         if !matches!(statement_class, StatementClass::Select) {
-            rebuilt.set_strict_sql_mode(strict_sql_mode);
+            self.set_strict_sql_mode(strict_sql_mode);
         }
-        *self = rebuilt;
     }
 
     /// Releases every external statement-scoped resource immediately when a
@@ -3245,39 +3240,39 @@ impl StmtContextData {
         self.rpc_interceptor = Default::default();
         self.explain_table_hints.clear();
         self.ddl_trace_id.clear();
-        if let Some(lock) = Arc::get_mut(&mut self.mem_table_retrieval) {
+        if let Some(lock) = tidb_hack::shared::unique_mut(&mut self.mem_table_retrieval) {
             let _ = lock.take();
         }
-        if let Some(show) = Arc::get_mut(&mut self.show_retrieval) {
+        if let Some(show) = tidb_hack::shared::unique_mut(&mut self.show_retrieval) {
             show.clear();
         }
-        if let Some(m) = Arc::get_mut(&mut self.used_stats_info) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.used_stats_info) {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
-        if let Some(m) = Arc::get_mut(&mut self.current_insert_values) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.current_insert_values) {
             *m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        if let Some(m) = Arc::get_mut(&mut self.table_runtime_statistics) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.table_runtime_statistics) {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
-        if let Some(m) = Arc::get_mut(&mut self.pending_statistics_load) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.pending_statistics_load) {
             *m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        if let Some(m) = Arc::get_mut(&mut self.allocator_runtime_stats) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.allocator_runtime_stats) {
             *m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        if let Some(m) = Arc::get_mut(&mut self.hypo_index_writes) {
+        if let Some(m) = tidb_hack::shared::unique_mut(&mut self.hypo_index_writes) {
             *m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
-        if let Some(lock) = Arc::get_mut(&mut self.range_fallback) {
+        if let Some(lock) = tidb_hack::shared::unique_mut(&mut self.range_fallback) {
             let _ = lock.take();
         }
         let _ = self.cop_warnings.try_reset_in_place();
@@ -4802,6 +4797,268 @@ use tidb_util::misc::{SequenceSchema, SequenceTable};
 /// returned in this session, which `LASTVAL` reads back.
 pub type SequenceState = Arc<Mutex<HashMap<i64, i64>>>;
 
+/// Go `ResetContextOfStmt`'s statement context, field by field, written
+/// once: it defines [`StmtContext::build_data`] (a struct literal, so a field
+/// missing here does not compile) and [`StmtContextData::reset_fields`],
+/// which assigns the same values in place. A pooled context is reset in
+/// place: no ~2 KB context is built, moved over the old one and the old one
+/// dropped whole, and its reusable cells keep their allocations.
+macro_rules! statement_context_fields {
+    (
+        params($cells:ident, $division_by_zero:ident, $truncate:ident, $strict:ident, $ignore_err:ident, $memory:ident, $session:ident),
+        cells[$($cell:ident),* $(,)?],
+        fields{$($field:ident : $value:expr),* $(,)?}
+    ) => {
+        impl StmtContext {
+            fn build_data(
+                $cells: ReusableStmtCells,
+                $division_by_zero: ErrorLevel,
+                $truncate: ErrorLevel,
+                $strict: bool,
+                $ignore_err: bool,
+                $memory: StatementMemory,
+                $session: StmtContextSessionState,
+            ) -> StmtContextData {
+                StmtContextData {
+                    $($cell: $cells.$cell,)*
+                    $($field: $value,)*
+                }
+            }
+        }
+
+        impl StmtContextData {
+            /// [`StmtContext::build_data`]'s values for every field but the
+            /// reusable cells, assigned in place.
+            fn reset_fields(
+                &mut self,
+                $division_by_zero: ErrorLevel,
+                $truncate: ErrorLevel,
+                $strict: bool,
+                $ignore_err: bool,
+                $memory: StatementMemory,
+                $session: StmtContextSessionState,
+            ) {
+                $(self.$field = $value;)*
+            }
+        }
+    };
+}
+
+statement_context_fields! {
+    params(cells, division_by_zero, truncate, strict, ignore_err, memory, session),
+    cells[
+        warnings,
+        extra_warnings,
+        message,
+        block_as_names,
+        mem_table_retrieval,
+        show_retrieval,
+        cop_batch_warnings,
+        cop_eval_depth,
+        used_stats_info,
+        index_force,
+        paging_size_bytes,
+        statement_priority,
+        stmt_safe_ts,
+        current_insert_values,
+        rand_seeded,
+        given_insert_id,
+        reserved_row_id_alloc,
+        fk_cascades,
+        in_handle_foreign_key_trigger,
+        updated_rows,
+        plans_fk_cascade,
+        affected_rows,
+        is_tiflash,
+        fts_function_is_used,
+        keys_read,
+        dynamic_prune_disabled,
+        ddl_query_rewrite,
+        hypo_tiflash_replica_writes,
+        hypo_index_writes,
+        allocator_runtime_stats,
+        alternative_logical_plan_signals,
+        sync_stats_failed,
+        operator_num,
+        table_runtime_statistics,
+        skip_plan_cache_reason,
+        range_fallback,
+        pending_statistics_load,
+        has_physical_table_reader,
+        chunk_alloc_valid,
+        cop_warnings,
+        cop_lite_worker,
+    ],
+    fields{
+            enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
+            handles: session.handles,
+            mpp_query_info: session.mpp_query_info,
+            mpp_server_id: session.mpp_server_id,
+            tiflash_compute_dispatch_policy: session.tiflash_compute_dispatch_policy,
+            allow_tiflash_fallback: session.allow_tiflash_fallback,
+            client_error_count: 0,
+            client_warning_count: 0,
+            context_id: NEXT_STATEMENT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            in_explain_stmt: false,
+            in_explain_analyze_stmt: false,
+            explain_format: None,
+            explain_table_hints: Vec::new(),
+            runaway: session.runaway,
+            shared: session.shared,
+            breakpoint_notify_func: session.breakpoint_notify_func,
+            division_by_zero: division_by_zero,
+            bad_null: if strict {
+                ErrorLevel::Error
+            } else {
+                ErrorLevel::Warn
+            },
+            strict_not_null_check: true,
+            truncate: truncate,
+            strict: strict,
+            ignore_err: ignore_err,
+            string_type_flags: tidb_datatype::ConversionFlags::default(),
+            reorg: false,
+            current_db: None,
+            current_user: None,
+            auth_plugin: std::borrow::Cow::Borrowed(""),
+            connection_info: None,
+            active_roles: None,
+            login_user: None,
+            table_lock_context: None,
+            connection_id: None,
+            selected_lock_keys: None,
+            statement_clock: None,
+            statement_timestamp: None,
+            time_zone: None,
+            resource_group_name: session.resource_group_name,
+            request_source: tidb_kv::RequestSource::default(),
+            replica_read: ReplicaReadType::Leader,
+            read_replica_scope: None,
+            is_staleness: false,
+            not_fill_cache: false,
+            tiflash_replica_read: tidb_tiflash::get_tiflash_replica_read_by_str(
+                tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
+            ),
+            isolation_read_engines: session.isolation_read_engines,
+            tiflash_engine_removed_due_to_strict_sql_mode: false,
+            select_limit: session.select_limit,
+            point_plan_val: session.point_plan_val,
+            connection_charset: session.connection_charset,
+            connection_collation: session.connection_collation,
+            default_collation_for_utf8mb4: session.default_collation_for_utf8mb4,
+            dynamic_privilege: session.dynamic_privilege,
+            schema_read_only_write: session.schema_read_only_write,
+            sequence_read_only_check: session.sequence_read_only_check,
+            view_definer_privilege: session.view_definer_privilege,
+            session_privilege: session.session_privilege,
+            plan_privilege_check: None,
+            mdl_related_table: session.mdl_related_table,
+            locked_tables: session.locked_tables,
+            protected_table_mode: None,
+            new_collation_enabled: tidb_datatype::new_collation_enabled(),
+            user_vars: None,
+            prepared_params: None,
+            prepared_execution: false,
+            readonly_user_vars: empty_string_set(),
+            prev_last_insert_id: 0,
+            prev_row_count: 0,
+            last_found_rows: None,
+            client_found_rows: false,
+            current_tso: session.current_tso,
+            staged_writes: session.staged_writes,
+            txn_temporary_tables: session.txn_temporary_tables,
+            txn_cached_tables: session.txn_cached_tables,
+            temporary_table_data: session.temporary_table_data,
+            txn_store: session.txn_store,
+            for_update_store: None,
+            auto_increment_step: (1, 1),
+            primary_key_required: false,
+            foreign_key_checks: true,
+            enable_check_constraint: false,
+            enable_mview: false,
+            placement_mode_ignore: false,
+            lock_unchanged_keys: tidb_vardef::defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS,
+            rc_check_ts: false,
+            txn_plan_advisor: None,
+            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
+            tiflash_cluster_info: None,
+            weak_consistency: false,
+            row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
+            query_cop_store_limiter: None,
+            pessimistic_lazy_dup_check: false,
+            pessimistic_transaction: false,
+            in_transaction: false,
+            txn_is_explicit: false,
+            // Go `vardef.DefTiDBRedactLog`.
+            optimistic_transaction: false,
+            pessimistic_check_in_prewrite: false,
+            enable_mutation_checker: false,
+            constraint_check_in_place: false,
+            allow_remove_auto_inc: false,
+            clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode(
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_CLUSTERED_INDEX,
+            ),
+            shard_row_id_bits: 0,
+            pre_split_regions: 0,
+            cartesian_join_order_threshold:
+                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
+            in_mview_maintenance: false,
+            in_restricted_sql: false,
+            mlog_commit_ts_estimation: None,
+            index_lookup_push_down_session:
+                IndexLookupPushDownSession::default(),
+            latest_info_schema: None,
+            hypo_indexes: None,
+            hypo_tiflash_replicas: None,
+            optimizer_cost_env: None,
+            cost_session: CostSessionValues::default(),
+            concurrency: ExecutorConcurrency::default(),
+            // Go `vardef.DefTiDBEnableIndexMerge = true`.
+            index_merge: true,
+            no_index_merge_hint: false,
+            publish_brief_binary_plan: true,
+            in_execute: false,
+            cached_plan_digest: None,
+            kv_exec_counter: session.kv_exec_counter,
+            rpc_interceptor: Default::default(),
+            expr_pushdown_blacklist: empty_pushdown_blacklist(),
+            disabled_logical_rules: empty_string_set(),
+            sequences: session.sequences,
+            memory: StatementMemorySlot(Some(memory)),
+            ddl_sql_mode: session.ddl_sql_mode,
+            ddl_query: String::new(),
+            ddl_cdc_write_source: 0,
+            ddl_enable_row_level_checksum: false,
+            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
+            ddl_reorg_priority: 1,
+            ddl_session_alias: String::new(),
+            ddl_trace_id: Vec::new(),
+            ddl_reorg_vars: None,
+            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
+            stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
+            enable_mpp_shared_cte_execution: false,
+            skip_cte_consumer_counts: false,
+            enable_correlate_subquery: false,
+            allow_in_subq_to_join_and_agg: true,
+            max_execution_time_ms: 0,
+            dml_max_execution_time_ms: 0,
+            dml_timeout_exempt: DmlTimeoutExempt::default(),
+            column_stats_usage: None,
+            index_usage_collector: None,
+            executor_runtime_stats_source: None,
+            explain_target_memory: None,
+            ruv2_metrics: None,
+            table_delta: None,
+            non_prepared_plan_cache: false,
+            always_warn_skip_plan_cache: false,
+
+            statement_class: StatementClass::Other,
+            chunk_allocator: None,
+            result_write_chunk: None,
+            vars: statement_default_vars(),
+    }
+}
+
 impl StmtContext {
     /// The same owner supplies declared types to planning and values to execution.
     pub fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
@@ -4845,225 +5102,6 @@ impl StmtContext {
     /// `cachedStmtCtx[2]` reuse are guaranteed by the compiler to reset every
     /// field.
     #[allow(clippy::too_many_arguments)]
-    fn build_data(
-        cells: ReusableStmtCells,
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
-        strict: bool,
-        ignore_err: bool,
-        memory: StatementMemory,
-        session: StmtContextSessionState,
-    ) -> StmtContextData {
-        StmtContextData {
-            enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
-            handles: session.handles,
-            mpp_query_info: session.mpp_query_info,
-            mpp_server_id: session.mpp_server_id,
-            tiflash_compute_dispatch_policy: session.tiflash_compute_dispatch_policy,
-            allow_tiflash_fallback: session.allow_tiflash_fallback,
-            client_error_count: 0,
-            client_warning_count: 0,
-            context_id: NEXT_STATEMENT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
-            warnings: cells.warnings,
-            extra_warnings: cells.extra_warnings,
-            message: cells.message,
-            in_explain_stmt: false,
-            in_explain_analyze_stmt: false,
-            explain_format: None,
-            explain_table_hints: Vec::new(),
-            block_as_names: cells.block_as_names,
-            mem_table_retrieval: cells.mem_table_retrieval,
-            show_retrieval: cells.show_retrieval,
-            cop_batch_warnings: cells.cop_batch_warnings,
-            cop_eval_depth: cells.cop_eval_depth,
-            used_stats_info: cells.used_stats_info,
-            runaway: session.runaway,
-            index_force: cells.index_force,
-            shared: session.shared,
-            breakpoint_notify_func: session.breakpoint_notify_func,
-            division_by_zero,
-            bad_null: if strict {
-                ErrorLevel::Error
-            } else {
-                ErrorLevel::Warn
-            },
-            strict_not_null_check: true,
-            truncate,
-            strict,
-            ignore_err,
-            string_type_flags: tidb_datatype::ConversionFlags::default(),
-            reorg: false,
-            current_db: None,
-            current_user: None,
-            auth_plugin: std::borrow::Cow::Borrowed(""),
-            connection_info: None,
-            active_roles: None,
-            login_user: None,
-            table_lock_context: None,
-            connection_id: None,
-            selected_lock_keys: None,
-            statement_clock: None,
-            statement_timestamp: None,
-            time_zone: None,
-            resource_group_name: session.resource_group_name,
-            paging_size_bytes: cells.paging_size_bytes,
-            request_source: tidb_kv::RequestSource::default(),
-            replica_read: ReplicaReadType::Leader,
-            read_replica_scope: None,
-            is_staleness: false,
-            statement_priority: cells.statement_priority,
-            not_fill_cache: false,
-            tiflash_replica_read: tidb_tiflash::get_tiflash_replica_read_by_str(
-                tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
-            ),
-            isolation_read_engines: session.isolation_read_engines,
-            tiflash_engine_removed_due_to_strict_sql_mode: false,
-            select_limit: session.select_limit,
-            point_plan_val: session.point_plan_val,
-            connection_charset: session.connection_charset,
-            connection_collation: session.connection_collation,
-            default_collation_for_utf8mb4: session.default_collation_for_utf8mb4,
-            dynamic_privilege: session.dynamic_privilege,
-            schema_read_only_write: session.schema_read_only_write,
-            sequence_read_only_check: session.sequence_read_only_check,
-            view_definer_privilege: session.view_definer_privilege,
-            session_privilege: session.session_privilege,
-            plan_privilege_check: None,
-            mdl_related_table: session.mdl_related_table,
-            stmt_safe_ts: cells.stmt_safe_ts,
-            locked_tables: session.locked_tables,
-            protected_table_mode: None,
-            new_collation_enabled: tidb_datatype::new_collation_enabled(),
-            user_vars: None,
-            prepared_params: None,
-            prepared_execution: false,
-            readonly_user_vars: empty_string_set(),
-            current_insert_values: cells.current_insert_values,
-            rand_seeded: cells.rand_seeded,
-            prev_last_insert_id: 0,
-            prev_row_count: 0,
-            last_found_rows: None,
-            client_found_rows: false,
-            current_tso: session.current_tso,
-            staged_writes: session.staged_writes,
-            txn_temporary_tables: session.txn_temporary_tables,
-            txn_cached_tables: session.txn_cached_tables,
-            temporary_table_data: session.temporary_table_data,
-            txn_store: session.txn_store,
-            for_update_store: None,
-            given_insert_id: cells.given_insert_id,
-            reserved_row_id_alloc: cells.reserved_row_id_alloc,
-            auto_increment_step: (1, 1),
-            primary_key_required: false,
-            foreign_key_checks: true,
-            enable_check_constraint: false,
-            enable_mview: false,
-            placement_mode_ignore: false,
-            lock_unchanged_keys: tidb_vardef::defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS,
-            rc_check_ts: false,
-            txn_plan_advisor: None,
-            tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
-            tiflash_cluster_info: None,
-            weak_consistency: false,
-            row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
-            query_cop_store_limiter: None,
-            pessimistic_lazy_dup_check: false,
-            pessimistic_transaction: false,
-            in_transaction: false,
-            txn_is_explicit: false,
-            // Go `vardef.DefTiDBRedactLog`.
-            fk_cascades: cells.fk_cascades,
-            in_handle_foreign_key_trigger: cells.in_handle_foreign_key_trigger,
-            updated_rows: cells.updated_rows,
-            plans_fk_cascade: cells.plans_fk_cascade,
-            affected_rows: cells.affected_rows,
-            optimistic_transaction: false,
-            pessimistic_check_in_prewrite: false,
-            enable_mutation_checker: false,
-            constraint_check_in_place: false,
-            allow_remove_auto_inc: false,
-            clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode(
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_CLUSTERED_INDEX,
-            ),
-            shard_row_id_bits: 0,
-            pre_split_regions: 0,
-            cartesian_join_order_threshold:
-                tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
-            in_mview_maintenance: false,
-            in_restricted_sql: false,
-            mlog_commit_ts_estimation: None,
-            index_lookup_push_down_session:
-                IndexLookupPushDownSession::default(),
-            latest_info_schema: None,
-            hypo_indexes: None,
-            hypo_tiflash_replicas: None,
-            optimizer_cost_env: None,
-            cost_session: CostSessionValues::default(),
-            concurrency: ExecutorConcurrency::default(),
-            // Go `vardef.DefTiDBEnableIndexMerge = true`.
-            index_merge: true,
-            no_index_merge_hint: false,
-            publish_brief_binary_plan: true,
-            in_execute: false,
-            cached_plan_digest: None,
-            is_tiflash: cells.is_tiflash,
-            fts_function_is_used: cells.fts_function_is_used,
-            kv_exec_counter: session.kv_exec_counter,
-            rpc_interceptor: Default::default(),
-            keys_read: cells.keys_read,
-            expr_pushdown_blacklist: empty_pushdown_blacklist(),
-            disabled_logical_rules: empty_string_set(),
-            dynamic_prune_disabled: cells.dynamic_prune_disabled,
-            sequences: session.sequences,
-            memory: StatementMemorySlot(Some(memory)),
-            ddl_sql_mode: session.ddl_sql_mode,
-            ddl_query: String::new(),
-            ddl_query_rewrite: cells.ddl_query_rewrite,
-            hypo_tiflash_replica_writes: cells.hypo_tiflash_replica_writes,
-            hypo_index_writes: cells.hypo_index_writes,
-            allocator_runtime_stats: cells.allocator_runtime_stats,
-            ddl_cdc_write_source: 0,
-            ddl_enable_row_level_checksum: false,
-            // Go initializes `DDLReorgPriority` to `kv.PriorityLow`.
-            ddl_reorg_priority: 1,
-            ddl_session_alias: String::new(),
-            ddl_trace_id: Vec::new(),
-            ddl_reorg_vars: None,
-            stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
-            stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
-            enable_mpp_shared_cte_execution: false,
-            skip_cte_consumer_counts: false,
-            enable_correlate_subquery: false,
-            alternative_logical_plan_signals: cells.alternative_logical_plan_signals,
-            allow_in_subq_to_join_and_agg: true,
-            max_execution_time_ms: 0,
-            dml_max_execution_time_ms: 0,
-            dml_timeout_exempt: DmlTimeoutExempt::default(),
-            sync_stats_failed: cells.sync_stats_failed,
-            operator_num: cells.operator_num,
-            column_stats_usage: None,
-            index_usage_collector: None,
-            executor_runtime_stats_source: None,
-            explain_target_memory: None,
-            ruv2_metrics: None,
-            table_delta: None,
-            table_runtime_statistics: cells.table_runtime_statistics,
-            skip_plan_cache_reason: cells.skip_plan_cache_reason,
-            non_prepared_plan_cache: false,
-            always_warn_skip_plan_cache: false,
-
-            range_fallback: cells.range_fallback,
-            pending_statistics_load: cells.pending_statistics_load,
-            statement_class: StatementClass::Other,
-            has_physical_table_reader: cells.has_physical_table_reader,
-            chunk_alloc_valid: cells.chunk_alloc_valid,
-            chunk_allocator: None,
-            result_write_chunk: None,
-            cop_warnings: cells.cop_warnings,
-            cop_lite_worker: cells.cop_lite_worker,
-            vars: statement_default_vars(),
-        }
-    }
 
     /// Initializes common state once. Query/DML constructors resolve error
     /// policy, and callers supply the statement's memory-lifetime owner.
@@ -7635,7 +7673,7 @@ impl StmtContext {
     ) -> Self {
         let code = priority_code(statement_priority);
         // The pooled cell, set in place unless another context shares it.
-        match Arc::get_mut(&mut self.statement_priority) {
+        match tidb_hack::shared::unique_mut(&mut self.statement_priority) {
             Some(cell) => *cell.get_mut() = code,
             None => self.statement_priority = Arc::new(std::sync::atomic::AtomicU8::new(code)),
         }
@@ -10217,7 +10255,7 @@ mod tests {
         shared.set_short_point_get(true);
         shared.set_preserve_found_rows(true);
 
-        Arc::get_mut(&mut shared).unwrap().reset_in_place();
+        tidb_hack::shared::unique_mut(&mut shared).unwrap().reset_in_place();
         assert_eq!(Arc::as_ptr(&shared), ptr);
         assert!(!shared.ignore_calc_found_rows());
         assert_eq!(shared.found_rows(), None);
