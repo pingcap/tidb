@@ -566,9 +566,16 @@ impl TxnManager {
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
         internal: bool,
     ) {
+        // The default group (nearly every statement's) is not copied.
+        let owned_group = |group: &str| -> std::borrow::Cow<'static, str> {
+            match group {
+                "default" => std::borrow::Cow::Borrowed("default"),
+                group => std::borrow::Cow::Owned(group.to_owned()),
+            }
+        };
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
-            let resource_group = resource_group.to_owned();
+            let resource_group = owned_group(resource_group);
             let options = options.clone();
             let read_ts = read_ts.clone();
             Box::new(move |pipelined| {
@@ -590,7 +597,7 @@ impl TxnManager {
         };
         let constant: Option<ConstantFuture> = (!pessimistic).then(|| {
             let transactions = Arc::clone(&self.transactions);
-            let resource_group = resource_group.to_owned();
+            let resource_group = owned_group(resource_group);
             Box::new(move |ts| {
                 Box::new(move |_options| {
                     debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
