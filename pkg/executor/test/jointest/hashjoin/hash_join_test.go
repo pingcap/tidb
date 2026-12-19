@@ -1205,17 +1205,23 @@ func orderPreservingHashJoinData(t *testing.T, tk *testkit.TestKit) {
 // requireOrderedBy checks that col of every returned row is non-decreasing, which is what
 // an order-preserving hash join promises the Limit above it.
 func requireOrderedBy(t *testing.T, rows [][]any, col int) {
-	prev := -1
+	sawValue := false
+	prev := 0
 	for i, row := range rows {
 		s := fmt.Sprintf("%v", row[col])
 		if s == "<nil>" {
+			// NULL sorts first in ascending order, so it must not follow a value.
+			require.Falsef(t, sawValue, "row %d breaks the ordering: NULL after %d", i, prev)
 			continue
 		}
 		var v int
 		_, err := fmt.Sscanf(s, "%d", &v)
 		require.NoError(t, err)
-		require.LessOrEqualf(t, prev, v, "row %d breaks the ordering: %d after %d", i, v, prev)
+		if sawValue {
+			require.LessOrEqualf(t, prev, v, "row %d breaks the ordering: %d after %d", i, v, prev)
+		}
 		prev = v
+		sawValue = true
 	}
 }
 
