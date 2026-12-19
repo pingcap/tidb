@@ -3108,20 +3108,15 @@ fn run_update_with_physical(
 
     // Go `buildUpdateLists` resolved every SET item at plan time: the planner's
     // assignments name the target column of each expression.
-    let assignments: Vec<(usize, usize)> = multi_layout
-        .1
-        .iter()
-        .map(|assign| (assign.expr, assign.column))
-        .collect();
     // Go builds every ordered-list expression in the planner
     // (`buildUpdateLists`, or the fast plan's `buildOrderedList`).
-    let mut set_exprs = Vec::with_capacity(assignments.len());
-    for (assignment_index, offset) in &assignments {
+    let mut set_exprs = Vec::with_capacity(multi_layout.1.len());
+    for assign in multi_layout.1 {
         let planned = planned_update_expressions
-            .and_then(|expressions| expressions.get(*assignment_index))
+            .and_then(|expressions| expressions.get(assign.expr))
             .and_then(Option::as_ref)
             .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
-        set_exprs.push((*offset, planned.clone()));
+        set_exprs.push((assign.column, planned.clone()));
     }
     let on_update_now =
         PreparedOnUpdateNow::new(&stored_meta, set_exprs.iter().map(|(offset, _)| *offset))?;
@@ -3143,8 +3138,10 @@ fn run_update_with_physical(
         })
     {
         for (offset, expression) in &mut set_exprs {
+            // The copy taken from the plan above is the one cast.
+            let planned = std::mem::replace(expression, tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new_null()));
             *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
-                expression.clone(),
+                planned,
                 &assignment_type(*offset),
                 ctx,
             )
