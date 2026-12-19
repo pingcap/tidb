@@ -1483,6 +1483,23 @@ const SPIN_CHUNK_NS: u64 = 10_000;
 /// forwarding it, a receive loop answering, a helper recording a reply)
 /// run for a few microseconds; a statement's runs take tens to hundreds.
 const SHORT_RUN_NS: u32 = 20_000;
+/// A goroutine's average run length after a run of `ns` (a quarter of the
+/// weight to the new run).
+///
+/// A run counts for at most twice [`SHORT_RUN_NS`]. Runs are timed by the
+/// wall clock, so one in which the kernel took the worker's thread away (a
+/// time slice elsewhere, a CPU quota's throttle) reads as milliseconds; at
+/// full weight a single such run made a goroutine of 3 us runs "long" for
+/// its next nine wakes, each then waiting behind every statement on its
+/// worker. Capped, one stretched run leaves a short goroutine short (below
+/// two thirds of the threshold it stays under it), and a goroutine whose
+/// runs really are long still settles at twice the threshold.
+#[inline]
+fn fold_run(avg: u32, ns: u64) -> u32 {
+    let run = u32::try_from(ns).unwrap_or(u32::MAX).min(2 * SHORT_RUN_NS);
+    avg - avg / 4 + run / 4
+}
+
 /// The short lane runs at most this many goroutines in a row while
 /// ordinary ones wait ([`LocalSched::pick`]).
 const SHORT_BUDGET: u32 = 4;
@@ -1700,9 +1717,8 @@ impl G {
     /// Folds one run's length into [`G::run_avg_ns`].
     #[inline]
     fn note_run(&self, ns: u64) {
-        let run = u32::try_from(ns).unwrap_or(u32::MAX);
         let avg = self.run_avg_ns.load(Ordering::Relaxed);
-        self.run_avg_ns.store(avg - avg / 4 + run / 4, Ordering::Relaxed);
+        self.run_avg_ns.store(fold_run(avg, ns), Ordering::Relaxed);
     }
 
     fn set_state(&self, state: u8) {
@@ -3391,6 +3407,35 @@ mod tests {
         assert_eq!(set_gomaxprocs(5), 3);
         assert_eq!(gomaxprocs(), 3, "the workers exist: their count stays");
         assert_eq!(set_gomaxprocs(0), 3, "Go: n < 1 only reads");
+    }
+
+    /// One run stretched by the kernel (the worker's thread descheduled for
+    /// milliseconds) does not turn a short goroutine into a long one, and a
+    /// goroutine whose runs are long is long.
+    #[test]
+    fn one_stretched_run_leaves_a_short_goroutine_short() {
+        // Runs of 3 us settle at 3 us.
+        let mut short = 0;
+        for _ in 0..40 {
+            short = fold_run(short, 3_000);
+        }
+        assert!(short < SHORT_RUN_NS);
+        // A 5 ms run among them: still short at once, not nine wakes later.
+        let stretched = fold_run(short, 5_000_000);
+        assert!(stretched < SHORT_RUN_NS, "average {stretched} ns after one stretched run");
+        // Runs of 100 us are long, and stay long.
+        let mut long = 0;
+        for _ in 0..40 {
+            long = fold_run(long, 100_000);
+        }
+        assert!(long >= SHORT_RUN_NS);
+        assert!(fold_run(long, 3_000) >= SHORT_RUN_NS, "one short run does not make it short");
+        // A long goroutine that turns short gets there in a few runs.
+        let mut settled = long;
+        for _ in 0..8 {
+            settled = fold_run(settled, 3_000);
+        }
+        assert!(settled < SHORT_RUN_NS);
     }
 
     #[test]
