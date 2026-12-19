@@ -121,13 +121,9 @@ impl Session {
     ) {
         let (used, effective) = fair_locking_of(observation);
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["stmt-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_STMT_USED.inc();
             if effective {
-                tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                    .with_label_values(&["stmt-effective"])
-                    .inc();
+                tidb_metrics::session::FAIR_LOCKING_STMT_EFFECTIVE.inc();
             }
         }
         if succeeded && used && self.in_transaction() {
@@ -149,14 +145,10 @@ impl Session {
             effective |= statement_used && statement_effective;
         }
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_USED.inc();
         }
         if effective {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-effective"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_EFFECTIVE.inc();
         }
     }
 

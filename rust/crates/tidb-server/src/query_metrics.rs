@@ -46,7 +46,7 @@ struct GroupMetrics {
     name: String,
     fast_counters: RefCell<[Option<(prometheus::IntCounter, prometheus::IntCounter)>; 32]>,
     counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter)>>,
-    durations: RefCell<Vec<(&'static str, prometheus::Histogram)>>,
+    durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 
 fn group_metrics(name: &str) -> Rc<GroupMetrics> {

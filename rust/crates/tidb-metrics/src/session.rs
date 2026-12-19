@@ -75,6 +75,21 @@ pub static TRANSACTION_FAIR_LOCKING_USAGE: LazyLock<CounterVec> = LazyLock::new(
     ))
 });
 
+/// The four fair-locking series, resolved once (Go `InitMetricsVars` keeps
+/// `FairLockingUsageStmtUsed` and its siblings): every statement that locks
+/// counts one, and a label lookup takes the vector's lock each time.
+pub static FAIR_LOCKING_STMT_USED: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["stmt-used"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_STMT_EFFECTIVE: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["stmt-effective"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_TXN_USED: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["txn-used"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_TXN_EFFECTIVE: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["txn-effective"]));
+
 /// Go `NonTransactionalDMLCount` (`pkg/metrics/session.go`).
 pub static NON_TRANSACTIONAL_DML_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
@@ -243,26 +258,30 @@ pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 
 /// Go `StatementLockKeysCount` (`pkg/metrics`).
-pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+///
+/// Observed by every statement that locks, from every worker: sharded per
+/// thread (`tikv_client::metrics::ShardedHistogram`), exported as Go's
+/// label-less histogram.
+pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_lock_keys_count",
             "Keys locking for a single statement",
         )
         .buckets(prometheus::exponential_buckets(1.0, 2.0, 21).expect("valid buckets")),
-        &[],
     ))
 });
 
 /// Go `StatementPessimisticRetryCount` (`pkg/metrics`).
-pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+///
+/// Sharded per thread, as [`STATEMENT_LOCK_KEYS_COUNT`].
+pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_pessimistic_retry_count",
             "Bucketed histogram of statement pessimistic retry count",
         )
         .buckets(prometheus::exponential_buckets(1.0, 2.0, 16).expect("valid buckets")),
-        &[],
     ))
 });
 

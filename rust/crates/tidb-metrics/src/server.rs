@@ -96,8 +96,10 @@ pub static PACKET_IO_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.QueryDurationHistogram`: one sample per user statement
 /// (`ExecStmt.FinishExecuteStmt`) and per restricted SQL operation.
-pub static QUERY_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Observed per statement (per command) from every worker: sharded per
+/// thread, exported as Go's histogram vector.
+pub static QUERY_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_query_duration_seconds",
             "Bucketed histogram of processing time (s) of individual SQL statements.",
@@ -109,8 +111,10 @@ pub static QUERY_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `metrics.CommandDurationHistogram`: one sample per handled command
 /// (`clientConn.addQueryMetrics`) and per restricted SQL operation.
-pub static COMMAND_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Observed per statement (per command) from every worker: sharded per
+/// thread, exported as Go's histogram vector.
+pub static COMMAND_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_command_duration_seconds",
             "Bucketed histogram of processing time (s) of handled commands and restricted SQL operations.",

@@ -275,14 +275,10 @@ impl StatementLifecycle<'_> {
             self.session
                 .finish_statement_fair_locking(&observation, outcome.is_ok());
             if observation.lock_keys > 0 {
-                tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT
-                    .with_label_values(&[] as &[&str])
-                    .observe(observation.lock_keys as f64);
+                tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT.observe(observation.lock_keys as f64);
             }
             if observation.retries > 0 {
-                tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT
-                    .with_label_values(&[] as &[&str])
-                    .observe(observation.retries as f64);
+                tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT.observe(observation.retries as f64);
             }
         }
         if outcome.is_err()

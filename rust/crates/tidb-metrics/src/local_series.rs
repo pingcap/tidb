@@ -132,6 +132,45 @@ where
     })
 }
 
+/// [`with_series`] for a per-thread sharded histogram vector
+/// (`tikv_client::metrics::ShardedHistogramVec`): its children are resolved
+/// once per thread too, so a statement neither takes the vector's lock nor
+/// writes a shared reference count.
+pub fn with_sharded_series<R>(
+    vec: &'static tikv_client::metrics::ShardedHistogramVec,
+    labels: &[&str],
+    f: impl FnOnce(&tikv_client::metrics::ShardedHistogram) -> R,
+) -> R {
+    let addr = std::ptr::from_ref(vec) as usize;
+    let key = key_of(addr, labels);
+    SERIES.with(|cell| {
+        let Ok(mut series) = cell.try_borrow_mut() else {
+            return f(&vec.with_label_values(labels));
+        };
+        let found = series.by_key.get(&key).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|entry| entry.vec == addr && entry.labels.iter().map(|label| &**label).eq(labels.iter().copied()))
+        });
+        if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<tikv_client::metrics::ShardedHistogram>()) {
+            return f(child);
+        }
+        if series.len >= MAX_SERIES {
+            series.by_key.clear();
+            series.len = 0;
+        }
+        let child = vec.with_label_values(labels);
+        let out = f(&child);
+        series.by_key.entry(key).or_default().push(Entry {
+            vec: addr,
+            labels: labels.iter().map(|label| Box::from(*label)).collect(),
+            series: Box::new(child),
+        });
+        series.len += 1;
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use prometheus::{CounterVec, Opts};
