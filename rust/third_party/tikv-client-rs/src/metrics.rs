@@ -536,19 +536,49 @@ impl SummaryObserver {
 struct HistogramShard {
     count: std::sync::atomic::AtomicU64,
     sum_bits: std::sync::atomic::AtomicU64,
-    buckets: Box<[std::sync::atomic::AtomicU64]>,
+    buckets: ShardBuckets,
+}
+
+/// Eight bucket counters on a cache line of their own.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct BucketLine([std::sync::atomic::AtomicU64; 8]);
+
+/// One shard's bucket counters, in whole cache lines: a shard's counters
+/// never share a line with another shard's (or with another allocation),
+/// so threads that observe into their own shards do not contend. A plain
+/// `Box<[AtomicU64]>` of, say, 20 counters (160 bytes) sits in a 160-byte
+/// allocator class whose slots straddle cache lines.
+#[derive(Debug)]
+struct ShardBuckets {
+    lines: Box<[BucketLine]>,
+    len: usize,
+}
+
+impl ShardBuckets {
+    fn new(len: usize) -> Self {
+        Self { lines: (0..len.div_ceil(8)).map(|_| BucketLine::default()).collect(), len }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        &self.lines[index / 8].0[index % 8]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
+        self.lines.iter().flat_map(|line| line.0.iter()).take(self.len)
+    }
 }
 
 impl HistogramShard {
     fn new(bucket_count: usize) -> Self {
-        let mut buckets = Vec::with_capacity(bucket_count);
-        for _ in 0..bucket_count {
-            buckets.push(std::sync::atomic::AtomicU64::new(0));
-        }
         Self {
             count: std::sync::atomic::AtomicU64::new(0),
             sum_bits: std::sync::atomic::AtomicU64::new(0),
-            buckets: buckets.into_boxed_slice(),
+            buckets: ShardBuckets::new(bucket_count),
         }
     }
 }
@@ -574,7 +604,7 @@ impl ShardedHistogramValue {
         if !value.is_nan() {
             let idx = self.upper_bounds.partition_point(|&bound| value > bound);
             if idx < shard.buckets.len() {
-                shard.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                shard.buckets.get(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
@@ -1545,6 +1575,30 @@ pub fn find_next_stale_store_id(
 
 #[cfg(test)]
 mod tests {
+    /// A shard's bucket counters start a cache line and fill whole lines, so
+    /// no two shards (threads) write the same line, whatever the bucket count.
+    #[test]
+    fn histogram_shards_never_share_a_cache_line() {
+        for buckets in [1, 7, 8, 9, 20, 29] {
+            let value = ShardedHistogramValue::new(&(0..buckets).map(|bound| bound as f64).collect::<Vec<_>>());
+            let mut lines = std::collections::HashSet::new();
+            for shard in value.shards.iter() {
+                let first = shard.buckets.get(0) as *const _ as usize;
+                assert_eq!(first % 64, 0, "{buckets} buckets: a shard's counters start a line");
+                for index in 0..shard.buckets.len() {
+                    let line = shard.buckets.get(index) as *const _ as usize / 64;
+                    lines.insert((line, std::ptr::addr_of!(*shard) as usize));
+                }
+            }
+            let mut owners = std::collections::HashMap::new();
+            for (line, shard) in lines {
+                assert_eq!(*owners.entry(line).or_insert(shard), shard, "{buckets} buckets: a line holds two shards' counters");
+            }
+            value.observe(0.5);
+            assert_eq!(value.sample_count(), 1);
+        }
+    }
+
     use super::*;
 
     fn child_values(labels: &[&str], store_id: &str) -> Vec<String> {
