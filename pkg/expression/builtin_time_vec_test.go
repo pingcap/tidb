@@ -643,19 +643,32 @@ func TestVectorizedTimeWarningDoesNotAliasPooledBuffer(t *testing.T) {
 		return f.VecEvalTime(ctx, in, out)
 	}
 	secondArg := &Constant{Value: types.NewStringDatum("10:00:00"), RetType: strFT}
+	intFT := types.NewFieldType(mysql.TypeLonglong)
 	cases := []struct {
 		name  string
 		build func(ctx *mock.Context, col Expression) (Expression, error)
 		eval  func(f Expression, ctx EvalContext, in *chunk.Chunk, out *chunk.Column) error
 		ft    *types.FieldType
+		// numeric makes the input an integer column, which is read as a string through the same pooled buffer.
+		numeric bool
 	}{
-		{"cast as duration", func(ctx *mock.Context, c Expression) (Expression, error) { return BuildCastFunction(ctx, c, durFT), nil }, evalDur, durFT},
-		{"cast as datetime", func(ctx *mock.Context, c Expression) (Expression, error) { return BuildCastFunction(ctx, c, dtFT), nil }, evalTime, dtFT},
-		{"time", func(ctx *mock.Context, c Expression) (Expression, error) { return newFunctionForTest(ctx, ast.Time, c) }, evalDur, durFT},
-		{"timestamp", func(ctx *mock.Context, c Expression) (Expression, error) { return newFunctionForTest(ctx, ast.Timestamp, c) }, evalTime, dtFT},
+		{"cast as duration", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return BuildCastFunction(ctx, c, durFT), nil
+		}, evalDur, durFT, false},
+		{"cast as datetime", func(ctx *mock.Context, c Expression) (Expression, error) { return BuildCastFunction(ctx, c, dtFT), nil }, evalTime, dtFT, false},
+		{"time", func(ctx *mock.Context, c Expression) (Expression, error) { return newFunctionForTest(ctx, ast.Time, c) }, evalDur, durFT, false},
+		{"timestamp", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c)
+		}, evalTime, dtFT, false},
 		{"timestamp with 2 args", func(ctx *mock.Context, c Expression) (Expression, error) {
 			return newFunctionForTest(ctx, ast.Timestamp, c, secondArg)
-		}, evalTime, dtFT},
+		}, evalTime, dtFT, false},
+		{"timestamp of an integer", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c)
+		}, evalTime, dtFT, true},
+		{"timestamp with 2 args of an integer", func(ctx *mock.Context, c Expression) (Expression, error) {
+			return newFunctionForTest(ctx, ast.Timestamp, c, secondArg)
+		}, evalTime, dtFT, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -667,19 +680,31 @@ func TestVectorizedTimeWarningDoesNotAliasPooledBuffer(t *testing.T) {
 				levels[i] = errctx.LevelWarn
 			}
 			sc.SetErrLevels(levels)
-			f, err := c.build(ctx, &Column{RetType: strFT, Index: 0})
+			inFT := strFT
+			if c.numeric {
+				inFT = intFT
+			}
+			f, err := c.build(ctx, &Column{RetType: inFT, Index: 0})
 			require.NoError(t, err)
 			require.True(t, f.Vectorized())
 
-			run := func(s string) {
-				input := chunk.NewChunkWithCapacity([]*types.FieldType{strFT}, 1)
-				input.AppendString(0, s)
+			run := func(s string, n int64) {
+				input := chunk.NewChunkWithCapacity([]*types.FieldType{inFT}, 1)
+				if c.numeric {
+					input.AppendInt64(0, n)
+				} else {
+					input.AppendString(0, s)
+				}
 				require.NoError(t, c.eval(f, ctx, input, chunk.NewColumn(c.ft, 1)))
 			}
-			run("first-value")
+			first, second := "first-value", "OTHER-QUERY"
+			if c.numeric {
+				first, second = "1234", "5678"
+			}
+			run(first, 1234)
 			require.Len(t, sc.GetWarnings(), 1)
-			run("OTHER-QUERY")
-			require.Contains(t, sc.GetWarnings()[0].Err.Error(), "first-value")
+			run(second, 5678)
+			require.Contains(t, sc.GetWarnings()[0].Err.Error(), first)
 		})
 	}
 }
