@@ -707,6 +707,8 @@ pub fn stored_clock_marker_default(
     })
 }
 
+/// Go `table.GetColDefaultValue`'s expression path: the default `expr` of
+/// `column` as a constant, folding clock markers through `clock`.
 pub fn build(
     expr: &Expr,
     column: &str,

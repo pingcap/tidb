@@ -267,7 +267,6 @@ pub(crate) struct CompiledDml {
 /// whose pessimistic retry opens the same plan again.
 pub(crate) struct CompiledQuery {
     stmt: Stmt,
-    current_db: String,
     physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
@@ -749,6 +748,7 @@ impl Session {
         )
     }
 
+    /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         let stmt = self.parse_at_statement_boundary(sql)?;
         self.execute_parsed_statement(sql, stmt, None)
@@ -866,30 +866,6 @@ impl Session {
         let result =
             self.prepare_bound_execution(prepared.sql(), stmt, prepared.privilege_requests());
         self.return_opened_record_set(result)
-    }
-
-    pub(crate) fn execute_prepared_select(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_select_internal(execution, sql, privilege_requests, false)
-            .map(|(output, _)| output)
-    }
-
-    pub(crate) fn execute_prepared_select_internal(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        capture_authority: bool,
-    ) -> Result<(StmtOutput, Option<crate::ResultMaterializationAuthority>), DriverError> {
-        self.run_with_columns_using(sql, capture_authority, |session| {
-            session
-                .prepare_cached_select_execution(execution, sql, privilege_requests)?
-                .collect(session)
-        })
     }
 
     /// Opens the retained prepared plan without collecting its query results.
@@ -2166,7 +2142,6 @@ impl Session {
         Ok((
             CompiledQuery {
                 stmt,
-                current_db,
                 physical: std::sync::Arc::new(physical),
                 stmt_hints,
                 warnings_start,

@@ -2132,6 +2132,7 @@ impl PlanCacheExecution {
         self.reads_masked_column
     }
 
+    /// Takes the warnings planning the cached plan raised, which EXECUTE reports.
     pub fn take_planning_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         std::mem::take(
             &mut *self

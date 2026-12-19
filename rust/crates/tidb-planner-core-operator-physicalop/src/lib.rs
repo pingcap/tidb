@@ -6597,6 +6597,7 @@ impl PhysicalPlan {
         DEEP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The plan behind `plan`, deep-cloned first when it is shared.
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
         if std::sync::Arc::get_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());

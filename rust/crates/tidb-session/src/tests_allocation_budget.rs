@@ -142,7 +142,7 @@ fn stack_chain_of_a_statement() {
         session.run(setup).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
-    let mut run = |session: &mut Session| {
+    let run = |session: &mut Session| {
         for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
             session.run(statement).unwrap();
         }
@@ -277,7 +277,7 @@ fn allocation_sites_of_a_statement() {
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
     // its `?` bound to 3.
     let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
-    let mut run = |session: &mut Session| match &prepared {
+    let run = |session: &mut Session| match &prepared {
         Some(prepared) => drop(session.execute_prepared_stmt(prepared, &[tidb_param::PreparedValue::SignedLongLong(3)]).unwrap()),
         None => drop(session.run(&sql).unwrap()),
     };

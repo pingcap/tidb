@@ -735,7 +735,6 @@ pub fn physical_optimize<C: OptimizeContext>(
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::expr_util::normal_form::extract_filters_from_dn_fs;
 use tidb_expr::simple_expr::compose_dnf_condition;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -1437,7 +1436,6 @@ pub fn optimize_built_logical(
         }
     }
 
-    let function_builder = RealFunctionBuilder::new(ctx);
     let statistics_load = PlannerStatisticsLoad {
         catalog,
         context: ctx,
@@ -1570,7 +1568,6 @@ mod statistics_initialization_tests {
     use tidb_expr::column::Column;
     use tidb_expr::constant::{Constant, ParamMarker};
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_expr::schema::Schema;
     use tidb_planner_cardinality::derive_stats::StatsInfoScale as _;
     use tidb_planner_core_operator_logicalop::DataSource;

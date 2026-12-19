@@ -2186,6 +2186,8 @@ fn drop_foreign_key(info: &mut TableInfo, name: &str) -> Result<(), DdlPlanError
     Ok(())
 }
 
+/// A statement's `[schema.]name` as `(schema, name)`, the schema defaulting
+/// to `default_schema` (Go `preprocess`'s `handleTableName`).
 pub fn split_name(
     path: &[tidb_ast::Name],
     default_schema: &str,

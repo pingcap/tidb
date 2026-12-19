@@ -64,12 +64,14 @@ use crate::ddl_job_history_store;
 use crate::sys_session::{stats_session_error, system_process_trackers};
 use crate::util::{is_analyze_table_sql, sql_string_literal};
 
+/// The node's lock-wait reader for `DATA_LOCK_WAITS`.
 pub struct ClusterDataLockWaits {
     transactions: Arc<dyn ClusterTransactions>,
 }
 
 /// The node's store client for the TiFlash system tables.
 pub struct ClusterTiFlashSystemTables {
+    /// The node's transactions, which reach TiFlash.
     pub transactions: Arc<dyn ClusterTransactions>,
 }
 
@@ -79,18 +81,25 @@ impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for ClusterTiFlashS
     }
 }
 
+/// Go `statsSyncLoad`'s storage loader: reads one table item's statistics.
 pub struct ClusterStatisticsItemLoader {
     /// Go `statsHandle.SPool()`'s owner.
     pub domain: Weak<Domain>,
+    /// The node's catalog.
     pub catalog: Arc<InfoCache>,
+    /// The node's statistics cache.
     pub stats: Arc<SharedStats>,
+    /// The node's global system variables.
     pub global_vars: GlobalSysvars,
 }
 
 /// The domain loading resources outlive each connection's schema catalog.
 pub struct ClusterStatisticsLoading {
+    /// The storage loader the workers call.
     pub loader: Arc<ClusterStatisticsItemLoader>,
+    /// Go `statsSyncLoad`'s workers.
     pub workers: Arc<tidb_stats_handle_syncload::sync_load::StatisticsLoadWorkers>,
+    /// The domain's statistics view.
     pub view: Arc<tidb_stats_handle::StatisticsView>,
 }
 
@@ -137,11 +146,14 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
     }
 }
 
+/// Go `statsHandle`'s column-stats usage reader over the domain's system
+/// sessions.
 pub struct ClusterColumnStatsUsageProvider {
     /// Go `statsHandle.SPool()`'s owner.
     pub domain: Weak<Domain>,
 }
 
+/// Go `storage.GetTableSizeStats` over the domain's system sessions.
 pub struct ClusterTableStorageStatsProvider {
     /// Go `ExecWithOpts`' restricted session: the domain's system sessions.
     pub domain: Weak<Domain>,
@@ -249,10 +261,15 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
     }
 }
 
+/// Go `pdhelper.GlobalPDHelper`: approximate table row counts from PD, cached.
 pub struct ClusterApproximateTableCountProvider {
+    /// The node's transactions, which reach PD.
     pub transactions: Arc<dyn ClusterTransactions>,
+    /// The cached counts.
     pub cache: Arc<Mutex<tidb_pdhelper::ApproximateTableCountCache>>,
+    /// Wakes the cache cleanup worker.
     pub cleanup_tx: tidb_goruntime::chan::Sender<bool>,
+    /// The cache cleanup worker, joined on drop.
     pub cleanup_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -369,9 +386,11 @@ impl tidb_pdhelper::ApproximateTableCountProvider
     }
 }
 
+/// Go `analyzeStatus`'s reader of the analyze jobs.
 pub struct ClusterAnalyzeStatusProvider {
     /// The domain whose system sessions run Go's restricted query.
     pub domain: Weak<Domain>,
+    /// The approximate row counts the reader reports progress against.
     pub approximate_counts: Arc<ClusterApproximateTableCountProvider>,
 }
 
@@ -650,6 +669,8 @@ pub type SysSessionOpener =
 pub type BindingHandleSlot =
     Arc<std::sync::OnceLock<Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>>>;
 
+/// Go `domain.Domain`: one node's catalog, statistics and background
+/// workers, shared by its sessions.
 pub struct Domain {
     /// Go `Domain.store.GetKeyspace`: installed from the opened store.
     store_keyspace: std::sync::OnceLock<String>,
@@ -658,10 +679,12 @@ pub struct Domain {
     unprefixed_etcd_client: std::sync::OnceLock<Arc<tidb_pd_client::EtcdClient>>,
     /// The session package's opener of this domain's internal sessions.
     pub(crate) sys_session_opener: SysSessionOpener,
+    /// Go `Domain.globalCfgSyncer`.
     pub global_config_syncer: Option<Arc<tidb_domain_globalconfigsync::GlobalConfigSyncer>>,
     /// Go `Domain.bindHandle`: stored once by [`Self::init_binding_handle`];
     /// a session reads it when it needs it, so one opened earlier sees it.
     bindings: BindingHandleSlot,
+    /// The domain itself, which the binding handle opens its sessions on.
     pub binding_session_factory: Weak<Domain>,
     /// The domain as the schema builder reaches it once [`Self::shared`] has
     /// made it: Go `Builder.factory` takes the domain's internal sessions.
@@ -713,6 +736,7 @@ pub struct Domain {
     /// shared with the SQL listener and drawn from by internal processes
     /// (auto-analyze's `NextConnID`).
     connection_ids: Arc<dyn tidb_globalconn::Allocator + Send + Sync>,
+    /// The cluster's discovery and diagnostics clients.
     pub cluster_topology: Option<Arc<tidb_domain::cluster_topology::ClusterTopology>>,
     /// What the session layer runs this node's sessions with, beside the
     /// domain: Go's `createSessionWithOpt` and `cmd/tidb-server`'s main wire
@@ -795,6 +819,7 @@ pub struct Domain {
     /// The cluster's BDR role in TiKV meta, which every session's ADMIN
     /// BDR ROLE statements read and write.
     pub bdr_role_store: std::sync::OnceLock<Arc<dyn tidb_meta::BdrRoleStore>>,
+    /// The DDL job history reader `ADMIN SHOW DDL JOBS` uses.
     pub ddl_job_history_store:
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
     /// Go `autoAnalyzeWorker`, installed after stable `Arc` ownership.
@@ -1535,6 +1560,8 @@ impl Domain {
         .map_err(|error| error.to_string())
     }
 
+    /// Go `Domain.autoAnalyzeWorker`'s window check at `now`: whether auto
+    /// analyze may run.
     pub fn check_auto_analyze_windows_at(&self, now: chrono::DateTime<Utc>) {
         let Ok(parameters) = self.auto_analyze_refresh_parameters() else {
             return;
@@ -1668,6 +1695,8 @@ impl Domain {
             .set(AutoAnalyzeWorker::start(self, lease));
     }
 
+    /// One tick of Go's auto-analyze loop: runs auto analyze when
+    /// `run_auto_analyze` and the window allows it.
     pub fn handle_auto_analyze_tick(
         self: &Arc<Self>,
         run_auto_analyze: bool,
@@ -1734,7 +1763,6 @@ impl Domain {
             self.stats_usage.as_ref(),
             self.catalog.as_ref(),
             self.stats.as_ref(),
-            &self.global_vars,
             &crate::sys_session::StatsPool {
                 session_pool: pool.as_ref(),
             },
@@ -1748,7 +1776,6 @@ impl Domain {
         stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
         catalog_store: &InfoCache,
         stats_store: &SharedStats,
-        global_vars: &GlobalSysvars,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
         force_dump: bool,
         target_table_ids: &[i64],
@@ -1971,6 +1998,7 @@ impl Domain {
         self
     }
 
+    /// The node's spill storage (Go `config.TempDir` quota).
     pub fn with_spill_storage(
         mut self,
         spill_storage: Arc<tidb_spill_storage::SpillStorage>,
@@ -2153,17 +2181,23 @@ impl Domain {
     }
 }
 
+/// Go `Domain`'s stats usage workers (`updateStatsWorker`'s dump loops).
 pub struct StatsUsageWorkers {
+    /// Stops the workers.
     pub stop: Arc<UsageWorkerStop>,
+    /// The worker threads, joined on drop.
     pub threads: Vec<std::thread::JoinHandle<()>>,
+    /// Whether dropping flushes the pending usage first.
     pub flush_on_drop: bool,
 }
 
+/// Go `Domain.analyzeJobsCleanupWorker`.
 pub struct AnalyzeJobsCleanupWorker {
     stop: Arc<UsageWorkerStop>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Go `Domain.autoAnalyzeWorker`.
 pub struct AutoAnalyzeWorker {
     stop: Arc<UsageWorkerStop>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -2329,12 +2363,16 @@ pub(crate) fn timestamp_before(duration: Duration) -> Result<tidb_datatype::Time
         .map_err(|error| error.to_string())
 }
 
+/// A stop signal a worker waits on between its rounds.
 pub struct UsageWorkerStop {
+    /// Whether the worker was told to stop.
     pub stopped: Mutex<bool>,
+    /// Wakes a waiting worker.
     pub wake: Condvar,
 }
 
 impl UsageWorkerStop {
+    /// Waits up to `interval` for a stop; true once stopped.
     pub fn wait(&self, interval: Duration) -> bool {
         let stopped = self
             .stopped
@@ -2496,8 +2534,11 @@ impl Drop for Domain {
 
 /// Go `statsReadWriter`: reads a table's statistics into Go's JSON form.
 pub struct ClusterStatsReadWriter {
+    /// The node's transactions.
     pub transactions: Arc<dyn ClusterTransactions>,
+    /// The node's catalog.
     pub catalog: Arc<InfoCache>,
+    /// The node's global system variables.
     pub global_vars: GlobalSysvars,
     /// The node's live row-ID allocators for new rows.
     pub auto_ids: Arc<dyn TableAutoIds>,
@@ -2679,6 +2720,7 @@ pub(crate) fn log_usage_worker_failure(name: &str, error: String) {
     }
 }
 
+/// Persists `entries` in `BATCH_INSERT_SIZE` batches, then marks them persisted.
 pub fn persist_column_stats_usage_batches(
     pending: &mut tidb_stats_handle_usage::ColumnStatsUsageDump<'_>,
     entries: &[(tidb_model::TableItemID, SystemTime)],
@@ -2691,6 +2733,7 @@ pub fn persist_column_stats_usage_batches(
     Ok(())
 }
 
+/// `value` as a TIMESTAMP in UTC.
 pub fn system_time_timestamp(value: SystemTime) -> Result<tidb_datatype::Time, String> {
     let value: chrono::DateTime<chrono::Utc> = value.into();
     tidb_datatype::Time::from_date_checked(
@@ -2732,6 +2775,7 @@ pub(crate) fn table_and_partition_ids(table: &tidb_model::table_info::TableInfo)
 /// connection holds, and the process authorities the driver hands it.
 impl Domain {
 
+    /// Installs the TLS manager and the TLS system variables it reports.
     pub fn install_tls_manager(
         &self,
         manager: Arc<dyn tidb_sessmgr::TlsManager>,
@@ -2743,6 +2787,7 @@ impl Domain {
         }
     }
 
+    /// Go `Domain.ServerIDGetter`'s authority, when the node holds a server ID.
     pub fn server_identity(&self) -> Option<Arc<tidb_domain::server_id::ServerIdAuthority>> {
         self.server_identity.clone()
     }
@@ -2752,13 +2797,17 @@ impl Domain {
         Arc::clone(&self.expensive_query_handle)
     }
 
+    /// Go `Domain.InfoSyncer().GetSessionManager()`: the node's process registry.
     pub fn session_manager(&self) -> Arc<dyn tidb_sessmgr::processinfo::SessionManager> {
         Arc::new(self.processes.clone())
     }
 }
 
+/// The node's global ID allocator (Go `meta.GenGlobalIDs`).
 pub struct ClusterGlobalIds {
+    /// The node's transactions.
     pub transactions: Arc<dyn ClusterTransactions>,
+    /// The node's global system variables.
     pub global_vars: GlobalSysvars,
 }
 
@@ -2812,9 +2861,13 @@ impl GlobalIdGenerator for ClusterGlobalIds {
     }
 }
 
+/// Go `priorityqueue`'s statistics source over the domain's system sessions.
 pub struct ClusterPriorityQueueSource {
+    /// The domain.
     pub factory: Weak<Domain>,
+    /// Go `statsHandle.Lease()`.
     pub stats_lease: Duration,
+    /// The domain's system sessions.
     pub session_pool: Arc<crate::sys_session::DomainSysSessionPool>,
 }
 
@@ -2825,6 +2878,7 @@ impl ClusterPriorityQueueSource {
             .ok_or_else(|| "cluster session factory is stopped".to_owned())
     }
 
+    /// The single value `sql` selects, run on a system session.
     pub fn scalar(&self, sql: &str) -> Result<Option<tidb_datatype::Datum>, String> {
         let mut value = None;
         tidb_stats_handle_util::call_with_sctx(

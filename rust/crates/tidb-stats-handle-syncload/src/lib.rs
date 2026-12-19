@@ -16,6 +16,8 @@
 //! node's shared statistics image and its loaders (`stats_watch`), and the
 //! initial, refresh and on-demand loads over real TiKV (`real_tikv_stats`).
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

@@ -1010,7 +1010,7 @@ fn a_cached_point_get_compiles_its_row_projection_once() {
     tk.must_exec("insert into t values (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
     let (id, _, _, err) = tk.prepare_stmt("select k, c from t where id = ?");
     assert!(err.is_none());
-    let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
+    let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
     assert!(err.is_none());
     let compiled = tidb_table::tables::point_row_projections();
     for (key, expected) in [(2, "20 b"), (3, "30 c"), (1, "10 a")] {
@@ -1217,7 +1217,6 @@ fn qualified_insert_and_using_columns_resolve_by_name() {
 /// session variable.
 #[test]
 fn is_isolation_follows_go_order() {
-    use tidb_executor::stmt_ctx_build::StmtCtxSession as _;
     let mut tk = crate::testkit::TestKit::new();
     tk.must_exec("set transaction_isolation = 'REPEATABLE-READ'");
     assert!(tk.session().is_isolation("REPEATABLE-READ"));

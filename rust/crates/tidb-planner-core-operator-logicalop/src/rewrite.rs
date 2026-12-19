@@ -598,9 +598,6 @@ struct PredicatePushDown<'a, 'ctx> {
     ctx: &'a RuleContext<'ctx>,
     failure: RewriteFailure,
     stash: Vec<PendingPredicates>,
-    /// The predicates above each CTE reference, keyed by storage id:
-    /// the deferred seed predicate pushdown's input.
-    cte_table_preds: Vec<(i32, Vec<Expression>)>,
 }
 
 impl OwnedRewrite for PredicatePushDown<'_, '_> {
@@ -1057,7 +1054,6 @@ pub fn predicate_push_down(
         ctx,
         failure: RewriteFailure::default(),
         stash: Vec::new(),
-        cte_table_preds: Vec::new(),
     };
     let (plan, remaining) = fold_owned(&mut rewrite, plan, predicates);
     (plan, remaining, rewrite.failure.take())
@@ -1984,13 +1980,6 @@ impl OwnedRewrite for PushDownTopN<'_> {
     }
 }
 
-/// Test convenience: the rule body.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn push_down_topn(plan: LogicalPlan, topn: Option<LogicalTopN>) -> LogicalPlan {
-    let allocator = tidb_planner_core_base::PlanIdAllocator::new();
-    push_down_topn_with_builder(&tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &allocator, plan, topn)
-}
 
 /// Go `base.LogicalPlan.PushDownTopN(topN)` over a whole tree, Go rule #21's
 /// body.

@@ -1477,7 +1477,7 @@ impl MetricVecHandle {
                     metric
                         .get_label()
                         .iter()
-                        .any(|pair| pair.get_name() == *name && pair.get_value() == *value)
+                        .any(|pair| pair.name() == *name && pair.value() == *value)
                 }) {
                     let values = self
                         .spec
@@ -1487,8 +1487,8 @@ impl MetricVecHandle {
                             metric
                                 .get_label()
                                 .iter()
-                                .find(|pair| pair.get_name() == *name)
-                                .map(|pair| pair.get_value().to_owned())
+                                .find(|pair| pair.name() == *name)
+                                .map(|pair| pair.value().to_owned())
                         })
                         .collect::<Option<Vec<_>>>();
                     if let Some(values) = values {
@@ -1530,8 +1530,8 @@ pub fn find_next_stale_store_id(
             let Some(store_id) = metric
                 .get_label()
                 .iter()
-                .find(|pair| pair.get_name() == labels::STORE)
-                .and_then(|pair| pair.get_value().parse::<u64>().ok())
+                .find(|pair| pair.name() == labels::STORE)
+                .and_then(|pair| pair.value().parse::<u64>().ok())
             else {
                 continue;
             };
@@ -1717,7 +1717,7 @@ mod tests {
             let name = expected_name(spec, "custom", "client");
             let family = families
                 .iter()
-                .find(|family| family.get_name() == name)
+                .find(|family| family.name() == name)
                 .unwrap_or_else(|| panic!("missing family {name} for {}", spec.source_name));
             assert_eq!(family.get_help(), spec.help, "{}", spec.source_name);
             assert_eq!(
@@ -1731,7 +1731,7 @@ mod tests {
                 let label_names: HashSet<_> = metric
                     .get_label()
                     .iter()
-                    .map(|pair| pair.get_name())
+                    .map(|pair| pair.name())
                     .collect();
                 assert!(label_names.contains("cluster"), "{}", spec.source_name);
                 for label in spec.labels {
@@ -1936,12 +1936,12 @@ mod tests {
         let family = registry
             .gather()
             .into_iter()
-            .find(|family| family.get_name() == "probe_client_txn_write_conflict_counter")
+            .find(|family| family.name() == "probe_client_txn_write_conflict_counter")
             .unwrap();
         assert!(family.get_metric()[0]
             .get_label()
             .iter()
-            .any(|pair| pair.get_name() == "cluster" && pair.get_value() == "first"));
+            .any(|pair| pair.name() == "cluster" && pair.value() == "first"));
         register_metrics();
         assert!(matches!(
             try_register_metrics(),
@@ -1979,7 +1979,7 @@ mod tests {
             .iter()
             .flat_map(|family| family.get_metric())
             .flat_map(|metric| metric.get_label())
-            .any(|pair| pair.get_name() == labels::STORE && pair.get_value() == "9"));
+            .any(|pair| pair.name() == labels::STORE && pair.value() == "9"));
         assert_eq!(
             first
                 .counter_vec("TiKVRegionErrorCounter")

@@ -2427,6 +2427,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
         .map_err(kv_write_error)
 }
 
+/// The driver error a table write's error reports.
 pub fn kv_write_error(error: tidb_table::tables::KvTableError) -> DriverError {
     match error {
         tidb_table::tables::KvTableError::Storage(error) => error.into(),
@@ -2774,6 +2775,8 @@ pub fn compile_update_plan(
     Ok(physical)
 }
 
+/// Runs an UPDATE through its already optimized physical plan (Go
+/// `UpdateExec`).
 pub fn run_update_stmt_with_physical(
     update: &tidb_ast::UpdateStmt,
     catalog: &mut SessionExtendedInfoSchema,
@@ -3639,6 +3642,8 @@ pub fn compile_delete_plan(
     Ok(physical)
 }
 
+/// Runs a DELETE through its already optimized physical plan (Go
+/// `DeleteExec`).
 pub fn run_delete_stmt_with_physical(
     delete: &tidb_ast::DeleteStmt,
     catalog: &mut SessionExtendedInfoSchema,

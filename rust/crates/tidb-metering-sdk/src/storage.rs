@@ -11,8 +11,11 @@ use tidb_gocontext::Context;
 
 /// Go `ObjectStorageProvider`.
 pub trait ObjectStorageProvider: Send + Sync {
+    /// Go `Upload`: writes `data` at `path`.
     fn upload(&self, ctx: &Context, path: &str, data: &[u8]) -> Result<(), String>;
+    /// Go `Download`: reads the object at `path`.
     fn download(&self, ctx: &Context, path: &str) -> Result<Vec<u8>, String>;
+    /// Go `Delete`: removes the object at `path`.
     fn delete(&self, ctx: &Context, path: &str) -> Result<(), String>;
     /// Go `ObjectStorageProvider.Exists`.
     fn exists(&self, ctx: &Context, path: &str) -> Result<bool, String>;

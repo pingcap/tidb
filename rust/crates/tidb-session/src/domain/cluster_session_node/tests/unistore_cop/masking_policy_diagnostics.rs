@@ -326,7 +326,7 @@ fn masking_policy_diagnostics() {
 #[test]
 fn masking_policy_diagnostics_plan_cache() {
     let (_stack, _users, mut root, mut user) = prepare();
-    let mut execute = |session: &mut Session, sql: &str, value: &str| {
+    let execute = |session: &mut Session, sql: &str, value: &str| {
         assert_eq!(
             diagnostics(session, sql),
             [format!("Warning 1292 (22007): Truncated incorrect INTEGER value: '{value}'")],

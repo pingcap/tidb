@@ -189,6 +189,7 @@ pub fn build_refresh_observe_schema() -> (Schema, Vec<FieldName>) {
     fixed_schema("", &[("refresh steps", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
 }
 
+/// Go `buildTableRegionsSchema`.
 pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
     use FieldTypeCode::{LongLong, Tiny, Varchar};
     fixed_schema(

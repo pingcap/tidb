@@ -567,6 +567,10 @@ missing_docs = "warn"
 # A rename that moves an inherent method out from under a `Type::m(self)`
 # trait delegation compiles into infinite recursion; make that an error.
 unconditional_recursion = "deny"
+# The linker's stderr, as a warning. On macOS it is ld's note that a large
+# test binary's `__eh_frame` exceeds the 16 MB compact-unwind encoding --
+# a property of the binary's size, with no source fix.
+linker_messages = "allow"
 
 [workspace.lints.clippy]
 all = "warn"

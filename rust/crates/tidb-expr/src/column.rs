@@ -629,9 +629,7 @@ impl CorrelatedColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar_function::ScalarFunction;
     use chrono::TimeZone;
-    use tidb_ast::CiString;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{
         core_time_from_datetime, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,

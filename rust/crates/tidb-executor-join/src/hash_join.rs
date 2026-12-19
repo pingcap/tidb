@@ -79,6 +79,7 @@ use tidb_spill_storage::SpillStorage;
 
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesHasher;
 
+/// A hasher whose `u64` key is already a hash: it hashes to itself.
 #[derive(Default)]
 pub struct IdentityU64Hasher(u64);
 
@@ -356,6 +357,7 @@ pub struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
+    /// A chain with no rows.
     pub fn empty() -> Self {
         Chain {
             entries: &[],
@@ -363,6 +365,7 @@ impl<'a> Chain<'a> {
         }
     }
 
+    /// Whether the chain has no rows.
     pub fn is_empty(&self) -> bool {
         self.next == CHAIN_END
     }
@@ -372,6 +375,7 @@ impl<'a> Chain<'a> {
         (*self).count()
     }
 
+    /// The chain's first row.
     pub fn first(&self) -> Option<RowPtr> {
         let mut chain = *self;
         chain.next()
@@ -580,6 +584,8 @@ pub fn has_cross_side_equality(conditions: &[Expression], left_width: usize) -> 
     })
 }
 
+/// Splits `conditions` into the hash join's equality keys and a mask of
+/// which conjuncts they came from.
 pub fn split_equi(conditions: &[Expression], left_width: usize) -> EquiSplit {
     let mut keys = Vec::new();
     let mut equal_mask = Vec::new();
@@ -593,6 +599,7 @@ pub fn split_equi(conditions: &[Expression], left_width: usize) -> EquiSplit {
     EquiSplit { keys, equal_mask }
 }
 
+/// `conjunct` as a hash key when it equates a left and a right column.
 pub fn equi_key(conjunct: &Expression, left_width: usize) -> Option<EquiKey> {
     // Go keeps IN equalities in OtherConditions unless the planner explicitly
     // builds null-aware keys. Ordinary hashing would discard UNKNOWN pairs.
@@ -836,6 +843,8 @@ pub fn hash_chunk_selected(
     row_hash_by(keys, |key| row[offset(key)].clone())
 }
 
+/// The hash of one row's keys, read through `datum`; `None` when a key is
+/// NULL.
 pub fn row_hash_by(
     keys: &[EquiKey],
     mut datum: impl FnMut(&EquiKey) -> Datum,
@@ -1484,7 +1493,9 @@ pub struct BuildTable {
 /// and which of the NA key columns (by position in the join's NA key list)
 /// are NULL for this specific row.
 pub struct NaNullEntry {
+    /// Where the row lives.
     pub ptr: RowPtr,
+    /// Which NA key columns are NULL in this row.
     pub null_bits: Vec<bool>,
 }
 
@@ -1721,8 +1732,7 @@ impl BuildTable {
         // Go adds the chunk to RowContainer before it charges the hash-table
         // delta. That order lets the registered spill action release build
         // rows before the non-spillable bucket memory is checked again.
-        self.refresh_bucket_memory();
-        Ok(())
+        self.refresh_bucket_memory().map_err(BuildError::Killed)
     }
 
     /// The build rows that could match `key`, in build order.
@@ -1751,6 +1761,7 @@ impl BuildTable {
         self.chains.entries.iter().map(|entry| entry.ptr).collect()
     }
 
+    /// The rows under `key` in the exact-integer table.
     pub fn probe_exact_int(&self, key: i128) -> Chain<'_> {
         self.chains.chain(
             self.exact_int_buckets
@@ -1797,6 +1808,7 @@ impl BuildTable {
             .chain(index.map(|index| &table.keys[index].head))
     }
 
+    /// Whether the build side keyed an exact-integer table.
     pub fn has_exact_int(&self) -> bool {
         self.exact_int_buckets.is_some()
     }
@@ -1958,7 +1970,7 @@ impl BuildTable {
         self.rows.close();
     }
 
-    fn refresh_bucket_memory(&mut self) {
+    fn refresh_bucket_memory(&mut self) -> Result<(), tidb_memory::KillStop> {
         // Go `NewConcurrentMapHashTable`'s fixed bytes, which include the
         // entry store's first slice, each later slice `GetStore` takes, and
         // the shards' map growth. The Rust maps beside it (the hash buckets,
@@ -1970,10 +1982,12 @@ impl BuildTable {
         )
         .unwrap_or(i64::MAX)
         .saturating_add(self.go_shards.bytes);
-        self.rows
-            .mem_tracker()
-            .consume(retained.saturating_sub(self.bucket_bytes));
+        // Go `Consume` panics on the statement's kill; the build fails here.
+        // The tracker accounts the bytes before it reports the kill, so they
+        // are this table's to release on close either way.
+        let charged = self.rows.mem_tracker().consume(retained.saturating_sub(self.bucket_bytes));
         self.bucket_bytes = retained;
+        charged
     }
 }
 
@@ -1984,6 +1998,8 @@ pub enum BuildError {
     Key,
     /// The spill file rejected the write.
     Disk(String),
+    /// The statement was killed while the hash table charged its memory.
+    Killed(tidb_memory::KillStop),
 }
 
 impl BuildError {
@@ -2075,6 +2091,40 @@ mod tests {
 
     use super::*;
     use tidb_datatype::{Decimal, FieldTypeCode};
+
+    /// Go `hashRowContainer.PutChunkSelected` charges the hash table's
+    /// growth with `memTracker.Consume`, which panics with the statement's
+    /// kill: the build fails there, as a killed statement.
+    #[test]
+    fn a_kill_while_charging_the_hash_table_fails_the_build() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let types = vec![FieldType::new(FieldTypeCode::LongLong)];
+        let mut chunk = Chunk::new_chunk_with_capacity(&types, 4);
+        for value in 0..4 {
+            chunk.append_datum(0, &Datum::Int(value));
+        }
+        let key = EquiKey { left: 0, right: 0, class: KeyClass::Int, null_safe: false };
+        let mut table = BuildTable::new(
+            &types,
+            32,
+            tidb_variable::mem_quota::StatementMemory::default().spill_storage(),
+            false,
+            false,
+        );
+        let session = Tracker::new(tidb_memory::LABEL_FOR_SESSION, -1);
+        session.is_root_tracker_of_sess.store(true, SeqCst);
+        session.set_kill_signal_transport(tidb_memory::KillSignalTransport::Deferred);
+        table.rows.mem_tracker().attach_to(&session);
+        session.killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+
+        let error = table
+            .index_chunk(chunk, &[key], &types, false)
+            .expect_err("the statement was killed");
+        assert!(matches!(error, BuildError::Killed(_)), "{error:?}");
+        // The charge the kill interrupted is still released on close.
+        table.close();
+        assert_eq!(table.rows.mem_tracker().bytes_consumed(), 0);
+    }
 
     fn int_key(datum: &Datum) -> Option<Vec<u8>> {
         key_part(KeyClass::Int, datum).unwrap()

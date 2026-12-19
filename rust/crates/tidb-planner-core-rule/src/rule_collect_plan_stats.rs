@@ -821,7 +821,6 @@ fn collect_column_stats_usage_with_options(
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::expression::{Expression, ScalarFunction};

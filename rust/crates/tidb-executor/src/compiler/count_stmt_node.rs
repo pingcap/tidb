@@ -257,7 +257,6 @@ pub fn get_stmt_db_label(
                     }
                 }
             }
-            _ => {}
         },
         Stmt::Query(query) => {
             db_label_set.extend(get_db_from_query(query, &resolved, &ctes));

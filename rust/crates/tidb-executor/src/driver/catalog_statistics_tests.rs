@@ -221,7 +221,7 @@
     #[test]
     fn determinate_load_requests_one_analyzed_column_per_visited_table() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let loader = Arc::new(RecordingLoader::default());
         handle.set_item_loader(loader.clone(), StatisticsLoadWorkers::new());
         let usage = tidb_stats::table_statistics::ColumnStatsUsage {
@@ -254,7 +254,6 @@
         // Go master TestSyncWaitStatsLoadWithFailedResultBeforeTimer: prepare
         // the result before waiting instead of relying on two racing timers.
         for pseudo in [false, true] {
-            let catalog = tidb_infoschema_perfschema::mock_catalog();
             let requested = tidb_model::StatsLoadItem {
                 table_item_id: tidb_model::TableItemID {
                     table_id: 9_800_001,
@@ -312,7 +311,6 @@
         let handle = Arc::new(StatsHandle::default());
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         use tidb_stats_handle_metrics::{SYNC_LOAD_HISTOGRAM, SYNC_LOAD_TOTAL};
-        let catalog = tidb_infoschema_perfschema::mock_catalog();
         let requested = tidb_model::StatsLoadItem {
             table_item_id: tidb_model::TableItemID {
                 table_id: 9_800_002,
@@ -362,7 +360,6 @@
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         use tidb_stats_handle_metrics::{SYNC_LOAD_TIMEOUT_TOTAL, SYNC_LOAD_TOTAL};
         for closed in [false, true] {
-            let catalog = tidb_infoschema_perfschema::mock_catalog();
             let requested = tidb_model::StatsLoadItem {
                 table_item_id: tidb_model::TableItemID {
                     table_id: 9_800_003 + i64::from(closed),
@@ -408,7 +405,7 @@
     #[test]
     fn histograms_in_flight_cleans_completed_statistics_items() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         handle.set_item_loader(
             Arc::new(RecordingLoader {
                 delay: std::time::Duration::from_millis(40),
@@ -445,7 +442,7 @@
     fn asynchronous_column_metadata_request_uses_full_load_eligibility() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         clear_async_statistics_items();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let loader = Arc::new(RecordingLoader::default());
         handle.set_item_loader(loader.clone(), StatisticsLoadWorkers::new());
         let requested = tidb_model::TableItemID {
@@ -476,7 +473,7 @@
     fn asynchronous_index_request_is_always_full_load() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         clear_async_statistics_items();
-        let (mut catalog, handle, table_id, _) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, _) = analyzed_lite_catalog();
         let index_id = catalog
             .kv_table_by_id(table_id)
             .and_then(|table| table.indexes().first())
@@ -514,7 +511,7 @@
     #[test]
     fn failed_async_load_removes_the_item_and_returns_the_storage_error() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let loader = Arc::new(RecordingLoader {
             failure: Some("corrupted histogram bound".to_owned()),
             ..RecordingLoader::default()
@@ -554,7 +551,6 @@
 
     #[test]
     fn load_column_statistics_after_table_drop() {
-        let handle = Arc::new(StatsHandle::default());
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         clear_async_statistics_items();
         let (_, handle, table_id, column_id) = analyzed_lite_catalog();
@@ -567,7 +563,7 @@
         tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(dropped, true);
         // The table is dropped after queueing the column: the next schema
         // image no longer has it.
-        let mut catalog = tidb_infoschema_perfschema::mock_catalog();
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
         let loader = Arc::new(RecordingLoader::default());
         handle.set_item_loader(loader, StatisticsLoadWorkers::new());
 
@@ -586,7 +582,7 @@
     fn load_statistics_for_a_column_the_table_does_not_have() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         clear_async_statistics_items();
-        let (mut catalog, handle, table_id, _) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, _) = analyzed_lite_catalog();
         let column_id = catalog
             .kv_table_by_id(table_id)
             .and_then(|table| table.columns().iter().map(|column| column.read().id).max())
@@ -629,7 +625,7 @@
         tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(dropped, true);
         // The table is dropped after queueing the index: the next schema
         // image no longer has it.
-        let mut catalog = tidb_infoschema_perfschema::mock_catalog();
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
         let loader = Arc::new(RecordingLoader::default());
         handle.set_item_loader(loader, StatisticsLoadWorkers::new());
 
@@ -648,7 +644,7 @@
     fn load_statistics_for_an_index_the_table_does_not_have() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         clear_async_statistics_items();
-        let (mut catalog, handle, table_id, _) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, _) = analyzed_lite_catalog();
         let index_id = catalog
             .kv_table_by_id(table_id)
             .and_then(|table| table.indexes().iter().map(|index| index.read().id).max())
@@ -679,7 +675,7 @@
     #[test]
     fn a_zero_count_analyzed_table_still_requests_statistics_loads() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let index_id = catalog
             .kv_table_by_id(table_id)
             .and_then(|table| table.indexes().first())
@@ -812,7 +808,7 @@
     #[test]
     fn pruned_indexes_are_not_requested_for_statistics() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let index_id = catalog
             .kv_table_by_id(table_id)
             .and_then(|table| table.indexes().first())
@@ -935,7 +931,7 @@
     #[test]
     fn ordinary_planning_runs_both_statistics_rule_points() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        let (mut catalog, handle, table_id, column_id) = analyzed_lite_catalog();
+        let (catalog, handle, table_id, column_id) = analyzed_lite_catalog();
         let loader = Arc::new(RecordingLoader::default());
         handle.set_item_loader(loader.clone(), StatisticsLoadWorkers::new());
         let usage_list = tidb_stats_handle_usage::SessionStatsList::new();

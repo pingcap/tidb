@@ -47,3 +47,7 @@ version = "0.10"
 
 [features]
 failpoints = []
+
+# Upstream code: allow its warnings, as cargo caps a registry dependency's lints.
+[lints.rust]
+warnings = "allow"

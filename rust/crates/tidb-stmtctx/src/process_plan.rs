@@ -302,9 +302,13 @@ impl PartialEq for UsedStatsSource {
 /// them instead of rebuilding and copying them per statement.
 #[derive(Clone, Debug, Default)]
 pub struct CachedPlanFacts {
+    /// Go `GetPlanDigest`'s normalized plan.
     pub normalized_plan: Arc<str>,
+    /// The plan digest.
     pub plan_digest: Arc<str>,
+    /// Go `StmtCtx.TableIDs`.
     pub table_ids: Arc<[i64]>,
+    /// Go `StmtCtx.IndexNames`.
     pub index_names: Arc<[String]>,
 }
 

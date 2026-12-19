@@ -14,16 +14,16 @@
 
 //! Test-harness isolation for tests that change process-global state.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// Runs the calling test in its own harness process when it touches
 /// process-global hooks (sysvar hooks, the global config) that other
 /// simulated nodes in the same test process would share; threads created
 /// inside the body still exercise the real publication races. Returns `true`
 /// in the parent, which then skips the body, and `false` in the child, which
 /// runs it.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 pub fn isolate_process_globals() -> bool {
     const MARKER: &str = "TIDB_SERVER_ISOLATED_GLOBALS_TEST";
     let thread = std::thread::current();

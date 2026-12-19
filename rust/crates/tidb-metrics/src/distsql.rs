@@ -65,6 +65,7 @@ pub fn init_dashboard_series() {
     let _ = COPR_CLOSEST_READ.with_label_values(&["null"]);
 }
 
+/// Go `DistSQLQueryHistogram` (`pkg/metrics`).
 pub static DISTSQL_QUERY: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -76,6 +77,7 @@ pub static DISTSQL_QUERY: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DistSQLScanKeysHistogram` (`pkg/metrics`).
 pub static DISTSQL_SCAN_KEYS_NUM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -87,6 +89,7 @@ pub static DISTSQL_SCAN_KEYS_NUM: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DistSQLPartialCountHistogram` (`pkg/metrics`).
 pub static DISTSQL_PARTIAL_NUM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -98,6 +101,7 @@ pub static DISTSQL_PARTIAL_NUM: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DistSQLScanKeysPartialHistogram` (`pkg/metrics`).
 pub static DISTSQL_SCAN_KEYS_PARTIAL_NUM: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -109,6 +113,7 @@ pub static DISTSQL_SCAN_KEYS_PARTIAL_NUM: LazyLock<HistogramVec> = LazyLock::new
     ))
 });
 
+/// Go `DistSQLCoprRespBodySize` (`pkg/metrics`).
 pub static DISTSQL_COPR_RESP_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

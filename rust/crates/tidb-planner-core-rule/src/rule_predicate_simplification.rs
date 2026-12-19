@@ -746,9 +746,7 @@ pub fn predicate_simplification(ctx: &RuleContext<'_>, mut plan: LogicalPlan) ->
 
 #[cfg(test)]
 mod tests {
-    use tidb_ast::CiString;
     use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
 
     use super::*;

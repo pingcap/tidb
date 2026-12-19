@@ -34,7 +34,6 @@ use crate::expr_util::{
 };
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 fn longlong_type() -> tidb_datatype::FieldType {

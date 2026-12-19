@@ -295,7 +295,9 @@ pub trait StatementTagger: Send + Sync {
 /// A tagger of a statement known only by its SQL digest (a DDL job's or a
 /// prefetch's): its tag carries the keyspace and that digest.
 pub struct SqlDigestTagger {
+    /// The keyspace the tag names.
     pub keyspace_name: Option<&'static [u8]>,
+    /// The statement's SQL digest.
     pub sql_digest: Vec<u8>,
 }
 

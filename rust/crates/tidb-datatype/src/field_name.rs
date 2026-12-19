@@ -141,11 +141,13 @@ impl OutputNames {
         )))
     }
 
+    /// The number of names.
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |names| names.len())
     }
 
+    /// Whether there are no names.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -156,6 +158,7 @@ impl OutputNames {
         self.0.as_deref().map_or(&[][..], Vec::as_slice).iter().map(|name| &name.names)
     }
 
+    /// The names, copied.
     #[must_use]
     pub fn to_vec(&self) -> Vec<FieldNameMetadata> {
         self.iter().cloned().collect()

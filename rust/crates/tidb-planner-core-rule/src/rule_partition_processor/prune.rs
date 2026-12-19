@@ -436,7 +436,7 @@ mod list_columns_pruning_tests {
     use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-    use tidb_expr::{column::Column, constant::Constant, scalar_function::ScalarFunction};
+    use tidb_expr::{column::Column, constant::Constant};
 
 
     /// The pruning context of a test statement.

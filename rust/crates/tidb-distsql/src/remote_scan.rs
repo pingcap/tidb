@@ -485,6 +485,7 @@ pub struct PushdownStatementContext {
     /// Go `DistSQLContext.PagingSizeBytes`: the statement's byte budget for
     /// one paging response (`StmtContext::paging_size_bytes`).
     pub paging_size_bytes: u64,
+    /// Go `DistSQLContext.EnablePaging`.
     pub paging: bool,
     /// Go `IndexLookUpExecutor.needPartitionHandle(getHandleFromIndex)`: a
     /// global index's request reads each entry's `ExtraPhysTblID`, and its

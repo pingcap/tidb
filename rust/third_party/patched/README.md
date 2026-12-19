@@ -5,6 +5,11 @@ through `[patch.crates-io]` in `rust/Cargo.toml` so the server links ONE version
 of each crate. Drop a directory (and its patch line) once upstream releases the
 same change.
 
+A path dependency's warnings are not capped the way a registry one's are, so a
+crate whose upstream code warns under the pinned toolchain carries
+`[lints.rust] warnings = "allow"` in its `Cargo.toml` (dlv-list, fail,
+ordered-multimap, pprof, ring).
+
 | crate | release | change |
 | --- | --- | --- |
 | fail | 0.5.1 | rand 0.8 -> 0.10 (`rand::random_bool`) |

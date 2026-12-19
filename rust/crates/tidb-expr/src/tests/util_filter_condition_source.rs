@@ -29,8 +29,6 @@
 use crate::column::Column;
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
 fn int_type() -> FieldType {

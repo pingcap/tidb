@@ -37,10 +37,12 @@ use crate::{Session, SessionTxnMode};
 
 /// A persisted schema image and the storage authority's retained timestamp guard.
 pub struct HistoricalRead {
+    /// The schema at the read timestamp.
     pub catalog: SessionExtendedInfoSchema,
     /// Go's stale-read `sctx.Txn()`: the store the historical catalog's
     /// tables read through.
     pub store: Box<dyn tidb_kv::storage::TableStorage>,
+    /// Keeps the read timestamp from GC while the read is in use.
     pub timestamp_hold: std::sync::Arc<dyn Send + Sync>,
 }
 
@@ -386,12 +388,6 @@ impl Session {
         self.txn_ctx.as_ref().map(|txn| txn.mode)
     }
 
-    /// Whether locking reads must acquire only existing keys after reading.
-    /// This is Go's IsIsolation(ReadCommitted) decision, retained by the
-    /// open transaction. Before a lazy transaction starts, use its setting.
-    /// Go `SessionVars.IsIsolation(ast.ReadCommitted)` for the transaction
-    /// in force (or, before one starts, the session's setting).
-    #[must_use]
     /// Go `TxnCtx.Isolation` of the open transaction, else
     /// `IsolationLevelForNewTxn`: the level `newProviderWithRequest` picks a
     /// pessimistic provider by.
@@ -402,6 +398,12 @@ impl Session {
         )
     }
 
+    /// Whether locking reads must acquire only existing keys after reading.
+    /// This is Go's IsIsolation(ReadCommitted) decision, retained by the
+    /// open transaction. Before a lazy transaction starts, use its setting.
+    /// Go `SessionVars.IsIsolation(ast.ReadCommitted)` for the transaction
+    /// in force (or, before one starts, the session's setting).
+    #[must_use]
     pub fn is_read_committed(&self) -> bool {
         self.read_committed_locking()
     }
@@ -428,13 +430,6 @@ impl Session {
         }
     }
 
-    /// The transaction mode a statement will use, including autocommit.
-    ///
-    /// Go's `optimizeDupKeyCheckForNormalInsert` asks the transaction returned
-    /// by `Txn(true)`, so an autocommit statement still observes the session's
-    /// `@@tidb_txn_mode` default before that implicit transaction is materialized.
-    /// Explicit `BEGIN <mode>` continues to win over the variable.
-    #[must_use]
     /// Go `TxnCtx.IsPessimistic` for the running statement: an explicit or
     /// `autocommit = 0` pessimistic transaction, or the autocommit
     /// statement's implicit transaction when `decideTxnMode` chose
@@ -499,6 +494,13 @@ impl Session {
         self.autocommit_pessimistic_statement = pessimistic;
     }
 
+    /// The transaction mode a statement will use, including autocommit.
+    ///
+    /// Go's `optimizeDupKeyCheckForNormalInsert` asks the transaction returned
+    /// by `Txn(true)`, so an autocommit statement still observes the session's
+    /// `@@tidb_txn_mode` default before that implicit transaction is materialized.
+    /// Explicit `BEGIN <mode>` continues to win over the variable.
+    #[must_use]
     pub fn statement_txn_mode(&self) -> SessionTxnMode {
         self.txn_mode()
             .unwrap_or_else(|| self.resolve_begin_txn_mode(tidb_ast::TransactionMode::Default))
@@ -842,6 +844,7 @@ impl Session {
         self.stale_timestamp_provider = Some(provider);
     }
 
+    /// The provider of the schema at a snapshot timestamp (`tidb_snapshot`).
     pub fn set_snapshot_schema_provider(
         &mut self,
         provider: std::sync::Arc<SnapshotSchemaProvider>,
@@ -859,6 +862,7 @@ impl Session {
         self.txn_ctx.as_ref().is_some_and(|txn| txn.is_staleness)
     }
 
+    /// The timestamp a historical read (`tidb_snapshot` or a stale read) reads at.
     pub fn historical_read_ts(&self) -> Option<u64> {
         self.statement_snapshot
             .as_ref()
@@ -1294,6 +1298,7 @@ impl Session {
         server_status_2_str_static(self.server_status_in_trans(), self.is_autocommit())
     }
 
+    /// Go `ServerStatus2Str`: the processlist state text.
     #[must_use]
     pub fn server_status_2_str(&self) -> String {
         self.server_status_2_str_static().to_owned()

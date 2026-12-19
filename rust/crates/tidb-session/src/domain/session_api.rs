@@ -101,6 +101,7 @@ impl ConnectionCancellation {
         }
     }
 
+    /// Cancels the connection's running statement (Go `KILL QUERY`).
     pub fn cancel(&self) {
         let cancellation = {
             let mut state = self
@@ -135,6 +136,7 @@ impl ConnectionCancellation {
         }
     }
 
+    /// Whether the connection was cancelled.
     pub fn is_cancelled(&self) -> bool {
         self.state
             .lock()
@@ -283,11 +285,17 @@ pub struct QueryResult<'a> {
 /// Typed statement policy retained only when a prepared cursor materializes
 /// this result after execution.
 pub struct CursorMaterializationAuthority {
+    /// The TSO the statement read at.
     pub current_tso: Option<tidb_exprctx::CurrentTso>,
+    /// Keeps the statement's start TS from GC while the cursor reads.
     pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
+    /// The result's column types.
     pub field_types: Vec<tidb_datatype::FieldType>,
+    /// Go `SessionVars.InitChunkSize`.
     pub init_chunk_size: usize,
+    /// Go `SessionVars.MaxChunkSize`.
     pub max_chunk_size: usize,
+    /// The statement's memory tracker.
     pub memory: tidb_executor::StatementMemory,
 }
 

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! All `tidb-model` integration tests in one process.
+
 // Keep process-default checks separate from library tests that mutate globals.
 
 // Runs on jemalloc, as the server binary does.

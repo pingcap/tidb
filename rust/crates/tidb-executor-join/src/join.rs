@@ -639,10 +639,14 @@ impl IndexLookupSource {
 /// contents (`constructDatumLookupKey` / `sortAndDedupLookUpContents`).
 #[derive(Clone)]
 pub struct IndexProbeKeyDomain {
+    /// The inner column's type the outer value converts to.
     pub field_type: FieldType,
+    /// The prefix-index length the value is cut to (`UnspecifiedLength` for none).
     pub prefix_length: i64,
 }
 
+/// Go `PhysicalIndexJoin`'s lookup side: which child is looked up and how its
+/// keys are built.
 pub struct IndexLookupPlan {
     /// Whether the LOOKED-UP side is this join's left child.
     ///
@@ -1704,7 +1708,6 @@ pub struct JoinExec<C: Columns> {
     merge: Option<crate::merge_join_plan::MergeJoinPlan>,
     /// The merge strategy's live state; absent until the first `next()`.
     merge_state: Option<MergeState>,
-    vectorized: bool,
     /// How many times the `ON` clause has been evaluated. This is the cost
     /// the hash table exists to remove, so it is the number a scaling test
     /// asserts on directly instead of timing the machine.
@@ -1836,7 +1839,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             hash_build_is_left: None,
             merge: None,
             merge_state: None,
-            vectorized: true,
             condition_evals: Cell::new(0),
             memory,
             tracker,
@@ -1872,11 +1874,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             .expect("an ordinary join always has a right child")
     }
 
+    /// Go `DefaultValues`: the unmatched outer row's inner values.
     pub fn set_default_values(&mut self, values: Vec<Datum>) -> Result<(), ExecError> {
         self.output
             .set_default(self.kind == JoinKind::Right, &values)
     }
 
+    /// The output columns, as offsets into the left-then-right row.
     pub fn set_output_offsets(&mut self, offsets: Vec<usize>) -> Result<(), ExecError> {
         self.output = JoinOutput::resolved(
             &offsets,
@@ -1887,6 +1891,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         Ok(())
     }
 
+    /// The join's worker count (at least one).
     pub fn set_parallelism(&mut self, parallelism: usize) {
         self.concurrency = parallelism.max(1);
     }
@@ -2191,11 +2196,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.output.datums(req, joined);
     }
 
-    fn append_joined_parts(&self, req: &mut Chunk, outer_row: &[Datum], inner_row: &[Datum]) {
-        self.output
-            .datum_pair(req, self.outer_is_left(), outer_row, inner_row);
-    }
-
     /// Install the order selected by physical planning. Both children must
     /// deliver it; their sort/index choice belongs to the planner.
     pub fn set_merge_plan(&mut self, plan: crate::merge_join_plan::MergeJoinPlan) {
@@ -2244,6 +2244,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.merge.is_some()
     }
 
+    /// The chunks the merge join's inner group holds.
     #[cfg(test)]
     pub fn merge_inner_container_chunks(&self) -> usize {
         self.merge_state
@@ -5663,6 +5664,7 @@ fn build_error(error: BuildError) -> ExecError {
     match error {
         BuildError::Key => key_error(KeyError),
         BuildError::Disk(message) => ExecError::SpillFailed(message),
+        BuildError::Killed(stop) => ExecError::from(stop),
     }
 }
 

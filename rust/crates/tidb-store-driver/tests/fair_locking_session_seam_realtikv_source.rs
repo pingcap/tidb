@@ -29,6 +29,8 @@
 //!
 //! The playground lifecycle is the runner's; nothing here is mocked.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
@@ -70,7 +72,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
             .expect("connect one real read/write authority");
     let opener = Arc::new(authority.transaction_opener());
 
-    let mut transaction =
+    let transaction =
         SessionTransaction::begin_pessimistic(opener, RPC_TIMEOUT, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     transaction.set_fair_locking(true);

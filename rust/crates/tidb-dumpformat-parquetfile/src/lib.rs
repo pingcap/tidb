@@ -542,8 +542,12 @@ struct RowGroupParser {
 /// Go `parsedef.Row`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
+    /// Go `RowID`: the row id of the row. as objects of this struct is reused, this RowID is
+    /// increased when reading next row.
     pub row_id: i64,
+    /// Go `Row`.
     pub row: Vec<Datum>,
+    /// Go `Length`.
     pub length: usize,
 }
 

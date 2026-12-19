@@ -103,7 +103,7 @@ impl RecoveryHandler {
             return Err(pop_failed);
         }
         let resp = self.holder.resps.pop_front().ok_or(pop_failed)?;
-        self.holder
+        let _ = self.holder
             .mem_tracker
             .stmt_tracker()
             .consume(-mem_size(&resp));

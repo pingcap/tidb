@@ -291,7 +291,7 @@ fn plan_replayer_dump_of_a_client_file_runs_gos_file_dump() {
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE t1 (a INT, b INT)");
     let replayer_files = || std::fs::read_dir(base.join("replayer")).map_or(0, |dir| dir.count());
-    let mut run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
+    let run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
         assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
         assert_eq!(session.local_infile_request().as_deref(), Some("a.txt"));
@@ -371,7 +371,7 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     rows(&mut session, "SET GLOBAL tidb_enable_auto_analyze = ON");
     rows(&mut session, "USE mysql");
 
-    let mut run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
+    let run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
         assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
         assert_eq!(session.local_infile_request().as_deref(), Some("r.zip"));

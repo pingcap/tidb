@@ -233,6 +233,7 @@ pub(crate) fn current_tso() -> u64 {
     tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now())
 }
 
+/// Go `buildViewInfo`'s `TableInfo` for view `name` defined by `view`.
 pub fn build_view_table_info(name: &str, view: &crate::ViewDef) -> tidb_model::TableInfo {
     use tidb_ast::CiString;
     use tidb_model::{GoShared, SchemaState, TableInfo};

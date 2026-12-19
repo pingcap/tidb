@@ -31,6 +31,8 @@ use tidb_jemalloc as _;
 
 mod keyword_catalog;
 mod keyword_ids;
+// The source lists `keyword_ids` is generated from; only the tests read them.
+#[cfg(test)]
 mod keywords;
 mod reader;
 mod reserved;

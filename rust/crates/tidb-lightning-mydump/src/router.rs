@@ -4,13 +4,20 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SourceType {
+    /// Go `SourceTypeIgnore`.
     #[default]
     Ignore = 0,
+    /// Go `SourceTypeSchemaSchema`.
     SchemaSchema,
+    /// Go `SourceTypeTableSchema`.
     TableSchema,
+    /// Go `SourceTypeSQL`.
     SQL,
+    /// Go `SourceTypeCSV`.
     CSV,
+    /// Go `SourceTypeParquet`.
     Parquet,
+    /// Go `SourceTypeViewSchema`.
     ViewSchema,
 }
 impl std::fmt::Display for SourceType {
@@ -30,13 +37,20 @@ impl std::fmt::Display for SourceType {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum Compression {
+    /// Go `CompressionNone`.
     #[default]
     None = 0,
+    /// Go `CompressionGZ`.
     GZ,
+    /// Go `CompressionLZ4`.
     LZ4,
+    /// Go `CompressionZStd`.
     ZStd,
+    /// Go `CompressionXZ`.
     XZ,
+    /// Go `CompressionLZO`.
     LZO,
+    /// Go `CompressionSnappy`.
     Snappy,
 }
 

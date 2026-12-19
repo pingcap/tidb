@@ -144,7 +144,7 @@ fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
 
 /// Go master `compareMaterializedViewOutputWriter`: the OUTPUT table and the
 /// session its rows are written on, in batches that each commit.
-struct CompareOutputWriter<S> {
+pub struct CompareOutputWriter<S> {
     schema: String,
     table: String,
     session: S,
@@ -235,7 +235,6 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
     diff_type_column: &str,
 ) -> Result<String, DriverError> {
     use tidb_datatype::FieldTypeFlags as Flags;
-    use crate::stmt_ctx_build::ResetContextOfStmt as _;
     const EXCLUDED: u32 = Flags::PRI_KEY
         | Flags::UNIQUE_KEY
         | Flags::MULTIPLE_KEY

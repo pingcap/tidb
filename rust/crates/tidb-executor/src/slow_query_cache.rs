@@ -184,6 +184,7 @@ pub(crate) fn global_unredacted_queries(keys: Vec<SlowQueryKey>) -> Option<Vec<S
 }
 
 impl SlowQueryCache {
+    #[cfg(test)]
     fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, SlowQueryCacheState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -204,6 +205,7 @@ impl SlowQueryCache {
 
     /// Go `stop`: closes the worker and waits until it returns. Call it only
     /// after this cache's sends have finished.
+    #[cfg(test)]
     fn stop(&self) {
         if !self.check_running() {
             return;

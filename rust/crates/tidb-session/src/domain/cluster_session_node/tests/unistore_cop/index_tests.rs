@@ -1468,7 +1468,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
         }
     };
     // (type, schema_state, rows, state, comments) of the newest job.
-    let mut last_job = |session: &mut _| {
+    let last_job = |session: &mut _| {
         let row = displayed(rows(session, "admin show ddl jobs 1")).remove(0);
         [3, 4, 7, 11, 12]
             .map(|column| row[column].clone())
@@ -1718,7 +1718,7 @@ fn drop_index_runs_as_a_persisted_job_like_go() {
         "create table t (a int, b int, c int, key ib(b), key ic(c), primary key (a) nonclustered)",
     );
     rows(&mut session, "insert into t values (1,1,1),(2,2,2)");
-    let mut last_job = |session: &mut _| {
+    let last_job = |session: &mut _| {
         let row = displayed(rows(session, "admin show ddl jobs 1")).remove(0);
         [3, 4, 7, 11, 12]
             .map(|column| row[column].clone())

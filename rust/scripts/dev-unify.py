@@ -123,7 +123,9 @@ def dep_spec(pkg, features, from_dir):
         rel = os.path.relpath(os.path.dirname(pkg["manifest_path"]), from_dir)
         loc = f'path = "{rel}"'
     else:
-        loc = f'version = "={pkg["version"]}"'
+        # Build metadata (`+...`) is not part of a requirement; cargo
+        # ignores it and warns.
+        loc = f'version = "={pkg["version"].split("+")[0]}"'
     parts = [loc]
     if not default:
         parts.append("default-features = false")

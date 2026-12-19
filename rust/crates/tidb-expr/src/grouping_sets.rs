@@ -394,7 +394,6 @@ pub fn restore_gby_expression(exprs: &[Column], idxes: &[usize]) -> Vec<Expressi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     fn col(unique_id: i64) -> Expression {

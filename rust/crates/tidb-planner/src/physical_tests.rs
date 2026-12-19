@@ -22,7 +22,6 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::constant::{Constant, ParamMarker};
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
 use tidb_planner_core_operator_physicalop::*;
@@ -1749,7 +1748,7 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection};
     use tidb_datatype::Datum;
     use tidb_expr::column::Column;
-    use tidb_expr::expression::{Constant, Expression, ScalarFunction};
+    use tidb_expr::expression::{Constant, Expression};
     use tidb_expr::schema::Schema;
 
     let allocator = PlanIdAllocator::new();

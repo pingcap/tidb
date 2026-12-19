@@ -174,10 +174,13 @@ fn read_counter(counter: &Counter) -> i64 {
 /// Go `CTEUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CteUsageCounter {
+    /// Go `NonRecursiveCTEUsed`.
     #[serde(rename = "nonRecursiveCTEUsed")]
     pub non_recursive_cte_used: i64,
+    /// Go `RecursiveUsed`.
     #[serde(rename = "recursiveUsed")]
     pub recursive_used: i64,
+    /// Go `NonCTEUsed`.
     #[serde(rename = "nonCTEUsed")]
     pub non_cte_used: i64,
 }
@@ -207,10 +210,13 @@ pub fn get_cte_counter() -> CteUsageCounter {
 /// Go `AccountLockCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AccountLockCounter {
+    /// Go `LockUser`.
     #[serde(rename = "lockUser")]
     pub lock_user: i64,
+    /// Go `UnlockUser`.
     #[serde(rename = "unlockUser")]
     pub unlock_user: i64,
+    /// Go `CreateOrAlterUser`.
     #[serde(rename = "createOrAlterUser")]
     pub create_or_alter_user: i64,
 }
@@ -240,6 +246,7 @@ pub fn get_account_lock_counter() -> AccountLockCounter {
 /// Go `MultiSchemaChangeUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct MultiSchemaChangeUsageCounter {
+    /// Go `MultiSchemaChangeUsed`.
     pub multi_schema_change_used: i64,
 }
 
@@ -264,25 +271,39 @@ pub fn get_multi_schema_counter() -> MultiSchemaChangeUsageCounter {
 /// Go `TablePartitionUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TablePartitionUsageCounter {
+    /// Go `TablePartitionCnt`.
     pub table_partition_cnt: i64,
+    /// Go `TablePartitionListCnt`.
     pub table_partition_list_cnt: i64,
+    /// Go `TablePartitionRangeCnt`.
     pub table_partition_range_cnt: i64,
+    /// Go `TablePartitionHashCnt`.
     pub table_partition_hash_cnt: i64,
+    /// Go `TablePartitionRangeColumnsCnt`.
     pub table_partition_range_columns_cnt: i64,
+    /// Go `TablePartitionRangeColumnsGt1Cnt`.
     #[serde(rename = "table_partition_range_columns_gt_1_cnt")]
     pub table_partition_range_columns_gt1_cnt: i64,
+    /// Go `TablePartitionRangeColumnsGt2Cnt`.
     #[serde(rename = "table_partition_range_columns_gt_2_cnt")]
     pub table_partition_range_columns_gt2_cnt: i64,
+    /// Go `TablePartitionRangeColumnsGt3Cnt`.
     #[serde(rename = "table_partition_range_columns_gt_3_cnt")]
     pub table_partition_range_columns_gt3_cnt: i64,
+    /// Go `TablePartitionListColumnsCnt`.
     pub table_partition_list_columns_cnt: i64,
+    /// Go `TablePartitionMaxPartitionsCnt`.
     pub table_partition_max_partitions_cnt: i64,
+    /// Go `TablePartitionCreateIntervalPartitionsCnt`.
     pub table_partition_create_interval_partitions_cnt: i64,
+    /// Go `TablePartitionAddIntervalPartitionsCnt`.
     pub table_partition_add_interval_partitions_cnt: i64,
+    /// Go `TablePartitionDropIntervalPartitionsCnt`.
     pub table_partition_drop_interval_partitions_cnt: i64,
     /// Go `TablePartitionComactCnt`, with Go's JSON key.
     #[serde(rename = "table_TablePartitionComactCnt")]
     pub table_partition_comact_cnt: i64,
+    /// Go `TablePartitionReorganizePartitionCnt`.
     #[serde(rename = "table_reorganize_partition_cnt")]
     pub table_partition_reorganize_partition_cnt: i64,
 }
@@ -375,6 +396,7 @@ pub fn get_table_partition_counter() -> TablePartitionUsageCounter {
 /// Go `ExchangePartitionUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ExchangePartitionUsageCounter {
+    /// Go `ExchangePartitionCnt`.
     pub exchange_partition_cnt: i64,
 }
 
@@ -399,10 +421,13 @@ pub fn get_exchange_partition_counter() -> ExchangePartitionUsageCounter {
 /// Go `NonTransactionalStmtCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NonTransactionalStmtCounter {
+    /// Go `DeleteCount`.
     #[serde(rename = "delete")]
     pub delete_count: i64,
+    /// Go `UpdateCount`.
     #[serde(rename = "update")]
     pub update_count: i64,
+    /// Go `InsertCount`.
     #[serde(rename = "insert")]
     pub insert_count: i64,
 }
@@ -446,9 +471,13 @@ pub fn get_lazy_pessimistic_unique_check_set_counter() -> i64 {
 /// Go `DDLUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DdlUsageCounter {
+    /// Go `AddIndexIngestUsed`.
     pub add_index_ingest_used: i64,
+    /// Go `MetadataLockUsed`.
     pub metadata_lock_used: bool,
+    /// Go `FlashbackClusterUsed`.
     pub flashback_cluster_used: i64,
+    /// Go `DistReorgUsed`.
     pub dist_reorg_used: i64,
 }
 
@@ -479,6 +508,7 @@ pub fn get_ddl_usage_counter() -> DdlUsageCounter {
 /// Go `IndexMergeUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IndexMergeUsageCounter {
+    /// Go `IndexMergeUsed`.
     pub index_merge_used: i64,
 }
 
@@ -505,12 +535,16 @@ pub fn get_index_merge_counter() -> IndexMergeUsageCounter {
 pub struct StoreBatchCoprCounter {
     /// Go `BatchSize`: the global value of `tidb_store_batch_size`.
     pub batch_size: i64,
+    /// Go `BatchedQuery`: the counter of queries that use this feature.
     #[serde(rename = "query")]
     pub batched_query: i64,
+    /// Go `BatchedQueryTask`: the counter of total tasks in queries above.
     #[serde(rename = "tasks")]
     pub batched_query_task: i64,
+    /// Go `BatchedCount`: the counter of successfully batched tasks.
     #[serde(rename = "batched")]
     pub batched_count: i64,
+    /// Go `BatchedFallbackCount`: the counter of fallback batched tasks by region miss.
     #[serde(rename = "batched_fallback")]
     pub batched_fallback_count: i64,
 }
@@ -544,7 +578,9 @@ pub fn get_store_batch_copr_counter() -> StoreBatchCoprCounter {
 /// Go `FairLockingUsageCounter`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FairLockingUsageCounter {
+    /// Go `TxnFairLockingUsed`.
     pub txn_fair_locking_used: i64,
+    /// Go `TxnFairLockingEffective`.
     pub txn_fair_locking_effective: i64,
 }
 

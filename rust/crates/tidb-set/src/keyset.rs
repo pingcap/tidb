@@ -38,6 +38,7 @@ impl<T: Keyed + Clone> Default for KeySet<T> {
 }
 
 impl<T: Keyed + Clone> KeySet<T> {
+    /// An empty set.
     pub fn new() -> Self {
         Self::default()
     }
@@ -56,10 +57,12 @@ impl<T: Keyed + Clone> KeySet<T> {
         self.items.insert(item.key(), item);
     }
 
+    /// Whether `item`'s key is in the set.
     pub fn contains(&self, item: &T) -> bool {
         self.items.contains_key(&item.key())
     }
 
+    /// Go `Remove`.
     pub fn remove(&mut self, item: &T) {
         self.items.remove(&item.key());
     }
@@ -74,6 +77,7 @@ impl<T: Keyed + Clone> KeySet<T> {
         self.items.values()
     }
 
+    /// The set's size.
     pub fn size(&self) -> usize {
         self.items.len()
     }

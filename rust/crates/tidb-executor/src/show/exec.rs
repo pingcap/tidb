@@ -805,11 +805,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         // the header and no rows).
                         crate::TableEntry::View(_)
                         | crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
-                        _ => {
-                            return Err(DriverError::unsupported(
-                                "SHOW INDEX needs a storage-backed table",
-                            ));
-                        }
                     };
                     // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
                     let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());

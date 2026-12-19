@@ -819,6 +819,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         }
     }
 
+    /// Go `txn.SetOption(kv.ResourceGroupName, name)`.
     pub fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self
             .shared.state
@@ -1976,7 +1977,7 @@ fn storage_sql_error(error: StorageError) -> LockSqlError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    
 
     // Go `tikvTxn.Commit`'s error (`extractKeyErr`) through the session's
     // `handleAssertionFailure` and `ToSQLError`.
@@ -2075,29 +2076,6 @@ mod tests {
             snapshot.start_ts, 10,
             "transaction identity remains unchanged"
         );
-    }
-
-    #[derive(Debug)]
-    struct MapSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
-
-    impl ClusterSnapshot for MapSnapshot {
-        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-            Ok(self.0.get(key.as_bytes()).cloned())
-        }
-
-        fn scan(
-            &self,
-            start: &Key,
-            end: &Key,
-            limit: Option<usize>,
-        ) -> Result<SnapshotPairs, StorageError> {
-            Ok(self
-                .0
-                .range(start.as_bytes().to_vec()..end.as_bytes().to_vec())
-                .take(limit.unwrap_or(usize::MAX))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect())
-        }
     }
 
     /// A statement read runs under the statement's call context, with no

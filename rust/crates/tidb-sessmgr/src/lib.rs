@@ -495,6 +495,7 @@ impl std::fmt::Debug for ProcessRegistry {
 }
 
 impl ProcessRegistry {
+    /// A registry recording finished transactions into `history`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_transaction_history(
         history: Arc<tidb_txninfo::TransactionHistoryRecorder>,

@@ -89,6 +89,7 @@ pub struct NestedLoopApplyExec {
     done: bool,
 }
 impl NestedLoopApplyExec {
+    /// Go `executorBuilder.buildApply`'s `NestedLoopApplyExec`.
     pub fn new(
         meta: ExecutorMeta,
         outer: Box<dyn Executor>,

@@ -28,19 +28,24 @@ use crate::StatsHandle;
 
 /// The statistics handle's reads of one schema image.
 pub trait CatalogStatistics {
+    /// Drops the satisfied needed items; the count left.
     fn clean_needed_statistics_items(&self, handle: &StatsHandle) -> i64;
+    /// Go `LoadNeededHistograms`.
     fn load_needed_histograms(&self, handle: &StatsHandle) -> Result<(), String>;
+    /// Which items a statement's `usage` needs, and whether each is full.
     fn statistics_demand(
         &self,
         handle: &StatsHandle,
         usage: &tidb_stats::table_statistics::ColumnStatsUsage,
     ) -> HashMap<tidb_model::TableItemID, bool>;
+    /// The load requests a statement's `usage` makes.
     fn statistics_load_items(
         &self,
         handle: &StatsHandle,
         usage: &tidb_stats::table_statistics::ColumnStatsUsage,
         _determinate: bool,
     ) -> Vec<tidb_model::StatsLoadItem>;
+    /// Table `table_id`'s statistics.
     fn table_statistics_in(
         &self,
         handle: &StatsHandle,

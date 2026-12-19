@@ -3781,7 +3781,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     engine.wire_status(),
                                     engine.warning_count(),
                                     protocol_41,
-                                    &[],
                                 )?;
                             }
                             Err(()) => write_unknown_statement(

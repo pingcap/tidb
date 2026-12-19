@@ -123,10 +123,6 @@ pub fn loaded_hist_coll_for_test(
     Arc::new(coll)
 }
 
-fn read<T>(lock: &tidb_goruntime::sync::RwLock<T>) -> tidb_goruntime::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 impl HistCollExt for HistColl {
     fn pseudo(&self) -> bool {
         self.pseudo

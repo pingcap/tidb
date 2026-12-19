@@ -86,6 +86,7 @@ impl PreparedTableNames {
 }
 
 impl PreparedAst {
+    /// Go `ast.Prepared` of a statement parsed from `sql` under `schema_version`.
     pub fn from_parsed(
         schema_version: u64,
         sql: String,

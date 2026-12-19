@@ -37,7 +37,9 @@
 //! backend still needs.
 
 pub mod auto_increment;
+/// Go `AUTO_RANDOM` ID allocation.
 pub mod auto_random;
+/// Go `cachedTable`: a table whose rows are cached under a read lease.
 pub mod cache;
 pub mod index_entries;
 pub mod mutation_checker;
@@ -664,9 +666,13 @@ pub struct TableCommon {
 /// Go point readers retain encoded values until Next decodes them. The batch
 /// owns the storage result once; duplicate handles borrow the same bytes.
 pub enum PointReadValues {
+    /// One point read's value.
     Single(Option<Vec<u8>>),
+    /// A batch point read's values.
     Batch {
+        /// Each handle's record key, `None` for a skipped handle.
         keys: Vec<Option<Key>>,
+        /// The values the batch read, by key.
         values: std::collections::HashMap<Key, Vec<u8>>,
     },
 }
@@ -680,6 +686,7 @@ pub struct PointRowDecoder {
 }
 
 impl PointRowDecoder {
+    /// A decoder for `table`'s rows.
     pub fn new(table: &TableCommon) -> Self {
         Self {
             ordinary_columns: !table
@@ -691,6 +698,7 @@ impl PointRowDecoder {
         }
     }
 
+    /// Decodes the point-read row `entry` of `handle`.
     pub fn decode(
         &mut self,
         table: &TableCommon,
@@ -788,6 +796,7 @@ impl PointRowDecoder {
 }
 
 impl PointReadValues {
+    /// The value of the handle at `index`.
     pub fn get(&self, index: usize) -> Option<&[u8]> {
         match self {
             Self::Single(value) => (index == 0).then_some(value.as_deref()).flatten(),
@@ -799,6 +808,7 @@ impl PointReadValues {
         }
     }
 
+    /// Whether no value was read.
     #[cfg(any(test, feature = "test-util"))]
     pub fn is_empty(&self) -> bool {
         match self {
@@ -849,7 +859,9 @@ fn read_stored_record(
 /// Go's duplicate-check path retains both instead of reading the same key again.
 #[derive(Debug)]
 pub struct RowConflict {
+    /// The conflicting row's handle.
     pub handle: TableHandle,
+    /// The constraint error the conflict reports.
     pub error: KvTableError,
     /// Whether the candidate's own record key collided (Go's
     /// `toBeCheckedRow.handleKey`) rather than one of its unique keys; REPLACE
@@ -1148,6 +1160,7 @@ impl TableCommon {
         self.columns.len() != self.public_columns.len()
     }
 
+    /// The table's indexes, writable.
     pub fn indexes_mut(&mut self) -> &mut Vec<Index> {
         std::sync::Arc::make_mut(&mut self.indexes)
     }
@@ -1848,6 +1861,7 @@ impl TableCommon {
         }
     }
 
+    /// The `_tidb_rowid` allocator (the auto-ID one when they are shared).
     pub fn row_id_allocator(&self) -> &AutoIdAllocator {
         self.row_id.as_ref().unwrap_or_else(|| self.auto_id())
     }
@@ -3692,6 +3706,7 @@ impl TableCommon {
         self.partial_index_conditions.contains_key(&index_id)
     }
 
+    /// Whether `row` satisfies `index`'s partial-index condition.
     pub fn index_condition_holds(
         &self,
         index: &Index,
@@ -3793,6 +3808,7 @@ impl TableCommon {
         self.mv_key_part_sources.insert(index_id, source);
     }
 
+    /// The indexes the planner may use: the visible ones.
     pub fn plan_indexes(&self) -> impl Iterator<Item = &Index> {
         self.indexes.iter().filter(|index| !index.read().invisible)
     }
@@ -4323,6 +4339,7 @@ impl TableCommon {
         Ok(Some(self.decode_row_entry(handle, &entry, context)?))
     }
 
+    /// Decodes the record value `entry` of `handle`.
     pub fn decode_row_entry(
         &self,
         handle: &TableHandle,

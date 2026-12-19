@@ -20,8 +20,7 @@
 //! sibling module [`super::evaluator_binop`] and are not duplicated here.
 
 use super::*;
-use crate::{constant::Constant, expression::Expression, scalar_function::ScalarFunction};
-use tidb_ast::CiString;
+use crate::{constant::Constant, expression::Expression};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 /// A leaked-empty row context for one-shot scalar evaluation, mirroring the

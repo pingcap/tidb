@@ -223,7 +223,7 @@ pub fn drop_materialized_view_log<E: ExecutorStore>(
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
     let (schema, mlog) =
-        match super::executor_mview::drop_materialized_view_log_target(&catalog, stmt, current_db, context.as_ref())
+        match super::executor_mview::drop_materialized_view_log_target(&catalog, stmt, current_db)
             .map_err(mysql_query_error)?
         {
             Ok(target) => target,

@@ -346,9 +346,6 @@ impl GoString {
         Self(GoStringBacking::Bytes(bytes, range))
     }
 
-    /// Returns the unchanged source bytes.
-    #[inline]
-    #[must_use]
     /// Whether [`Self::overwrite_unique`] can replace this string's bytes
     /// with `len` others in place: it alone owns a copied buffer of exactly
     /// that length.
@@ -381,6 +378,9 @@ impl GoString {
         }
     }
 
+    /// Returns the unchanged source bytes.
+    #[inline]
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
             GoStringBacking::Empty => &[],

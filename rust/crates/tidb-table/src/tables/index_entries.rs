@@ -46,9 +46,13 @@ use tidb_kv::storage::{StorageError, TableStorage};
 
 use super::{datum_text, Index, TableCommon, KvTableError, TableHandle};
 
+/// One index entry `ADMIN CHECK` reads back.
 pub struct IndexEntryForCheck {
+    /// The entry's key.
     pub key: Vec<u8>,
+    /// The entry's value.
     pub value: Vec<u8>,
+    /// The row the entry points to.
     pub handle: TableHandle,
     /// The physical table the entry's row is stored under: the partition a
     /// local entry's key names, or the one a global entry's value records.
@@ -58,7 +62,9 @@ pub struct IndexEntryForCheck {
 /// One entry key a row files under one index (see
 /// [`TableCommon::index_entry_keys`]).
 pub struct IndexEntryKey<V = Datum> {
+    /// The encoded entry key.
     pub key: Vec<u8>,
+    /// Whether the key is unique (a non-NULL unique key).
     pub distinct: bool,
     /// The value tuple the key encodes, before key truncation.
     pub values: Vec<V>,
@@ -214,6 +220,7 @@ impl TableCommon {
             .collect())
     }
 
+    /// Every entry of index `index_id`, as `ADMIN CHECK` reads them.
     pub fn index_entry_records_for_check(
         &mut self,
         store: &mut dyn TableStorage,
@@ -265,6 +272,7 @@ impl TableCommon {
         Ok(entries)
     }
 
+    /// The values an index entry `key`/`value` holds.
     pub fn index_entry_values_for_check(
         &self,
         index: &Index,
@@ -306,6 +314,7 @@ impl TableCommon {
         Ok(IndexExistence::Exists)
     }
 
+    /// The values `row` files under `index`.
     pub fn index_values_for_check(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         self.index_values(index, row)
     }
@@ -1758,6 +1767,7 @@ fn global_partition_id(handle: &tidb_kv::Handle) -> Option<i64> {
     }
 }
 
+/// A kv handle as a table handle.
 pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
     match handle.int_value() {
         Some(value) => TableHandle::Int(value),
@@ -1765,6 +1775,7 @@ pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
     }
 }
 
+/// The handle an index entry `key`/`value` points to.
 pub fn index_entry_handle(
     index: &Index,
     key: &[u8],

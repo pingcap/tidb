@@ -80,6 +80,7 @@ pub fn build_range_bounds(
     Ok((bounds, unsigned))
 }
 
+/// The RANGE partitions' bounds, compared as unsigned when `unsigned`.
 pub fn build_range_bounds_with_unsigned(
     definitions: &[PartitionDefinition],
     unsigned: bool,
@@ -272,6 +273,8 @@ pub fn check_partition_by_range(
     Ok(())
 }
 
+/// Go `checkTwoRangeColumns`: whether `current` is strictly greater than
+/// `previous`.
 pub fn range_columns_bound_increases(
     previous: &[RangeColumnBound],
     current: &[RangeColumnBound],

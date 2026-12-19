@@ -1444,7 +1444,6 @@ mod tests {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let ty = FieldType::new(FieldTypeCode::LongLong);

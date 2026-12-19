@@ -40,6 +40,7 @@ pub struct StatsMaintenanceWorker {
 }
 
 impl StatsMaintenanceWorker {
+    /// Starts the worker for `factory` under `stats_lease`.
     pub fn start(
         factory: &Arc<Domain>,
         stats_lease: StatsLease,
@@ -179,6 +180,7 @@ impl StatsMaintenanceWorker {
         })
     }
 
+    /// Stops the worker and joins it.
     pub fn shutdown(&mut self) {
         *self
             .stop

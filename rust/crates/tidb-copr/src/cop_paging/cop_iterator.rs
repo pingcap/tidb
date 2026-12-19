@@ -28,7 +28,8 @@ use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 
-pub(crate) type CopNextFuture<'a> = std::pin::Pin<
+/// The boxed future [`CopTaskSource::next_async`] returns.
+pub type CopNextFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<Option<QueryResultSubset>, QueryResponseError>>
             + Send
@@ -36,7 +37,10 @@ pub(crate) type CopNextFuture<'a> = std::pin::Pin<
     >,
 >;
 
-pub(crate) trait CopTaskSource: tidb_kv::Response {
+/// The task source a [`CopIterator`] drives: Go `copIterator`'s tasks and the
+/// worker that sends them, as one response stream.
+pub trait CopTaskSource: tidb_kv::Response {
+    /// The next response, blocking on the network when none is buffered.
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
     /// Non-blocking check for an already-buffered response (e.g. batched child
     /// responses or EOF after draining) so async workers avoid boxing and
@@ -46,6 +50,7 @@ pub(crate) trait CopTaskSource: tidb_kv::Response {
     ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
         None
     }
+    /// The next response as a future, for the async workers.
     fn next_async(&mut self) -> CopNextFuture<'_> {
         Box::pin(std::future::ready(self.try_next()))
     }
@@ -54,13 +59,19 @@ pub(crate) trait CopTaskSource: tidb_kv::Response {
     fn needs_waker(&self) -> bool {
         true
     }
+    /// Go `len(copIterator.tasks)`.
     fn task_count(&self) -> usize;
+    /// Whether any task still has a response to deliver.
     fn has_remaining_work(&self) -> bool;
+    /// The context every task's RPC runs under.
     fn call(&self) -> tidb_gocontext::Context;
     /// The cancel scope `call` derives from, which closing the iterator
     /// cancels (Go `copIterator.Close`'s `cancel`).
     fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle>;
+    /// Switches the source to the task worker (Go `copIteratorWorker`)
+    /// instead of the inline lite worker.
     fn use_task_worker(&mut self);
+    /// The waker an async worker parks on until a response arrives.
     fn set_waker(&mut self, waker: Waker);
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {

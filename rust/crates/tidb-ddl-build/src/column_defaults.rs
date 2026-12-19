@@ -483,6 +483,8 @@ pub fn bit_column_default(
     Ok(Datum::BinaryLiteral(bits))
 }
 
+/// An ENUM or SET column's default `value` as one of the type's elements,
+/// matched under the column's collation.
 pub fn enum_set_column_default(value: &Datum, field_type: &FieldType) -> Option<Datum> {
     let collator = field_type.runtime_collator();
     let datum_collation = field_type.collation();

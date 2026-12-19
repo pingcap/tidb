@@ -269,7 +269,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             pool: pool.clone(),
             server_state,
             min_job_id: min_job_id.clone(),
-            catalog: catalog.clone(),
             etcd,
             ddl_pool,
         };

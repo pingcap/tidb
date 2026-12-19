@@ -67,7 +67,7 @@ fn test_gen_plan_with_sctx() {
             "set tidb_cost_model_version = 2",
         ],
     );
-    let mut check = |tk: &mut Session, sql: &str, expected_hint: &str, expected_plan: &str| {
+    let check = |tk: &mut Session, sql: &str, expected_hint: &str, expected_plan: &str| {
         let (plan_digest, plan_hint, plan_text) = tk
             .plan_explore_query(tidb_executor::gen_brief_plan, &query_of(sql))
             .unwrap_or_else(|error| panic!("{sql}: {error:?}"));

@@ -114,8 +114,6 @@ pub struct SystemTableView {
     table_id: i64,
     /// Projected column name -> stored column ID.
     ids: BTreeMap<String, i64>,
-    /// Stored column ID -> declared type, the shape the row decoder takes.
-    types: BTreeMap<i64, FieldType>,
 }
 
 impl SystemTableView {
@@ -130,20 +128,17 @@ impl SystemTableView {
         columns: &[&str],
     ) -> Self {
         let mut ids = BTreeMap::new();
-        let mut types = BTreeMap::new();
-        for (column, id, field_type) in stored {
+        for (column, id, _) in stored {
             let lowercase = column.to_lowercase();
             if !columns.contains(&lowercase.as_str()) {
                 continue;
             }
             ids.insert(lowercase, id);
-            types.insert(id, field_type);
         }
         Self {
             name: name.to_owned(),
             table_id,
             ids,
-            types,
         }
     }
 

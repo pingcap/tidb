@@ -683,7 +683,6 @@ impl LogicalPlan {
 
 #[cfg(test)]
 mod tests {
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::{Column, CorrelatedColumn};

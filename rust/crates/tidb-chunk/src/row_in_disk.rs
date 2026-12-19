@@ -434,7 +434,7 @@ impl DataInDiskByRows {
     /// Go `Close`: releases the tracked disk usage and removes both files.
     pub fn close(&mut self) {
         if self.data_file.is_open() {
-            self.disk_tracker
+            let _ = self.disk_tracker
                 .consume(-self.disk_tracker.bytes_consumed());
         }
         self.data_file.close();

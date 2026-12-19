@@ -222,7 +222,6 @@ impl LogicalOptRule for SemiJoinRewriter {
 mod tests {
     use tidb_goruntime::sync::Mutex;
 
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::scalar_function::ScalarFunction;

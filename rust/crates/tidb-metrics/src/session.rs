@@ -124,6 +124,8 @@ static SESSION_EXECUTE_GENERAL: LazyLock<prometheus::Histogram> =
 static SESSION_EXECUTE_INTERNAL: LazyLock<prometheus::Histogram> =
     LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["internal"]));
 
+/// Observes one parse's seconds in Go `SessionExecuteParseDuration`, under the
+/// internal or general label.
 pub fn observe_parse_duration(seconds: f64, internal: bool) {
     if internal {
         SESSION_PARSE_INTERNAL.observe(seconds);
@@ -192,6 +194,7 @@ pub fn init_dashboard_series() {
     LazyLock::force(&STATEMENT_SHARED_LOCK_KEYS_COUNT);
 }
 
+/// Go `SessionExecuteParseDuration` (`pkg/metrics`).
 pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -203,6 +206,7 @@ pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `SessionExecuteCompileDuration` (`pkg/metrics`).
 pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -214,6 +218,7 @@ pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `SessionExecuteRunDuration` (`pkg/metrics`).
 pub static SESSION_EXECUTE: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -225,6 +230,7 @@ pub static SESSION_EXECUTE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `SessionRetry` (`pkg/metrics`).
 pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -236,6 +242,7 @@ pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `StatementLockKeysCount` (`pkg/metrics`).
 pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -247,6 +254,7 @@ pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| 
     ))
 });
 
+/// Go `StatementPessimisticRetryCount` (`pkg/metrics`).
 pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -258,6 +266,7 @@ pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<HistogramVec> = LazyLock:
     ))
 });
 
+/// Go `StatementSharedLockKeysCount` (`pkg/metrics`).
 pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -269,6 +278,7 @@ pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::
     ))
 });
 
+/// Go `TransactionDuration` (`pkg/metrics`).
 pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -280,6 +290,7 @@ pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `StatementPerTransaction` (`pkg/metrics`).
 pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -291,6 +302,7 @@ pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| 
     ))
 });
 
+/// Go `TxnDurationHistogram` (`pkg/metrics`).
 pub static TXN_STATE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

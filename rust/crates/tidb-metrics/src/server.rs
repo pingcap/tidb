@@ -36,15 +36,25 @@ use std::sync::LazyLock;
 
 /// Go `pkg/metrics` label constants (`session.go:265-303`).
 pub mod labels {
+    /// Go `LblType`.
     pub const TYPE: &str = "type";
+    /// Go `LblDb`.
     pub const DB: &str = "db";
+    /// Go `LblResult`.
     pub const RESULT: &str = "result";
+    /// Go `LblSQLType`.
     pub const SQL_TYPE: &str = "sql_type";
+    /// Go `LblInTxn`.
     pub const IN_TXN: &str = "in_txn";
+    /// Go `LblVersion`.
     pub const VERSION: &str = "version";
+    /// Go `LblHash`.
     pub const HASH: &str = "hash";
+    /// Go `LblAddress`.
     pub const ADDRESS: &str = "address";
+    /// Go `LblModule`.
     pub const MODULE: &str = "module";
+    /// Go `LblResourceGroup`.
     pub const RESOURCE_GROUP: &str = "resource_group";
 
     /// Go `metrics.LblOK`.
@@ -799,6 +809,7 @@ where
 pub static RESETTABLE_PLAN_CACHE_COUNTER_FORT_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Go `PlanCacheCounter` (`pkg/metrics`).
 pub static PLAN_CACHE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     register_once(
         CounterVec::new(

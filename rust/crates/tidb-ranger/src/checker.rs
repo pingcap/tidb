@@ -300,7 +300,6 @@ impl ConditionChecker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType};
 use tidb_charset::Collation;
     use tidb_expr::constant::Constant;

@@ -146,7 +146,7 @@ impl ResourceGroupTagBuilder {
             + int64::encoded_len(4, &table_id)
             + bytes_field_len(5, keyspace_name);
         let mut buf = Vec::with_capacity(len);
-        let mut put_bytes = |tag: u32, value: Option<&[u8]>, buf: &mut Vec<u8>| {
+        let put_bytes = |tag: u32, value: Option<&[u8]>, buf: &mut Vec<u8>| {
             if let Some(value) = value {
                 encode_key(tag, WireType::LengthDelimited, buf);
                 encode_varint(value.len() as u64, buf);

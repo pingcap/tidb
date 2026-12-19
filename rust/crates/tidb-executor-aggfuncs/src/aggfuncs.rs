@@ -222,6 +222,8 @@ pub fn group_concat_max_len<C: Columns + ?Sized>(ctx: &C) -> u64 {
     }
 }
 
+/// Go `builtinGroupConcat.writeValue`: the bytes `value` adds to a
+/// `GROUP_CONCAT`.
 pub fn group_concat_bytes(value: &Datum) -> Result<Vec<u8>, ExecError> {
     // Go's `builtinGroupConcat.writeValue` formats every non-`KindBytes`
     // value through its datum value (`fmt %v`), covering temporal, duration,

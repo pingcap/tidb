@@ -20,12 +20,12 @@
 //! expression) names [`link!`] once at its crate root, as Go's
 //! `import _ ".../planner/core"`, and the platform loader runs the init.
 
-/// The load-time initializer, in the section the platform loader runs before
-/// `main`.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// The load-time initializer, in the section the platform loader runs before
+/// `main`.
 #[used]
 #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
 #[cfg_attr(not(target_vendor = "apple"), link_section = ".init_array")]

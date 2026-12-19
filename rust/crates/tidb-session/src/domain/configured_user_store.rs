@@ -68,10 +68,13 @@ pub struct TransportAdmission {
 }
 
 impl TransportAdmission {
+    /// Whether the client presented a verified certificate; counts only over a
+    /// secure transport.
     pub fn with_verified_client_certificate(mut self, verified: bool) -> Self {
         self.verified_client_certificate = self.secure_for_account_policy && verified;
         self
     }
+    /// The client's certificate identity, kept only with a verified certificate.
     pub fn with_tls_peer(
         mut self,
         peer: Option<tidb_privilege::TlsPeerIdentity>,
@@ -205,7 +208,10 @@ pub struct ConfiguredUserStore {
     identity_policy: IdentityLookupPolicy,
 }
 
+/// Where login-failure accounting is persisted (Go's
+/// `mysql.user.User_attributes` updates).
 pub trait LoginPolicyStorage: Send + Sync {
+    /// Records `action` for `user`@`host`.
     fn apply(
         &self,
         user: &str,
@@ -215,6 +221,7 @@ pub trait LoginPolicyStorage: Send + Sync {
 }
 
 impl ConfiguredUserStore {
+    /// Installs where login failures are recorded.
     pub fn attach_login_storage(&self, storage: Arc<dyn LoginPolicyStorage>) {
         *self
             .login_storage
@@ -806,7 +813,6 @@ mod account_tls_batch_admission_controls {
     use crate::domain::configured_user_store::{AuthenticationFailure, ConfiguredUserStore};
     use crate::domain::secure_transport::TransportKind;
     use tidb_privilege::cluster_privilege_load::LoadedGlobalPriv;
-    use tidb_privilege::SslType;
 
     #[test]
     fn account_tls_batch_authentication_uses_go_canonical_account_host() {

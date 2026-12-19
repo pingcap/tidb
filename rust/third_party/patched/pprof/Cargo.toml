@@ -191,3 +191,7 @@ protobuf-codec = [
     "protobuf-codegen",
     "_protobuf",
 ]
+
+# Upstream code: allow its warnings, as cargo caps a registry dependency's lints.
+[lints.rust]
+warnings = "allow"

@@ -24,6 +24,8 @@
 //! `CLIENT_SSL` only when material is available, upgrades an `SSLRequest`,
 //! then reads the handshake response from the encrypted stream.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -51,6 +53,7 @@ pub mod binary_params;
 pub mod prepared_statement;
 pub mod error_packet;
 pub mod command;
+/// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
 pub mod resultset_stream;
 pub mod server_errors;

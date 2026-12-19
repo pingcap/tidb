@@ -154,6 +154,7 @@ pub struct BuildContext<'a> {
     pub consumed_memory: i64,
     /// Shared tracker and killer used by the native build stage.
     pub memory_tracker: Option<&'a Arc<Tracker>>,
+    /// The statement's killer, checked while building.
     pub sql_killer: Option<&'a SqlKiller>,
 }
 

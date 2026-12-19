@@ -512,7 +512,6 @@ impl KvTableBackfill for TableCommon {
             temp_key: Vec<u8>,
             origin_key: Vec<u8>,
             value: Vec<u8>,
-            handle: TableHandle,
             /// Go `temporaryIndexRecord.handle`, a global index's partition
             /// included.
             raw_handle: tidb_kv::Handle,
@@ -565,7 +564,6 @@ impl KvTableBackfill for TableCommon {
                         continue;
                     }
                     let raw_handle = element.handle.expect("decoded before FilterOverwritten");
-                    let handle = convert_handle(&raw_handle);
                     let distinct =
                         !element.delete && tidb_tablecodec::index_kv_is_unique(element.value);
                     records.push(TempRecord {
@@ -576,7 +574,6 @@ impl KvTableBackfill for TableCommon {
                         } else {
                             element.value.to_vec()
                         },
-                        handle,
                         raw_handle,
                         delete: element.delete,
                         distinct,

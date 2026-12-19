@@ -15,16 +15,16 @@
 //! Distributed execution value types from Go `pkg/dxf/framework/proto` and
 //! scheduler status from Go `pkg/dxf/framework/schstatus`.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// Declares one of Go's `string`-kinded named types.
 ///
 /// Go writes `type TaskType string` and then both package-level `const`
 /// values and arbitrary runtime conversions such as `TaskType("123")`. A
 /// newtype over `Cow<'static, str>` keeps both: `from_static` is `const`, so
 /// the Go constants stay constants, while `new` accepts any owned string.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 macro_rules! go_string_type {
     ($(#[$attr:meta])* $name:ident) => {
         $(#[$attr])*

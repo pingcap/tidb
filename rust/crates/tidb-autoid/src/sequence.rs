@@ -215,6 +215,7 @@ pub trait SequenceCounter: std::fmt::Debug + Send + Sync {
 pub struct LocalSequenceCounter(Mutex<SequenceStoreState>);
 
 impl LocalSequenceCounter {
+    /// A counter starting from the stored value `stored`.
     #[must_use]
     pub fn new(stored: i64) -> Self {
         LocalSequenceCounter(Mutex::new(SequenceStoreState { stored, round: 0 }))

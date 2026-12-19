@@ -35,7 +35,9 @@ pub mod storage;
 pub mod store_type;
 pub mod mpp_query;
 pub mod staged_writes;
+/// The keys a statement read, for the lock-free read check.
 pub mod keys_read;
+/// The transaction's memory buffer snapshots.
 pub mod mem_buffer;
 pub mod cluster_storage;
 pub mod batch_getter;

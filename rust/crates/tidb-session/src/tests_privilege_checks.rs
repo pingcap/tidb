@@ -525,7 +525,6 @@ fn delete_join_requires_select_on_every_joined_table() {
         assert_eq!(error_of(&mut user, query).0, 1142, "{query}");
         user.run("rollback").unwrap();
     }
-    let mut user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     root.run("grant select on delete_priv_b.* to 'delete_join'@'localhost'").unwrap();
     let mut user_with_b = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     user_with_b.run("begin").unwrap();
@@ -537,7 +536,7 @@ fn delete_join_requires_select_on_every_joined_table() {
     root.run("revoke select on delete_priv_a.* from 'delete_join'@'localhost'").unwrap();
     // Keep DELETE-only access for unqualified single-table forms, without the
     // fast path.
-    user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
+    let mut user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     user.run("set tidb_opt_fix_control='52592:ON'").unwrap();
     for query in [
         "delete from delete_priv_a.t",

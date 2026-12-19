@@ -398,6 +398,7 @@ impl SharedStats {
         self.update_item(table_id, empty, table_info)
     }
 
+    /// Installs one loaded item's statistics into table `table_id`'s entry.
     pub fn update_item(
         &self,
         table_id: i64,

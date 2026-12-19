@@ -239,6 +239,8 @@ pub struct LazyClusterTransaction {
 }
 
 impl LazyClusterTransaction {
+    /// A transaction that opens on first use with `options`, writing into
+    /// `buffer`.
     pub fn new(
         pessimistic: bool,
         options: SessionTransactionOptions,

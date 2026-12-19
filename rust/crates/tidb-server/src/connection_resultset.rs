@@ -162,7 +162,6 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
     let mut timed = tidb_session::domain::resultset_source::PullTimedResultSetSource::new(source);
     let result = write_result_set_tracked(&mut timed, sink, options, batch_size);
     let pulled = timed.pulled();
-    let column_count = timed.column_count();
     // Go `writeChunks` and `writeResultSet`'s flush, before `rs.Close()`
     // finishes the statement and writes its slow log.
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
@@ -195,7 +194,6 @@ pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultS
     let mut timed = tidb_session::domain::resultset_source::PullTimedResultSetSource::new(source);
     let result = write_binary_result_set_tracked(&mut timed, sink, options, batch_size);
     let pulled = timed.pulled();
-    let column_count = timed.column_count();
     source.add_write_sql_resp_duration(started.elapsed().saturating_sub(pulled));
     let finish_result = match &result {
         Err(error) if !error.finish_attempted => source.finish(),

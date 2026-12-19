@@ -615,6 +615,7 @@ pub struct MaterializedStorageIterator {
 }
 
 impl MaterializedStorageIterator {
+    /// An iterator over `entries`, in order.
     pub fn new(entries: Vec<(Key, Vec<u8>)>) -> Self {
         Self {
             entries,

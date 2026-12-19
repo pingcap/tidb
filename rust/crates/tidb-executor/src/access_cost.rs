@@ -19,9 +19,6 @@
 //! This module deliberately contains no second executor-local access planner.
 //! The table statistics type itself is `tidb_planner::table_statistics`.
 
-
-use tidb_stats::Table;
-
 pub use tidb_planner::stats::stats_table::{get_stats_table, load_table_stats, realtime_row_count, table_statistics};
 pub use tidb_planner::plan_cache_utils::get_latest_version_from_stats_table;
 
@@ -40,8 +37,9 @@ pub struct ScanEstimate {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
     use std::collections::BTreeSet;
+    use tidb_stats::Table;
     use tidb_planner_cardinality::ndv::estimate_column_ndv;
     use tidb_datatype::Datum;
 

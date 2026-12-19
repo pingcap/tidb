@@ -29,6 +29,7 @@ use tidb_kv::{NewTxnStorage, NewTxnTransaction};
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
 const BATCH_NUM_HISTORY_JOBS: i32 = 128;
 
+/// Go `ddl`'s job history reader over the cluster's meta and job tables.
 pub struct ClusterDdlJobHistoryStore<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
     timeout: Duration,
@@ -37,6 +38,7 @@ pub struct ClusterDdlJobHistoryStore<S: StoreClient> {
 }
 
 impl<S: StoreClient> ClusterDdlJobHistoryStore<S> {
+    /// A store over `opener`'s transactions and `sess_pool`'s sessions.
     pub fn new(
         opener: Arc<TikvStorage<S>>,
         timeout: Duration,

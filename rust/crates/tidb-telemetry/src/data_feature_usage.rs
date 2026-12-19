@@ -32,50 +32,73 @@ use crate::Session;
 /// Go `featureUsage`.
 #[derive(Debug, Serialize)]
 pub struct FeatureUsage {
+    /// Go `Txn`: transaction usage information
     #[serde(rename = "txn")]
     pub txn: TxnUsage,
+    /// Go `NewClusterIndex`.
     #[serde(rename = "newClusterIndex")]
     pub new_cluster_index: NewClusterIndexUsage,
+    /// Go `TemporaryTable`.
     #[serde(rename = "temporaryTable")]
     pub temporary_table: bool,
+    /// Go `CTE`.
     #[serde(rename = "cte")]
     pub cte: m::CteUsageCounter,
+    /// Go `AccountLock`.
     #[serde(rename = "accountLock")]
     pub account_lock: m::AccountLockCounter,
+    /// Go `CachedTable`.
     #[serde(rename = "cachedTable")]
     pub cached_table: bool,
+    /// Go `AutoCapture`.
     #[serde(rename = "autoCapture")]
     pub auto_capture: bool,
+    /// Go `PlacementPolicyUsage`.
     #[serde(rename = "placementPolicy")]
     pub placement_policy_usage: PlacementPolicyUsage,
+    /// Go `NonTransactionalUsage`.
     #[serde(rename = "nonTransactional")]
     pub non_transactional_usage: m::NonTransactionalStmtCounter,
+    /// Go `GlobalKill`.
     #[serde(rename = "globalKill")]
     pub global_kill: bool,
+    /// Go `MultiSchemaChange`.
     #[serde(rename = "multiSchemaChange")]
     pub multi_schema_change: m::MultiSchemaChangeUsageCounter,
+    /// Go `ExchangePartition`.
     #[serde(rename = "exchangePartition")]
     pub exchange_partition: m::ExchangePartitionUsageCounter,
+    /// Go `TablePartition`.
     #[serde(rename = "tablePartition")]
     pub table_partition: m::TablePartitionUsageCounter,
+    /// Go `LogBackup`.
     #[serde(rename = "logBackup")]
     pub log_backup: bool,
+    /// Go `EnablePaging`.
     #[serde(rename = "enablePaging")]
     pub enable_paging: bool,
+    /// Go `EnableCostModelVer2`.
     #[serde(rename = "enableCostModelVer2")]
     pub enable_cost_model_ver2: bool,
+    /// Go `DDLUsageCounter`.
     #[serde(rename = "DDLUsageCounter")]
     pub ddl_usage_counter: m::DdlUsageCounter,
+    /// Go `EnableGlobalMemoryControl`.
     #[serde(rename = "enableGlobalMemoryControl")]
     pub enable_global_memory_control: bool,
+    /// Go `AutoIDNoCache`.
     #[serde(rename = "autoIDNoCache")]
     pub auto_id_no_cache: bool,
+    /// Go `IndexMergeUsageCounter`.
     #[serde(rename = "indexMergeUsageCounter")]
     pub index_merge_usage_counter: m::IndexMergeUsageCounter,
+    /// Go `ResourceControlUsage`.
     #[serde(rename = "resourceControl")]
     pub resource_control_usage: ResourceControlUsage,
+    /// Go `TTLUsage`.
     #[serde(rename = "ttlUsage")]
     pub ttl_usage: TtlUsageCounter,
+    /// Go `StoreBatchCoprUsage`.
     #[serde(rename = "storeBatchCopr")]
     pub store_batch_copr_usage: m::StoreBatchCoprCounter,
 }
@@ -83,10 +106,13 @@ pub struct FeatureUsage {
 /// Go `placementPolicyUsage`.
 #[derive(Debug, Default, Serialize)]
 pub struct PlacementPolicyUsage {
+    /// Go `NumPlacementPolicies`.
     #[serde(rename = "numPlacementPolicies")]
     pub num_placement_policies: u64,
+    /// Go `NumDBWithPolicies`.
     #[serde(rename = "numDBWithPolicies")]
     pub num_db_with_policies: u64,
+    /// Go `NumTableWithPolicies`.
     #[serde(rename = "numTableWithPolicies")]
     pub num_table_with_policies: u64,
     /// The number of partitions that policies are explicitly specified.
@@ -97,8 +123,10 @@ pub struct PlacementPolicyUsage {
 /// Go `resourceControlUsage`.
 #[derive(Debug, Default, Serialize)]
 pub struct ResourceControlUsage {
+    /// Go `Enabled`.
     #[serde(rename = "resourceControlEnabled")]
     pub enabled: bool,
+    /// Go `NumResourceGroups`.
     #[serde(rename = "numResourceGroups")]
     pub num_resource_groups: u64,
 }
@@ -235,26 +263,37 @@ fn get_cluster_index_usage_info(sctx: &mut dyn Session) -> Result<NewClusterInde
 /// Go `TxnUsage`: async-commit, 1PC and the commits by protocol.
 #[derive(Debug, Default, Serialize)]
 pub struct TxnUsage {
+    /// Go `AsyncCommitUsed`.
     #[serde(rename = "asyncCommitUsed")]
     pub async_commit_used: bool,
+    /// Go `OnePCUsed`.
     #[serde(rename = "onePCUsed")]
     pub one_pc_used: bool,
+    /// Go `TxnCommitCounter`.
     #[serde(rename = "txnCommitCounter")]
     pub txn_commit_counter: TxnCommitCounter,
+    /// Go `MutationCheckerUsed`.
     #[serde(rename = "mutationCheckerUsed")]
     pub mutation_checker_used: bool,
+    /// Go `AssertionLevel`.
     #[serde(rename = "assertionLevel")]
     pub assertion_level: String,
+    /// Go `RcCheckTS`.
     #[serde(rename = "rcCheckTS")]
     pub rc_check_ts: bool,
+    /// Go `RCWriteCheckTS`.
     #[serde(rename = "rcWriteCheckTS")]
     pub rc_write_check_ts: bool,
+    /// Go `FairLocking`.
     #[serde(rename = "fairLocking")]
     pub fair_locking: bool,
+    /// Go `SavepointCounter`.
     #[serde(rename = "SavepointCounter")]
     pub savepoint_counter: i64,
+    /// Go `LazyUniqueCheckSetCounter`.
     #[serde(rename = "lazyUniqueCheckSetCounter")]
     pub lazy_unique_check_set_counter: i64,
+    /// Go `FairLockingUsageCounter`.
     #[serde(rename = "FairLockingUsageCounter")]
     pub fair_locking_usage_counter: m::FairLockingUsageCounter,
 }

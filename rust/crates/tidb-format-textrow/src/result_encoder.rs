@@ -126,6 +126,7 @@ impl std::error::Error for ResultEncoderError {}
 /// Go `IsStringColumnType`: whether a MySQL field type is a non-binary
 /// string-like type for text-protocol metadata charset rewriting. A vector
 /// column pretends to be a non-binary string to the client.
+#[allow(non_upper_case_globals)] // Go's constant names
 pub fn is_string_column_type(type_code: u8) -> bool {
     use tidb_mysql::{
         TypeBit, TypeBlob, TypeEnum, TypeJSON, TypeLongBlob, TypeMediumBlob, TypeSet, TypeString,

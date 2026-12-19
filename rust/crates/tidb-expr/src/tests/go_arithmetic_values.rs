@@ -646,7 +646,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
 
 #[test]
 fn hybrid_arithmetic_preserves_null_and_selection_order() {
-    use crate::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+    use crate::scalar_function::try_eval_numeric_batch;
     let field = FieldType::new(C::Set);
     let column = |index| {
         let mut column = crate::column::Column::new(index + 1, field.clone());
@@ -722,7 +722,7 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
 /// Pinned Go arithmetic values and conversion warnings for typed temporal/JSON columns.
 #[test]
 fn temporal_json_arithmetic_uses_go_numeric_casts() {
-    use crate::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+    use crate::scalar_function::try_eval_numeric_batch;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
     impl crate::Columns for Context {
@@ -1216,7 +1216,6 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
 
 #[test]
 fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
-    use crate::scalar_function::ScalarFunction;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
     impl crate::Columns for Context {
@@ -1394,7 +1393,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
 
 #[test]
 fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
-    use crate::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+    use crate::scalar_function::try_eval_numeric_batch;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Context {
@@ -1602,7 +1601,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
 
 #[test]
 fn json_cast_source_signatures_preserve_binary_types_in_both_modes() {
-    use crate::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+    use crate::scalar_function::try_eval_numeric_batch;
     use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, MysqlEnum, MysqlSet};
 use tidb_charset::Collation;
     let cases = [

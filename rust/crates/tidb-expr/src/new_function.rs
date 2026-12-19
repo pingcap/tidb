@@ -449,7 +449,6 @@ mod tests {
     use crate::expression::Expression;
     use crate::scalar_function::ScalarFunction;
     use crate::{Columns, EvalError};
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 
     /// Go's `types.NewFieldType(mysql.TypeNull)` NULL literal: the untyped

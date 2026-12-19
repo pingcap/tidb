@@ -158,6 +158,7 @@ pub struct SharedHashTableSlots {
 }
 
 impl SharedHashTableSlots {
+    /// The bucket array as a borrowed view.
     pub fn as_slots(&self) -> HashTableSlots<'_> {
         HashTableSlots {
             slots: &self.slots,
@@ -266,6 +267,7 @@ impl HashTableSlots<'_> {
         self.build_segments_with_mode(segments, tag_helper, true);
     }
 
+    /// [`Self::build_segments`], linking rows with atomics when `concurrent`.
     pub fn build_segments_with_mode(
         &self,
         segments: &mut [RowTableSegment],
@@ -362,6 +364,7 @@ impl SubTable {
         }
     }
 
+    /// The sub-table's bucket array, shared.
     pub fn shared_slots(&self) -> SharedHashTableSlots {
         SharedHashTableSlots {
             slots: Arc::clone(&self.hash_table),

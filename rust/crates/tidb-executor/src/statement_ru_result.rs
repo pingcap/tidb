@@ -37,6 +37,8 @@ pub(crate) enum StatementRuCalibrationState {
     /// An internal zero value that must never be published.
     #[default]
     Unknown,
+    // Go declares it, and nothing publishes it yet.
+    #[allow(dead_code)]
     Complete,
     Incomplete,
 }

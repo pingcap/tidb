@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn owned_raw_row_retains_repeated_stored_values() {
-        let mut table = table();
+        let table = table();
         let context = StaticMutateContext::new();
         let zone = SessionTimeZone::utc();
         let row = [Datum::Int(71), Datum::Bytes(vec![0xf0; 8192])];

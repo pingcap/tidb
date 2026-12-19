@@ -27,13 +27,14 @@
 //! here for dispatch, once in the driver's runner) -- a wiring simplification
 //! to remove when the driver's runners take parsed statements.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_executor::mview::{mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _, mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _, mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _};
+use tidb_executor::mview::{mview_refresh::MviewRefreshExec as _, mview_show::MviewShowExec as _};
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::compiler::PreparedAstCompile;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -459,6 +460,8 @@ pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
     )
 }
 
+/// Go `session.session`: one connection's variables, transaction and
+/// statement state over the node's domain.
 pub struct Session {
     /// Go `clientConn.chunkAlloc`: the reusable chunk allocator the session's
     /// statements draw from under `tidb_enable_reuse_chunk`, reset after
@@ -1577,7 +1580,8 @@ pub(crate) use classify::{
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
-pub(crate) use variables::datum_text;
+#[cfg(test)]
+pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use tidb_context::SqlWarn;
 use tidb_context::WarningLevel;
 // The crate's unit-test modules, one sorted list (`test_modules.rs`).
@@ -1743,6 +1747,7 @@ impl Session {
         ))
     }
 
+    /// Publishes whether the transaction waits on a lock to the process list.
     pub fn publish_transaction_lock_waiting(&self, waiting: bool) {
         let Some(process) = self.process.as_ref() else {
             return;
@@ -1810,6 +1815,7 @@ impl Session {
         self.test_set_config_http_handler = Some(handler);
     }
 
+    /// The client `CLUSTER_CONFIG` reads each server through.
     pub fn set_cluster_config_client(
         &mut self,
         client: Arc<tidb_executor::cluster_config::ClusterConfigClient>,
@@ -1963,12 +1969,9 @@ impl Session {
         self.vars.last_txn_info.set_started(start_ts);
     }
 
+    #[cfg(test)]
     pub(crate) fn last_txn_info_value(&self) -> String {
         self.vars.last_txn_info_value()
-    }
-
-    pub(crate) fn last_query_info_value(&self) -> String {
-        self.vars.last_query_info_value()
     }
 
     /// `(tidb_init_chunk_size, tidb_max_chunk_size)` in effect.
@@ -2000,11 +2003,6 @@ impl Session {
             query: query.to_owned(),
             seq_num,
         };
-    }
-
-    /// `@@tidb_last_ddl_info`: Go's `json.Marshal(LastDDLInfo)`.
-    pub(crate) fn last_ddl_info_value(&self) -> String {
-        self.vars.last_ddl_info_value()
     }
 
     /// Binds where this session reports the tables its statements bind --
@@ -2132,6 +2130,7 @@ impl Session {
         self.approximate_table_counts = provider;
     }
 
+    /// The reader `ANALYZE_STATUS` and `SHOW ANALYZE STATUS` read jobs from.
     pub fn set_analyze_status_provider(
         &mut self,
         provider: std::sync::Arc<dyn AnalyzeStatusProvider>,
@@ -2479,6 +2478,7 @@ impl Session {
         }
     }
 
+    /// Publishes the session's current schema and status to its process entry.
     pub fn refresh_process_status(&self) {
         self.materialize_brief_binary_plan_if_pending();
         if let Some(guard) = &self.process {
@@ -2553,6 +2553,7 @@ impl Session {
         self.statement_message = message;
     }
 
+    /// Clears the statement's info message (Go `StmtCtx.SetMessage("")`).
     pub fn clear_statement_message(&mut self) {
         self.statement_message.clear();
     }
@@ -2721,6 +2722,7 @@ impl Session {
         self.session_memory.set_log_hook(hook);
     }
 
+    /// Attaches the session's memory to the node's arbitrator.
     pub fn set_mem_arbitrator(&mut self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
         self.session_memory.set_mem_arbitrator(arbitrator);
     }
@@ -3009,6 +3011,7 @@ impl Session {
         result
     }
 
+    /// Runs `sql` and returns its rows or affected count.
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
@@ -3671,6 +3674,8 @@ impl Session {
         self.warnings.clear();
     }
 
+    /// Records a statement that failed to parse, as Go's `session.Parse` error
+    /// path does (last query info, metrics).
     pub fn record_parse_failure(&mut self, error: &DriverError) {
         let reported = error.clone().to_mysql_error();
         self.record_parse_failure_coded(reported.code, reported.message, reported.identity);
@@ -3870,7 +3875,6 @@ impl Session {
 #[cfg(test)]
 mod session_source_tests {
     use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-    use tidb_executor::compiler::PreparedAstCompile;
     use super::{
         approx_compile_plan_token_cnt, approx_parse_sql_token_cnt, DomainMap,
         NoAvailableDomain, Session,

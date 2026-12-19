@@ -1,3 +1,5 @@
+//! Go `autoid` client tests over a local autoid gRPC server.
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

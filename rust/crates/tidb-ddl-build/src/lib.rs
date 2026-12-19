@@ -58,6 +58,7 @@ pub mod partition_reorg;
 pub mod reorg_errors;
 pub mod table_backfill;
 pub mod column_types;
+/// Go `AUTO_RANDOM` column checks.
 pub mod auto_random;
 pub mod expression_index;
 pub mod generated_column;

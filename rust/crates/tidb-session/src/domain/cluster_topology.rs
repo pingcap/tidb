@@ -21,12 +21,15 @@ use std::time::Duration;
 use tidb_domain::cluster_topology::ClusterTopology;
 use crate::GlobalSysvars;
 
+/// Go `Domain.closestReplicaReadCheckLoop`: keeps `tidb_replica_read`'s
+/// closest-replica check current with the cluster's zones.
 pub struct ReplicaReadChecker {
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ReplicaReadChecker {
+    /// Starts the check over `topology`, publishing into `globals` every minute.
     pub fn start(
         topology: Arc<ClusterTopology>,
         globals: GlobalSysvars,

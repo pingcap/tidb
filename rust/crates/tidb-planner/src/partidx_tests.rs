@@ -14,7 +14,6 @@
 
 //! `partidx`'s tests over the planner's `DataSource`.
 
-use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::constant::Constant;
 use tidb_expr::column_resolver::NoResolver;
@@ -23,7 +22,6 @@ use tidb_planner_core_partidx::*;
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_planner_util::path::AccessPath;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, DataSource};
 use tidb_planner_core_base::PlanIdAllocator;

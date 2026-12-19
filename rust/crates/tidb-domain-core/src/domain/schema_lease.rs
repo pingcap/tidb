@@ -52,6 +52,7 @@ pub struct SessionSchemaLeaseChecker {
 }
 
 impl SessionSchemaLeaseChecker {
+    /// Go `NewSchemaChecker` for a transaction started at `schema_ver`.
     pub fn new(validator: Arc<SchemaValidator>, schema_ver: i64) -> Self {
         Self {
             validator,

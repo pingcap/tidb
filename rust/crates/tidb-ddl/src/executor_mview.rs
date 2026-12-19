@@ -182,7 +182,6 @@ pub(crate) fn drop_materialized_view_log_target(
     catalog: &SessionExtendedInfoSchema,
     stmt: &tidb_ast::DropMaterializedViewLogStmt,
     current_db: &str,
-    context: &dyn DdlSessionContext,
 ) -> Result<Result<(String, String), String>, MysqlError> {
     let (schema, table) = materialized_view_schema(catalog, &stmt.table, current_db)?;
     let Some((_, base)) = catalog.table_info_by_name(&schema, &table) else {

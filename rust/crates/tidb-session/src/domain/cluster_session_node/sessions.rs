@@ -47,6 +47,7 @@ pub trait DomainSessions {
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError>;
 
+    /// Opens a session in `context` on this domain.
     fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError>;
 
     /// [`Self::open_session`] over the given transactions and buffer.

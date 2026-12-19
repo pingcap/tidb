@@ -284,7 +284,6 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     let missing_update_key = b"c28-stage-b-missing".to_vec();
     let missing_update = opener.begin().expect("allocate missing UPDATE transaction");
-    let missing_update_start_ts = missing_update.start_ts();
     let missing_update = missing_update
         .commit_mutations(
             vec![BufferMutation::put_existing(

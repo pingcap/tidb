@@ -170,13 +170,6 @@ impl NativeMemBuffer {
             None => f(self.local.get_or_init(new_local_memdb)),
         }
     }
-    fn iter(
-        &self,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
-    ) -> Box<dyn tikv_client::transaction::unionstore::KvIterator> {
-        self.read(|b| b.iter(start, end))
-    }
     fn iter_with_flags(
         &self,
         start: Option<&[u8]>,
@@ -184,6 +177,7 @@ impl NativeMemBuffer {
     ) -> Box<dyn tikv_client::transaction::unionstore::KvIterator> {
         self.read(|b| b.iter_with_flags(start, end))
     }
+    #[cfg(test)]
     fn stages(&self) -> Vec<tikv_client::transaction::arena::MemdbCheckpoint> {
         self.try_read(|b| b.stages()).unwrap_or_default()
     }
@@ -1480,6 +1474,8 @@ struct ClusterTableStorageShared {
     read_view_slot: Option<Arc<SwappableSnapshot>>,
 }
 
+/// A table's storage over the session transaction: reads through its
+/// snapshot and staged writes, writes into its MemBuffer.
 #[derive(Clone, Debug)]
 pub struct ClusterTableStorage {
     shared: Arc<ClusterTableStorageShared>,

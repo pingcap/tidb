@@ -127,6 +127,8 @@ impl HashJoinV2Exec {
         )
     }
 
+    /// Go `fetchAndBuildHashTable` over a restored partition: rebuilds the hash
+    /// table from the spilled build `files`.
     pub fn fetch_and_build_restored_hash_table(
         &mut self,
         files: Vec<&mut DataInDiskByChunks>,

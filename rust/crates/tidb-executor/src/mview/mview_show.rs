@@ -23,7 +23,6 @@ use std::sync::Arc;
 use tidb_ast::ShowStmtType;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use crate::show::exec::ShowExec as _;
 use tidb_model::TableInfo;
 use tidb_planner_core_operator_logicalop::ShowContents;
 use tidb_sqlescape::SqlArg;
@@ -65,7 +64,7 @@ fn table_not_exists(schema: &str, name: &str) -> DriverError {
 }
 
 /// The catalog facts one SHOW reads, taken under the statement's catalog.
-struct Catalog(Arc<tidb_infoschema::SessionExtendedInfoSchema>);
+pub struct Catalog(Arc<tidb_infoschema::SessionExtendedInfoSchema>);
 
 impl Catalog {
     fn table(&self, schema: &str, name: &str) -> Option<TableInfo> {

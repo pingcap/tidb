@@ -724,12 +724,10 @@ mod tests {
     use super::*;
     use crate::table_dual::TableDualExec;
     use std::sync::Arc;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::evaluator::EvaluatorProgram;
-    use tidb_expr::expression::ScalarFunction;
     use tidb_exprctx::NoColumns;
 
     fn long() -> FieldType {

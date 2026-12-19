@@ -760,12 +760,10 @@ where
 mod tests {
     use super::*;
     use tidb_vardef::OomAction;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
     use tidb_sqlkiller::KillSignal;
 
@@ -1651,6 +1649,7 @@ mod tests {
     }
 }
 
+/// Spill storage for the tests.
 #[cfg(test)]
 pub mod test_temp_storage {
     use std::path::Path;

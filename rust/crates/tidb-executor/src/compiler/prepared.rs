@@ -69,13 +69,16 @@ use crate::DriverError;
 /// plus the cache-owned physical SELECT descriptor.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
+    /// The statement id `PREPARE` returned to the client.
     pub id: u32,
+    /// The statement text as the client prepared it.
     pub original_sql: String,
     /// Go `PlanCacheStmt.NormalizedSQL`: computed once at `PREPARE` so
     /// `EXECUTE` does not re-normalize the prepared SQL text.
     pub normalized_sql: String,
     /// Go `PlanCacheStmt.SQLDigest`: computed once at `PREPARE`.
     pub sql_digest: tidb_parser::Digest,
+    /// The current database at `PREPARE`.
     pub database: String,
     /// The statement text to run, with every unaliased marker-bearing select
     /// field already carrying its Go column name (see [`alias_marker_fields`]).

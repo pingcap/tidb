@@ -29,6 +29,8 @@ pub fn configure_deadlock_history(capacity: usize, collect_retryable: bool) {
     GLOBAL_DEADLOCK_HISTORY.resize(capacity);
 }
 
+/// Go `deadlockhistory.GlobalDeadlockHistory.Push`: records `detail`, unless it
+/// is retryable and retryable deadlocks are not collected.
 pub fn record_deadlock(detail: &DeadlockError) {
     if detail.is_retryable && !COLLECT_RETRYABLE.load(Ordering::Acquire) {
         return;

@@ -36,6 +36,8 @@ pub enum GetAdvisoryLockError {
     Other(ExprOptError),
 }
 
+/// Go `AdvisoryLockContext`: the session's advisory locks, as the lock
+/// functions reach them.
 pub trait AdvisoryLockContext: Any + Send + Sync {
     /// Go `GetAdvisoryLock`, taking the lock name and a timeout in seconds.
     fn get_advisory_lock(&self, name: &str, timeout: i64) -> Result<(), GetAdvisoryLockError>;

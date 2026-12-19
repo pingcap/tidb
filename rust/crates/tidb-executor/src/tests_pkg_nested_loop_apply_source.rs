@@ -24,7 +24,7 @@
 //! parse+optimize SUCCEEDS precondition is planner surface and is covered by
 //! the tidb-planner crate's own tests, not re-asserted here.
 
-use crate::{SessionExtendedInfoSchema, StmtContext};
+use crate::StmtContext;
 
 fn ctx() -> StmtContext {
     StmtContext::for_query()

@@ -161,8 +161,6 @@ pub(crate) fn var_error(error: VarError) -> DriverError {
     DriverError::from(error)
 }
 
-pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
-
 impl Session {
     /// Go session.SetGlobalSysVar notifies after validation/hooks and before
     /// persistence. Cache rebuilds only call the variable hook, never this path.
@@ -583,7 +581,7 @@ impl Session {
         // `gorun`).
         if let tidb_ast::Expr::Column(path) = bound {
             if let [word] = path.as_slice() {
-                return Ok(Datum::new_string_datum(word.as_str().clone()));
+                return Ok(Datum::new_string_datum(word.as_str()));
             }
         }
         // Go SetExecutor evaluates constants directly, without allocating a

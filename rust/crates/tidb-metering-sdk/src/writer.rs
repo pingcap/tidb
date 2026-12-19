@@ -11,7 +11,9 @@ pub const DEFAULT_SHARED_POOL_ID: &str = "default-shared-pool";
 /// Go SDK `config.Config` options consumed by the writer.
 #[derive(Clone, Default)]
 pub struct Config {
+    /// Go `OverwriteExisting`.
     pub overwrite_existing: bool,
+    /// Go `PageSizeBytes`.
     pub page_size_bytes: i64,
 }
 /// Go `MeteringWriter`.

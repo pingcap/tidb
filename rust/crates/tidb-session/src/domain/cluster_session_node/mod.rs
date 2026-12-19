@@ -752,6 +752,7 @@ impl<'s> ClusterServerSession<'s> {
         self.lifecycle().retry_after_query_error(error)
     }
 
+    /// The statement lifecycle over this session and its node.
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
         let hooks = self.commit_hooks();
         let node = &mut *self.node;
@@ -1337,28 +1338,6 @@ impl<'s> ClusterServerSession<'s> {
         )))
     }
 
-    /// The unguarded rebuild: `BEGIN` calls this directly because the session
-    /// already reports in-transaction by the time the transaction opens, and
-    /// Go pins the LATEST schema at transaction start
-    /// (`domain.GetSnapshotInfoSchema(startTS)`) — a table committed before
-    /// `BEGIN` is visible to every statement of the new transaction.
-    #[cfg(test)]
-    fn rebuild_catalog_now(&mut self) {
-        self.node.follower.rebuild(&mut self.session);
-    }
-
-    /// Go `Compile` then `executorBuilder.build`: the plan the statement
-    /// compiles to (preprocess, `PlanBuilder.Build`, `CheckPrivilege`) picks
-    /// the executor this node runs it with ([`Self::route_for`]).
-    fn compile_route(&mut self, stmt: &tidb_ast::Stmt) -> Result<StatementRoute, SqlQueryError> {
-        self.session.restore_statement_variables();
-        let executor = self
-            .session
-            .compile_statement(stmt)
-            .map_err(map_error)?;
-        self.route_for(stmt, &executor)
-    }
-
     /// The executor this node runs a compiled statement with: the job-running
     /// DDL and the statistics executors are the node's; everything else is
     /// the session's own statement path ([`StatementRoute::Ordinary`]).
@@ -1925,6 +1904,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 /// Go `QueryCtx`'s steps that run on the store, behind the server's driver
 /// for [`Session`].
 impl<'s> ClusterServerSession<'s> {
+    /// Go `QueryCtx.ExecuteStmt`: runs `stmt`, returning its result set when it
+    /// has rows.
     pub fn execute_stmt(
         mut self,
         sql: &str,
@@ -2117,6 +2098,7 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
+    /// Finishes the parked `LOAD DATA LOCAL` with the file `data` the client sent.
     pub fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             SqlQueryError::unknown("statement did not request a client-local file")
@@ -2125,12 +2107,14 @@ impl<'s> ClusterServerSession<'s> {
         Ok(())
     }
 
+    /// Go `QueryCtx.SetCurrentDB` (`COM_INIT_DB`).
     pub fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
         self.rebuild_catalog_if_stale();
         self.session.select_database(name).map_err(map_error)
     }
 
 
+    /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
         // Transaction control carries no markers and answers with no columns,
         // so there is nothing to probe -- and probing it would RUN it, which
@@ -2231,6 +2215,8 @@ impl<'s> ClusterServerSession<'s> {
     }
 
 
+    /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
+    /// `values`.
     pub fn execute_general(
         mut self,
         statement: &PreparedGeneral,

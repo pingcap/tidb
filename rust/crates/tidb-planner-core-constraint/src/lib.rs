@@ -109,11 +109,9 @@ fn is_not_null_column_proof(schema: &Schema, expression: &Expression) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::{Constant, ParamMarker};
-    use tidb_expr::scalar_function::ScalarFunction;
 
     use super::*;
 

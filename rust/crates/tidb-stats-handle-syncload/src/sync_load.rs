@@ -57,9 +57,13 @@ pub fn get_sync_load_concurrency_by_cpu() -> usize {
 /// `SyncWaitStatsLoad` fail.
 #[derive(Clone, Debug)]
 pub enum SyncLoadOutcome {
+    /// The request never reached a worker.
     TransportError(String),
+    /// A worker loaded the item.
     Item {
+        /// The item.
         item: tidb_model::TableItemID,
+        /// The load's error, when it failed.
         error: Option<String>,
     },
 }
@@ -148,6 +152,8 @@ impl Drop for StatisticsLoadWorkers {
     }
 }
 
+/// Go `statsSyncLoad`: the synchronous statistics-load requests and the
+/// workers that serve them.
 pub struct SyncLoadService {
     pool: Arc<StatisticsLoadWorkers>,
     loader: Arc<dyn StatisticsItemLoader>,
@@ -176,6 +182,7 @@ impl SyncLoadService {
         )
     }
 
+    /// A service over the worker pool `pool`.
     pub fn with_pool(
         loader: Arc<dyn StatisticsItemLoader>,
         cache: Weak<dyn StatsCache>,
@@ -188,6 +195,7 @@ impl SyncLoadService {
         })
     }
 
+    /// Go `SendLoadRequests`: queues `items` for the workers.
     pub fn request(
         self: &Arc<Self>,
         items: &[tidb_model::StatsLoadItem],

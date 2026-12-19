@@ -632,6 +632,7 @@ impl Decimal {
         self.coefficient_i128()
     }
 
+    /// The value as a signed `i128` coefficient and its scale, when it fits.
     pub fn coefficient_i128(&self) -> Option<(i128, u32)> {
         let magnitude = i128::try_from(self.digits.unsigned_coefficient()?).ok()?;
         let value = if self.negative {

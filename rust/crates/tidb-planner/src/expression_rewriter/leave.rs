@@ -74,11 +74,6 @@ fn literal_text(expr: &Expr, resolver: &impl ColumnResolver) -> Result<String, E
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 in a temporal literal"))
 }
 
-#[cfg(test)]
-pub(crate) fn builtin_cast_result_type(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
-    cast_target(cast_type)
-}
-
 /// A string literal constant, used where Go's builder supplies a default
 /// argument (`TRIM`'s implicit space).
 /// A SQL character-string literal.

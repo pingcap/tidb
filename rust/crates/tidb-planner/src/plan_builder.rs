@@ -624,6 +624,7 @@ pub type SubqueryEvaluator<'a> =
 /// cannot evaluate a column default itself, as Go's cannot reach `table`.
 pub type DefaultEvaluator<'a> = &'a dyn Fn(&str, &str, &str) -> Result<Expression, EvalError>;
 
+/// Go `PlanBuilder`: builds a statement's logical plan.
 pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `b.is infoschema.InfoSchema`, through the seam.
     pub source: &'a S,
@@ -984,12 +985,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub enable_mpp_shared_cte_execution: bool,
 }
 
-/// The child's schema and output names, taken BEFORE the child is moved.
-///
-/// This is section 3's rule in one call. Go reads `p.Schema()` after
-/// `SetChildren(p)`; here that would be a use-after-move, so every builder
-/// starts with this.
-#[must_use]
 /// Go `projNameIndexThreshold`: the number of select fields and input
 /// columns from which `buildProjection` indexes the input names. Below it,
 /// scanning the names for each field is cheaper than building the index.
@@ -1009,6 +1004,12 @@ fn rewriter_names(plan: &LogicalPlan) -> &[FieldName] {
         .unwrap_or(names)
 }
 
+/// The child's schema and output names, taken BEFORE the child is moved.
+///
+/// This is section 3's rule in one call. Go reads `p.Schema()` after
+/// `SetChildren(p)`; here that would be a use-after-move, so every builder
+/// starts with this.
+#[must_use]
 pub fn snapshot_schema_and_names(
     plan: &LogicalPlan,
 ) -> (std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>) {
@@ -3769,6 +3770,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(())
     }
 
+    /// Go `buildDataSource`.
     pub fn build_data_source(&mut self, table_ref: &TableRef) -> Result<LogicalPlan, PlanError> {
         // Go `preprocessor.Enter`'s TableSource arm.
         if let Some(sample) = &table_ref.sample {
@@ -5931,6 +5933,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
     }
 
+    /// Go `buildLimit`.
     pub fn build_limit(
         &mut self,
         plan: LogicalPlan,

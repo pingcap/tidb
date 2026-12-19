@@ -2810,11 +2810,13 @@ impl ByteRow<'_> {
         write(&mut self.0[start..]);
     }
 
+    /// Grows the row for `additional` more bytes, as Go's `append` grows.
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
         crate::go_append::go_grow(self.0, additional);
     }
 
+    /// Appends `bytes` to the row.
     #[inline]
     pub fn append(&mut self, bytes: &[u8]) {
         self.reserve(bytes.len());

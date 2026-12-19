@@ -85,7 +85,7 @@ impl NodeServices {
     }
 
     /// Replaces the node's ANALYZE client.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(test)]
     pub fn set_analyze(&self, analyze: Arc<dyn ClusterAnalyze>) {
         *self.analyze.write().unwrap_or_else(std::sync::PoisonError::into_inner) = analyze;
     }

@@ -32,9 +32,13 @@ use tidb_driver_error::DriverError;
 use tidb_table::tables::{TableCommon, TableHandle};
 use tidb_hack::GoCaseCompare;
 
+/// The output of a fast point-get plan: which table columns it returns and
+/// under what names.
 #[derive(Clone, Debug)]
 pub struct FastPointOutput {
+    /// The returned columns' offsets in the table.
     pub offsets: Vec<usize>,
+    /// The returned columns' names and types.
     pub columns: Vec<(String, FieldType)>,
     /// The table's visible name (its alias when it has one): every output
     /// column's `TableAsName`.
@@ -899,6 +903,8 @@ pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
     &path[path.len().saturating_sub(2)..]
 }
 
+/// The output a fast point-get of `select` returns, when its fields are
+/// plain columns of the scope's table.
 pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
     let fields = select.fields.fields();
@@ -991,6 +997,7 @@ fn point_get_consumes_where(
     )
 }
 
+/// Whether the point-get key consumes the whole `where_clause`.
 pub fn point_get_predicate_is_consumed(
     where_clause: Option<&tidb_ast::Expr>,
     table: &TableCommon,
@@ -1216,6 +1223,8 @@ fn batch_key_value(
     }
 }
 
+/// Go `tryWhereIn2BatchPointGet`: a batch point-get plan for `select` over
+/// `table`, when its predicate is an IN over a unique key.
 pub fn try_batch_point_get_stmt(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,

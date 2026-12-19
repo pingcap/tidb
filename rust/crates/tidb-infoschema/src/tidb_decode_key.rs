@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 
-use tidb_hack::GoToLower as _;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Number, Value};
@@ -78,6 +77,7 @@ impl TidbDecodeKeySnapshot {
         reader.table_by_name(database, table, Some(false)).ok().map(|cached| std::sync::Arc::clone(&cached.table))
     }
 
+    /// Adds `table` to the snapshot's lookups.
     pub fn insert_table(&mut self, table: &TableCommon) {
         let metadata = DecodeTable {
             logical_id: table.table_id(),

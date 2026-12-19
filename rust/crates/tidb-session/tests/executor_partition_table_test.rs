@@ -1511,8 +1511,8 @@ fn test_parallel_apply() {
     let mut tbls = ["tinner", "thash", "trange"];
     for _ in 0..50 {
         let mut r = TkResult::nil();
-        let op = ops[(rand_intn((ops.len() as i64))) as usize];
-        let agg = agg_funcs[(rand_intn((agg_funcs.len() as i64))) as usize];
+        let op = ops[(rand_intn(ops.len() as i64)) as usize];
+        let agg = agg_funcs[(rand_intn(agg_funcs.len() as i64)) as usize];
         let x = rand_intn(10000);
         for tbl in tbls.clone() {
             let mut q = format!(

@@ -17,6 +17,8 @@
 //! `tidb-session`'s `ddl_tests_tiflash_ddl_tiflash_test`; these live here
 //! because the GC worker sits above the session.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 tidb_planner_init::link!();

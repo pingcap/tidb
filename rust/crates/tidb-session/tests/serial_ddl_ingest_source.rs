@@ -242,7 +242,7 @@ fn test_lit_backend_ctx_mgr() {
     // real job reaches and are deleted before the test ends.
     tk.must_exec("insert into mysql.tidb_ddl_job (job_id, processing) values (100, true)");
     tk.must_exec("insert into mysql.tidb_ddl_job (job_id, processing) values (101, false)");
-    let mut clean_up = |tk: &mut TestKit, path: &std::path::Path| {
+    let clean_up = |tk: &mut TestKit, path: &std::path::Path| {
         tidb_ddl_ingest::env::clean_up_temp_dir(path, |job_ids| {
             Ok(tk
                 .must_query(&tidb_ddl_ingest::env::filter_processing_job_ids_sql(
@@ -866,7 +866,7 @@ fn test_add_global_index_in_ingest() {
             assert!(tk2.lock().unwrap().exec(&format!("insert into test.t values ({tmp}, {tmp})")).is_ok());
         },
     );
-    let mut check = |tk: &mut TestKit, alter: &str, first: &str, second: &str| -> usize {
+    let check = |tk: &mut TestKit, alter: &str, first: &str, second: &str| -> usize {
         tk.must_exec(alter);
         let rs_first = tk.must_query(&format!("select * from t use index({first})")).sort();
         let rs_table = tk.must_query("select * from t use index()").sort();

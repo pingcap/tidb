@@ -113,21 +113,40 @@ pub struct Summary {
 /// Go `JobInfo`. Go's zero times are `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JobInfo {
+    /// Go `ID`.
     pub id: i64,
+    /// Go `CreateTime`.
     pub create_time: Option<Time>,
+    /// Go `StartTime`.
     pub start_time: Option<Time>,
+    /// Go `UpdateTime`.
     pub update_time: Option<Time>,
+    /// Go `EndTime`.
     pub end_time: Option<Time>,
+    /// Go `TableSchema`.
     pub table_schema: String,
+    /// Go `TableName`.
     pub table_name: String,
+    /// Go `TableID`.
     pub table_id: i64,
+    /// Go `CreatedBy`.
     pub created_by: String,
+    /// Go `Parameters`.
     pub parameters: ImportParameters,
+    /// Go `SourceFileSize`.
     pub source_file_size: i64,
+    /// Go `Status`.
     pub status: String,
+    /// Go `Step`: corresponds to the `phase` field in `SHOW IMPORT JOB` Here we just use the same
+    /// name as in distributed framework.
     pub step: String,
+    /// Go `Summary`: the summary of the job, it will store info for each step of the import and
+    /// will be updated when switching to a new step. If the ingest step is finished, the number of
+    /// ingested rows will also stored in it.
     pub summary: Option<Summary>,
+    /// Go `ErrorMessage`.
     pub error_message: String,
+    /// Go `GroupKey`.
     pub group_key: String,
 }
 

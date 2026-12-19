@@ -22,7 +22,6 @@ use crate::*;
 use tidb_executor::exec_stmt_observation::{
     ExecStmtObservation as _, StatementObservation, StatementPhases,
 };
-use tidb_topsql_stmtstats::StatementObserver;
 
 
 

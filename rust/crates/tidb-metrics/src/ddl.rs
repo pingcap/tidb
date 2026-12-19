@@ -46,6 +46,7 @@ pub static RETRYABLE_ERROR_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DDLRunningJobCount` (`pkg/metrics`).
 pub static DDL_RUNNING_JOB_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
     register(GaugeVec::new(
         Opts::new("tidb_ddl_running_job_count", "Running DDL jobs count"),
@@ -80,6 +81,7 @@ pub fn init_dashboard_series() {
     let _ = DDL_COUNTER.with_label_values(&["create_ddl_instance"]);
 }
 
+/// Go `HandleJobHistogram` (`pkg/metrics`).
 pub static DDL_HANDLE_JOB_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -91,6 +93,7 @@ pub static DDL_HANDLE_JOB_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DDLJobTableDuration` (`pkg/metrics`).
 pub static DDL_JOB_TABLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -102,6 +105,7 @@ pub static DDL_JOB_TABLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `DDLWorkerHistogram` (`pkg/metrics`).
 pub static DDL_WORKER_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

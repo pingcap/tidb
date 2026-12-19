@@ -132,6 +132,7 @@ pub struct NodeGcSessions {
 }
 
 impl NodeGcSessions {
+    /// The GC worker's sessions over `factory`'s domain.
     pub fn new(factory: &Arc<Domain>, history_job: HistoryJobLoader) -> Self {
         Self {
             factory: Arc::downgrade(factory),

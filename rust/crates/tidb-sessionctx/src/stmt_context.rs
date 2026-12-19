@@ -1173,6 +1173,7 @@ impl std::ops::DerefMut for StmtContext {
 /// the statement starts; the group and the plan digest come once it is
 /// planned.
 pub struct RunawayDeriver {
+    /// Go `ResourceGroupRunawayManager`, which derives the statement's checker.
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
     /// Go `ExecStmt.OriginText()`, the statement's shared text.
     pub original_sql: Arc<str>,
@@ -1573,6 +1574,7 @@ pub struct StmtSessionHandles {
     /// must cross between them. Timestamps must not -- a replay re-reads at a
     /// new one, which is what keeps the lost update closed.
     pub retry_auto_ids: Arc<Mutex<RetryAutoIds>>,
+    /// Go `TxnCtx.shardRand`'s shard generator for `SHARD_ROW_ID_BITS` row IDs.
     pub row_id_shards: Arc<Mutex<RowIdShardGenerator>>,
     /// Whether planning this statement built an Apply -- Go
     /// `isPhysicalPlanCacheable`'s `*physicalop.PhysicalApply` arm, which
@@ -2016,6 +2018,7 @@ pub struct LatestInfoSchema {
 }
 
 impl LatestInfoSchema {
+    /// The latest schema `schema` as the statement reads it.
     pub fn new<T>(schema: Arc<T>) -> Self
     where
         T: tidb_infoschema_context::MetaOnlyInfoSchema + Send + Sync + 'static,
@@ -3454,8 +3457,6 @@ context_configuration! {
         self
     }
 
-    /// Installs Go `StmtCtx.RuntimeStatsColl`'s executor-stat source.
-    #[must_use]
     /// Renders runtime memory and disk from `memory`, the explained plan's
     /// own statement (see [`Self::explain_statement_memory`]).
     #[must_use]
@@ -3464,6 +3465,8 @@ context_configuration! {
         self
     }
 
+    /// Installs Go `StmtCtx.RuntimeStatsColl`'s executor-stat source.
+    #[must_use]
     pub fn with_executor_runtime_stats_source(
         mut self,
         source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
@@ -3528,9 +3531,6 @@ context_configuration! {
         self
     }
 
-    /// Sets the statement snapshot of `@@tidb_mem_quota_apply_cache`.
-    #[must_use]
-    /// Go EnableParallelApply, captured at statement start.
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
 
@@ -4307,18 +4307,22 @@ stmt_vars_configuration! {
         self
     }
 
+    /// The statement's snapshot of `group_concat_max_len`.
     #[must_use]
     pub fn with_group_concat_max_len(mut self, group_concat_max_len: u64) -> Self {
         self.group_concat_max_len = group_concat_max_len;
         self
     }
 
+    /// The statement's snapshot of `tidb_metric_query_step` and
+    /// `tidb_metric_query_range_duration`.
     #[must_use]
     pub fn with_metric_schema(mut self, step: i64, range_duration: i64) -> Self {
         self.metric_schema_step = step;
         self.metric_schema_range_duration = range_duration;
         self
     }
+    /// Go EnableParallelApply, captured at statement start.
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
     /// Go `SessionVars.EnableChunkRPC`, captured at statement start.
     #[must_use]
@@ -4348,6 +4352,8 @@ stmt_vars_configuration! {
     #[must_use]
     pub fn with_allow_derive_topn(mut self, enabled: bool) -> Self { self.allow_derive_topn = enabled; self }
 
+    /// Sets the statement snapshot of `@@tidb_mem_quota_apply_cache`.
+    #[must_use]
     pub fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
         self.apply_cache_capacity = capacity;
         self
@@ -6046,6 +6052,8 @@ impl StmtContext {
             .clone()
     }
 
+    /// Records the synchronous statistics load the planner requested, whose
+    /// results the executor waits for.
     pub fn install_pending_statistics_load_any(
         &self,
         receivers: Box<dyn std::any::Any + Send>,
@@ -6063,6 +6071,7 @@ impl StmtContext {
         });
     }
 
+    /// Takes the pending statistics load, if one was requested.
     pub fn take_pending_statistics_load_any(&self) -> Option<PendingStatisticsLoad> {
         self.pending_statistics_load
             .lock()
@@ -6104,6 +6113,7 @@ impl StmtContext {
         self
     }
 
+    /// Starts tracking the range fallback of a prepared statement's plan.
     pub fn start_prepared_range_tracking(&self) {
         let state = self.statement_range_fallback();
         if !state.cache_started.swap(true, Ordering::AcqRel) {
@@ -6125,6 +6135,7 @@ impl StmtContext {
         }
     }
 
+    /// Go `StmtCtx.RangeFallbackHandler`.
     pub fn range_fallback_handler(&self) -> &tidb_context::RangeFallbackHandler {
         &self.statement_range_fallback().handler
     }
@@ -6311,6 +6322,7 @@ impl StmtContext {
         self.sequence_read_only_check.as_ref().map_or(Ok(()), |check| check(database))
     }
 
+    /// The privilege check a view's definer runs its body under.
     pub fn view_definer_privilege(&self) -> Option<&ViewDefinerPrivilegeCheck> {
         self.view_definer_privilege.as_ref()
     }
@@ -6575,10 +6587,12 @@ impl StmtContext {
         self.hypo_tiflash_replicas.as_deref()
     }
 
+    /// The session's hypothetical indexes, shared.
     pub fn hypo_indexes_shared(&self) -> Option<Arc<tidb_variable::hypo_index::HypoIndexes>> {
         self.hypo_indexes.clone()
     }
 
+    /// The session's hypothetical TiFlash replicas, shared.
     pub fn hypo_tiflash_replicas_shared(
         &self,
     ) -> Option<Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>> {
@@ -6952,6 +6966,8 @@ impl StmtContext {
         }
     }
 
+    /// Publishes the statement's plan to its process-list entry (Go
+    /// `SetProcessInfo`'s plan).
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
         if let Some(sink) = &self.2 {
             let mut cell = sink
@@ -7974,8 +7990,6 @@ impl StmtContext {
         <Self as tidb_exprctx::Columns>::time_zone(self)
     }
 
-    /// Returns the statement's Apply-cache byte budget.
-    #[must_use]
     /// Whether post-optimization may parallelize eligible Apply operators.
     pub fn enable_parallel_apply(&self) -> bool {
         self.vars.enable_parallel_apply
@@ -7995,6 +8009,8 @@ impl StmtContext {
         self.vars.allow_derive_topn
     }
 
+    /// Returns the statement's Apply-cache byte budget.
+    #[must_use]
     pub fn apply_cache_capacity(&self) -> i64 {
         self.vars.apply_cache_capacity
     }
@@ -8299,6 +8315,7 @@ impl StmtContext {
             .pending()
     }
 
+    /// An auto-increment ID a retried statement allocated before, to reuse.
     pub fn reuse_auto_increment_id(&self) -> Option<u64> {
         self.handles.retry_auto_ids
             .lock()
@@ -8341,6 +8358,7 @@ impl StmtContext {
         self.vars.shard_allocate_step
     }
 
+    /// Go `TxnCtx.GetCurrentShard(count)`.
     pub fn next_row_id_shard(&self, count: u64) -> u64 {
         self.handles.row_id_shards
             .lock()
@@ -8765,8 +8783,11 @@ pub struct PendingStatisticsLoad {
     /// Go `StatsLoad.ResultCh`, whose results are `singleflight.Result`
     /// values (`any`); the executor's `StatsStmtCtx` reads them.
     pub receivers: Box<dyn std::any::Any + Send>,
+    /// The items requested.
     pub items: Vec<tidb_model::StatsLoadItem>,
+    /// Go `StatsLoad.Timeout`.
     pub timeout: std::time::Duration,
+    /// When the load was requested.
     pub started: std::time::Instant,
 }
 

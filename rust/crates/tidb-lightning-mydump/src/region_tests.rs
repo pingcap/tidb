@@ -8,7 +8,7 @@ use tidb_gocontext::Context;
 use tidb_objstore::storeapi::Storage;
 
 use crate::region::{allocate_engine_ids, split_large_csv, DataDivideConfig, TableRegion};
-use crate::{CsvConfig, CsvParser, FileInfo, MDTableMeta, Parser, SourceFileMeta, SourceType};
+use crate::{CsvConfig, CsvParser, FileInfo, MDTableMeta, SourceFileMeta, SourceType};
 
 /// Go `NewDataDivideConfig` with a zero `config.App` and Mydumper defaults.
 fn divide_config(store: Arc<dyn Storage>, columns: usize, csv: CsvConfig, max_region_size: i64) -> DataDivideConfig {

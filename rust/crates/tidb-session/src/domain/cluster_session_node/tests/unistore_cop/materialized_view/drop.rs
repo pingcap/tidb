@@ -14,7 +14,7 @@
 
 //! Go master `pkg/ddl/tests/materializedview/materialized_view_drop_test.go`.
 
-use super::create::{new_mview_test_kit, persisted_table};
+use super::create::new_mview_test_kit;
 use super::*;
 
 fn count(session: &mut Session, sql: &str) -> String {

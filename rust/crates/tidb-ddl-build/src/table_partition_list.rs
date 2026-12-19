@@ -183,6 +183,8 @@ fn set_default_partition(
     Ok(())
 }
 
+/// Go `checkListColumnsTypeAndValuesMatch`'s type check: whether a LIST
+/// COLUMNS column may have `field_type`.
 pub fn list_columns_type_allowed(field_type: &FieldType) -> bool {
     use tidb_datatype::FieldTypeCode;
     matches!(

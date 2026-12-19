@@ -584,6 +584,8 @@ impl SelectResponseIter {
         }
     }
 
+    /// Go `distsql.Select`'s result over `response`, decoding rows of
+    /// `final_field_types`.
     pub fn from_query_response(
         response: Box<dyn QueryResponse + Send>,
         final_field_types: Vec<FieldType>,

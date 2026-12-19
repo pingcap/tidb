@@ -88,27 +88,41 @@ fn zero_u64(v: &u64) -> bool {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackfillSubTaskMeta {
+    /// Go `ExternalPath`.
     #[serde(rename = "ExternalPath")]
     pub external_path: String,
+    /// Go `PhysicalTableID`.
     pub physical_table_id: i64,
+    /// Go `RowStart`: used by read index step.
     #[serde(with = "go_bytes")]
     pub row_start: Vec<u8>,
+    /// Go `RowEnd`.
     #[serde(with = "go_bytes")]
     pub row_end: Vec<u8>,
+    /// Go `RangeJobKeys`: used by global sort write & ingest step.
     #[serde(skip_serializing_if = "Vec::is_empty", with = "go_byte_slices")]
     pub range_job_keys: Vec<Vec<u8>>,
+    /// Go `RangeSplitKeys`.
     #[serde(skip_serializing_if = "Vec::is_empty", with = "go_byte_slices")]
     pub range_split_keys: Vec<Vec<u8>>,
+    /// Go `DataFiles`.
     #[serde(rename = "data-files", skip_serializing_if = "Vec::is_empty")]
     pub data_files: Vec<String>,
+    /// Go `StatFiles`.
     #[serde(rename = "stat-files", skip_serializing_if = "Vec::is_empty")]
     pub stat_files: Vec<String>,
+    /// Go `TS`: used to make sure subtasks are idempotent. TODO(tangenta): support local sort.
     #[serde(skip_serializing_if = "zero_u64")]
     pub ts: u64,
+    /// Go `MetaGroups`: each group of MetaGroups represents a different index kvs meta.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub meta_groups: Vec<SortedKVMeta>,
+    /// Go `EleIDs`: stands for the index/column IDs to backfill with distributed framework. After
+    /// the subtask is finished, EleIDs should have the same length as MetaGroups, and they are in
+    /// the same order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ele_ids: Vec<i64>,
+    /// Go `external.SortedKVMeta`, embedded.
     #[serde(flatten)]
     pub sorted_kv_meta: SortedKVMeta,
 }

@@ -2176,7 +2176,7 @@ impl PbBuiltin {
                     .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
                 function.eval_date_arithmetic(unit, subtract, ctx, row)
             }
-            Kernel::Cast { source, target, in_union } => {
+            Kernel::Cast { source, target, .. } => {
                 if args.len() != 1 {
                     return Err(EvalError::Unsupported("protobuf cast arity"));
                 }

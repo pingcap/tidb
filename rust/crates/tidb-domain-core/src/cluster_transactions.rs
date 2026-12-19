@@ -182,6 +182,8 @@ pub trait ClusterTransactions: Send + Sync {
         let timestamp = self.fresh_timestamp();
         Box::new(move || timestamp)
     }
+    /// Go `kv.Storage.GetOracle().GetExternalTimestamp`; unavailable without a
+    /// store.
     fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
         Err("external timestamp is unavailable from this storage owner".into())
     }
@@ -714,6 +716,7 @@ pub struct StatementReadTs {
 }
 
 impl StatementReadTs {
+    /// A statement read TS drawn from `current_tso`.
     pub fn new(current_tso: tidb_exprctx::CurrentTso) -> Self {
         Self {
             value: Arc::default(),
@@ -741,6 +744,7 @@ impl StatementReadTs {
         }
     }
 
+    /// Reports the read TS to the process `observer` as it is taken.
     pub fn with_observer(
         mut self,
         observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
@@ -1582,6 +1586,7 @@ impl std::error::Error for ClusterWriteTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterWriteTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         match &self.0 {
@@ -1730,6 +1735,7 @@ impl std::error::Error for ClusterNewTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterNewTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)

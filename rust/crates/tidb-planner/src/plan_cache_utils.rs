@@ -70,6 +70,7 @@ pub struct PlanCacheStmtInfo {
 }
 
 impl PlanCacheStmtInfo {
+    /// What Go's `GeneratePlanCacheStmtWithAST` visitor records about `stmt`.
     pub fn of(stmt: &tidb_ast::Stmt) -> Self {
         struct Processor(PlanCacheStmtInfo);
 
@@ -160,6 +161,7 @@ impl PartialEq for CachedEnvHash {
 
 impl Eq for CachedEnvHash {}
 
+/// The session state Go's `NewPlanCacheKey` hashes into a prepared plan's key.
 #[derive(Clone, Debug, Eq)]
 pub struct PreparedPlanCacheEnvironment {
     cached_hash: CachedEnvHash,
@@ -398,6 +400,7 @@ impl Default for PreparedPlanCacheEnvironment {
 }
 
 impl PreparedPlanCacheEnvironment {
+    /// The environment's memory in bytes.
     pub fn memory_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.user_identity.capacity()
@@ -627,6 +630,8 @@ impl PreparedPlanCacheEnvironment {
         }
     }
 
+    /// The cacheability checks' context for a statement of `parameter_count`
+    /// parameters.
     pub const fn plan_cacheability(
         &self,
         parameter_count: usize,
@@ -638,6 +643,7 @@ impl PreparedPlanCacheEnvironment {
         }
     }
 
+    /// Whether the key includes the tables' statistics versions.
     pub const fn hashes_fresh_statistics(&self) -> bool {
         self.invalidate_on_fresh_stats && !self.skip_stats_on_binding
     }
@@ -1282,6 +1288,8 @@ pub fn plan_cache_dirty_tables<S: PlanCacheSessionContext + ?Sized>(session: &S)
     }
 }
 
+/// The session's plan-cache environment, `None` when the statement may not
+/// use the cache (stale and external-TS reads).
 pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
 ) -> Option<std::sync::Arc<PreparedPlanCacheEnvironment>> {
@@ -1424,6 +1432,8 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     environment
 }
 
+/// [`prepared_plan_cache_environment`] under the binding `binding_sql` the
+/// statement matched.
 pub fn prepared_plan_cache_environment_for_binding<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
     binding_sql: Option<&str>,

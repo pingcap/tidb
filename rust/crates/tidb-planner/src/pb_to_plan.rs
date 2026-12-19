@@ -65,7 +65,9 @@ pub enum PbPlanNode {
 
 /// A plan node and the plan below it (Go `SetChildren(subPlan)`).
 pub struct PbPlan {
+    /// The node.
     pub node: PbPlanNode,
+    /// The plan below it.
     pub child: Option<Box<PbPlan>>,
 }
 

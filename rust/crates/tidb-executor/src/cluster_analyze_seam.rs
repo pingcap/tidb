@@ -88,6 +88,8 @@ pub trait ClusterAnalyze: Send + Sync {
         stats_pool: &dyn StatsSessionPool,
     ) -> Result<AnalyzeExecReport, SqlQueryError>;
 
+    /// Go `statsHandle.UpdateStatsCache` after an ANALYZE: reloads the analyzed
+    /// tables' statistics into the cache. The default does nothing.
     fn update_stats_cache(
         &self,
         _physical_ids: Vec<i64>,

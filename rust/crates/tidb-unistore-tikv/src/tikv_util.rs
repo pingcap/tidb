@@ -22,7 +22,9 @@
 //! between a nil slice and a non-nil empty slice.
 
 use tidb_proto::KvrpcMutation;
-use tidb_kv::{fingerprint64, Key};
+use tidb_kv::fingerprint64;
+#[cfg(test)]
+use tidb_kv::Key;
 
 /// Go `exceedEndKey`: an empty end key is unbounded; otherwise the current
 /// key is outside the half-open range once it reaches the end key.
@@ -63,6 +65,7 @@ pub(crate) fn keys_to_hash_vals(keys: &[&[u8]]) -> Vec<u64> {
 
 /// Hash the user-key bytes of TiKV [`Key`] values, sorted and unique.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn user_keys_to_hash_vals(keys: &[Key]) -> Vec<u64> {
     let mut hash_vals = keys
         .iter()
@@ -74,6 +77,7 @@ pub(crate) fn user_keys_to_hash_vals(keys: &[Key]) -> Vec<u64> {
 
 /// Go `safeCopy`: clone bytes while retaining nil as nil.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn safe_copy(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
     bytes.map(ToOwned::to_owned)
 }

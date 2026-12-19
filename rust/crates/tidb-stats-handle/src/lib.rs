@@ -17,6 +17,8 @@
 //! synchronous-load workers. It is NOT part of the schema image
 //! (`tidb-infoschema`); a statement reads it through its context.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -27,6 +29,7 @@ use std::sync::Arc;
 
 pub mod bootstrap;
 pub mod catalog_statistics;
+/// The statistics sources a handle reads.
 pub mod source;
 pub mod stmt_ctx;
 pub mod table_size_stats;
@@ -34,13 +37,18 @@ pub mod table_size_stats;
 pub use source::{StatisticsSource, StatisticsView};
 
 
+/// Go `handle.Handle`: a session's view of the node's statistics and their
+/// loading.
 #[derive(Default)]
 pub struct StatsHandle {
     /// Go `Handle`'s statistics view over the domain's canonical cache, when
     /// a cluster node installed one; it answers instead of `values`.
     pub view: tidb_goruntime::sync::RwLock<Option<Arc<StatisticsView>>>,
+    /// The tables' statistics when no view is installed.
     pub values: tidb_goruntime::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
+    /// The storage loader of one item's statistics.
     pub loader: tidb_goruntime::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
+    /// Go `statsSyncLoad`.
     pub sync_load: tidb_goruntime::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
 }
 

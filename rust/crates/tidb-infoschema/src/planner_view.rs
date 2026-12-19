@@ -194,6 +194,8 @@ fn mark_cluster_table(
     table.set_table_indices(primary);
 }
 
+/// Whether `database`.`name` is a memory table of a virtual schema
+/// (`INFORMATION_SCHEMA`, `PERFORMANCE_SCHEMA`, `METRICS_SCHEMA`).
 pub fn is_virtual_schema_table(database: &str, name: &str) -> bool {
     database.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
         || database.go_lower_eq(crate::metricsschema::METRICS_SCHEMA)

@@ -101,8 +101,11 @@ pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
 
 /// What [`IndexLookUpJoin::new`] takes from the physical join.
 pub struct IndexLookUpJoinBuild<C: Columns> {
+    /// The join's executor metadata.
     pub meta: ExecutorMeta,
+    /// The outer child.
     pub outer: Box<dyn Executor>,
+    /// The lookup side.
     pub plan: IndexLookupPlan,
     /// The join's equalities over the left-then-right row, one per hash key
     /// (Go `OuterHashKeys` / `InnerHashKeys`).
@@ -114,10 +117,15 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
     pub hash_key_flags: Vec<(u64, u64)>,
     /// The left child's width in that row.
     pub left_width: usize,
+    /// Go `joiner`: emits the joined rows.
     pub joiner: Box<dyn Joiner>,
+    /// Whether unmatched outer rows are kept.
     pub is_outer_join: bool,
+    /// The statement's evaluation context.
     pub ctx: C,
+    /// The statement's memory.
     pub memory: StatementMemory,
+    /// Whether filters evaluate column-wise.
     pub vectorized: bool,
     /// Go `IndexLookupJoinConcurrency()`.
     pub concurrency: usize,
@@ -125,6 +133,7 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
     pub max_batch_size: usize,
     /// Go `IndexRanges`, of which every inner worker keeps a copy.
     pub index_ranges: Vec<tidb_ranger::types::Range>,
+    /// Where the join's runtime stats go, with its plan id.
     pub runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
     /// Go `AdaptiveLimitEligible`: `GetChildReqProps(outer).NeedKeepOrder()`.
     pub adaptive_limit_eligible: bool,
@@ -277,6 +286,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         self.adaptive_limit_controller.is_some()
     }
 
+    /// Go `AdaptiveLimitController`: caps the outer fetch for a parent LIMIT.
     pub fn set_adaptive_limit_controller(&mut self, controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>) {
         self.adaptive_limit_controller = Some(controller);
     }
@@ -434,7 +444,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             self.shared
                 .memory
                 .stmt_tracker()
-                .consume(self.worker_ranges_bytes);
+                .consume(self.worker_ranges_bytes)?;
             let inner_rx = inner_rx.clone();
             let shared = Arc::clone(&self.shared);
             let source = Arc::clone(&self.source);

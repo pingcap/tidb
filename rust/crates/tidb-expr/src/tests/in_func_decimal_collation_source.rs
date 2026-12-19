@@ -22,8 +22,6 @@
 use super::*;
 use crate::column::Column;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Decimal, FieldType, FieldTypeCode as C};
 

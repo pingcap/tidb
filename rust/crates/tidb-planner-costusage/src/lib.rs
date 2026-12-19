@@ -199,7 +199,7 @@ pub fn sum_cost_ver2(costs: &[CostVer2]) -> CostVer2 {
             for (factor, factor_cost) in &trace.factor_costs {
                 *result_trace
                     .factor_costs
-                    .entry(factor.clone())
+                    .entry(*factor)
                     .or_insert(0.0) += factor_cost;
             }
             if !trace.formula.is_empty() {
@@ -222,7 +222,7 @@ pub fn div_cost_ver2(cost: &CostVer2, denominator: f64) -> CostVer2 {
         for (factor, factor_cost) in &source.factor_costs {
             trace
                 .factor_costs
-                .insert(factor.clone(), factor_cost / denominator);
+                .insert(*factor, factor_cost / denominator);
         }
         trace.formula = format!(
             "({})/{}",
@@ -244,7 +244,7 @@ pub fn mul_cost_ver2(cost: &CostVer2, scale: f64) -> CostVer2 {
         for (factor, factor_cost) in &source.factor_costs {
             trace
                 .factor_costs
-                .insert(factor.clone(), factor_cost * scale);
+                .insert(*factor, factor_cost * scale);
         }
         trace.formula = format!("({})*{}", source.formula, format_float_fixed_two(scale));
         trace

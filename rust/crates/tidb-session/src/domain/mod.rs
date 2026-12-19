@@ -85,6 +85,8 @@ pub fn log_mysql_listening(host: &str, port: impl std::fmt::Display) {
     );
 }
 
+/// Opens the node's spill storage under its temp-dir quota (Go
+/// `config.TempStoragePath` / `TempStorageQuota`).
 pub fn open_spill_storage(
     config: &NodeConfig,
 ) -> Result<Arc<tidb_spill_storage::SpillStorage>, RunConfiguredNodeError> {
@@ -149,12 +151,15 @@ fn open_memory_arbitrator(
     Ok(Some(arbitrator))
 }
 
+/// The node's memory arbitrator and its process-wide registration, released
+/// on drop.
 pub struct MemoryArbitratorAuthority {
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     registration: Option<tidb_memory::ProcessArbitratorRegistration>,
 }
 
 impl MemoryArbitratorAuthority {
+    /// Opens the arbitrator `config` asks for and registers it for the process.
     pub fn open(config: &NodeConfig) -> Result<Self, RunConfiguredNodeError> {
         let arbitrator = open_memory_arbitrator(config)?;
         let registration = arbitrator
@@ -166,6 +171,7 @@ impl MemoryArbitratorAuthority {
         })
     }
 
+    /// The arbitrator, when one is configured.
     pub fn arbitrator(&self) -> Option<Arc<tidb_memory::MemArbitrator>> {
         self.arbitrator.as_ref().map(Arc::clone)
     }

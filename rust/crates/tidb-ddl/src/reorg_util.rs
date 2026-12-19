@@ -25,8 +25,11 @@ const MIB: i64 = 1 << 20;
 /// ([`get_table_size_by_id`]).
 #[derive(Clone, Copy)]
 pub struct ReorgStore<'a> {
+    /// The TiKV store count.
     pub store_count: usize,
+    /// The NextGen keyspace.
     pub keyspace: &'a str,
+    /// A table's size (Go `getTableSizeByID`).
     pub table_size: &'a dyn Fn(&tidb_model::TableInfo) -> i64,
 }
 

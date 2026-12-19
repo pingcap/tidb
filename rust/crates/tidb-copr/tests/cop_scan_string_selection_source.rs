@@ -301,7 +301,7 @@ fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, Clus
         region: Arc::clone(&region),
     });
     let client = Arc::new(CopClient::new(factory));
-    let snapshot: Arc<dyn ClusterSnapshot> = Arc::new((EmptySnapshot));
+    let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(EmptySnapshot);
     let mut text = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
     text.set_flen(20);
     let columns = vec![

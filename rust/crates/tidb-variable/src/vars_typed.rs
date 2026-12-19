@@ -1898,7 +1898,7 @@ mod tests {
                 config.pipelined_write_throttle_ratio,
             )
         };
-        let mut set = |vars: &mut SessionVars, value: &str| {
+        let set = |vars: &mut SessionVars, value: &str| {
             vars.set_system("tidb_pipelined_dml_resource_policy", value.to_owned())
         };
         assert!(!vars.bulk_dml_enabled());

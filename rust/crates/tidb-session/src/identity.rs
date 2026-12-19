@@ -83,16 +83,6 @@ impl Session {
         Some((registry, user, host))
     }
 
-    /// Go `RequestVerification(activeRoles, database, table, "", priv)`:
-    /// whether this session holds `global_priv` at that scope, through its
-    /// own grants or a role. An EMPTY `database` and `table` is Go's GLOBAL
-    /// (`*.*`) scope; an empty `table` alone is schema scope.
-    ///
-    /// The *error* a denied caller reports is the caller's, not this
-    /// method's: Go words it per statement (`ANALYZE` reports
-    /// `ErrTableaccessDenied` naming INSERT or SELECT), and only the caller
-    /// knows which privilege it was asking about.
-    #[must_use]
     /// Go `pm.RequestVerification(activeRoles, db, table, column, priv)`
     /// for one column: a column-level grant is enough.
     pub(crate) fn has_column_privilege(
@@ -115,6 +105,16 @@ impl Session {
         .request_verification(self.active_roles(), database, table, column, privilege)
     }
 
+    /// Go `RequestVerification(activeRoles, database, table, "", priv)`:
+    /// whether this session holds `global_priv` at that scope, through its
+    /// own grants or a role. An EMPTY `database` and `table` is Go's GLOBAL
+    /// (`*.*`) scope; an empty `table` alone is schema scope.
+    ///
+    /// The *error* a denied caller reports is the caller's, not this
+    /// method's: Go words it per statement (`ANALYZE` reports
+    /// `ErrTableaccessDenied` naming INSERT or SELECT), and only the caller
+    /// knows which privilege it was asking about.
+    #[must_use]
     pub fn has_scoped_privilege(
         &self,
         database: &str,
@@ -711,6 +711,8 @@ impl Session {
         self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
     }
 
+    /// Go `Compile`: preprocesses and plans `stmt` with the privilege check
+    /// EXECUTE makes, returning its executor.
     pub fn compile_statement(
         &mut self,
         stmt: &tidb_ast::Stmt,
@@ -1432,6 +1434,7 @@ impl Session {
         self.privileges.clone()
     }
 
+    /// Makes the session check privileges against `registry`.
     pub fn attach_privileges(&mut self, registry: tidb_privilege::PrivilegeRegistry) {
         // Go `CreateSession`: `privileges.NewUserPrivileges(handle,
         // extension.GetExtensions())` keeps the extensions' access checks.

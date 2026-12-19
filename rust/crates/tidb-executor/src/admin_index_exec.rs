@@ -190,7 +190,7 @@ fn limit_pb(count: u64) -> tipb::Executor {
 
 /// What the admin executors share: the statement, the coprocessor client
 /// and the storage new transactions begin on.
-pub(crate) struct AdminIndexContext {
+pub struct AdminIndexContext {
     pub(crate) ctx: crate::StmtContext,
     pub(crate) client: Arc<dyn tidb_kv::Client>,
     pub(crate) kv_storage: Arc<dyn KvStorage>,

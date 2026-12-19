@@ -59,6 +59,7 @@ impl PushdownBlacklists {
         )
     }
 
+    /// Publishes a reload of `mysql.expr_pushdown_blacklist`.
     pub fn publish_expressions(&self, loaded: ExprPushDownBlacklist) {
         *self.expressions.lock().expect("blacklist mutex") = Arc::new(loaded);
         self.generation
@@ -70,6 +71,7 @@ impl PushdownBlacklists {
         self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Publishes a reload of `mysql.opt_rule_blacklist`.
     pub fn publish_rules(&self, loaded: HashSet<String>) {
         *self.rules.lock().expect("blacklist mutex") = Arc::new(loaded);
     }

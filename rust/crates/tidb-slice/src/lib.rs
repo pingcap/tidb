@@ -14,14 +14,15 @@
 
 //! Native Rust mapping of the Go `pkg/util/slice` package.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// Returns true when every item matches `predicate`.
 ///
 /// Like the source's negated `slices.ContainsFunc`, this is vacuously true for
 /// an empty slice and stops at the first mismatch.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
+/// Go `AllOf`: returns true if all elements in the slice match the predict func.
 pub fn all_of<T>(slice: &[T], predicate: impl FnMut(&T) -> bool) -> bool {
     slice.iter().all(predicate)
 }

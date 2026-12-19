@@ -14,6 +14,8 @@
 
 //! All topology-independent `tidb-server` integration tests in one process.
 
+#![recursion_limit = "256"]
+
 // Register module-safe suites here; isolated suites remain explicit Cargo targets.
 
 // Runs on jemalloc, as the server binary does.

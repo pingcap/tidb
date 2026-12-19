@@ -106,6 +106,8 @@ impl tidb_stats_handle::StatisticsSource for SnapshotStatisticsSource {
     }
 }
 
+/// The catalog a cluster session plans from: `loaded` with the domain's
+/// statistics view and table templates installed.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn cluster_session_catalog_with_templates(
@@ -333,9 +335,7 @@ fn cluster_view(table: &TableInfo) -> Result<ViewDef, String> {
 #[cfg(test)]
 mod tests {
 use super::*;
-use tidb_goruntime::sync::Mutex;
 use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
-use tidb_table::table_from_meta::kv_index;
 
     use std::collections::BTreeMap;
     use tidb_ast::CiString;
@@ -1228,8 +1228,11 @@ use tidb_table::table_from_meta::kv_index;
 /// Go `infoschemaV2.r` and `factory`: own the snapshot source and table
 /// construction dependencies so an evicted table can be rebuilt on demand.
 pub struct InfoSchemaV2TableLoader {
+    /// The node's transactions, which rebuilt tables read through.
     pub transactions: Arc<dyn crate::cluster_transactions::ClusterTransactions>,
+    /// The node's auto-ID allocators.
     pub auto_ids: Arc<dyn TableAutoIds>,
+    /// The factory of the sessions cached tables renew their leases on.
     pub cached_table_session: Arc<CachedTableSessionFactory>,
 }
 impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {

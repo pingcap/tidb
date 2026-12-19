@@ -12,12 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-    use crate::*;
-    use std::collections::HashMap;
     use std::sync::Arc;
     use tidb_infoschema::*;
-    use tidb_infoschema::statistics_access::*;
-    use tidb_infoschema::planner_view::*;
     use tidb_infoschema::table_source::TableSource as _;
 
     #[test]

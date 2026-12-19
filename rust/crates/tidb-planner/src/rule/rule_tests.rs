@@ -25,7 +25,6 @@
 use tidb_planner_core_base::PlanCacheMarker;
 use std::cell::RefCell;
 
-use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
@@ -39,7 +38,6 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanIdAllocator;
 
 use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_COUNT, AGG_FUNC_FIRST_ROW};
-use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;

@@ -590,6 +590,7 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
+    /// Go `SessionVars.HashJoinConcurrency()`.
     pub const fn with_hash_join_concurrency(mut self, concurrency: usize) -> Self {
         self.hash_join_concurrency = concurrency;
         self
@@ -3601,7 +3602,6 @@ mod cross_estimate_dispatch_tests {
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_expr::schema::Schema;
     use tidb_stats::histogram::Histogram;
 
@@ -7178,7 +7178,6 @@ mod tests {
     fn index_join_probe_average_preserves_fractional_outer_rows() {
         use tidb_planner_core_operator_logicalop::LogicalJoin;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
@@ -7390,7 +7389,6 @@ mod tests {
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let allocator = PlanIdAllocator::new();
@@ -7625,11 +7623,10 @@ mod tests {
         // comparison becomes ranges over (a, b, c) with no filter left: Go's
         // `TestCommonHandleIndexRangesWithTupleCompare` prints
         // `range:(1 2 3,1 2 +inf], (1 2,1 +inf], (1,+inf]`.
-        use tidb_planner_util::path::AccessPath;
         use tidb_planner_core_operator_logicalop::DataSource;
         use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
         use tidb_expr::constant::Constant;
-        use tidb_expr::expression::{Expression, ScalarFunction};
+        use tidb_expr::expression::Expression;
 
         let column = |unique_id| Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
         let (a, b, c) = (column(11), column(12), column(13));
@@ -7739,7 +7736,7 @@ mod tests {
     #[test]
     fn prefix_single_scan_distinguishes_unpruned_full_values_and_null_arguments() {
         use tidb_planner_core_operator_logicalop::data_source::{DataSource};
-        use tidb_expr::expression::{Expression, ScalarFunction};
+        use tidb_expr::expression::Expression;
         let allocator = PlanIdAllocator::new();
         let a = Column::new(11, FieldType::new(FieldTypeCode::Varchar).with_flen(20));
         let b = Column::new(12, FieldType::new(FieldTypeCode::LongLong));
@@ -8068,7 +8065,6 @@ mod tests {
 
     #[test]
     fn a_prefix_index_matches_partial_order_and_carries_the_match_result() {
-        use tidb_planner_util::path::AccessPath;
         use tidb_planner_core_operator_logicalop::DataSource;
         use tidb_datatype::{FieldType, FieldTypeCode};
 
@@ -8291,7 +8287,6 @@ mod tests {
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let a = Column::new(11, FieldType::new(FieldTypeCode::LongLong));
@@ -8368,7 +8363,6 @@ mod tests {
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let warehouse = Column::new(11, FieldType::new(FieldTypeCode::LongLong));

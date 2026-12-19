@@ -49,12 +49,10 @@ use crate::physical_cte::{
     CteExec, CteProducer, CteTableReaderExec, SharedCteProducer, SharedCteStorage,
 };
 use crate::projection::ProjectionExec;
-use tidb_distsql::remote_scan::CopPlanId;
 use crate::select_lock::{SelectLockExec, SelectedRecordKey};
 use crate::selection::SelectionExec;
 use tidb_executor_sortexec::SortExec;
 use tidb_expression_aggregation::ByItems;
-use tidb_executor_internal_exec::table_access::TableAccess;
 use crate::table_dual::TableDualExec;
 use crate::table_sample::{EmptySampler, SampleOutputColumn, TableRegionSampler, TableSampleExecutor};
 use tidb_executor_sortexec::topn::TopNExec;
@@ -63,8 +61,6 @@ use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-#[cfg(test)]
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_hack::GoCaseCompare;
 use tidb_planner_core_base::LogicalJoinType;
@@ -1191,7 +1187,7 @@ fn owned_mem_table_retriever(
     crate::mem_table_retrieval::MemTableRead,
     std::sync::Arc<dyn crate::mem_table_retrieval::MemTableRetriever>,
 )> {
-    let read = mem_table_read_of(plan, ctx)?;
+    let read = mem_table_read_of(plan)?;
     if !matches!(
         catalog.table_in(&read.db_name, &read.table_name),
         Some(super::TableEntry::Kv(_))
@@ -1257,7 +1253,7 @@ fn memory_table_rows(
                     source: MemoryTableRowSource::Owned(read, retriever),
                 });
             }
-            let rows = match mem_table_read_of(plan, ctx).and_then(|read| ctx.mem_table_retrieval().rows(&read)) {
+            let rows = match mem_table_read_of(plan).and_then(|read| ctx.mem_table_retrieval().rows(&read)) {
                 Some(rows) => rows,
                 // A plain EXPLAIN builds the reader and never reads it.
                 None if ctx.in_explain_stmt() && !ctx.in_explain_analyze_stmt() => {
@@ -5717,10 +5713,9 @@ fn record_tiflash_contained(plan: &PhysicalPlan, ctx: &crate::StmtContext) {
 /// columns), or `None` for any other node.
 fn mem_table_read_of(
     plan: &PhysicalPlan,
-    ctx: &crate::StmtContext,
 ) -> Option<crate::mem_table_retrieval::MemTableRead> {
     if let PhysicalPlan::TableReader(reader) = plan {
-        return cluster_table_reader_read(plan, reader, ctx).ok().flatten();
+        return cluster_table_reader_read(plan, reader).ok().flatten();
     }
     let (db_name, table_name, columns, column_ids, extractor, query_time_range, is_cluster_scan) =
         match plan {
@@ -5777,7 +5772,6 @@ fn mem_table_read_of(
 fn cluster_table_reader_read(
     plan: &PhysicalPlan,
     reader: &tidb_planner_core_operator_physicalop::PhysicalTableReader,
-    ctx: &crate::StmtContext,
 ) -> Result<Option<crate::mem_table_retrieval::MemTableRead>, DriverError> {
     if reader.store_type != tidb_kv::store_type::StoreType::TiDb {
         return Ok(None);
@@ -5859,7 +5853,7 @@ fn build_cluster_table_reader(
 /// session produces them per scan. A table the catalog stores as materialized
 /// rows (a fixture, `SHOW ... WHERE`'s selection) already holds its own.
 fn request_memory_table_rows(plan: &PhysicalPlan, catalog: &SessionExtendedInfoSchema, ctx: &crate::StmtContext) {
-    let Some(read) = mem_table_read_of(plan, ctx) else {
+    let Some(read) = mem_table_read_of(plan) else {
         return;
     };
     // Go's metric tables query metric storage, which the node does not have;
@@ -6585,7 +6579,7 @@ fn build_with_state(
         PhysicalPlan::TableReader(reader)
             if reader.store_type == tidb_kv::store_type::StoreType::TiDb =>
         {
-            let read = cluster_table_reader_read(plan, reader, ctx)?
+            let read = cluster_table_reader_read(plan, reader)?
                 .ok_or_else(|| DriverError::unsupported("a cluster table reader has no read"))?;
             build_cluster_table_reader(plan, read, catalog, ctx)
         }
@@ -8404,8 +8398,8 @@ pub(crate) fn build_dml_source(
 #[cfg(test)]
 mod tests {
 use super::*;
-    use tidb_datatype::Datum;
-    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, BatchPointGetPlan, PhysicalCTE, PhysicalCTETable, PhysicalIndexMergeReader, PhysicalMaxOneRow, PointGetPlan, PhysicalSelection, PhysicalTableDual, PhysicalTableReader, PhysicalUnionAll};
+    
+    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalCTE, PhysicalCTETable, PhysicalMaxOneRow, PhysicalSelection, PhysicalTableDual, PhysicalTableReader, PhysicalUnionAll};
 
     /// Go `LimitExec.Close`: a close that takes over a millisecond records
     /// `limitExec.Close` from when the close began, under the span the
@@ -8578,7 +8572,6 @@ use super::*;
     }
 
     fn basic_stats_of(coll: &tidb_execdetails::runtime_stats::RuntimeStatsColl, plan_id: i64) -> BasicStatsText {
-        use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource as _;
         let info = coll.root_runtime_info(plan_id).expect("the plan recorded stats");
         let field = |name: &str| {
             info.split(", ")
@@ -9288,53 +9281,6 @@ use super::*;
             .unwrap();
         assert!(vars.stmt_has_table_ids());
         assert!(vars.sql_killer().unwrap().handle_signal().is_some());
-    }
-
-    fn index_scan(id: i32, table_id: i64, index_id: i64, low: i64, high: i64) -> PhysicalPlan {
-        let schema = two_long_schema();
-        let mut base = BasePhysicalPlan::with_id(id, "IndexScan", 0);
-        base.base.set_schema(Some(schema.clone()));
-        PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexScan {
-            base,
-            physical_table_id: table_id,
-            cost_columns: schema.columns,
-            index_id,
-            index_name: "value_idx".to_owned(),
-            ranges: vec![tidb_ranger::types::Range {
-                low_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(low)),
-                high_val: tidb_ranger::types::RangeBound::one(tidb_datatype::Datum::Int(high)),
-                collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
-                low_exclude: false,
-                high_exclude: false,
-            }].into(),
-            ..PhysicalIndexScan::default()
-        }))
-    }
-
-    fn table_selection(id: i32, child: PhysicalPlan, minimum_value: i64) -> PhysicalPlan {
-        let schema = two_long_schema();
-        let mut value = schema.columns[1].clone();
-        value.index = 1;
-        let condition = tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "gt",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(value),
-                Expression::Constant(tidb_expr::constant::Constant::new(
-                    Datum::Int(minimum_value),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap();
-        let mut base = BasePhysicalPlan::with_id(id, "Selection", 0);
-        base.base.set_schema(Some(schema));
-        base.set_children(vec![child]);
-        PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
-            base,
-            conditions: vec![condition],
-            from_data_source: true,
-        }))
     }
 
 

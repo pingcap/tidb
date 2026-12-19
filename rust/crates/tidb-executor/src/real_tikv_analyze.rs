@@ -1421,18 +1421,11 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_er
 mod tests {
     use super::{
         automatic_sample_rate,
-        AnalyzeJobKind, AnalyzeJobLifecycle,
-        AnalyzeJobProgress, AnalyzeJobSpec, ApproximateTableCountProvider,
+        AnalyzeJobProgress, ApproximateTableCountProvider,
         ANALYZE_JOB_MAX_DELTA,
     };
     use std::thread;
     use std::time::Duration;
-
-    #[derive(Default)]
-    struct RecordingAnalyzeJobs {
-        next_id: std::sync::atomic::AtomicU64,
-        events: tidb_goruntime::sync::Mutex<Vec<String>>,
-    }
 
     struct RecordingApproximateCount {
         call: tidb_goruntime::sync::Mutex<Option<(String, i64, String, String, String)>>,
@@ -1477,44 +1470,6 @@ mod tests {
                 "p0".to_owned(),
             ))
         );
-    }
-
-    impl AnalyzeJobLifecycle for RecordingAnalyzeJobs {
-        fn insert(&self, spec: &AnalyzeJobSpec) -> Option<u64> {
-            let id = self
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("insert:{id}:{}", spec.partition));
-            Some(id)
-        }
-
-        fn start(&self, job_id: u64) {
-            self.events.lock().unwrap().push(format!("start:{job_id}"));
-        }
-
-        fn update_progress(&self, job_id: u64, processed_rows: i64) {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("progress:{job_id}:{processed_rows}"));
-        }
-
-        fn finish(
-            &self,
-            job_id: u64,
-            processed_rows: i64,
-            failure: Option<&str>,
-            kind: AnalyzeJobKind,
-        ) {
-            self.events.lock().unwrap().push(format!(
-                "finish:{job_id}:{processed_rows}:{}:{kind:?}",
-                failure.unwrap_or_default()
-            ));
-        }
     }
 
     #[test]

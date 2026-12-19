@@ -328,7 +328,6 @@ pub fn plan_mview_delta_merge(
         }
         _ => None,
     };
-    let root_ids = tidb_planner_core_base::PlanIdAllocator::new();
     Ok((
         PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
             base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewDeltaMerge", 0),

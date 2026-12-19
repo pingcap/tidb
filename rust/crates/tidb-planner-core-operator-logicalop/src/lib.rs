@@ -896,7 +896,7 @@ impl LogicalPlan {
     }
 
     /// Go `PushDownTopN(topN)` (`<4th>`), dispatched by
-    /// [`rewrite::push_down_topn`].
+    /// [`rewrite::push_down_topn_with_builder`].
     ///
     /// Go's parameter is a `base.LogicalPlan` that every body immediately
     /// asserts to a `*LogicalTopN`; the assertion is in the type here.

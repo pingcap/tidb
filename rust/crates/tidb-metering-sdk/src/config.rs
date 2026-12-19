@@ -4,38 +4,59 @@
 /// Go `MeteringAWSConfig` and `MeteringOSSConfig` credential fields.
 #[derive(Clone, Default)]
 pub struct CloudCredentials {
+    /// Go `AssumeRoleARN`.
     pub assume_role_arn: String,
+    /// Go `S3ForcePathStyle`.
     pub s3_force_path_style: bool,
+    /// Go `AccessKey`.
     pub access_key: String,
+    /// Go `SecretAccessKey`.
     pub secret_access_key: String,
+    /// Go `SessionToken`.
     pub session_token: String,
 }
 /// Go `MeteringAzureConfig`.
 #[derive(Clone, Default)]
 pub struct MeteringAzureConfig {
+    /// Go `AccountName`.
     pub account_name: String,
+    /// Go `AccountKey`.
     pub account_key: String,
+    /// Go `SASToken`.
     pub sas_token: String,
 }
 /// Go `MeteringLocalFSConfig`.
 #[derive(Clone, Default)]
 pub struct MeteringLocalFSConfig {
+    /// Go `BasePath`.
     pub base_path: String,
+    /// Go `CreateDirs`.
     pub create_dirs: bool,
+    /// Go `Permissions`.
     pub permissions: String,
 }
 /// Go `MeteringConfig`. Credential-bearing configurations deliberately omit Debug.
 #[derive(Clone, Default)]
 pub struct MeteringConfig {
+    /// Go `Type`: the storage provider.
     pub tp: String,
+    /// Go `Region`.
     pub region: String,
+    /// Go `Bucket`.
     pub bucket: String,
+    /// Go `Prefix`.
     pub prefix: String,
+    /// Go `Endpoint`.
     pub endpoint: String,
+    /// Go `SharedPoolID`.
     pub shared_pool_id: String,
+    /// Go `AWS`.
     pub aws: Option<CloudCredentials>,
+    /// Go `OSS`.
     pub oss: Option<CloudCredentials>,
+    /// Go `Azure`.
     pub azure: Option<MeteringAzureConfig>,
+    /// Go `LocalFS`.
     pub local_fs: Option<MeteringLocalFSConfig>,
 }
 

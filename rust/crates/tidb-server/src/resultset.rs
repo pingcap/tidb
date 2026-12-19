@@ -197,6 +197,7 @@ pub(crate) fn append_eof_packet_from_options(out: &mut Vec<u8>, options: &Result
     }
 }
 
+/// The payload of a MySQL EOF packet.
 pub fn encode_eof_packet(packet: &EofPacket) -> Vec<u8> {
     if packet.deprecate_eof {
         return encode_ok_like_packet(

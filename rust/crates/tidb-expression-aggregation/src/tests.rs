@@ -31,8 +31,6 @@ use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_exprctx::context::NoColumns;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{
     Datum, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
 };

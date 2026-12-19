@@ -590,7 +590,7 @@ fn check_update_list(
                     return Err(DriverError::Mysql(MysqlError::from_terror(
                         &tidb_plannererrors::ERR_MULTI_UPDATE_KEY_CONFLICT
                             .gen_with_stack_by_args(&[
-                                other.name.clone().into(),
+                                other.name.into(),
                                 table.visible.clone().into(),
                             ]),
                     )));

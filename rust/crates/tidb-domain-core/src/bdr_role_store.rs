@@ -29,12 +29,15 @@ use tidb_meta::transaction::Mutator;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
 
+/// The cluster's BDR role, read and written in TiKV meta (Go `meta.Mutator`'s
+/// `GetBDRRole`/`SetBDRRole`).
 pub struct ClusterBdrRoleStore<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
     timeout: Duration,
 }
 
 impl<S: StoreClient> ClusterBdrRoleStore<S> {
+    /// A store over `opener`'s transactions, each bounded by `timeout`.
     pub fn new(opener: Arc<TikvStorage<S>>, timeout: Duration) -> Self {
         Self { opener, timeout }
     }

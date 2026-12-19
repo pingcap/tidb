@@ -16,16 +16,23 @@ use tidb_model::GoShared;
 /// Go `tableItem`.
 #[derive(Clone, Debug)]
 pub struct TableItem {
+    /// Go `dbName`.
     pub db_name: CiString,
+    /// Go `dbID`.
     pub db_id: i64,
+    /// Go `tableName`.
     pub table_name: CiString,
+    /// Go `tableID`.
     pub table_id: i64,
+    /// Go `schemaVersion`.
     pub schema_version: i64,
 }
 /// Go `tableCacheKey`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TableCacheKey {
+    /// Go `tableID`.
     pub table_id: i64,
+    /// Go `schemaVersion`.
     pub schema_version: i64,
 }
 
@@ -33,8 +40,11 @@ pub struct TableCacheKey {
 /// has a separate representation. Both are dropped by cache eviction.
 #[derive(Clone, Debug)]
 pub struct CachedTable {
+    /// Go `Info`.
     pub info: GoShared<TableInfo>,
+    /// Go `table.Table`.
     pub table: Arc<TableEntry>,
+    /// The entry's charged size in the cache.
     pub size: u64,
 }
 
@@ -274,7 +284,9 @@ struct Indexes {
 #[derive(Debug)]
 pub struct Data {
     indexes: RwLock<Indexes>,
+    /// Go `tableCache`.
     pub table_cache: Sieve<TableCacheKey, Arc<CachedTable>>,
+    /// Go `recentMinTS`: the minimum ts of the recent used infoschema
     pub recent_min_ts: AtomicU64,
     /// Go `Data.recentMinTSLowerLimit`: readers at or below it (older than
     /// `tidb_gc_max_wait_time`) no longer hold the GC safe point back.
@@ -603,9 +615,13 @@ pub fn is_special_db(name: &str) -> bool {
 /// Go `infoschemaV2`: one schema version and read timestamp over shared Data.
 #[derive(Clone)]
 pub struct InfoSchemaV2 {
+    /// Go `Data`: the versions' shared tables.
     pub data: Arc<Data>,
+    /// Go `schemaMetaVersion`.
     pub schema_meta_version: i64,
+    /// Go `ts`.
     pub ts: u64,
+    /// Go `r` and `factory`: rebuilds an evicted table.
     pub loader: Arc<dyn TableLoader>,
 }
 impl std::fmt::Debug for InfoSchemaV2 {

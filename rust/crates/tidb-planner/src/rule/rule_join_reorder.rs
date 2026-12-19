@@ -1531,7 +1531,6 @@ mod tests {
     use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_property::stats_info::StatsInfo;
-    use tidb_ast::CiString;
     use tidb_datatype::{
         Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
     };

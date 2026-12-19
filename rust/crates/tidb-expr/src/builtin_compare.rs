@@ -2239,6 +2239,5 @@ pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
         EvalType::Datetime | EvalType::Timestamp => CompareFunc::Time,
         EvalType::Json => CompareFunc::Json,
         EvalType::VectorFloat32 => CompareFunc::VectorFloat32,
-        other => panic!("cannot compare with {other:?}"),
     }
 }

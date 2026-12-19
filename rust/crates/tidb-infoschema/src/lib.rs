@@ -42,7 +42,7 @@ use tidb_hack::GoToLower;
 fn next_metadata_version() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
         version.checked_add(1)
     })
     .expect("catalog metadata version exhausted")
@@ -58,6 +58,7 @@ pub struct CatalogTableKey {
 }
 
 impl CatalogTableKey {
+    /// The key of `database`.`table`, lowercased.
     pub fn new(database: &str, table: &str) -> Self {
         Self {
             database: database.go_to_lower(),
@@ -131,6 +132,7 @@ pub mod session_tables;
 pub mod virtual_tables;
 pub mod infoschema_meta;
 pub mod metricsschema;
+/// Go `TIDB_DECODE_KEY`'s table lookups.
 pub mod tidb_decode_key;
 use tidb_decode_key::TidbDecodeKeySnapshot;
 pub mod planner_view;
@@ -2077,6 +2079,7 @@ impl SessionExtendedInfoSchema {
         }
     }
 
+    /// The table `database`.`name`, case-insensitively.
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
         let db = Self::lower_cow(database);
         let tbl = Self::lower_cow(name);
@@ -2698,6 +2701,7 @@ impl SessionExtendedInfoSchema {
         true
     }
 
+    /// Registers a storage-backed table under `database`.`name`.
     pub fn register_kv_in(
         &mut self,
         database: &str,

@@ -131,6 +131,8 @@ pub fn ddl_jobs_not_found(job_ids: &[i64]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The administrative statements a session runs (ADMIN, KILL, SHUTDOWN and the
+/// other server controls), as Go's `executor` package's executors for them.
 pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `admin.getCount`: `ExecRestrictedSQL(ctx,
     /// []OptionFuncAlias{ExecOptionWithSnapshot(snapshot)}, sql)` under
@@ -1008,6 +1010,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError>;
 
+    /// The id of the TiDB server this session runs on (Go `GetServerID`).
     fn server_id(&self) -> u64;
     /// The session's statement-kill switch, which a BRIE task watches (Go
     /// `cancelBRIEOnKill`).
@@ -1319,6 +1322,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         }
     }
 
+    /// Go `KillStmt` (`executor/simple.go`'s `executeKillStmt`): kills a local
+    /// connection or query, or forwards the kill to the server owning the id.
     fn kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
         const INVALID_OPERATION: &str = "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead";
         let registry = self.process_registry();
@@ -1387,6 +1392,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         Ok(Some(StmtOutput::Affected(0)))
     }
 
+    /// Go `killRemoteConn`: asks the TiDB server that owns `id` to kill the
+    /// connection, or only its query when `query` is set.
     fn kill_remote_connection(
         &self,
         id: tidb_globalconn::Gcid,

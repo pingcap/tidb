@@ -206,6 +206,7 @@ pub enum RoutingError {
 }
 
 impl PartitionExpr {
+    /// Updates the type of the expression's dependency column `name`.
     pub fn update_dependency_type(&mut self, name: &str, field_type: &FieldType) {
         let Some(index) = self
             .dependencies

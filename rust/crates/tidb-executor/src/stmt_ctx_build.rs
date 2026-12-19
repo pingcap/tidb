@@ -148,6 +148,8 @@ pub struct StatementVarSnapshot {
     hashagg_final_concurrency: usize,
     ddl_cdc_write_source: u64,
     ddl_reorg_priority: i64,
+    /// The alias DDL jobs record for the
+    /// session (`tidb_ddl_session_alias`).
     pub ddl_session_alias: String,
     arbitrator_wait_averse: Option<bool>,
     arbitrator_reserved: i64,
@@ -156,7 +158,9 @@ pub struct StatementVarSnapshot {
     /// `EnabledRateLimitAction`); parsed once per variable-table generation
     /// like every other field here.
     pub redact_sql: tidb_parser::RedactMode,
+    /// Go `SessionVars.AnalyzeVersion` (`tidb_analyze_version`).
     pub analyze_version: i64,
+    /// Go `SessionVars.EnableRateLimitAction` (`tidb_enable_rate_limit_action`).
     pub rate_limit_action: bool,
     /// Go `SessionVars.LockWaitTimeout` (`innodb_lock_wait_timeout`, in
     /// seconds), which every pessimistic lock request reads.
@@ -370,6 +374,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
+    /// The planner's cost environment for a statement under `mem_quota`,
+    /// shared while the session's variables are unchanged.
     fn optimizer_cost_env(
         &self,
         mem_quota: i64,
@@ -630,6 +636,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         authority.with_current_tso(self.result_read_tso())
     }
 
+    /// The TSO a statement's result reads at: the pinned snapshot, else the
+    /// current one.
     fn result_read_tso(&self) -> crate::CurrentTso {
         if let Some(ts) = &self.statement_snapshot_ts() {
             let read = crate::CurrentTso::default();
@@ -640,6 +648,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
     }
 
+    /// Configures the session's statement memory for one statement and returns
+    /// the authority its result is materialized under.
     fn build_statement_result_authority(
         &self,
         snapshot: &StatementVarSnapshot,
@@ -810,6 +820,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt
     }
 
+    /// Parses `sql` with the session's parser configuration.
     fn parse(&self, sql: &str) -> Result<tidb_ast::Stmt, DriverError> {
         self.parse_with_config(sql, self.session_vars().build_parser_config())
     }
@@ -830,6 +841,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
+    /// Parses `sql` with `config`.
     fn parse_with_config(
         &self,
         sql: &str,
@@ -1062,6 +1074,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .unwrap_or(0)
     }
 
+    /// The statement context for a statement (`is_dml` for DML).
     fn statement_context(&self, is_dml: bool) -> crate::StmtContext {
         self.statement_context_ignoring(is_dml, false)
     }
@@ -1096,6 +1109,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         ctx
     }
 
+    /// The latest index schema for statements that read indexes as of now,
+    /// with the session's hypothetical indexes added.
     fn latest_index_schema_snapshot(
         &self,
     ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
@@ -1109,6 +1124,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         Some(schema)
     }
 
+    /// The statement context of an UPDATE's read, which ignores errors when
+    /// `ignore_err`.
     fn statement_context_for_update_read(
         &self,
         ignore_err: bool,
@@ -1640,6 +1657,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         snapshot
     }
 
+    /// The statement context for a statement, which ignores errors when
+    /// `ignore_err` (Go `StmtCtx` under `UPDATE IGNORE` and friends).
     fn statement_context_ignoring(
         &self,
         is_dml: bool,
@@ -1752,6 +1771,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
     }
 
+    /// Go `ResetContextOfStmt`'s statement context built from the session's
+    /// variables.
     fn session_statement_context(
         &self,
         is_dml: bool,
@@ -2375,10 +2396,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         row_encoding_config_from(self.session_vars(), &snapshot)
     }
 
+    /// Go `SessionVars.LockUnchangedKeys` (`tidb_lock_unchanged_keys`).
     fn lock_unchanged_keys(&self) -> bool {
         self.statement_var_snapshot().extra.lock_unchanged_keys
     }
 
+    /// Whether `tidb_placement_mode` is `IGNORE`.
     fn placement_mode_ignore(&self) -> bool {
         self.statement_var_snapshot().extra.placement_mode_ignore
     }
@@ -2463,9 +2486,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
 impl<T: crate::stmt_ctx_build::StmtCtxSession> ResetContextOfStmt for T {}
 
+/// How a statement completed: the rows it returned, the rows it affected, or
+/// neither.
 pub enum StatementCompletion {
+    /// A query; the count of rows returned when known.
     Rows(Option<u64>),
+    /// A write; the affected rows.
     Affected(u64),
+    /// Any other statement.
     Done,
 }
 
@@ -2641,6 +2669,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn pushdown_blacklists(&self) -> &crate::blacklist::PushdownBlacklists;
     /// Go `SessionVars.HypoIndexes`.
     fn hypo_indexes(&self) -> Arc<HypoIndexes>;
+    /// Whether the statement reads at a pinned snapshot (`tidb_snapshot`).
     fn has_statement_snapshot(&self) -> bool;
     /// The pinned snapshot timestamp (`tidb_snapshot`) the statement reads at.
     fn statement_snapshot_ts(&self) -> Option<u64>;

@@ -23,7 +23,7 @@ use tidb_datatype::{
 use tidb_sessionctx::StmtContext;
 use tidb_table::tables::TableHandle;
 use tidb_table::tables::{
-    GeneratedColumnSelection, Index, TableCommon, RowDecodeContext, RowDecoder,
+    GeneratedColumnSelection, TableCommon, RowDecodeContext, RowDecoder,
 };
 
 fn column(id: i64, name: &str, field_type: FieldType) -> tidb_table::column::Column {

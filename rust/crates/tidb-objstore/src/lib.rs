@@ -68,6 +68,8 @@ pub struct BackendOptions {
 /// Go `BackendOptions.Redacted`: a copy with the credentials masked, so the
 /// options can be logged.
 impl BackendOptions {
+    /// Go `Redacted`: returns a copy of the options with the credentials masked, so that the
+    /// options can be logged. The receiver is not modified.
     pub fn redacted(&self) -> Self {
         let mut o = self.clone();
         for secret in [

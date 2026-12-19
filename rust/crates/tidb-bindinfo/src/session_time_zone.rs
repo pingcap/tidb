@@ -44,6 +44,7 @@ impl RealTiKvSessionTimeZone {
     }
 }
 
+/// `error` as the SQL error a session reports.
 #[cfg(test)]
 pub fn time_zone_sql_error(
     error: tidb_terror::TerrorError,

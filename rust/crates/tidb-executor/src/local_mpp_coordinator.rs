@@ -122,6 +122,8 @@ pub(crate) const DC_LABEL_KEY: &str = "zone";
 #[derive(Clone, Debug, Default)]
 struct TiFlashStoreInfo {
     zone: String,
+    // Go logs it as `dispatchStoreIDs`; the Rust coordinator does not.
+    #[cfg_attr(not(test), allow(dead_code))]
     store_id: u64,
 }
 

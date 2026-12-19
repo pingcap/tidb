@@ -32,8 +32,6 @@ use crate::expr_util::builder::RealFunctionBuilder;
 use crate::expr_util::normal_form::extract_filters_from_dn_fs;
 use crate::expr_util::push_not::push_down_not;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
 /// A column standing for one of the Go test table's columns. `UniqueID` plays

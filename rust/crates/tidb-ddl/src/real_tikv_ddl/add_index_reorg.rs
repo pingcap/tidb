@@ -772,7 +772,7 @@ where
         return reorg_slot.run(step_cancelled_arc, row_count, warnings, move |_, _| {
             // Go `isReorgRunnable(stepCtx, true)`: a distributed
             // reorganization does not check the ownership.
-            dist::execute_dist_task(&opener, timeout, sess_pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled)
+            dist::execute_dist_task(&opener, sess_pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled)
         });
     }
     // Go's local `reorgFn` (the txn backfill, the local ingest, the temp

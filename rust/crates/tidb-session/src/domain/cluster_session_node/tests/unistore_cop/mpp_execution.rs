@@ -2095,7 +2095,7 @@ fn a_tiflash_request_names_no_resource_group_without_resource_control_like_go() 
             }
         }
     })));
-    let mut names = |session: &mut Session, engine: &str, batch_cop: u8| {
+    let names = |session: &mut Session, engine: &str, batch_cop: u8| {
         rows(session, &format!("set @@session.tidb_isolation_read_engines='{engine}'"));
         rows(session, &format!("set @@tidb_allow_batch_cop = {batch_cop}"));
         sent.lock().unwrap().clear();

@@ -819,24 +819,30 @@ enum AllocatorBackend {
     InMemory(Arc<InMemoryAutoId>),
 }
 
+/// Go `autoid.Allocator`: a table's ID allocator, over a cached meta
+/// counter, the autoid service or memory.
 #[derive(Clone, Debug)]
 pub struct AutoIdAllocator {
     backend: AllocatorBackend,
+    /// Whether the column is unsigned.
     pub unsigned: bool,
 }
 impl AutoIdAllocator {
+    /// An in-memory allocator.
     pub fn new() -> Self {
         Self {
             backend: AllocatorBackend::Cached(CachedAutoIdAllocator::new()),
             unsigned: false,
         }
     }
+    /// An allocator caching `step` IDs at a time from `store`.
     pub fn over(store: Arc<dyn AutoIdStore>, step: u64) -> Self {
         Self {
             backend: AllocatorBackend::Cached(CachedAutoIdAllocator::over(store, step)),
             unsigned: false,
         }
     }
+    /// An allocator over the autoid service (Go `AutoIDAllocService`).
     pub fn service(service: Arc<dyn AutoIdService>) -> Self {
         Self {
             backend: AllocatorBackend::Service(service),
@@ -856,12 +862,14 @@ impl AutoIdAllocator {
             unsigned,
         }
     }
+    /// Whether the column is unsigned.
     pub fn set_unsigned(&mut self, unsigned: bool) {
         self.unsigned = unsigned;
         if let AllocatorBackend::Cached(c) = &mut self.backend {
             c.set_unsigned(unsigned);
         }
     }
+    /// Whether `other` allocates from the same cache.
     pub fn shares_cache_with(&self, other: &Self) -> bool {
         match (&self.backend, &other.backend) {
             (AllocatorBackend::Cached(a), AllocatorBackend::Cached(b)) => a.shares_cache_with(b),
@@ -870,6 +878,7 @@ impl AutoIdAllocator {
             _ => false,
         }
     }
+    /// The allocator with cache step `step`.
     pub fn with_step(&self, step: u64) -> Self {
         match &self.backend {
             AllocatorBackend::Cached(c) => Self {
@@ -879,6 +888,7 @@ impl AutoIdAllocator {
             AllocatorBackend::Service(_) | AllocatorBackend::InMemory(_) => self.clone(),
         }
     }
+    /// Whether every ID comes from one point (the service or a step of 1).
     pub fn is_single_point(&self) -> bool {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.is_single_point(),
@@ -886,6 +896,7 @@ impl AutoIdAllocator {
             AllocatorBackend::InMemory(_) => false,
         }
     }
+    /// Go `Allocator.Alloc(ctx, 1, increment, offset)`: the next ID.
     pub fn alloc(&self, increment: u64, offset: u64) -> Result<u64, AutoIdError> {
         self.alloc_batch(1, increment, offset).map(|(_, max)| max)
     }
@@ -897,6 +908,7 @@ impl AutoIdAllocator {
             offset,
         )
     }
+    /// [`Self::alloc`] under `call`'s context.
     pub fn alloc_in(
         &self,
         call: &AutoIdCall,
@@ -923,6 +935,7 @@ impl AutoIdAllocator {
             AllocatorBackend::InMemory(m) => m.alloc(n, increment, offset, self.unsigned),
         }
     }
+    /// The next ID the allocator would hand out.
     pub fn next(&self) -> u64 {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.next(),
@@ -930,6 +943,7 @@ impl AutoIdAllocator {
             AllocatorBackend::InMemory(m) => m.next(),
         }
     }
+    /// One past the last ID this allocator handed out.
     pub fn allocated_next(&self) -> u64 {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.allocated_next(),
@@ -954,6 +968,7 @@ impl AutoIdAllocator {
             next
         }
     }
+    /// Go `NextGlobalAutoID`: the first ID beyond every reserved range.
     pub fn next_global(&self) -> Result<u64, AutoIdStoreError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.next_global(),
@@ -963,15 +978,18 @@ impl AutoIdAllocator {
             AllocatorBackend::InMemory(m) => Ok(m.next()),
         }
     }
+    /// Reserves one ID from the shared counter.
     pub fn advance_global_one(&self) -> Result<u64, AutoIdError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.advance_global_one(),
             AllocatorBackend::Service(_) | AllocatorBackend::InMemory(_) => self.alloc(1, 1),
         }
     }
+    /// Go `Rebase(ctx, value, true)`: rebases, reserving from the counter.
     pub fn rebase_allocating(&self, value: u64) -> Result<(), AutoIdStoreError> {
         self.rebase_allocating_in(&AutoIdCall::with_timeout(Duration::from_secs(30)), value)
     }
+    /// [`Self::rebase_allocating`] under `call`'s context.
     pub fn rebase_allocating_in(
         &self,
         call: &AutoIdCall,
@@ -986,6 +1004,7 @@ impl AutoIdAllocator {
             }
         }
     }
+    /// Go `Rebase(ctx, value, false)`: the next ID is past `value`.
     pub fn rebase(&self, value: u64) -> Result<(), AutoIdStoreError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.rebase(value),
@@ -1000,6 +1019,7 @@ impl AutoIdAllocator {
             }
         }
     }
+    /// Rebases so the next ID is `next`.
     pub fn rebase_to_next(&self, next: u64) -> Result<(), AutoIdStoreError> {
         let base = if self.unsigned {
             next.checked_sub(1)
@@ -1049,6 +1069,7 @@ impl AutoIdAllocator {
             force,
         })
     }
+    /// Go `ForceRebase`: the next ID is `next`, even below the current one.
     pub fn force_rebase_to_next(&self, next: u64) -> Result<(), AutoIdError> {
         let base = self.checked_force_rebase_base(next)?;
         match &self.backend {
@@ -1066,11 +1087,13 @@ impl AutoIdAllocator {
             }
         }
     }
+    /// Drops the cached range, so the next ID reads the counter.
     pub fn forget_reservation(&self) {
         if let AllocatorBackend::Cached(c) = &self.backend {
             c.forget_reservation();
         }
     }
+    /// Resets the counter to zero.
     pub fn reset(&self) -> Result<(), AutoIdStoreError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.reset(),

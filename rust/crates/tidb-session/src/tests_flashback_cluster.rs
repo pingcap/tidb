@@ -421,7 +421,7 @@ impl FlashbackAffinityPdClient {
         use std::sync::atomic::Ordering;
         if self
             .fail_503_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |rem| (rem > 0).then(|| rem - 1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |rem| (rem > 0).then(|| rem - 1))
             .is_ok()
         {
             return Err(tidb_domain_affinity::PdHttpError::Message(

@@ -37,6 +37,7 @@ impl Permission {
     }
 }
 
+/// Go `storeapi.Feature` flags.
 pub type Features = u64;
 /// Go `FeatureStrongConsistency`.
 pub const FEATURE_STRONG_CONSISTENCY: Features = 1;

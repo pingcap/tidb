@@ -29,11 +29,10 @@
 //! (pkg/executor/executor_required_rows_test.go:246); this port uses the same shipped
 //! 1024 (`tidb-vardef::defaults::DEF_MAX_CHUNK_SIZE`).
 
-use tidb_ast::CiString;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
-use tidb_expr::expression::{Constant, Expression, ScalarFunction};
+use tidb_expr::expression::{Constant, Expression};
 use tidb_expr::schema::Schema;
 
 use tidb_exprctx::NoColumns;
@@ -100,10 +99,6 @@ enum RowGenerator {
     /// Go `gen01` (pkg/executor/executor_required_rows_test.go:441): the Long column
     /// alternates 0/1 per row starting at 0; the Double column is unused.
     Alternating01 { count: u64 },
-    /// Go `divGenerator(factor)` (pkg/executor/executor_required_rows_test.go:695): both
-    /// columns carry `integer_count / factor`; only the integer counter
-    /// advances per row.
-    Divided { factor: u64, count: u64 },
 }
 
 /// Go `requiredRowsDataSource` (pkg/executor/executor_required_rows_test.go:53-130).
@@ -153,12 +148,6 @@ impl RequiredRowsDataSource {
                 *count += 1;
                 req.append_float64(0, c as f64);
                 req.append_int64(1, (c % 2) as i64);
-            }
-            RowGenerator::Divided { factor, count } => {
-                let c = *count;
-                *count += 1;
-                req.append_float64(0, (c / *factor) as f64);
-                req.append_int64(1, (c / *factor) as i64);
             }
         }
     }

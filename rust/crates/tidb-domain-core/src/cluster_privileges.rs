@@ -27,17 +27,15 @@
 //! a node that refuses to start because a Go TiDB granted `RESTRICTED_TABLES_ADMIN`
 //! is useless, and one that silently swallows it is dishonest.
 
-use tidb_privilege::load::cluster_image_from_registry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tidb_privilege::cluster_privilege_load::{
-    ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
-    LoadedRoleEdge, LoadedTableGrant, LoadedUser,
-};
+use tidb_privilege::cluster_privilege_load::ClusterPrivileges;
+#[cfg(test)]
+use tidb_privilege::load::cluster_image_from_registry;
 use tidb_privilege::cluster_privilege_load::{PrivilegeTableRows, PrivilegeTables};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
@@ -557,8 +555,9 @@ where
 mod tests {
     use tidb_privilege::cluster_privilege_load::{
         LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant, LoadedRoleEdge, LoadedTableGrant,
+        LoadedUser,
     };
-    use tidb_privilege::{Account, PrivilegeTypeExt};
+    use tidb_privilege::Account;
 
     use super::*;
 
@@ -1212,7 +1211,6 @@ mod account_tls_batch_tests {
 mod account_tls_batch_policy_controls {
     use super::*;
     use tidb_privilege::cluster_privilege_load::LoadedGlobalPriv;
-    use tidb_privilege::SslType;
 
     #[test]
     fn account_tls_batch_host_policy_matches_independently_and_broken_json_denies() {

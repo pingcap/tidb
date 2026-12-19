@@ -365,7 +365,7 @@ impl DataInDiskByChunks {
     /// container even on an early return.
     pub fn close(&mut self) {
         if self.data_file.is_open() {
-            self.disk_tracker
+            let _ = self.disk_tracker
                 .consume(-self.disk_tracker.bytes_consumed());
             self.data_file.close();
         }

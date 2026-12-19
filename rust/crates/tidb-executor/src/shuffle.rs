@@ -74,6 +74,7 @@ impl Default for Inbox {
 pub struct InboxHandle(Arc<Mutex<Inbox>>);
 
 impl InboxHandle {
+    /// An empty inbox.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -146,6 +147,7 @@ impl Default for FinishState {
 pub struct FinishFlag(Arc<Mutex<FinishState>>);
 
 impl FinishFlag {
+    /// A flag not yet set.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

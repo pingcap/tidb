@@ -32,6 +32,7 @@ pub struct SequenceSnapshot {
 }
 
 impl SequenceSnapshot {
+    /// The sequences of `catalog`, resolving unqualified names in `current_db`.
     #[must_use]
     pub fn new(catalog: &SessionExtendedInfoSchema, current_db: &str) -> Self {
         Self {

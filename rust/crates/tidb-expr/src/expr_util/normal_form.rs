@@ -87,6 +87,7 @@ fn into_normal_form_items(on_expr: Expression, func_name: &str) -> Vec<Expressio
     items
 }
 
+/// Go `SplitCNFItems`, taking the expression.
 #[must_use]
 pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
     into_normal_form_items(on_expr, "and")

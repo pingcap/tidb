@@ -237,7 +237,10 @@ pub type StatsDump = Arc<dyn Fn(&str, &str, StatsDumpRequest) -> Result<String, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatsDumpRequest {
     /// Go `StatsHandler`: the latest statistics, `dumpPartitionStats`.
-    Latest { dump_partition_stats: bool },
+    Latest {
+        /// Go `dumpPartitionStats`.
+        dump_partition_stats: bool,
+    },
 }
 
 /// Bind HTTP and generated gRPC routes on Go's shared status port.
@@ -1041,6 +1044,7 @@ pub(crate) fn write_data(compact: &str) -> String {
     tidb_stringutil::go_json_indent(&tidb_stringutil::go_json_html_escape(compact), "", " ")
 }
 
+#[cfg(test)]
 fn route_response(
     path: &str,
     request: &str,

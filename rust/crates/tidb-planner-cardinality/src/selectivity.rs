@@ -120,11 +120,17 @@ impl MvIndexFilters for NoMvIndexFilters {
 /// `findPrefixOfIndexByCol` and `getMaskAndRanges` read.
 #[derive(Clone, Copy, Debug)]
 pub struct CachedPath<'a> {
+    /// Go `IdxCols` with `IdxColLens`.
     pub idx_cols: &'a [(Column, i64)],
+    /// Go `Ranges`.
     pub ranges: &'a [Range],
+    /// Go `AccessConds`.
     pub access_conds: &'a [Expression],
+    /// Go `TableFilters`.
     pub table_filters: &'a [Expression],
+    /// Go `IsDNFCond`.
     pub is_dnf_cond: bool,
+    /// Go `MinAccessCondsForDNFCond`.
     pub min_access_conds_for_dnf_cond: i64,
     /// Go `AccessPath.IsCommonHandlePath`.
     pub is_common_handle_path: bool,

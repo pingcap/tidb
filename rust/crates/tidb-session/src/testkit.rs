@@ -510,6 +510,7 @@ impl TestKit {
         self.session.stats_table_for_test(physical_id)
     }
 
+    /// Go `dom.DDLExecutor().UpdateTableReplicaInfo(ctx, physicalID, available)`.
     pub fn update_table_replica_info(&mut self, physical_id: i64, available: bool) {
         crate::domain::mock_store::domain_of(&self.session)
             .expect("a mock-store session")
@@ -762,6 +763,7 @@ pub fn go_sprintf(format: &str, args: &[&dyn std::fmt::Display]) -> String {
 
 /// Go `fmt.Sprintf("%v", x)` of a test value: a row prints as `[a b c]`.
 pub trait GoV {
+    /// The value as Go's `%v` prints it.
     fn go_v(&self) -> String;
 }
 
@@ -818,6 +820,7 @@ impl PartialEq for TkResult {
 /// Go `expression.Args2Expressions4Test`'s value kinds: a Go value as the
 /// binary-protocol parameter `types.NewDatum` makes of it.
 pub trait GoArg {
+    /// The value as a prepared-statement parameter.
     fn go_arg(self) -> tidb_param::PreparedValue;
 }
 

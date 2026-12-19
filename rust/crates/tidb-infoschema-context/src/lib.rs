@@ -15,6 +15,10 @@
 //! Go `pkg/infoschema/context`: the infoschema interfaces packages below
 //! `infoschema` read schema metadata through.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// The slice of Go `infoschemactx.MetaOnlyInfoSchema` that metabuild stores.
 ///
 /// boundary: Go `pkg/infoschema/context.MetaOnlyInfoSchema` — metabuild only
@@ -22,10 +26,6 @@
 /// stands in for the full meta-only interface. A reader that needs the whole
 /// schema asserts its concrete type, as Go's `isVer.(infoschema.InfoSchema)`
 /// does: the `Any` supertrait is that assertion.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 pub trait MetaOnlyInfoSchema: std::any::Any {
     /// Go `MetaOnlyInfoSchema.SchemaMetaVersion`.
     fn schema_meta_version(&self) -> i64;

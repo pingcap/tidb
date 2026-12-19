@@ -167,7 +167,9 @@ impl UserPrivileges<'_> {
 /// Go `authenticateWithPlugin`'s two bound authorization closures.
 #[derive(Clone, Debug)]
 pub struct AuthPluginVerification {
+    /// The account's authentication plugin.
     pub plugin: tidb_extension::AuthPlugin,
+    /// The connection's TLS state.
     pub conn_state: Option<tidb_variable::vars::TlsConnectionState>,
 }
 

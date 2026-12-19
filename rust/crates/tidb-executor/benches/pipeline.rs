@@ -55,29 +55,17 @@ use tidb_jemalloc as _;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use tidb_ast::CiString;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_executor_aggfuncs::aggfuncs::AggFunc;
-use tidb_executor_aggfuncs::aggfuncs::AggKind;
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-
-/// Rows the aggregate folds per run.
-///
-/// Small enough that one run stays in the tens of milliseconds rather than a
-/// quarter of a second, so it still interleaves with the reference several
-/// times a block, and large enough that the wide group count below builds a
-/// map of a realistic size.
-const ROWS: usize = 1 << 18;
 
 /// Go's `max_chunk_size`.
 const CHUNK: usize = 1024;
@@ -325,62 +313,6 @@ fn bench_row_copy() {
         println!("{label} ns_per_row {per_row:.1}");
         println!("{label} mib_per_s {mib:.0}");
         println!("{label} cal_per_row {:.4}", ratio / rows);
-    }
-}
-
-/// Replays one prepared chunk until `remaining` rows have been produced: the
-/// cheapest child that still fills the parent's chunk the way a reader does.
-struct Replay {
-    meta: ExecutorMeta,
-    template: Chunk,
-    remaining: usize,
-}
-
-impl Executor for Replay {
-    fn open(&mut self) -> Result<(), ExecError> {
-        Ok(())
-    }
-
-    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        req.reset();
-        let take = self.remaining.min(self.meta.max_chunk_size());
-        for index in 0..take {
-            req.append_partial_row(0, self.template.get_row(index % self.template.num_rows()));
-        }
-        self.remaining -= take;
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<(), ExecError> {
-        Ok(())
-    }
-
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        Chunk::new_chunk_with_capacity(self.meta.ret_field_types(), self.meta.init_cap())
-    }
-}
-
-fn replay(types: &[FieldType], rows: usize, groups: i64) -> Replay {
-    Replay {
-        meta: ExecutorMeta::new(schema_of(types), 0, CHUNK, CHUNK),
-        template: wide_chunk(CHUNK, groups),
-        remaining: rows,
     }
 }
 
@@ -828,9 +760,9 @@ fn bench_read_task_setup() {
     }
 }
 
-/// A source whose key column is unique across the whole run, unlike
-/// [`Replay`], which replays one 1024-row template and so repeats every key
-/// once per chunk. Go's `BenchmarkHashJoinExec` builds `rows` distinct keys
+/// A source whose key column is unique across the whole run, unlike one
+/// that replays a 1024-row template and so repeats every key once per
+/// chunk. Go's `BenchmarkHashJoinExec` builds `rows` distinct keys
 /// and probes each once; a repeated key would fan every probe row out into
 /// dozens of matches and measure the output path instead of the probe.
 struct Sequence {

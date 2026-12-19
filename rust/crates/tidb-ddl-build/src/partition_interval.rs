@@ -123,9 +123,13 @@ pub enum IntervalStatement<'a> {
 
 /// The INTERVAL a table's definitions are generated from.
 pub struct Interval<'a> {
+    /// The interval's step.
     pub step: &'a Expr,
+    /// The step's time unit, for a time interval.
     pub unit: Option<&'a str>,
+    /// The first partition's bound.
     pub first: &'a Expr,
+    /// The last partition's bound.
     pub last: &'a Expr,
 }
 
@@ -455,17 +459,24 @@ fn compare_partition_definitions(
 /// What Go `getPartitionIntervalFromTable` recovers from a table's RANGE
 /// definitions.
 pub struct TableInterval {
+    /// The interval's step.
     pub step: Expr,
+    /// The step's time unit, for a time interval.
     pub unit: Option<&'static str>,
+    /// The first range partition's bound.
     pub first: Expr,
+    /// The last range partition's bound.
     pub last: Expr,
+    /// Whether the table has Go's NULL partition.
     pub null_partition: bool,
+    /// Whether the table has a MAXVALUE partition.
     pub maxvalue_partition: bool,
     /// The RANGE COLUMNS column, when the table has one.
     pub column: Option<FieldType>,
 }
 
 impl TableInterval {
+    /// The interval as one the definitions are generated from.
     pub fn interval(&self) -> Interval<'_> {
         Interval {
             step: &self.step,

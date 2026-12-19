@@ -7,10 +7,15 @@ use tidb_goruntime::sync::Mutex;
 
 /// Go `sieveStatusHook`; callbacks run under the cache lock.
 pub trait SieveStatusHook: std::fmt::Debug + Send + Sync {
+    /// A lookup found its entry.
     fn on_hit(&self) {}
+    /// A lookup missed.
     fn on_miss(&self) {}
+    /// An entry was evicted.
     fn on_evict(&self) {}
+    /// The cache's size and entry count changed.
     fn on_update(&self, _size: u64, _count: u64) {}
+    /// The cache's capacity changed.
     fn on_update_limit(&self, _limit: u64) {}
 }
 impl SieveStatusHook for () {}
@@ -58,8 +63,11 @@ impl SieveStatusHook for MetricsHook {
 /// Go `sieveStatusHook` observations, kept with the cache under its mutex.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// Lookups that found their entry.
     pub hits: u64,
+    /// Lookups that missed.
     pub misses: u64,
+    /// Entries evicted.
     pub evictions: u64,
 }
 
@@ -215,6 +223,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     pub fn len(&self) -> usize {
         self.0.lock().unwrap().items.len()
     }
+    /// Whether the cache holds no entry.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
