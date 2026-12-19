@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	ddlmock "github.com/pingcap/tidb/pkg/ddl/mock"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -32,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -960,5 +962,80 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		restoredArgs, err := model.GetModifyTableEngineAttributeArgs(&persisted)
 		require.NoError(t, err)
 		require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
+	})
+}
+
+func TestCountForPanicEntryStatePolicy(t *testing.T) {
+	origLimit := vardef.GetDDLErrorCountLimit()
+	vardef.SetDDLErrorCountLimit(3)
+	t.Cleanup(func() { vardef.SetDDLErrorCountLimit(origLimit) })
+
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	ctx := context.Background()
+	ownerMgr := owner.NewMockManager(ctx, "owner", store, "/tidb/ddl/fg/owner")
+	baseCtx := mock.NewContext()
+	baseCtx.Store = store
+	w, _ := newSavepointTestWorker(ctx, t, store, ownerMgr, baseCtx)
+	resPool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return nil, errors.New("test session pool unavailable")
+	}, 1, 1, 0)
+	pool := sess.NewSessionPool(resPool)
+	pool.Close()
+	w.sessPool = pool
+	jobCtx := &jobContext{ctx: ctx, logger: zap.NewNop()}
+
+	t.Run("panic after in-memory transition to Rollingback moves entry Running/Cancelling job to Cancelling", func(t *testing.T) {
+		for _, entryState := range []model.JobState{model.JobStateRunning, model.JobStateCancelling} {
+			job := &model.Job{
+				ID:          301,
+				Version:     model.JobVersion2,
+				Type:        model.ActionAddPrimaryKey,
+				State:       model.JobStateRollingback, // mutated in-memory by convertAddIdxJob2RollbackJob before panic
+				SchemaState: model.StateDeleteOnly,
+			}
+			w.countForPanic(jobCtx, job, entryState)
+			require.Equal(t, model.JobStateCancelling, job.State)
+			require.Equal(t, int64(1), job.ErrorCount)
+		}
+	})
+
+	t.Run("already-persisted Rollingback job stays Rollingback until error limit", func(t *testing.T) {
+		job := &model.Job{
+			ID:          302,
+			Version:     model.JobVersion2,
+			Type:        model.ActionAddIndex,
+			State:       model.JobStateRollingback,
+			SchemaState: model.StateDeleteOnly,
+			ErrorCount:  1,
+		}
+		w.countForPanic(jobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateRollingback, job.State)
+		require.Equal(t, int64(2), job.ErrorCount)
+
+		w.countForPanic(jobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateRollingback, job.State)
+		require.Equal(t, int64(3), job.ErrorCount)
+
+		w.countForPanic(jobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateCancelled, job.State)
+		require.Equal(t, int64(4), job.ErrorCount)
+		require.NotNil(t, job.Error)
+		require.ErrorContains(t, job.Error, "panic in handling DDL logic and error count beyond the limitation 3, cancelled")
+	})
+
+	t.Run("pending schema read-only rollback stays recoverable beyond error limit", func(t *testing.T) {
+		job := &model.Job{
+			ID:          303,
+			Version:     model.JobVersion2,
+			Type:        model.ActionModifySchemaReadOnly,
+			State:       model.JobStateCancelling,
+			SchemaState: model.StatePendingReadOnly,
+			ErrorCount:  10,
+		}
+		w.countForPanic(jobCtx, job, model.JobStateCancelling)
+		require.Equal(t, model.JobStateCancelling, job.State)
+		require.Equal(t, int64(11), job.ErrorCount)
 	})
 }

@@ -362,7 +362,7 @@ func (w *worker) applyStepOutcome(
 		}
 		return 0, w.handleJobDone(jobCtx, job, !outcome.restoreEntryJob)
 	case stepFinishUpdateJob:
-		return w.commitActiveJobStep(jobCtx, jobW, outcome.schemaVer, updateRawArgs, outcome.err)
+		return w.commitActiveJobStep(jobCtx, jobW, outcome.schemaVer, updateRawArgs, outcome.err, outcome.panicked)
 	default:
 		w.sess.Rollback()
 		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("invalid step finish action: %d", outcome.finish)
