@@ -43,7 +43,7 @@ pub trait StatisticsSource: Send + Sync {
         &self,
         physical_id: i64,
         table: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
-        f: &mut dyn FnMut(&tidb_stats::Table),
+        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
     ) -> bool {
         match self.get_physical_table_stats(physical_id, table) {
             Some(statistics) => {
@@ -98,7 +98,7 @@ impl StatisticsView {
         &self,
         physical_id: i64,
         schema: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
-        f: &mut dyn FnMut(&tidb_stats::Table),
+        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
     ) -> bool {
         self.source.with_physical_table_stats(physical_id, schema, f)
     }

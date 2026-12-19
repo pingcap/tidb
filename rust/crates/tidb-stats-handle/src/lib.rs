@@ -50,6 +50,10 @@ pub struct StatsHandle {
     pub loader: tidb_goruntime::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
     /// Go `statsSyncLoad`.
     pub sync_load: tidb_goruntime::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
+    /// Each table's latest histogram version (see [`Self::latest_version_of`])
+    /// with the statistics object it was read from (weakly: an evicted or
+    /// replaced table's contents are freed as before).
+    latest_versions: tidb_goruntime::sync::Mutex<HashMap<(i64, bool), (std::sync::Weak<tidb_stats::Table>, u64)>>,
 }
 
 impl std::fmt::Debug for StatsHandle {
@@ -141,13 +145,35 @@ impl StatsHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
     }
 
+    /// `version` of `statistics` (table `table_id`), computed once per
+    /// statistics object: a published table is replaced, never changed, on
+    /// update, and the allocation a `Weak` keeps cannot be reused by another
+    /// table while it is kept.
+    pub fn latest_version_of(
+        &self,
+        table_id: i64,
+        variant: bool,
+        statistics: &Arc<tidb_stats::Table>,
+        version: impl FnOnce(&tidb_stats::Table) -> u64,
+    ) -> u64 {
+        let mut kept = self.latest_versions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((table, known)) = kept.get(&(table_id, variant)) {
+            if std::ptr::eq(table.as_ptr(), Arc::as_ptr(statistics)) {
+                return *known;
+            }
+        }
+        let computed = version(statistics);
+        kept.insert((table_id, variant), (Arc::downgrade(statistics), computed));
+        computed
+    }
+
     /// [`Self::table_statistics`] read in place: `f` over the table, with no
     /// reference to the view or the table taken.
     pub fn with_table_statistics<R>(
         &self,
         table_id: i64,
         schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
-        f: impl FnOnce(&tidb_stats::Table) -> R,
+        f: impl FnOnce(&Arc<tidb_stats::Table>) -> R,
     ) -> Option<R> {
         let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(view) = view.as_ref() {
@@ -263,4 +289,27 @@ mod sync_load_tests {
         );
     }
 
+}
+
+#[cfg(test)]
+mod latest_version_memo_tests {
+    use super::StatsHandle;
+    use std::sync::Arc;
+
+    /// A version is computed once per statistics object, again for a new
+    /// object, and the memo does not keep a replaced object's contents.
+    #[test]
+    fn a_tables_version_is_computed_once_per_statistics_object() {
+        let handle = StatsHandle::default();
+        let first = Arc::new(tidb_stats::Table::default());
+        let mut computed = 0;
+        for _ in 0..3 {
+            assert_eq!(handle.latest_version_of(7, false, &first, |_| { computed += 1; 11 }), 11);
+        }
+        assert_eq!(computed, 1);
+        assert_eq!(handle.latest_version_of(7, true, &first, |_| 12), 12, "the variant is its own entry");
+        let second = Arc::new(tidb_stats::Table::default());
+        assert_eq!(handle.latest_version_of(7, false, &second, |_| 13), 13);
+        assert_eq!(Arc::strong_count(&first), 1, "the memo holds no strong reference");
+    }
 }

@@ -35,7 +35,9 @@ pub fn get_latest_version_from_stats_table(
     // Read in place: every execute of a cached plan checks this.
     handle
         .with_table_statistics(table_id, || catalog.statistics_schema(table_id), |statistics| {
-            latest_version_of(statistics, opt_objective_determinate)
+            handle.latest_version_of(table_id, opt_objective_determinate, statistics, |statistics| {
+                latest_version_of(statistics, opt_objective_determinate)
+            })
         })
         .unwrap_or(0)
 }

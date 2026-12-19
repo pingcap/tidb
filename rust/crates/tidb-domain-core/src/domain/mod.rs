@@ -125,7 +125,7 @@ impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
         &self,
         physical_id: i64,
         table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
-        f: &mut dyn FnMut(&tidb_stats::Table),
+        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
     ) -> bool {
         // A hit is read where the snapshot holds it; only a miss builds or
         // takes a table.
