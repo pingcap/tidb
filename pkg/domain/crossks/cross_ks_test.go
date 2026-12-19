@@ -721,6 +721,61 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 	require.NoError(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/domain-alter-table-mode", targetKS, req))
 	require.Equal(t, model.TableModeNormal, getTargetTableMode(t, targetStore, dbInfo.ID, tbl.Meta().ID))
 
+	t.Run("import replica ownership", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+		targetTK.MustExec("alter table t_mode set tiflash replica 1")
+		change := func(id int64, mode model.TableMode) error {
+			target := req
+			target.ImportJobID = id
+			target.TargetMode = mode
+			return alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/import-replica", targetKS, target)
+		}
+		current := func() *model.TableInfo {
+			_, table := getAlterTableModeTarget(t, targetDom.InfoSchema())
+			return table.Meta()
+		}
+		targetTK.MustExec(`insert into mysql.tidb_import_jobs
+			(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+			values (10, 'test', 't_mode', ?, 'root', '{}', 123, 'running', 'global-sorting')`, current().ID)
+		original := current().TiFlashReplica
+		require.NoError(t, change(10, model.TableModeImport))
+		require.NoError(t, change(10, model.TableModeImport))
+		require.Nil(t, current().TiFlashReplica)
+		require.Equal(t, int64(10), current().SuspendedTiFlashReplica.JobID)
+		require.Error(t, change(11, model.TableModeImport))
+		require.NoError(t, change(9, model.TableModeNormal))
+		require.Equal(t, model.TableModeImport, current().Mode)
+		require.NoError(t, change(10, model.TableModeNormal))
+		require.Equal(t, original, current().TiFlashReplica)
+		// Another scheduler may still have a suspend in flight after OnDone.
+		require.Error(t, change(10, model.TableModeImport))
+		require.Equal(t, model.TableModeNormal, current().Mode)
+		targetTK.MustExec("alter table t_mode set tiflash replica 0")
+		require.NoError(t, change(10, model.TableModeNormal))
+		require.Nil(t, current().TiFlashReplica)
+	})
+
+	t.Run("cancellation before suspend after rename", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+		targetTK.MustExec("alter table t_mode_upgrade set tiflash replica 1")
+		_, table := getAlterTableModeTargetByName(t, targetDom.InfoSchema(), "t_mode_upgrade")
+		target := req
+		target.TableID, target.TableName = table.Meta().ID, table.Meta().Name
+		target.ImportJobID = 20
+		targetTK.MustExec(`insert into mysql.tidb_import_jobs
+			(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+			values (20, 'test', 't_mode_upgrade', ?, 'root', '{}', 123, 'running', 'global-sorting')`, target.TableID)
+		targetTK.MustExec("rename table t_mode_upgrade to renamed")
+		require.NoError(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/cancel", targetKS, target))
+		target.TargetMode = model.TableModeImport
+		target.TableName = ast.NewCIStr("renamed")
+		require.Error(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/late", targetKS, target))
+		require.Equal(t, model.TableModeNormal, getTargetTableMode(t, targetStore, dbInfo.ID, target.TableID))
+		targetTK.MustExec("rename table renamed to t_mode_upgrade")
+	})
+
 	_, upgradeTbl := getAlterTableModeTargetByName(t, targetDom.InfoSchema(), "t_mode_upgrade")
 	crossKSMgr := sysKSDom.GetCrossKSMgr()
 	sessMgr, ok := crossKSMgr.Get(targetKS)
@@ -756,6 +811,10 @@ func TestDomainAlterTableModeInKeyspaceSubmitOnly(t *testing.T) {
 	}
 	upgradingCtx, upgradingCancel := context.WithCancel(context.Background())
 	defer upgradingCancel()
+
+	owned := upgradingReq
+	owned.ImportJobID = 30
+	require.ErrorContains(t, alterTableModeInKeyspaceForTest(ctx, sysKSDom, "test/import-upgrade", targetKS, owned), "during a cluster upgrade")
 
 	errCh := make(chan error, 1)
 	go func() {

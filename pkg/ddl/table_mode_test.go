@@ -19,8 +19,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -33,6 +35,8 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,6 +57,126 @@ func checkErrorCode(t *testing.T, err error, expected int) {
 	require.True(t, ok)
 	sqlErr := terror.ToSQLError(tErr)
 	require.Equal(t, expected, int(sqlErr.Code))
+}
+
+func addRunningImport(tk *testkit.TestKit, tbl *model.TableInfo, id int64) {
+	tk.MustExec(`insert into mysql.tidb_import_jobs
+		(id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step)
+		values (?, 'test', ?, ?, 'root', '{}', 123, 'running', 'global-sorting')`, id, tbl.Name.O, tbl.ID)
+}
+
+func TestImportReplicaStaleDDL(t *testing.T) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	for _, partition := range []string{"", "partition by hash (id) partitions 2"} {
+		tk.MustExec("create table t(id int) " + partition)
+		tk.MustExec("alter table t set tiflash replica 1 location labels 'zone'")
+		current := func() *model.TableInfo { return getClonedTableInfoFromDomain(t, "test", "t", dom) }
+		tbl := current()
+		addRunningImport(tk, tbl, 42)
+		addRunningImport(tk, tbl, 3)
+		var polls []ddl.TiFlashReplicaStatus
+		ddl.LoadTiFlashReplicaInfo(tbl, &polls)
+		target := model.AlterTableModeTarget{
+			SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.ID, TableName: tbl.Name,
+			TargetMode: model.TableModeImport, ImportJobID: 42,
+		}
+		apply := func(action model.ActionType, args model.JobArgs) error {
+			job := &model.Job{
+				Version: model.JobVersion2, Type: action, SchemaID: db.ID, TableID: tbl.ID,
+				SchemaName: db.Name.L, TableName: tbl.Name.L, BinlogInfo: &model.HistoryInfo{},
+			}
+			tk.Session().SetValue(sessionctx.QueryString, "skip")
+			return dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, true))
+		}
+		require.NoError(t, dom.AlterTableMode(context.Background(), target))
+		saved := current()
+		copyInfo := saved.Clone()
+		copyInfo.SuspendedTiFlashReplica.LocationLabels[0] = "rack"
+		assert.Equal(t, "zone", saved.SuspendedTiFlashReplica.LocationLabels[0])
+		require.Error(t, apply(model.ActionSetTiFlashReplica, &model.SetTiFlashReplicaArgs{
+			TiflashReplica: ast.TiFlashReplicaSpec{Count: 1},
+		}))
+		if partition == "" {
+			ids, err := genGlobalIDs(store, 1)
+			require.NoError(t, err)
+			require.Error(t, apply(model.ActionTruncateTable, &model.TruncateTableArgs{NewTableID: ids[0]}))
+			require.Equal(t, tbl.ID, current().ID)
+		}
+		target.TargetMode = model.TableModeNormal
+		require.NoError(t, dom.AlterTableMode(context.Background(), target))
+		for _, poll := range polls {
+			require.ErrorContains(t, apply(model.ActionUpdateTiFlashReplicaStatus, &model.UpdateTiFlashReplicaStatusArgs{
+				PhysicalID: poll.ID, Available: true, ReplicaGeneration: poll.ReplicaGeneration,
+			}), "stale TiFlash replica status")
+			require.False(t, current().TiFlashReplica.Available)
+			require.Empty(t, current().TiFlashReplica.AvailablePartitionIDs)
+		}
+		for _, poll := range polls {
+			require.NoError(t, dom.DDLExecutor().UpdateTableReplicaInfo(tk.Session(), poll.ID, true))
+		}
+		require.True(t, current().TiFlashReplica.Available)
+		// A subsequent import can have a lower auto-increment ID. Replaying
+		// the previous cleanup must not release it.
+		next := target
+		next.ImportJobID = 3
+		next.ReplicaGeneration = current().TiFlashReplicaGeneration
+		next.TargetMode = model.TableModeImport
+		require.NoError(t, dom.AlterTableMode(context.Background(), next))
+		require.NoError(t, dom.AlterTableMode(context.Background(), target))
+		require.Equal(t, next.ImportJobID, current().SuspendedTiFlashReplica.JobID)
+		next.TargetMode = model.TableModeNormal
+		require.NoError(t, dom.AlterTableMode(context.Background(), next))
+		target.TargetMode = model.TableModeImport
+		require.ErrorContains(t, dom.AlterTableMode(context.Background(), target), "stale TiFlash suspension")
+		tk.MustExec("drop table t")
+		tk.MustExec("delete from mysql.tidb_import_jobs where id in (3,42)")
+	}
+}
+
+func TestImportReplicaDDLDeadline(t *testing.T) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int)")
+	tk.MustExec("alter table t set tiflash replica 1")
+	db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	current := func() *model.TableInfo { return getClonedTableInfoFromDomain(t, "test", "t", dom) }
+	tbl := current()
+	target := model.AlterTableModeTarget{
+		SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.ID, TableName: tbl.Name,
+		TargetMode: model.TableModeImport, ImportJobID: 1,
+	}
+	addRunningImport(tk, tbl, 1)
+	// The client can stop waiting while the owner still has the durable DDL.
+	block := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(block) })
+	defer unblock()
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", func() { <-block })
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- dom.AlterTableMode(ctx, target) }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("local DDL wait ignored the deadline")
+	}
+	unblock()
+	target.TargetMode = model.TableModeNormal
+	require.NoError(t, dom.AlterTableMode(context.Background(), target))
+	require.Equal(t, model.TableModeNormal, current().Mode)
+	require.NotNil(t, current().TiFlashReplica)
+	require.Nil(t, current().SuspendedTiFlashReplica)
 }
 
 func TestTableModeBasic(t *testing.T) {
@@ -503,4 +627,75 @@ func getPartitionDef(tblInfo *model.TableInfo, partName string) (index int, def 
 		}
 	}
 	return index, nil, table.ErrUnknownPartition.GenWithStackByArgs(partName, tblInfo.Name.O)
+}
+
+func TestImportReplicaQueuedRename(t *testing.T) {
+	for _, stmt := range []string{
+		"rename table test.t to d.t", "rename table test.s to d.s, test.t to d.t",
+		"rename table test.t to test.renamed", "rename table test.s to test.first, test.t to test.renamed",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(c *config.Config) { c.CSE.ColumnarStoreType = "columnar" })
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("create database d")
+			tk.MustExec("create table test.s(a int)")
+			tk.MustExec("create table test.t(a int)")
+			tk.MustExec("alter table test.t set tiflash replica 1")
+			tbl := getClonedTableInfoFromDomain(t, "test", "t", dom)
+			db, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			target := model.AlterTableModeTarget{SchemaID: db.ID, SchemaName: db.Name, TableID: tbl.ID, TableName: tbl.Name,
+				TargetMode: model.TableModeImport, ImportJobID: 42}
+			addRunningImport(tk, tbl, 42)
+			queued, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			hold := sync.OnceFunc(func() {
+				close(queued)
+				<-release
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(chan *ddl.JobWrapper) { hold() })
+			result := make(chan error, 1)
+			go func() { result <- tk.ExecToErr(stmt) }()
+			select {
+			case <-queued:
+			case <-time.After(5 * time.Second):
+				t.Fatal("rename did not reach submitter")
+			}
+			require.NoError(t, dom.AlterTableMode(t.Context(), target))
+			// Let the rename reach the owner, then enqueue the reset under the
+			// original name before the rename can modify any table metadata.
+			atOwner, resume := make(chan struct{}), make(chan struct{})
+			continueRename := sync.OnceFunc(func() { close(resume) })
+			defer continueRename()
+			waitForReset := sync.OnceFunc(func() { close(atOwner); <-resume })
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionRenameTable || job.Type == model.ActionRenameTables {
+					waitForReset()
+				}
+			})
+			unblock()
+			select {
+			case <-atOwner:
+			case <-time.After(5 * time.Second):
+				t.Fatal("rename did not reach owner")
+			}
+			target.TargetMode = model.TableModeNormal
+			reset := make(chan error, 1)
+			go func() { reset <- dom.AlterTableMode(t.Context(), target) }()
+			observer := testkit.NewTestKit(t, store)
+			require.Eventually(t, func() bool {
+				return len(observer.MustQuery("select job_id from mysql.tidb_ddl_job").Rows()) >= 2
+			}, 5*time.Second, 10*time.Millisecond)
+			continueRename()
+			renameErr := <-result
+			require.NoError(t, <-reset)
+			require.Error(t, renameErr)
+			require.Equal(t, tbl.ID, getClonedTableInfoFromDomain(t, "test", "t", dom).ID)
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "s", dom))
+			require.NotNil(t, getClonedTableInfoFromDomain(t, "test", "t", dom).TiFlashReplica)
+		})
+	}
 }

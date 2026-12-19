@@ -419,9 +419,11 @@ func (mgr *TaskManager) GetTaskExecInfoByExecID(ctx context.Context, execID stri
 		}
 		rs, err = sqlexec.ExecSQL(ctx, se.GetSQLExecutor(),
 			`select `+basicTaskColumns+` from mysql.tidb_global_task t
-			where t.id in (`+taskIDsBuf.String()+`) and t.state in (%?, %?, %?)
+			where t.id in (`+taskIDsBuf.String()+`) and (t.state in (%?, %?, %?)
+				or (%? and t.type = %? and t.state = %?))
 			order by priority asc, create_time asc, id asc`,
-			proto.TaskStateRunning, proto.TaskStateReverting, proto.TaskStatePausing)
+			proto.TaskStateRunning, proto.TaskStateReverting, proto.TaskStatePausing,
+			kerneltype.IsNextGen(), proto.ImportInto, proto.TaskStateAwaitingResolution)
 		if err != nil {
 			return err
 		}
@@ -938,6 +940,9 @@ func (mgr *TaskManager) UpdateSubtasksExecIDs(ctx context.Context, subtasks []*p
 	}
 	err := mgr.WithNewTxn(ctx, func(se sessionctx.Context) error {
 		for _, subtask := range subtasks {
+			if subtask.State == proto.SubtaskStateRunning && TracksImportAttempt(subtask.Type, subtask.Step) {
+				continue
+			}
 			_, err := sqlexec.ExecSQL(ctx, se.GetSQLExecutor(), `
 				update mysql.tidb_background_subtask
 				set exec_id = %?

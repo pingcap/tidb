@@ -53,6 +53,7 @@ type TiFlashReplicaStatus struct {
 	LogicalTableAvailable bool
 	HighPriority          bool
 	IsPartition           bool
+	ReplicaGeneration     int64
 }
 
 // TiFlashTick is type for backoff threshold.
@@ -242,20 +243,34 @@ func LoadTiFlashReplicaInfo(tblInfo *model.TableInfo, tableList *[]TiFlashReplic
 		// reject tables that has no tiflash replica such like `INFORMATION_SCHEMA`
 		return
 	}
+	replica := tblInfo.TiFlashReplica
+	status := TiFlashReplicaStatus{
+		ID:                    tblInfo.ID,
+		Count:                 replica.Count,
+		LocationLabels:        replica.LocationLabels,
+		Available:             replica.Available,
+		LogicalTableAvailable: replica.Available,
+		ReplicaGeneration:     tblInfo.TiFlashReplicaGeneration,
+	}
 	if pi := tblInfo.GetPartitionInfo(); pi != nil {
+		status.IsPartition = true
 		for _, p := range pi.Definitions {
 			logutil.DDLLogger().Debug(fmt.Sprintf("Table %v has partition %v\n", tblInfo.ID, p.ID))
-			*tableList = append(*tableList, TiFlashReplicaStatus{p.ID,
-				tblInfo.TiFlashReplica.Count, tblInfo.TiFlashReplica.LocationLabels, tblInfo.TiFlashReplica.IsPartitionAvailable(p.ID), tblInfo.TiFlashReplica.Available, false, true})
+			status.ID = p.ID
+			status.Available = replica.IsPartitionAvailable(p.ID)
+			*tableList = append(*tableList, status)
 		}
 		// partitions that in adding mid-state
+		status.HighPriority = true
 		for _, p := range pi.AddingDefinitions {
 			logutil.DDLLogger().Debug(fmt.Sprintf("Table %v has partition adding %v\n", tblInfo.ID, p.ID))
-			*tableList = append(*tableList, TiFlashReplicaStatus{p.ID, tblInfo.TiFlashReplica.Count, tblInfo.TiFlashReplica.LocationLabels, tblInfo.TiFlashReplica.IsPartitionAvailable(p.ID), tblInfo.TiFlashReplica.Available, true, true})
+			status.ID = p.ID
+			status.Available = replica.IsPartitionAvailable(p.ID)
+			*tableList = append(*tableList, status)
 		}
 	} else {
 		logutil.DDLLogger().Debug(fmt.Sprintf("Table %v has no partition\n", tblInfo.ID))
-		*tableList = append(*tableList, TiFlashReplicaStatus{tblInfo.ID, tblInfo.TiFlashReplica.Count, tblInfo.TiFlashReplica.LocationLabels, tblInfo.TiFlashReplica.Available, tblInfo.TiFlashReplica.Available, false, false})
+		*tableList = append(*tableList, status)
 	}
 }
 
@@ -518,7 +533,7 @@ func (d *ddl) refreshTiFlashTicker(ctx sessionctx.Context, pollTiFlashContext *T
 				failpoint.Continue()
 			})
 			// Will call `onUpdateFlashReplicaStatus` to update `TiFlashReplica`.
-			if err := d.executor.UpdateTableReplicaInfo(ctx, tb.ID, avail); err != nil {
+			if err := d.executor.updateTableReplicaInfo(ctx, tb.ID, avail, &tb.ReplicaGeneration); err != nil {
 				if infoschema.ErrTableNotExists.Equal(err) && tb.IsPartition {
 					// May be due to blocking add partition
 					logutil.DDLLogger().Info("updating TiFlash replica status err, maybe false alarm by blocking add", zap.Error(err), zap.Int64("tableID", tb.ID), zap.Bool("isPartition", tb.IsPartition))

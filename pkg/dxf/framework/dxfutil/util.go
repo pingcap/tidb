@@ -62,6 +62,18 @@ func releaseTaskRuntime(runtime sqlsvrapi.Runtime) {
 	}
 }
 
+// ErrTaskSessionUnavailable indicates a session acquisition failure, as opposed
+// to a runtime which opened a session in the wrong keyspace.
+var ErrTaskSessionUnavailable = errors.New("task session unavailable")
+
+// Preserve both the scheduler sentinel and the original cause used by
+// executor retry classifiers (including net.Error timeouts).
+type taskSessionError struct{ error }
+
+func (e *taskSessionError) Is(target error) bool { return target == ErrTaskSessionUnavailable }
+func (e *taskSessionError) Cause() error         { return e.error }
+func (e *taskSessionError) Unwrap() error        { return e.error }
+
 // CheckTaskRuntime checks if the runtime is valid for the task with the target keyspace.
 func CheckTaskRuntime(runtime sqlsvrapi.Runtime, taskKS string) error {
 	storeKS := runtime.Store().GetKeyspace()
@@ -72,16 +84,16 @@ func CheckTaskRuntime(runtime sqlsvrapi.Runtime, taskKS string) error {
 			storeKS, taskKS))
 	}
 	taskMgr := storage.NewTaskManager(runtime.SysSessionPool())
+	var sessKS string
 	if err := taskMgr.WithNewSession(func(se sessionctx.Context) error {
-		sessKs := se.GetStore().GetKeyspace()
-		if storeKS != sessKs {
-			// shouldn't happen normally. we do it for the same reason as above.
-			return errors.Trace(fmt.Errorf("invalid task runtime with mismatched keyspace: %s vs %s",
-				storeKS, sessKs))
-		}
+		sessKS = se.GetStore().GetKeyspace()
 		return nil
 	}); err != nil {
-		return err
+		return &taskSessionError{err}
+	}
+	if storeKS != sessKS {
+		return errors.Trace(fmt.Errorf("invalid task runtime with mismatched keyspace: %s vs %s",
+			storeKS, sessKS))
 	}
 	return nil
 }

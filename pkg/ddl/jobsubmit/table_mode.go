@@ -31,22 +31,29 @@ func BuildAlterTableModeJob(
 		return nil, nil, false, infoschema.ErrInvalidTableModeSet.GenWithStackByArgs(
 			target.CurrentMode, target.TargetMode, target.TableName.O)
 	}
-	if target.CurrentMode == target.TargetMode {
+	// An owned transition must reach the DDL owner even when the mode matches.
+	// A preceding suspend may still be queued when cancellation requests a reset.
+	if target.CurrentMode == target.TargetMode && target.ImportJobID == 0 {
 		return nil, nil, true, nil
 	}
 
 	args := &model.AlterTableModeArgs{
-		TableMode: target.TargetMode,
-		SchemaID:  target.SchemaID,
-		TableID:   target.TableID,
+		TableMode:         target.TargetMode,
+		ImportJobID:       target.ImportJobID,
+		ReplicaGeneration: target.ReplicaGeneration,
+		SchemaID:          target.SchemaID,
+		TableID:           target.TableID,
 	}
+	// Physical imports are authorized at statement entry. For an owned
+	// suspension the worker checks the admitted job in the target keyspace.
 	job := &model.Job{
-		Version:    model.JobVersion2,
-		SchemaID:   target.SchemaID,
-		TableID:    target.TableID,
-		SchemaName: target.SchemaName.L,
-		TableName:  target.TableName.L,
-		Type:       model.ActionAlterTableMode,
+		Version:             model.JobVersion2,
+		SchemaID:            target.SchemaID,
+		TableID:             target.TableID,
+		SchemaName:          target.SchemaName.L,
+		TableName:           target.TableName.L,
+		Type:                model.ActionAlterTableMode,
+		CheckSchemaReadOnly: target.TargetMode == model.TableModeImport && target.ImportJobID == 0,
 		// alter table mode is an internal DDL, use "skip" as placeholder.
 		Query:          "skip",
 		BinlogInfo:     &model.HistoryInfo{},

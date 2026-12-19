@@ -4781,6 +4781,10 @@ func (*executor) AlterTableDropStatistics() error {
 
 // UpdateTableReplicaInfo updates the table flash replica infos.
 func (e *executor) UpdateTableReplicaInfo(ctx sessionctx.Context, physicalID int64, available bool) error {
+	return e.updateTableReplicaInfo(ctx, physicalID, available, nil)
+}
+
+func (e *executor) updateTableReplicaInfo(ctx sessionctx.Context, physicalID int64, available bool, observedGeneration *int64) error {
 	is := e.infoCache.GetLatest()
 	tb, ok := is.TableByID(e.ctx, physicalID)
 	if !ok {
@@ -4790,6 +4794,10 @@ func (e *executor) UpdateTableReplicaInfo(ctx sessionctx.Context, physicalID int
 		}
 	}
 	tbInfo := tb.Meta()
+	if observedGeneration != nil && *observedGeneration != tbInfo.TiFlashReplicaGeneration {
+		// The next poll will observe the rebuilt replica.
+		return nil
+	}
 	if tbInfo.TiFlashReplica == nil || (tbInfo.ID == physicalID && tbInfo.TiFlashReplica.Available == available) ||
 		(tbInfo.ID != physicalID && available == tbInfo.TiFlashReplica.IsPartitionAvailable(physicalID)) {
 		return nil
@@ -4813,8 +4821,9 @@ func (e *executor) UpdateTableReplicaInfo(ctx sessionctx.Context, physicalID int
 	}
 
 	args := &model.UpdateTiFlashReplicaStatusArgs{
-		Available:  available,
-		PhysicalID: physicalID,
+		Available:         available,
+		PhysicalID:        physicalID,
+		ReplicaGeneration: tbInfo.TiFlashReplicaGeneration,
 	}
 	err := e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
@@ -6919,12 +6928,14 @@ func (e *executor) AlterTableMode(sctx sessionctx.Context, args *model.AlterTabl
 	}
 
 	job, jobArgs, noop, err := jobsubmit.BuildAlterTableModeJob(sctx, model.AlterTableModeTarget{
-		SchemaID:    args.SchemaID,
-		SchemaName:  schema.Name,
-		TableID:     args.TableID,
-		TableName:   table.Meta().Name,
-		CurrentMode: table.Meta().Mode,
-		TargetMode:  args.TableMode,
+		SchemaID:          args.SchemaID,
+		SchemaName:        schema.Name,
+		TableID:           args.TableID,
+		TableName:         table.Meta().Name,
+		CurrentMode:       table.Meta().Mode,
+		TargetMode:        args.TableMode,
+		ImportJobID:       args.ImportJobID,
+		ReplicaGeneration: args.ReplicaGeneration,
 	})
 	if err != nil {
 		return errors.Trace(err)

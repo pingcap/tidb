@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/stretchr/testify/assert"
@@ -411,6 +412,34 @@ func TestBalanceOneTask(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	for _, step := range []proto.Step{proto.ImportStepMergeSort, proto.ImportStepWriteAndIngest} {
+		t.Run("pin writer/"+proto.Step2Str(proto.ImportInto, step), func(t *testing.T) {
+			if kerneltype.IsClassic() {
+				t.Skip("NextGen writer attempts")
+			}
+			mgr := mock.NewMockTaskManager(ctrl)
+			writer := &proto.SubtaskBase{ID: 1, ExecID: "writer", State: proto.SubtaskStateRunning,
+				Type: proto.ImportInto, Step: proto.ImportStepWriteAndIngest}
+			mgr.EXPECT().GetActiveSubtasks(ctx, int64(1)).Return([]*proto.SubtaskBase{writer}, nil)
+			mgr.EXPECT().GetUsedSlotsOnNodes(ctx).Return(map[string]int{}, nil)
+			slots := newSlotManager()
+			slots.updateCapacity(16)
+			b := newBalancer(Param{taskMgr: mgr, slotMgr: slots})
+			b.currUsedSlots = map[string]int{"idle": 0}
+			nodes := []string{"idle"}
+			if step == proto.ImportStepMergeSort {
+				// Both nodes live, but this task snapshot predates the write row.
+				b.currUsedSlots["writer"] = 16
+				nodes = append(nodes, "writer")
+			}
+			sch := mock.NewMockScheduler(ctrl)
+			sch.EXPECT().GetTask().Return(&proto.Task{TaskBase: proto.TaskBase{ID: 1, Type: proto.ImportInto,
+				Step: step, State: proto.TaskStateReverting, RequiredSlots: 16}}).AnyTimes()
+			sch.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil)
+			require.NoError(t, b.balanceSubtasks(ctx, sch, nodes))
+			require.Equal(t, "writer", writer.ExecID)
+		})
+	}
 	for i, c := range testCases {
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
 			mockTaskMgr := mock.NewMockTaskManager(ctrl)

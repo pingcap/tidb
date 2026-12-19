@@ -50,6 +50,12 @@ func newDDLClient(
 	}
 }
 
+// AlterTableMode submits an internal table mode DDL and waits for its history
+// record with the caller's deadline. A cancelled wait may leave a queued job.
+func AlterTableMode(ctx context.Context, cli *clientv3.Client, opts jobsubmit.SubmitOptions, req model.AlterTableModeTarget) error {
+	return newDDLClient(cli, opts).alterTableMode(ctx, req)
+}
+
 func (c *ddlClient) alterTableMode(
 	ctx context.Context,
 	req model.AlterTableModeTarget,
@@ -71,6 +77,10 @@ func (c *ddlClient) alterTableMode(
 	// the cluster is upgrading, so refresh the cache immediately before enqueue.
 	if err = c.refreshServerState(ctx); err != nil {
 		return errors.Trace(err)
+	}
+	if req.ImportJobID != 0 && req.TargetMode == model.TableModeImport &&
+		c.opts.ServerStateSyncer != nil && c.opts.ServerStateSyncer.IsUpgradingState() {
+		return errors.New("cannot suspend TiFlash replica during a cluster upgrade")
 	}
 
 	if err = jobsubmit.SubmitBatch(ctx, c.opts, []*jobsubmit.JobSpec{{Job: job, Args: args}}); err != nil {
@@ -142,20 +152,18 @@ func (c *ddlClient) resolveAlterTableModeTarget(
 			"expected schema name %s does not match target schema name %s",
 			req.SchemaName.O, dbInfo.Name.O)
 	}
-	if req.TableName.L != tblInfo.Name.L {
+	if req.ImportJobID != 0 && req.TargetMode == model.TableModeNormal {
+		// A rename during sorting preserves the IDs. The owner still checks
+		// the importing job and generation before changing the table.
+		req.TableName = tblInfo.Name
+	} else if req.TableName.L != tblInfo.Name.L {
 		return model.AlterTableModeTarget{}, errors.Errorf(
 			"expected table name %s does not match target table name %s",
 			req.TableName.O, tblInfo.Name.O)
 	}
 
-	return model.AlterTableModeTarget{
-		SchemaID:    req.SchemaID,
-		SchemaName:  req.SchemaName,
-		TableID:     req.TableID,
-		TableName:   req.TableName,
-		CurrentMode: tblInfo.Mode,
-		TargetMode:  req.TargetMode,
-	}, nil
+	req.CurrentMode = tblInfo.Mode
+	return req, nil
 }
 
 // waitDDLFinished intentionally keeps only the terminal-state handling from

@@ -48,6 +48,7 @@ func TestBuildAlterTableModeJob(t *testing.T) {
 	job, args, noop, err := jobsubmit.BuildAlterTableModeJob(sctx, target)
 	require.NoError(t, err)
 	require.False(t, noop)
+	require.True(t, job.CheckSchemaReadOnly)
 	require.Equal(t, &model.AlterTableModeArgs{
 		TableMode: model.TableModeImport,
 		SchemaID:  101,

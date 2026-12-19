@@ -479,7 +479,7 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     noGC,
 		},
 		model.ActionAlterTableMode: {
-			runStep:    statelessStep(onAlterTableMode),
+			runStep:    (*worker).onAlterTableMode,
 			cancelStep: cancelDirectly,
 			needGC:     noGC,
 		},

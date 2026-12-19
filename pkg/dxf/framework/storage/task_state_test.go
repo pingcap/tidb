@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/testutil"
@@ -560,4 +561,88 @@ func TestCancelPausedSubtasks(t *testing.T) {
 		require.False(t, row.IsNull(1))
 		require.False(t, row.IsNull(2))
 	}
+}
+
+func TestImportWriterAttempt(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("NextGen writer attempts")
+	}
+	for _, step := range []proto.Step{proto.ImportStepWriteAndIngest, proto.ImportStepCollectConflicts,
+		proto.ImportStepConflictResolution, proto.ImportStepPostProcess} {
+		t.Run(proto.Step2Str(proto.ImportInto, step), func(t *testing.T) { testImportAttempt(t, step) })
+	}
+}
+
+func testImportAttempt(t *testing.T, step proto.Step) {
+	_, mgr, ctx := testutil.InitTableTest(t)
+	require.NoError(t, mgr.InitMeta(ctx, "writer", ""))
+	id, err := mgr.CreateTask(ctx, "attempt", proto.ImportInto, "", 1, "", 1, proto.ExtraParams{}, proto.EmptyMeta)
+	require.NoError(t, err)
+	task, err := mgr.GetTaskByID(ctx, id)
+	require.NoError(t, err)
+	var subs []*proto.Subtask
+	for i := range 2 {
+		subs = append(subs, proto.NewSubtask(step, id, task.Type, "writer", 1, proto.EmptyMeta, i+1))
+	}
+	require.NoError(t, mgr.SwitchTaskStep(ctx, task, proto.TaskStateRunning, step, subs))
+	rows, err := mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	first, err := storage.ClaimImportWriter(ctx, mgr, rows[0])
+	require.NoError(t, err)
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, first, false))
+	second, err := storage.ClaimImportWriter(ctx, mgr, rows[0])
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	require.NoError(t, mgr.PauseSubtasks(ctx, "writer", id))
+	require.NoError(t, mgr.ResumeSubtasks(ctx, id))
+	// A delayed retry of the first release must leave the new attempt intact.
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, first, false))
+	require.NoError(t, mgr.RevertTask(ctx, id, proto.TaskStateRunning, errors.New(storage.TaskCancelMessage)))
+	task, err = mgr.GetTaskByID(ctx, id)
+	require.NoError(t, err)
+	// A stale start that lost the race against reversion cannot run. The
+	// pending row drains independently while its sibling is still writing.
+	_, err = storage.ClaimImportWriter(ctx, mgr, rows[1])
+	require.ErrorIs(t, err, storage.ErrSubtaskNotFound)
+	busy, unresolved, err := storage.CheckImportWriters(ctx, mgr, task)
+	require.NoError(t, err)
+	require.NoError(t, unresolved)
+	require.True(t, busy)
+	active, err := mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	require.Equal(t, rows[0].ID, active[0].ID)
+	// No peer, including a replacement with the same address, may retire
+	// a running attempt by changing its assignment or state.
+	require.NoError(t, mgr.FailSubtask(ctx, "writer", id, errors.New("replacement failed")))
+	require.NoError(t, mgr.CancelSubtask(ctx, "writer", id))
+	require.NoError(t, mgr.RunningSubtasksBack2Pending(ctx, active))
+	active[0].ExecID = "replacement"
+	require.NoError(t, mgr.UpdateSubtasksExecIDs(ctx, active))
+	active, err = mgr.GetActiveSubtasks(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	require.Equal(t, "writer", active[0].ExecID)
+	require.Equal(t, proto.SubtaskStateRunning, active[0].State)
+	checkpoint, err := mgr.GetSubtaskCheckpoint(ctx, rows[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, second, checkpoint)
+	if step != proto.ImportStepWriteAndIngest {
+		require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, false))
+		busy, unresolved, err = storage.CheckImportWriters(ctx, mgr, task)
+		require.NoError(t, err)
+		require.NoError(t, unresolved)
+		require.False(t, busy)
+		return
+	}
+	require.NoError(t, storage.ReleaseImportWriter(ctx, mgr, rows[0].ID, second, true))
+	// A later metadata update cannot acknowledge a lost storage response.
+	_, err = mgr.ExecuteSQLWithNewSession(ctx,
+		"update mysql.tidb_background_subtask set state_update_time=unix_timestamp() where id=%?", rows[0].ID)
+	require.NoError(t, err)
+	busy, unresolved, err = storage.CheckImportWriters(ctx, mgr, task)
+	require.NoError(t, err)
+	require.True(t, busy)
+	require.ErrorContains(t, unresolved, second)
 }
