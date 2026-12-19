@@ -3320,7 +3320,7 @@ index 0ec909e..69e1f6f 100644
          request: request_info,
      })
 diff --git a/src/store/batch.rs b/src/store/batch.rs
-index e39d368..a96b920 100644
+index e39d368..d33db13 100644
 --- a/src/store/batch.rs
 +++ b/src/store/batch.rs
 @@ -27,7 +27,9 @@ use super::command::{
@@ -3342,7 +3342,7 @@ index e39d368..a96b920 100644
      priority: u64,
      forwarded_host: String,
      response_sender: oneshot::Sender<Result<BatchResponsePayload>>,
-@@ -1108,10 +1110,69 @@ impl BatchCommandEntry {
+@@ -1108,10 +1110,75 @@ impl BatchCommandEntry {
  /// One sendable group for either the direct stream or one forwarding host.
  pub(crate) struct BatchCommandGroup {
      pub(crate) forwarded_host: String,
@@ -3362,10 +3362,16 @@ index e39d368..a96b920 100644
 +    pub(crate) client_send_time_ns: u64,
 +}
 +
++/// Frames decoded back into the generated message (the tests count them).
++#[cfg(test)]
++pub(crate) static DECODED_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
 +impl EncodedBatchCommandsRequest {
 +    /// The generated message these bytes encode (tonic's typed stream).
 +    pub(crate) fn decode_typed(&self) -> tikvpb::BatchCommandsRequest {
 +        use prost::Message as _;
++        #[cfg(test)]
++        DECODED_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +        tikvpb::BatchCommandsRequest::decode(self.encode_to_vec().as_slice())
 +            .expect("an encoded batch frame decodes")
 +    }
@@ -3413,7 +3419,7 @@ index e39d368..a96b920 100644
  impl BatchCommandGroup {
      pub(crate) fn len(&self) -> usize {
          self.entries.len()
-@@ -1124,7 +1185,7 @@ impl BatchCommandGroup {
+@@ -1124,7 +1191,7 @@ impl BatchCommandGroup {
      pub(crate) async fn publish(
          self,
          pending: &BatchPendingResponses,
@@ -3422,7 +3428,7 @@ index e39d368..a96b920 100644
          target: &str,
          connection_index: usize,
      ) -> Result<()> {
-@@ -1141,7 +1202,7 @@ impl BatchCommandGroup {
+@@ -1141,7 +1208,7 @@ impl BatchCommandGroup {
      async fn publish_with_labels(
          mut self,
          pending: &BatchPendingResponses,
@@ -3431,7 +3437,7 @@ index e39d368..a96b920 100644
          target: &str,
          stream_labels: &Arc<BatchStreamMetricLabels>,
      ) -> Result<()> {
-@@ -1189,13 +1250,7 @@ impl BatchCommandGroup {
+@@ -1189,13 +1256,7 @@ impl BatchCommandGroup {
              .map_or(0, |duration| {
                  u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
              });
@@ -3446,7 +3452,7 @@ index e39d368..a96b920 100644
          if let Err(failed_request) = send_result {
              let failed_ids = failed_request.request_ids;
              let error =
-@@ -1301,7 +1356,7 @@ impl BatchCommandsWorker {
+@@ -1301,7 +1362,7 @@ impl BatchCommandsWorker {
      /// caller async state machines.
      pub(crate) fn try_submit_with_stage_metrics(
          &self,
@@ -3455,7 +3461,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          stage_metrics: Arc<BatchRequestStageMetrics>,
-@@ -1347,7 +1402,9 @@ impl BatchCommandsWorker {
+@@ -1347,7 +1408,9 @@ impl BatchCommandsWorker {
                  entry.fail(|| Error::StringError("batch client closed".to_owned()));
                  return Ok(submission);
              }
@@ -3466,7 +3472,7 @@ index e39d368..a96b920 100644
          };
          match reservation {
              Ok(Ok(permit)) => permit.send(entry),
-@@ -1366,7 +1423,7 @@ impl BatchCommandsWorker {
+@@ -1366,7 +1429,7 @@ impl BatchCommandsWorker {
  
      pub(crate) async fn submit_until(
          &self,
@@ -3475,7 +3481,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          deadline: tokio::time::Instant,
-@@ -1380,7 +1437,7 @@ impl BatchCommandsWorker {
+@@ -1380,7 +1443,7 @@ impl BatchCommandsWorker {
  
      pub(crate) async fn submit(
          &self,
@@ -3484,7 +3490,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -1849,7 +1906,68 @@ pub(crate) struct BatchCommandsStream {
+@@ -1849,7 +1912,68 @@ pub(crate) struct BatchCommandsStream {
  }
  
  struct BatchStreamState {
@@ -3554,7 +3560,7 @@ index e39d368..a96b920 100644
  }
  
  async fn begin_batch_recovery(
-@@ -1869,9 +1987,10 @@ async fn begin_batch_recovery(
+@@ -1869,9 +1993,10 @@ async fn begin_batch_recovery(
      reconnect_guard
  }
  
@@ -3566,7 +3572,7 @@ index e39d368..a96b920 100644
  >;
  
  impl BatchCommandsStream {
-@@ -1920,7 +2039,7 @@ impl BatchCommandsStream {
+@@ -1920,7 +2045,7 @@ impl BatchCommandsStream {
              event_listener,
              responses,
          );
@@ -3575,7 +3581,7 @@ index e39d368..a96b920 100644
              Ok(task) => LoopTask::Go(task),
              Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
          };
-@@ -1951,10 +2070,18 @@ impl BatchCommandsStream {
+@@ -1951,20 +2076,51 @@ impl BatchCommandsStream {
          connection_index: usize,
          forwarded_host: &str,
          queue_capacity: usize,
@@ -3592,13 +3598,14 @@ index e39d368..a96b920 100644
          let (outbound, inbound) = mpsc::channel(queue_capacity);
          let requests = futures::stream::unfold(inbound, |mut inbound| async move {
 -            inbound.recv().await.map(|request| (request, inbound))
-+            inbound.recv().await.map(|request: EncodedBatchCommandsRequest| (request.decode_typed(), inbound))
++            inbound.recv().await.map(|request: EncodedBatchCommandsRequest| (request, inbound))
          });
          let client = client.clone();
          let forwarded_host = forwarded_host.to_owned();
-@@ -1962,9 +2089,32 @@ impl BatchCommandsStream {
+         let responses = async move {
              client
-                 .open_batch_commands_on(connection_index, &forwarded_host, requests)
+-                .open_batch_commands_on(connection_index, &forwarded_host, requests)
++                .open_encoded_batch_commands_on(connection_index, &forwarded_host, requests)
                  .await
 +                .map(|responses| (None, BatchResponses::Tonic(responses)))
          }
@@ -3630,7 +3637,7 @@ index e39d368..a96b920 100644
      }
  
      #[allow(clippy::too_many_arguments)]
-@@ -1989,7 +2139,26 @@ impl BatchCommandsStream {
+@@ -1989,7 +2145,26 @@ impl BatchCommandsStream {
          let mut observed_epoch = connection_epoch.load(Ordering::Acquire);
          loop {
              let failure = match opening.await {
@@ -3658,7 +3665,7 @@ index e39d368..a96b920 100644
                      match run_batch_receive_loop_recovering_panics(
                          responses,
                          pending.clone(),
-@@ -2117,7 +2286,7 @@ impl BatchCommandsStream {
+@@ -2117,7 +2292,7 @@ impl BatchCommandsStream {
              "BatchCommands group must use its matching forwarding stream"
          );
          loop {
@@ -3667,7 +3674,7 @@ index e39d368..a96b920 100644
                  Ok(guard) => guard,
                  Err(_) => self.state.lock().await,
              };
-@@ -2126,7 +2295,7 @@ impl BatchCommandsStream {
+@@ -2126,7 +2301,7 @@ impl BatchCommandsStream {
                  group.fail(|| Error::StringError("batch client closed".to_owned()));
                  return Err(Error::StringError("batch client closed".to_owned()));
              }
@@ -3676,7 +3683,7 @@ index e39d368..a96b920 100644
                  // Holding the state lock across `send` prevents a receive
                  // failure from retiring the old generation between request-ID
                  // publication and the outbound handoff.
-@@ -2274,8 +2443,7 @@ impl BatchCommandsDispatcher {
+@@ -2274,8 +2449,7 @@ impl BatchCommandsDispatcher {
                          ),
                      );
                      let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
@@ -3686,7 +3693,7 @@ index e39d368..a96b920 100644
                      // One wait for the close, kept across the loop's turns
                      // (each of its exits returns): a new one per turn would
                      // register with the cancellation again each time.
-@@ -2313,7 +2481,7 @@ impl BatchCommandsDispatcher {
+@@ -2313,7 +2487,7 @@ impl BatchCommandsDispatcher {
                                  _ = &mut cancelled => None,
                                  _ = &mut idle_sleep => {
                                      if tokio::time::Instant::now() < idle_deadline {
@@ -3695,7 +3702,7 @@ index e39d368..a96b920 100644
                                          continue;
                                      }
                                      idle = true;
-@@ -2411,8 +2579,8 @@ impl BatchCommandsDispatcher {
+@@ -2411,8 +2585,8 @@ impl BatchCommandsDispatcher {
                  crate::stats::increment_batch_send_loop_panic();
              }
          };
@@ -3706,7 +3713,7 @@ index e39d368..a96b920 100644
                  Ok(task) => LoopTask::Go(task),
                  Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
              }
-@@ -2485,7 +2653,7 @@ impl BatchCommandsDispatcher {
+@@ -2485,7 +2659,7 @@ impl BatchCommandsDispatcher {
  
      pub(crate) fn enqueue(
          &self,
@@ -3715,7 +3722,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -2845,7 +3013,7 @@ impl BatchCommandsBuilder {
+@@ -2845,7 +3019,7 @@ impl BatchCommandsBuilder {
      /// selection. Once selected, cancellation is owned by the response path.
      pub(crate) fn push(
          &mut self,
@@ -3724,7 +3731,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -2855,10 +3023,11 @@ impl BatchCommandsBuilder {
+@@ -2855,10 +3029,11 @@ impl BatchCommandsBuilder {
      }
  
      fn entry(
@@ -3737,7 +3744,7 @@ index e39d368..a96b920 100644
          let stage_metrics = Arc::new(BatchRequestStageMetrics::new(request.store_id()));
          Self::entry_with_stage_metrics(request, priority, forwarded_host, stage_metrics)
      }
-@@ -2866,7 +3035,7 @@ impl BatchCommandsBuilder {
+@@ -2866,7 +3041,7 @@ impl BatchCommandsBuilder {
      /// [`Self::entry`] for a request whose store's stage observers the caller
      /// already resolved.
      fn entry_with_stage_metrics(
@@ -3746,7 +3753,7 @@ index e39d368..a96b920 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          stage_metrics: Arc<BatchRequestStageMetrics>,
-@@ -2877,7 +3046,7 @@ impl BatchCommandsBuilder {
+@@ -2877,7 +3052,7 @@ impl BatchCommandsBuilder {
          telemetry.client_spans = crate::trace::current_client_span_context();
          let telemetry = Arc::new(telemetry);
          let entry = Box::new(BatchCommandEntry {
@@ -3755,7 +3762,7 @@ index e39d368..a96b920 100644
              priority,
              forwarded_host: forwarded_host.into(),
              response_sender,
-@@ -2910,7 +3079,7 @@ impl BatchCommandsBuilder {
+@@ -2910,7 +3085,7 @@ impl BatchCommandsBuilder {
          let estimated = self.entries.len().min(limit.max(1));
          let mut direct = BatchCommandGroup {
              forwarded_host: String::new(),
@@ -3764,7 +3771,7 @@ index e39d368..a96b920 100644
                  requests: Vec::with_capacity(estimated),
                  request_ids: Vec::with_capacity(estimated),
                  client_send_time_ns: 0,
-@@ -2948,7 +3117,7 @@ impl BatchCommandsBuilder {
+@@ -2948,7 +3123,7 @@ impl BatchCommandsBuilder {
                          .entry(entry.forwarded_host.clone())
                          .or_insert_with(|| BatchCommandGroup {
                              forwarded_host: entry.forwarded_host.clone(),
@@ -3773,7 +3780,7 @@ index e39d368..a96b920 100644
                              entries: Vec::new(),
                          })
                  };
-@@ -2957,8 +3126,7 @@ impl BatchCommandsBuilder {
+@@ -2957,8 +3132,7 @@ impl BatchCommandsBuilder {
                      entry
                          .request
                          .take()
@@ -3783,7 +3790,7 @@ index e39d368..a96b920 100644
                  );
                  group.entries.push(entry);
              }
-@@ -2997,6 +3165,135 @@ impl BatchCommandsBuilder {
+@@ -2997,6 +3171,135 @@ impl BatchCommandsBuilder {
      }
  }
  
@@ -3919,7 +3926,7 @@ index e39d368..a96b920 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -3462,8 +3759,8 @@ mod tests {
+@@ -3462,8 +3765,8 @@ mod tests {
      async fn slow_pending_request_lines_are_per_connection_with_progress() {
          crate::logutil::test_capture::install();
          let clients = vec![
@@ -3930,7 +3937,7 @@ index e39d368..a96b920 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3533,8 +3830,8 @@ mod tests {
+@@ -3533,8 +3836,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_limit_concurrency() {
          let clients = vec![
@@ -3941,7 +3948,7 @@ index e39d368..a96b920 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3587,8 +3884,8 @@ mod tests {
+@@ -3587,8 +3890,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_send_when_reconnect() {
          let clients = vec![
@@ -3952,7 +3959,7 @@ index e39d368..a96b920 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3612,7 +3909,7 @@ mod tests {
+@@ -3612,7 +3915,7 @@ mod tests {
          let active_sender = reconnect_gate.clone().lock_owned().await;
          let (outbound, _inbound) = mpsc::channel(1);
          let state = Arc::new(AsyncMutex::new(BatchStreamState {
@@ -3961,7 +3968,7 @@ index e39d368..a96b920 100644
          }));
          let ready = Arc::new(tokio::sync::Notify::new());
          let recovery = tokio::spawn({
-@@ -3684,7 +3981,7 @@ mod tests {
+@@ -3684,7 +3987,7 @@ mod tests {
      async fn source_request_deadline_includes_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -3970,7 +3977,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3726,7 +4023,7 @@ mod tests {
+@@ -3726,7 +4029,7 @@ mod tests {
      async fn source_close_interrupts_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -3979,7 +3986,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3938,7 +4235,7 @@ mod tests {
+@@ -3938,7 +4241,7 @@ mod tests {
      #[tokio::test]
      async fn source_batch_dispatcher_construction_uses_client_configuration() {
          let clients = vec![TikvClient::new(
@@ -3988,7 +3995,7 @@ index e39d368..a96b920 100644
          )];
          let client = KvRpcClient::new(clients, Duration::from_secs(1));
          let mut config = crate::config::TiKvClient::default();
-@@ -3957,7 +4254,7 @@ mod tests {
+@@ -3957,7 +4260,7 @@ mod tests {
      async fn source_epoch_retires_only_the_recovery_leader_when_reopen_cannot_finish() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -3997,7 +4004,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4263,7 +4560,7 @@ mod tests {
+@@ -4263,7 +4566,7 @@ mod tests {
          assert!(forwarded.is_empty());
          group
              .expect("direct group")
@@ -4006,7 +4013,7 @@ index e39d368..a96b920 100644
              .await
              .expect("open request stream channel");
          let request = receiver.recv().await.expect("published request");
-@@ -4287,7 +4584,7 @@ mod tests {
+@@ -4287,7 +4590,7 @@ mod tests {
          assert!(matches!(
              group
                  .expect("second direct group")
@@ -4015,7 +4022,7 @@ index e39d368..a96b920 100644
                  .await,
              Err(Error::StringError(message)) if message == "BatchCommands stream request channel closed"
          ));
-@@ -4318,7 +4615,7 @@ mod tests {
+@@ -4318,7 +4621,7 @@ mod tests {
          let (outbound, _receiver) = mpsc::channel(1);
          group
              .expect("first group")
@@ -4024,7 +4031,7 @@ index e39d368..a96b920 100644
              .await
              .expect("publish first request");
  
-@@ -4337,7 +4634,7 @@ mod tests {
+@@ -4337,7 +4640,7 @@ mod tests {
      async fn source_test_send_request_async_and_close_client_on_handle() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4033,7 +4040,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4364,7 +4661,7 @@ mod tests {
+@@ -4364,7 +4667,7 @@ mod tests {
      async fn source_idle_batch_worker_retires_its_pool_before_the_next_submission() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4042,7 +4049,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          )
-@@ -4394,7 +4691,7 @@ mod tests {
+@@ -4394,7 +4697,7 @@ mod tests {
      async fn the_homes_of_a_store_serve_one_queue() {
          let pool = || {
              KvRpcClient::new(
@@ -4051,7 +4058,7 @@ index e39d368..a96b920 100644
                  Duration::from_secs(1),
              )
              .with_connection_info("127.0.0.1:1".to_owned(), 1)
-@@ -4446,7 +4743,7 @@ mod tests {
+@@ -4446,7 +4749,7 @@ mod tests {
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
              KvRpcClient::new(
                  vec![TikvClient::new(
@@ -4060,7 +4067,7 @@ index e39d368..a96b920 100644
                  )],
                  Duration::from_secs(1),
              ),
-@@ -4836,7 +5133,7 @@ mod tests {
+@@ -4836,7 +5139,7 @@ mod tests {
      async fn source_send_loop_recovers_panics_and_keeps_collecting() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4069,7 +4076,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4886,7 +5183,7 @@ mod tests {
+@@ -4886,7 +5189,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -4078,7 +4085,7 @@ index e39d368..a96b920 100644
              4,
          ));
          let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
-@@ -4914,7 +5211,7 @@ mod tests {
+@@ -4914,7 +5217,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -4087,7 +4094,7 @@ index e39d368..a96b920 100644
              4,
          ));
          dispatcher
-@@ -4980,7 +5277,7 @@ mod tests {
+@@ -4980,7 +5283,7 @@ mod tests {
      async fn source_go_integration_tests_health_feedback_test_TestGetHealthFeedback() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4096,7 +4103,7 @@ index e39d368..a96b920 100644
              )],
              Duration::from_secs(1),
          );
-@@ -5105,8 +5402,8 @@ mod tests {
+@@ -5105,8 +5408,8 @@ mod tests {
  
          let client = KvRpcClient::new(
              vec![
@@ -4107,7 +4114,7 @@ index e39d368..a96b920 100644
              ],
              Duration::from_secs(1),
          );
-@@ -5157,7 +5454,7 @@ mod tests {
+@@ -5157,7 +5460,7 @@ mod tests {
          );
  
          let direct_client = KvRpcClient::new(
@@ -4117,7 +4124,7 @@ index e39d368..a96b920 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 5fe4d45..6199063 100644
+index 5fe4d45..59b019f 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -4137,7 +4144,7 @@ index 5fe4d45..6199063 100644
  use super::Request;
  use super::ResourceControlPatch;
  use crate::proto::debugpb::debug_client::DebugClient;
-@@ -197,36 +196,46 @@ impl TikvConnect {
+@@ -197,45 +196,58 @@ impl TikvConnect {
          let mut debug_clients = Vec::with_capacity(connection_count);
          let mut channels = Vec::with_capacity(connection_count);
          for _ in 0..connection_count {
@@ -4214,7 +4221,24 @@ index 5fe4d45..6199063 100644
              clients.push(client);
              debug_clients.push(debug_client);
              channels.push(channel);
-@@ -365,6 +374,11 @@ impl KvConnect for TikvConnect {
+         }
+-        Ok(
+-            KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
+-                .with_channels(channels)
+-                .with_open_tracing(self.open_tracing_enable),
+-        )
++        let mut client = KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
++            .with_channels(channels)
++            .with_open_tracing(self.open_tracing_enable);
++        client.stream_settings = Some(StreamSettings {
++            max_decoding_message_size: self.grpc_max_decoding_message_size,
++            send_gzip: self.send_gzip_requests,
++        });
++        Ok(client)
+     }
+ 
+     /// client-go `NewRPCClient` with the options `config` carries: timeouts,
+@@ -365,6 +377,11 @@ impl KvConnect for TikvConnect {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -4226,7 +4250,7 @@ index 5fe4d45..6199063 100644
      use serial_test::serial;
      use std::convert::Infallible;
      use std::sync::atomic::AtomicUsize;
-@@ -509,7 +523,7 @@ mod tests {
+@@ -509,7 +526,7 @@ mod tests {
      async fn a_pool_resolves_a_stores_metrics_once() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4235,7 +4259,7 @@ index 5fe4d45..6199063 100644
              )],
              Duration::from_secs(1),
          );
-@@ -524,14 +538,23 @@ mod tests {
+@@ -524,14 +541,23 @@ mod tests {
              ..Default::default()
          };
          let first = client.store_metrics(&request(7));
@@ -4265,7 +4289,7 @@ index 5fe4d45..6199063 100644
      }
  
      #[tokio::test]
-@@ -554,7 +577,7 @@ mod tests {
+@@ -554,7 +580,7 @@ mod tests {
              .connect()
              .await
              .unwrap();
@@ -4274,7 +4298,7 @@ index 5fe4d45..6199063 100644
              .with_open_tracing(true);
  
          client
-@@ -691,9 +714,7 @@ mod tests {
+@@ -691,9 +717,7 @@ mod tests {
              Ok(())
          })));
          let rpc = KvRpcClient::new(
@@ -4285,7 +4309,7 @@ index 5fe4d45..6199063 100644
              Duration::from_secs(1),
          );
          rpc.dispatch_with_forwarded_host(
-@@ -731,9 +752,7 @@ mod tests {
+@@ -731,9 +755,7 @@ mod tests {
          })));
          let client = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -4296,7 +4320,7 @@ index 5fe4d45..6199063 100644
                  Duration::from_secs(1),
              ),
              "store-stream".to_owned(),
-@@ -813,9 +832,7 @@ mod tests {
+@@ -813,9 +835,7 @@ mod tests {
          })));
          let rpc = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -4307,7 +4331,7 @@ index 5fe4d45..6199063 100644
                  Duration::from_secs(1),
              ),
              "store-a".to_owned(),
-@@ -871,7 +888,7 @@ mod tests {
+@@ -871,7 +891,7 @@ mod tests {
      async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -4316,7 +4340,7 @@ index 5fe4d45..6199063 100644
              )],
              Duration::from_secs(1),
          );
-@@ -900,7 +917,7 @@ mod tests {
+@@ -900,7 +920,7 @@ mod tests {
          for batch in [false, true] {
              let client = KvRpcClient::new(
                  vec![TikvClient::new(
@@ -4325,7 +4349,7 @@ index 5fe4d45..6199063 100644
                  )],
                  Duration::from_secs(1),
              );
-@@ -961,9 +978,7 @@ mod tests {
+@@ -961,9 +981,7 @@ mod tests {
          })));
          let client = KvRpcClient::new(
              vec![
@@ -4336,7 +4360,7 @@ index 5fe4d45..6199063 100644
              ],
              Duration::from_secs(5),
          )
-@@ -994,7 +1009,7 @@ mod tests {
+@@ -994,7 +1012,7 @@ mod tests {
      #[tokio::test]
      async fn source_test_conn() {
          let clients = (0..3)
@@ -4345,7 +4369,7 @@ index 5fe4d45..6199063 100644
              .collect();
          let client = KvRpcClient::new(clients, Duration::from_secs(2));
          assert_eq!(
-@@ -1037,16 +1052,12 @@ mod tests {
+@@ -1037,16 +1055,12 @@ mod tests {
          let mut config = crate::config::TiKvClient::default();
          config.max_batch_size = 8;
          let client = KvRpcClient::new(
@@ -4364,7 +4388,7 @@ index 5fe4d45..6199063 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&config);
-@@ -1181,9 +1192,7 @@ mod tests {
+@@ -1181,9 +1195,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -4375,7 +4399,7 @@ index 5fe4d45..6199063 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1247,9 +1256,7 @@ mod tests {
+@@ -1247,9 +1259,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -4386,7 +4410,7 @@ index 5fe4d45..6199063 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1367,8 +1374,8 @@ mod tests {
+@@ -1367,8 +1377,8 @@ mod tests {
              .await
              .unwrap();
          let client = KvRpcClient::new_with_debug_clients(
@@ -4397,7 +4421,32 @@ index 5fe4d45..6199063 100644
              Duration::from_secs(1),
          );
  
-@@ -1560,11 +1567,33 @@ pub struct KvRpcClient {
+@@ -1545,6 +1555,13 @@ pub trait ClientEventListener: Send + Sync {
+ 
+ /// This client handles requests for a single TiKV node. It converts the data
+ /// types and abstractions of the client program into the grpc data types.
++/// What [`KvRpcClient::stream_settings`] keeps.
++#[derive(Clone, Copy, Debug)]
++struct StreamSettings {
++    max_decoding_message_size: usize,
++    send_gzip: bool,
++}
++
+ #[derive(Clone)]
+ pub struct KvRpcClient {
+     read_connector: Option<Arc<TikvConnect>>,
+@@ -1552,6 +1569,10 @@ pub struct KvRpcClient {
+     /// The pool's channels, for client-go's `waitConnReady`; absent for a
+     /// pool built from clients alone.
+     channels: Option<Arc<[Channel]>>,
++    /// The message limit and compression its generated clients were built
++    /// with, which a BatchCommands stream opened on a channel takes too;
++    /// absent for a pool built from clients alone.
++    stream_settings: Option<StreamSettings>,
+     debug_clients: Option<Arc<[DebugClient<Channel>]>>,
+     connection_states: Arc<[AtomicU8]>,
+     next_client: Arc<AtomicUsize>,
+@@ -1560,11 +1581,33 @@ pub struct KvRpcClient {
      event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
      connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
      open_tracing_enable: bool,
@@ -4433,7 +4482,15 @@ index 5fe4d45..6199063 100644
  /// client-go `storeMetrics`: one store's send-request and BatchCommands
  /// request-stage observers, resolved once for the store.
  struct StoreMetrics {
-@@ -1679,6 +1708,7 @@ impl KvRpcClient {
+@@ -1672,6 +1715,7 @@ impl KvRpcClient {
+             read_connector: None,
+             rpc_clients: rpc_clients.into(),
+             channels: None,
++            stream_settings: None,
+             debug_clients,
+             connection_states,
+             next_client: Arc::new(AtomicUsize::new(0)),
+@@ -1679,6 +1723,7 @@ impl KvRpcClient {
              batch_worker: None,
              event_listener: Arc::new(RwLock::new(None)),
              connection: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -4441,7 +4498,7 @@ index 5fe4d45..6199063 100644
              store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
              open_tracing_enable: false,
          }
-@@ -1745,19 +1775,31 @@ impl KvRpcClient {
+@@ -1745,19 +1790,31 @@ impl KvRpcClient {
      /// `request` names. The pool is selected by address, so a request may
      /// name another store than the last one; its observers then replace the
      /// cached ones.
@@ -4476,10 +4533,78 @@ index 5fe4d45..6199063 100644
      }
  
      pub(crate) fn batch_metric_target(&self) -> String {
-@@ -1904,6 +1946,58 @@ impl KvRpcClient {
+@@ -1904,6 +1961,126 @@ impl KvRpcClient {
          result
      }
  
++    /// [`Self::open_batch_commands_on`] for frames the batch loop has already
++    /// encoded ([`super::batch::EncodedBatchCommandsRequest`], whose bytes are
++    /// the generated message's): tonic writes them as they are, through a
++    /// codec over the encoded type, so a frame is encoded once, at submit. On
++    /// a pool built from clients alone (a test's) each frame is decoded into
++    /// the generated message for the generated client.
++    pub(crate) async fn open_encoded_batch_commands_on<S>(
++        &self,
++        connection_index: usize,
++        forwarded_host: &str,
++        requests: S,
++    ) -> Result<tonic::codec::Streaming<crate::proto::tikvpb::BatchCommandsResponse>>
++    where
++        S: Stream<Item = super::batch::EncodedBatchCommandsRequest> + Send + 'static,
++    {
++        let channel = self.channels.as_ref().and_then(|channels| channels.get(connection_index).cloned());
++        let (Some(channel), Some(settings)) = (channel, self.stream_settings) else {
++            return self
++                .open_batch_commands_on(connection_index, forwarded_host, futures::StreamExt::map(requests, |request| request.decode_typed()))
++                .await;
++        };
++        assert!(
++            connection_index < self.rpc_clients.len(),
++            "batch connection index must belong to this pool"
++        );
++        self.set_connection_state(connection_index, GrpcConnectionState::Connecting);
++        let result = async {
++            // The settings `TikvConnect` gives the generated client of this
++            // connection.
++            let mut grpc = tonic::client::Grpc::new(channel)
++                .max_decoding_message_size(settings.max_decoding_message_size)
++                .accept_compressed(CompressionEncoding::Gzip);
++            if settings.send_gzip {
++                grpc = grpc.send_compressed(CompressionEncoding::Gzip);
++            }
++            let mut request = Self::batch_commands_request(requests, forwarded_host, connection_index)?;
++            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), self.open_tracing_enable);
++            request
++                .extensions_mut()
++                .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
++            grpc.ready()
++                .await
++                .map_err(|error| {
++                    let error: tonic::codegen::StdError = error.into();
++                    tonic::Status::unknown(format!("Service was not ready: {error}"))
++                })?;
++            let codec = tonic_prost::ProstCodec::<
++                super::batch::EncodedBatchCommandsRequest,
++                crate::proto::tikvpb::BatchCommandsResponse,
++            >::default();
++            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
++            grpc.streaming(request, path, codec)
++                .await
++                .map(|response| response.into_inner())
++                .map_err(crate::Error::from)
++        }
++        .await;
++        self.set_connection_state(
++            connection_index,
++            if result.is_ok() {
++                GrpcConnectionState::Ready
++            } else {
++                GrpcConnectionState::TransientFailure
++            },
++        );
++        result
++    }
++
 +    /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
 +    /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
 +    /// channel opens them and requests go uncompressed: the batch loop then
@@ -4535,7 +4660,7 @@ index 5fe4d45..6199063 100644
      /// Dispatches a source request through a forwarding store. This is the
      /// transport counterpart to client-go's `Request.ForwardedHost`; callers
      /// that own a request wrapper can select a forwarded target without
-@@ -1935,21 +2029,21 @@ impl KvRpcClient {
+@@ -1935,21 +2112,21 @@ impl KvRpcClient {
          timeout: Option<Duration>,
          forwarded_host: &str,
      ) -> Result<Box<dyn Any>> {
@@ -4571,7 +4696,7 @@ index 5fe4d45..6199063 100644
      }
  
      async fn dispatch_without_bg_cancel(
-@@ -2025,7 +2119,7 @@ impl KvRpcClient {
+@@ -2025,7 +2202,7 @@ impl KvRpcClient {
              let forwarded_host = forwarded_host.to_owned();
              let collapser = RESOLVE_LOCK_COLLAPSER.clone();
              let spawned_flight = flight.clone();
@@ -4580,7 +4705,7 @@ index 5fe4d45..6199063 100644
                  let result = client
                      .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                      .await
-@@ -2052,7 +2146,7 @@ impl KvRpcClient {
+@@ -2052,7 +2229,7 @@ impl KvRpcClient {
              });
          }
  
@@ -4589,7 +4714,7 @@ index 5fe4d45..6199063 100644
              .await
              .map_err(|_| {
                  crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-@@ -2099,7 +2193,7 @@ impl KvRpcClient {
+@@ -2099,7 +2276,7 @@ impl KvRpcClient {
          &self,
          request: &crate::proto::debugpb::GetRegionPropertiesRequest,
          timeout: Option<Duration>,
@@ -4598,7 +4723,7 @@ index 5fe4d45..6199063 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2153,7 +2247,7 @@ impl KvRpcClient {
+@@ -2153,7 +2330,7 @@ impl KvRpcClient {
          request: &dyn Request,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -4607,7 +4732,7 @@ index 5fe4d45..6199063 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2211,12 +2305,12 @@ impl KvRpcClient {
+@@ -2211,12 +2388,12 @@ impl KvRpcClient {
              return Box::pin(self.send_debug_region_properties_request(
                  request,
                  timeout,
@@ -4622,7 +4747,7 @@ index 5fe4d45..6199063 100644
          // never captured inside `send_request`'s async Future state machine.
          let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
              return Box::pin(self.send_unpatched_unary_request(
-@@ -2224,7 +2318,7 @@ impl KvRpcClient {
+@@ -2224,7 +2401,7 @@ impl KvRpcClient {
                  patch,
                  timeout,
                  forwarded_host,
@@ -4631,7 +4756,7 @@ index 5fe4d45..6199063 100644
                  started_at,
              ))
              .await;
-@@ -2263,7 +2357,7 @@ impl KvRpcClient {
+@@ -2263,7 +2440,7 @@ impl KvRpcClient {
          &self,
          request: &dyn Request,
          timeout: Option<Duration>,
@@ -4640,7 +4765,7 @@ index 5fe4d45..6199063 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let debug_req = request
-@@ -2283,10 +2377,10 @@ impl KvRpcClient {
+@@ -2283,10 +2460,10 @@ impl KvRpcClient {
          request: &dyn Request,
          patch: Option<&ResourceControlPatch>,
          forwarded_host: &str,
@@ -4653,7 +4778,7 @@ index 5fe4d45..6199063 100644
          Some(worker.try_submit_with_stage_metrics(
              batch_request,
              request.batch_priority(),
-@@ -2389,7 +2483,7 @@ impl KvRpcClient {
+@@ -2389,7 +2566,7 @@ impl KvRpcClient {
          patch: Option<&ResourceControlPatch>,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -4663,7 +4788,7 @@ index 5fe4d45..6199063 100644
      ) -> Result<Box<dyn Any>> {
          let patched = patch.and_then(|patch| {
 diff --git a/src/store/client/connection_thread.rs b/src/store/client/connection_thread.rs
-index 99b5b67..2eb4a9d 100644
+index 99b5b67..99efc4e 100644
 --- a/src/store/client/connection_thread.rs
 +++ b/src/store/client/connection_thread.rs
 @@ -243,9 +243,45 @@ pub(super) fn resolve_connection_read<'a>(
@@ -4760,7 +4885,7 @@ index 99b5b67..2eb4a9d 100644
      let connections = pool_connections(connector.grpc_connection_count, home);
      let mut client = tokio::time::timeout(
          timeout,
-@@ -544,6 +619,62 @@ mod tests {
+@@ -544,6 +619,69 @@ mod tests {
          assert_eq!(run.receivers, [run.first, run.first, run.second, run.second]);
      }
  
@@ -4815,6 +4940,13 @@ index 99b5b67..2eb4a9d 100644
 +            });
 +        });
 +        assert_eq!(DIALS.load(Ordering::Relaxed), 1, "eight first requests, one dial");
++        // The batch loop encodes each frame once, at submit: the stream
++        // writes those bytes, it does not decode them back for tonic.
++        assert_eq!(
++            crate::store::batch::DECODED_FRAMES.load(Ordering::Relaxed),
++            0,
++            "a pooled connection's frames are written as encoded"
++        );
 +        assert_eq!(homed().load().len(), 1);
 +        client.close();
 +        shared.block_on(server.stop()).unwrap();
