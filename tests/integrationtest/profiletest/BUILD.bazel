@@ -1,0 +1,35 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "profiletest_lib",
+    srcs = [
+        "diff.go",
+        "fromvars.go",
+        "main.go",
+        "profile.go",
+        "testfile.go",
+    ],
+    importpath = "github.com/pingcap/tidb/tests/integrationtest/profiletest",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//pkg/sessionctx/variable",
+        "@com_github_burntsushi_toml//:toml",
+        "@com_github_go_sql_driver_mysql//:mysql",
+    ],
+)
+
+go_binary(
+    name = "profiletest",
+    embed = [":profiletest_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "profiletest_test",
+    timeout = "short",
+    srcs = ["profiletest_test.go"],
+    embed = [":profiletest_lib"],
+    flaky = True,
+    shard_count = 8,
+    deps = ["@com_github_stretchr_testify//require"],
+)

@@ -61,6 +61,112 @@ setting only on first bootstrap. A reused TiKV store bootstrapped with this
 store was bootstrapped without it, or redaction has since been enabled, run the
 same statement against the test server before running golden cases.
 
+### 5. System Variable Profiles
+
+A profile is a TOML file of global system variables. `-p` runs the tests with
+those settings instead of the defaults:
+
+```sh
+./run-tests.sh -p profiles/example.toml             # all tests
+./run-tests.sh -p profiles/example.toml -t select   # one test
+```
+
+```toml
+[sysvars]
+tidb_opt_prefer_range_scan = "OFF"
+tidb_executor_concurrency = 2
+```
+
+To build a profile from a running cluster, save its `SHOW GLOBAL VARIABLES`
+output and convert it. Only values that differ from this build's defaults are
+kept; deployment settings and result-changing variables are written as comments:
+
+```sh
+mysql -h <host> -P <port> -u root -B -e "SHOW GLOBAL VARIABLES" > <vars-file>
+go run ./profiletest from-vars -in <vars-file> -out profiles/<profile-name>.toml
+```
+
+The runner applies the profile with `SET GLOBAL` through
+`-initialize-sql-file`, checks that the server took every value, and records
+the results into `profile-out/<profile-name>/r/`. It does not change `r/`.
+It then compares each statement's output with the default result in `r/`:
+
+| Difference | Outcome |
+|---|---|
+| `EXPLAIN`, `TRACE` and other plan output | Expected; counted only |
+| Value of a variable that the profile sets, in `SELECT @@var` or `SHOW VARIABLES` output | Expected; counted only |
+| `@@last_plan_from_cache`, when the profile sets a plan cache variable | Expected; counted only |
+| Same rows in a different order, no `ORDER BY` | Expected; counted only |
+| Same rows in a different order, with `ORDER BY` | Listed for review |
+| Different rows from `LIMIT` without `ORDER BY` | Listed for review |
+| Same rows, different warnings | Listed for review |
+| Different rows or errors | Failure |
+| Test file stopped on an unexpected error | Failure |
+
+The summary is printed, and `profile-out/<profile-name>/report.md` lists every
+failure and review item with the statement, its line in the `.test` file, and
+both outputs. The run exits non-zero if there is any failure, or if the
+race detector reports a data race in tidb-server (saved to `data_race.log`).
+
+The expected outcomes apply only to the part of the output they describe: an
+error that differs is a failure for any statement, and so is any difference in
+output that cannot be attributed to one statement (queries run with the query
+log disabled, or a result row identical to a statement's text).
+
+This comparison is only valid for variables that should not change query
+results, such as optimizer switches, concurrency and cost factors. For
+variables that change results by design (`sql_mode`, `time_zone`, ...) the
+runner prints a warning and the differences are expected.
+
+Limits:
+
+- A test that sets a variable itself overrides the profile for that session.
+- mysql-tester sets `tidb_init_chunk_size`, `tidb_max_chunk_size`,
+  `tidb_multi_statement_mode` and `tidb_hash_join_concurrency` on every
+  session, so a profile cannot change them.
+- A statement that fails unexpectedly stops its test file; the rest of that
+  file is not compared.
+- `-p` cannot be combined with `-P`, and by default runs only with the new
+  collation enabled.
+
+#### Result files for a profile
+
+When a profile is meant to change the output of a test, record the output it
+produces and keep it next to the default result:
+
+```sh
+./run-tests.sh -p profiles/example.toml -r all             # every test
+./run-tests.sh -p profiles/example.toml -r executor/union  # one test
+```
+
+A test whose result under the profile differs from its default result gets a
+file named `r/<test-name>.<profile-name>.result`, where `<profile-name>` is the
+profile's file name without `.toml`. A test whose result is the same gets no
+file, and a stale one is removed. The default result files are not modified.
+
+A later `./run-tests.sh -p <profile>` compares such a test with its own file,
+exactly, plan output included. Tests without one are still compared with the
+default result as described above. The same `.test` file therefore serves the
+default settings and every profile.
+
+Nothing is written when a test does not finish under the profile.
+
+### Tests Outside This Directory
+
+`-T <dir>` runs tests that are kept somewhere else, for example in another
+repository. `<dir>` must contain a `t/` directory of `.test` files, laid out
+like the one here; results are read from and recorded to `<dir>/r/`.
+
+```sh
+./run-tests.sh -T <dir> -r all                          # record the default results
+./run-tests.sh -T <dir> -t <test-name>                  # run one test
+./run-tests.sh -T <dir> -p profiles/example.toml        # run under a profile
+```
+
+The server, `init.sql` and the statistics files in `s/` still come from this
+directory, and with `-p` the output still goes to `profile-out/<profile-name>/`
+here. The diagnostic-mode test is not run with `-T`.
+
 ---
 
 ## Script Options
@@ -97,7 +203,15 @@ Usage: ./run-tests.sh [options]
 
     -v <vendor-path>: Add <vendor-path> to $GOPATH.
 
-    -p <portgenerator-path>: Use the specified port generator for port allocation.
+    -p <profile>: Run the tests under a system variable profile and compare the results
+        with the default results. See "System Variable Profiles" above.
+        Example: ./run-tests.sh -p profiles/example.toml
+        With -r, record r/<test-name>.<profile-name>.result for each test whose
+        result differs from the default. See "Result files for a profile" above.
+
+    -T <dir>: Use the tests in <dir>/t and the results in <dir>/r instead of the ones here.
+        Works with -t, -r and -p. See "Tests Outside This Directory" above.
+        Example: ./run-tests.sh -T <dir> -p profiles/example.toml
 ```
 
 ### `run-tests-next-gen.sh` Notes

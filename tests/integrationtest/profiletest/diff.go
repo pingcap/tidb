@@ -1,0 +1,573 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// category says how one statement's output under the profile relates to its
+// output under the default settings.
+type category int
+
+const (
+	catSame category = iota
+	// catUnordered: same rows in a different order, and no ORDER BY.
+	catUnordered
+	// catPlan: EXPLAIN or other plan output differs. Expected.
+	catPlan
+	// catReadsVar: the statement reads a variable the profile sets. Expected.
+	catReadsVar
+	// catOrderTies: same rows in a different order although there is an ORDER BY.
+	catOrderTies
+	// catLimit: different rows from a LIMIT without ORDER BY.
+	catLimit
+	// catWarnings: same rows, different warnings. Plan changes legitimately add
+	// and remove warnings, so this needs review until there is an allow-list.
+	catWarnings
+	// catError: one side returned an error the other did not, or a different one.
+	catError
+	// catRows: different rows.
+	catRows
+	// catPinned: differs from the result file recorded for this profile, which
+	// is compared exactly.
+	catPinned
+	numCategories
+)
+
+var categoryNames = [numCategories]string{
+	"same", "same rows, different order (no ORDER BY)", "plan output differs",
+	"reads a profiled variable", "row order differs despite ORDER BY",
+	"LIMIT without ORDER BY returns different rows", "warnings differ",
+	"error differs", "rows differ", "differs from the profile result file",
+}
+
+// needsReview is true for differences that may be legitimate but need a person
+// to decide.
+func (c category) needsReview() bool { return c == catOrderTies || c == catLimit || c == catWarnings }
+
+// isFailure is true for differences that a result-neutral variable must not cause.
+func (c category) isFailure() bool { return c >= catError }
+
+type finding struct {
+	stmt     stmt
+	cat      category
+	baseline string
+	actual   string
+}
+
+type fileResult struct {
+	test string
+	// problem is set when the file could not be compared statement by statement.
+	problem string
+	// pinned is set when the test has a result file recorded for this profile.
+	// That file is the expected output and is compared exactly.
+	pinned   bool
+	counts   [numCategories]int
+	findings []finding
+}
+
+type report struct {
+	profile *profile
+	files   []fileResult
+}
+
+func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests []string) (*report, error) {
+	if len(tests) == 0 {
+		err := filepath.WalkDir(testDir, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(path, ".test") {
+				rel, _ := filepath.Rel(testDir, path)
+				tests = append(tests, strings.TrimSuffix(rel, ".test"))
+			}
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(tests)
+	aborted := abortReasons(testerLog)
+	rep := &report{profile: p}
+	for _, test := range tests {
+		stmts, err := loadStmts(filepath.Join(testDir, test+".test"))
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		// Tests named collation* have one result file per new-collation setting.
+		for _, suffix := range []string{"", "_enabled", "_disabled"} {
+			actual, err := os.ReadFile(filepath.Join(actualDir, test+suffix+".result"))
+			if err != nil {
+				continue
+			}
+			found = true
+			fr := fileResult{test: test + suffix}
+			// A result file recorded for this profile replaces the default one.
+			baseline, err := os.ReadFile(profileResultPath(baseDir, test+suffix, p.name))
+			if err == nil {
+				fr.pinned = true
+			} else {
+				baseline, err = os.ReadFile(filepath.Join(baseDir, test+suffix+".result"))
+			}
+			if err != nil {
+				fr.problem = "no default result file: " + err.Error()
+			} else {
+				diffFile(p, &fr, stmts, string(baseline), string(actual))
+			}
+			rep.files = append(rep.files, fr)
+		}
+		// A test can run more than once (one run per new-collation setting), so
+		// a recorded result does not prove that every run finished.
+		if reason := aborted[test]; reason != "" {
+			rep.files = append(rep.files, fileResult{test: test, problem: "aborted: " + reason})
+		} else if !found {
+			rep.files = append(rep.files, fileResult{test: test, problem: "aborted: no result was recorded under the profile"})
+		}
+	}
+	return rep, nil
+}
+
+// profileResultPath names the result file of a test recorded for one profile:
+// r/<test>.<profile>.result, next to the default r/<test>.result.
+func profileResultPath(baseDir, test, profileName string) string {
+	return filepath.Join(baseDir, test+"."+profileName+".result")
+}
+
+func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string) {
+	if baseline == actual {
+		fr.counts[catSame] = len(stmts)
+		return
+	}
+	against := "results differ"
+	if fr.pinned {
+		against = "results differ from the profile result file"
+	}
+	if len(stmts) == 0 {
+		fr.problem = against + ", and the test echoes no statement to compare them by"
+		return
+	}
+	base, ok1 := segment(baseline, stmts)
+	act, ok2 := segment(actual, stmts)
+	if !ok1 || !ok2 {
+		fr.problem = against + ", but the result file could not be split into statements"
+		return
+	}
+	prefixCat := catRows
+	if fr.pinned {
+		prefixCat = catPinned
+	}
+	if base.prefix != act.prefix {
+		fr.counts[prefixCat]++
+		fr.findings = append(fr.findings, finding{
+			stmt: stmt{echo: "(output before the first echoed statement)\n", line: 1},
+			cat:  prefixCat, baseline: base.prefix, actual: act.prefix,
+		})
+	}
+	for i, s := range stmts {
+		// With an uncertain boundary, or output of unechoed queries mixed in,
+		// the text may not belong to this statement, so no exemption applies.
+		strict := s.hasUnechoed || base.ambiguous[i] || act.ambiguous[i]
+		c := classify(p, s, base.outputs[i], act.outputs[i], strict)
+		if fr.pinned && c != catSame {
+			c = catPinned
+		}
+		fr.counts[c]++
+		if c.isFailure() || c.needsReview() {
+			fr.findings = append(fr.findings, finding{stmt: s, cat: c, baseline: base.outputs[i], actual: act.outputs[i]})
+		}
+	}
+}
+
+var (
+	// RECOMMEND INDEX reports cost-based estimates, so it counts as plan output.
+	planStmtRe = regexp.MustCompile(`(?is)^(explain\b|trace\b|plan\s+replayer\b|recommend\s+index\b|(desc|describe)\s+(select|insert|update|delete|replace|with|table|format|analyze|\())`)
+	// leadingCommentRe matches comments and white space before a statement.
+	leadingCommentRe = regexp.MustCompile(`(?s)^(\s+|/\*.*?\*/|--[^\n]*\n|#[^\n]*\n)+`)
+	orderByRe        = regexp.MustCompile(`(?i)\border\s+by\b`)
+	limitRe          = regexp.MustCompile(`(?i)\blimit\b`)
+	errorRe          = regexp.MustCompile(`(?m)^Error \d+ \(\w+\): `)
+	showVarsRe       = regexp.MustCompile(`(?i)\bshow\s+(global\s+|session\s+)?variables\b`)
+)
+
+const warningsHeader = "Level\tCode\tMessage\n"
+
+// classify names the difference between a statement's output under the
+// defaults and under the profile. With strict set, the output may include
+// text of other statements, so nothing is exempted as expected.
+func classify(p *profile, s stmt, baseline, actual string, strict bool) category {
+	if baseline == actual {
+		return catSame
+	}
+	if s.isEcho || strict {
+		// An --echo has no output; text here belongs to an unechoed statement.
+		return catRows
+	}
+	query := leadingCommentRe.ReplaceAllString(s.echo, "")
+	// Errors come first: an accepted error code with a changed message must
+	// not hide behind the plan and variable exemptions below.
+	if errorRe.MatchString(baseline) != errorRe.MatchString(actual) ||
+		(errorRe.MatchString(baseline) && errorLine(baseline) != errorLine(actual)) {
+		return catError
+	}
+	if planStmtRe.MatchString(query) {
+		return catPlan
+	}
+	if onlyProfiledValuesDiffer(p, query, baseline, actual) {
+		return catReadsVar
+	}
+	baseRows, baseWarn := splitWarnings(baseline)
+	actRows, actWarn := splitWarnings(actual)
+	if baseRows == actRows {
+		return catWarnings
+	}
+	if sortedRows(baseRows) == sortedRows(actRows) {
+		if orderByRe.MatchString(query) {
+			return catOrderTies
+		}
+		if baseWarn != actWarn {
+			return catWarnings
+		}
+		return catUnordered
+	}
+	if limitRe.MatchString(query) && !orderByRe.MatchString(query) {
+		return catLimit
+	}
+	return catRows
+}
+
+// varItem matches one system variable in a select list, with an optional
+// alias: "@@a", "@@session.b as x", "@@c y".
+const varItem = "@@[\\w.`]+(\\s+(as\\s+)?[\\w`\"']+)?"
+
+// varSelectRe matches a SELECT of system variables only, such as
+// "select @@a, @@session.b as x;", and varRefRe one variable in its list.
+var (
+	varSelectRe = regexp.MustCompile("(?is)^select\\s+(" + varItem + "(\\s*,\\s*" + varItem + ")*)\\s*;?\\s*$")
+	varRefRe    = regexp.MustCompile("@@[\\w.`]+")
+)
+
+// expectedToChange reports whether the value of a system variable is expected
+// to differ under the profile: the profile sets it, or it reports something
+// the profile controls.
+func expectedToChange(p *profile, name string) bool {
+	if _, ok := p.vars[name]; ok {
+		return true
+	}
+	if name == "last_plan_from_cache" {
+		// Whether a plan came from the plan cache depends on the plan cache settings.
+		for v := range p.vars {
+			if strings.Contains(v, "plan_cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// onlyProfiledValuesDiffer reports whether the two outputs of a statement
+// that reads system variables differ only in values the profile is expected
+// to change. Everything else the statement returns must still match.
+func onlyProfiledValuesDiffer(p *profile, query, baseline, actual string) bool {
+	if m := varSelectRe.FindStringSubmatch(query); m != nil {
+		refs := varRefRe.FindAllString(m[1], -1)
+		baseLines := strings.Split(baseline, "\n")
+		actLines := strings.Split(actual, "\n")
+		if len(baseLines) != len(actLines) {
+			return false
+		}
+		for i := range baseLines {
+			if baseLines[i] == actLines[i] {
+				continue
+			}
+			baseCells := strings.Split(baseLines[i], "\t")
+			actCells := strings.Split(actLines[i], "\t")
+			if len(baseCells) != len(refs) || len(actCells) != len(refs) {
+				return false
+			}
+			for c, ref := range refs {
+				name := strings.ToLower(strings.ReplaceAll(ref[strings.LastIndexAny(ref, "@.")+1:], "`", ""))
+				if baseCells[c] != actCells[c] && !expectedToChange(p, name) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	lower := strings.ToLower(query)
+	if !showVarsRe.MatchString(query) && !strings.Contains(lower, "variables") {
+		return false
+	}
+	// SHOW VARIABLES, or a query on a table of variables: rows that name a
+	// profiled variable may differ, the other rows may not.
+	return dropProfiledRows(p, baseline) == dropProfiledRows(p, actual)
+}
+
+// dropProfiledRows removes the rows in which some column is the name of a
+// variable that is expected to change.
+func dropProfiledRows(p *profile, output string) string {
+	lines := strings.Split(output, "\n")
+	kept := lines[:0:0]
+	for _, line := range lines {
+		named := false
+		for _, cell := range strings.Split(line, "\t") {
+			if expectedToChange(p, strings.ToLower(cell)) {
+				named = true
+				break
+			}
+		}
+		if !named {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+func errorLine(output string) string {
+	loc := errorRe.FindStringIndex(output)
+	if loc == nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(output[loc[0]:], "\n")
+	return line
+}
+
+// splitWarnings separates a statement's rows from the SHOW WARNINGS output
+// that mysql-tester appends to it.
+func splitWarnings(output string) (rows, warnings string) {
+	at := strings.LastIndex(output, warningsHeader)
+	if at < 0 || (at > 0 && output[at-1] != '\n') {
+		return output, ""
+	}
+	return output[:at], output[at:]
+}
+
+// sortedRows keeps the header line first and sorts the rest.
+func sortedRows(rows string) string {
+	lines := strings.Split(strings.TrimSuffix(rows, "\n"), "\n")
+	if len(lines) > 2 {
+		sort.Strings(lines[1:])
+	}
+	return strings.Join(lines, "\n")
+}
+
+var abortRe = regexp.MustCompile(`run test \[([^\]]+)\] err: (.*)`)
+
+// abortReasons extracts, from mysql-tester's output, why each failed test stopped.
+func abortReasons(path string) map[string]string {
+	reasons := map[string]string{}
+	if path == "" {
+		return reasons
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return reasons
+	}
+	for _, m := range abortRe.FindAllStringSubmatch(string(data), -1) {
+		if _, seen := reasons[m[1]]; !seen {
+			reasons[m[1]] = truncate(strings.ReplaceAll(m[2], `\n`, " "), 400)
+		}
+	}
+	return reasons
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + " ..."
+}
+
+func (r *report) totals() (counts [numCategories]int, problems int) {
+	for _, f := range r.files {
+		if f.problem != "" {
+			problems++
+		}
+		for c, n := range f.counts {
+			counts[c] += n
+		}
+	}
+	return counts, problems
+}
+
+func (r *report) failed() bool {
+	counts, problems := r.totals()
+	if problems > 0 {
+		return true
+	}
+	for c, n := range counts {
+		if n > 0 && category(c).isFailure() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *report) summary() string {
+	counts, problems := r.totals()
+	var sb strings.Builder
+	pinned := 0
+	for _, f := range r.files {
+		if f.pinned {
+			pinned++
+		}
+	}
+	fmt.Fprintf(&sb, "\nprofile %s: %d test files compared with the default results", r.profile.name, len(r.files)-pinned)
+	if pinned > 0 {
+		fmt.Fprintf(&sb, ", %d with their result files for this profile", pinned)
+	}
+	sb.WriteString("\n")
+	for c, n := range counts {
+		if n == 0 {
+			continue
+		}
+		mark := "ok    "
+		if category(c).isFailure() {
+			mark = "FAIL  "
+		} else if category(c).needsReview() {
+			mark = "review"
+		}
+		fmt.Fprintf(&sb, "  %s %7d  %s\n", mark, n, categoryNames[c])
+	}
+	if problems > 0 {
+		fmt.Fprintf(&sb, "  FAIL   %7d  test files aborted or not comparable\n", problems)
+	}
+	return sb.String()
+}
+
+const (
+	maxFindingsPerFile = 20
+	maxOutputLines     = 15
+)
+
+func (r *report) markdown() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Integration tests under profile `%s`\n\n", r.profile.name)
+	sb.WriteString("Settings:\n\n")
+	for _, n := range r.profile.names() {
+		fmt.Fprintf(&sb, "- `%s = %s`\n", n, r.profile.raw[n])
+	}
+	for _, w := range r.profile.warnings() {
+		fmt.Fprintf(&sb, "\nWarning: %s\n", w)
+	}
+	sb.WriteString("\n```\n" + strings.TrimPrefix(r.summary(), "\n") + "```\n")
+
+	sb.WriteString("\n## Test files that aborted or could not be compared\n\n")
+	none := true
+	for _, f := range r.files {
+		if f.problem != "" {
+			none = false
+			fmt.Fprintf(&sb, "- `%s`: %s\n", f.test, f.problem)
+		}
+	}
+	if none {
+		sb.WriteString("None.\n")
+	}
+
+	sb.WriteString("\n## Statements whose results differ\n")
+	none = true
+	for _, f := range r.files {
+		if len(f.findings) == 0 {
+			continue
+		}
+		none = false
+		fmt.Fprintf(&sb, "\n### %s (%d)\n", f.test, len(f.findings))
+		for i, fd := range f.findings {
+			if i == maxFindingsPerFile {
+				fmt.Fprintf(&sb, "\n... %d more in this file.\n", len(f.findings)-i)
+				break
+			}
+			fmt.Fprintf(&sb, "\n**%s** at line %d of `t/%s.test`\n\n", categoryNames[fd.cat],
+				fd.stmt.line, strings.TrimSuffix(strings.TrimSuffix(f.test, "_enabled"), "_disabled"))
+			expected, got := "Default", "Profile"
+			if f.pinned {
+				expected, got = "Profile result file", "This run"
+			}
+			fmt.Fprintf(&sb, "```sql\n%s```\n\n%s:\n\n```\n%s```\n\n%s:\n\n```\n%s```\n",
+				clip(fd.stmt.echo), expected, clip(fd.baseline), got, clip(fd.actual))
+		}
+	}
+	if none {
+		sb.WriteString("\nNone.\n")
+	}
+
+	sb.WriteString("\n## Per-file counts of expected differences\n\n")
+	sb.WriteString("| Test | Plan output | Reads profiled variable | Different order, no ORDER BY |\n|---|---|---|---|\n")
+	for _, f := range r.files {
+		if f.counts[catPlan]+f.counts[catReadsVar]+f.counts[catUnordered] > 0 {
+			fmt.Fprintf(&sb, "| %s | %d | %d | %d |\n", f.test, f.counts[catPlan], f.counts[catReadsVar], f.counts[catUnordered])
+		}
+	}
+	return sb.String()
+}
+
+func clip(s string) string {
+	lines := strings.SplitAfter(s, "\n")
+	if len(lines) <= maxOutputLines+1 {
+		return s
+	}
+	return strings.Join(lines[:maxOutputLines], "") + fmt.Sprintf("... (%d more lines)\n", len(lines)-1-maxOutputLines)
+}
+
+// pinResults keeps, next to the default result files, the results recorded
+// under the profile that differ from them: r/<test>.<profile>.result. A test
+// whose result equals the default needs no such file, and a stale one is
+// removed. Later runs under the profile compare these tests with their own
+// file, exactly.
+func pinResults(p *profile, baseDir, actualDir, testerLog string) (written, same []string, err error) {
+	aborted := abortReasons(testerLog)
+	if len(aborted) > 0 {
+		names := make([]string, 0, len(aborted))
+		for name := range aborted {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return nil, nil, fmt.Errorf("no result file was written, because these tests did not finish under the profile: %s (%s)",
+			strings.Join(names, ", "), aborted[names[0]])
+	}
+	err = filepath.WalkDir(actualDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".result") {
+			return err
+		}
+		rel, _ := filepath.Rel(actualDir, path)
+		test := strings.TrimSuffix(rel, ".result")
+		actual, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		target := profileResultPath(baseDir, test, p.name)
+		baseline, err := os.ReadFile(filepath.Join(baseDir, rel))
+		if err == nil && string(baseline) == string(actual) {
+			same = append(same, test)
+			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		written = append(written, test)
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return err
+		}
+		return os.WriteFile(target, actual, 0o644)
+	})
+	sort.Strings(written)
+	sort.Strings(same)
+	return written, same, err
+}

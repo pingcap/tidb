@@ -34,6 +34,14 @@ run_diagnostic_after_regular=0
 diagnostic_store_path=""
 start_in_diagnostic_mode=0
 SERVER_PID=""
+profile=""
+profile_out=""
+profile_ext="profile_result"
+profile_race=0
+profile_record=0
+collation_opt_set=0
+# Directory that holds t/ and r/. Set with -T to run tests kept outside this directory.
+test_root="."
 
 set -eu
 function cleanup()
@@ -76,6 +84,19 @@ function help_message()
     -t <test-name>: Run tests in file \"t/<test-name>.test\".
                     This option will be ignored if \"-r <test-name>\" is provided.
                     Run all tests if this option is not provided.
+
+    -p <profile>: Run the tests with the global system variables in the TOML file <profile>
+                  and compare the results with the default results in \"r/\", ignoring plan output.
+                  Results and a report are written to \"profile-out/<profile-name>/\".
+                  A test that has a result file for this profile, \"r/<test-name>.<profile-name>.result\",
+                  is compared with that file exactly instead.
+                  With -r <test-name>|all, record such a file for each test whose result under the
+                  profile differs from its default result.
+                  Cannot be combined with -P. See README.md.
+
+    -T <dir>: Use the tests in \"<dir>/t\" and the results in \"<dir>/r\" instead of the ones here,
+              for tests kept outside this repository. Works with -t, -r and -p.
+              The diagnostic-mode test is not run.
 
     -P <port>: Use tidb-server running on <port> for testing.
                Before running, execute SET GLOBAL tidb_redact_log = OFF; on that server.
@@ -149,12 +170,18 @@ function extract_stats()
     unzip -qq s.zip
 }
 
-while getopts "t:s:r:b:d:c:i:P:h" opt; do
+while getopts "t:s:r:b:d:c:i:P:p:T:h" opt; do
     case $opt in
         P)
             runs_on_port="$OPTARG"
             port="$OPTARG"
             build=0
+            ;;
+        p)
+            profile="$OPTARG"
+            ;;
+        T)
+            test_root="$OPTARG"
             ;;
         t)
             tests="$OPTARG"
@@ -181,6 +208,7 @@ while getopts "t:s:r:b:d:c:i:P:h" opt; do
             esac
             ;;
         d)
+            collation_opt_set=1
             case $OPTARG in
                 y|Y)
                     collation_opt=1
@@ -208,13 +236,60 @@ while getopts "t:s:r:b:d:c:i:P:h" opt; do
     esac
 done
 
+if [[ "$test_root" != "." ]]; then
+    if [[ ! -d "$test_root/t" ]]; then
+        echo "Error: no t/ directory in the test directory: $test_root" >&2
+        exit 1
+    fi
+    mkdir -p "$test_root/r"
+    test_root=$(cd "$test_root" && pwd)
+fi
+
+if [[ -n "$profile" ]]; then
+    if [[ "$runs_on_port" -ne 0 ]]; then
+        echo "Error: -p cannot be combined with -P." >&2
+        exit 1
+    fi
+    # With -r, record result files for this profile instead of comparing.
+    if [[ $record = 1 ]]; then
+        profile_record=1
+        record=0
+        tests="$record_case"
+        if [[ "$tests" = "all" ]]; then
+            tests=""
+        fi
+    fi
+    if [[ ! -f "$profile" ]]; then
+        echo "Error: profile file not found: $profile" >&2
+        exit 1
+    fi
+    profile_name=$(basename "$profile")
+    profile_name="${profile_name%.*}"
+    # The output directory is removed before each run, so its name must not
+    # resolve to profile-out itself or to its parent.
+    if [[ -z "$profile_name" || "$profile_name" = "." || "$profile_name" = ".." ]]; then
+        echo "Error: cannot derive an output directory name from profile file: $profile" >&2
+        exit 1
+    fi
+    profile_out="profile-out/$profile_name"
+    # One pass is enough to compare against the default results.
+    if [[ $collation_opt_set = 0 ]]; then
+        collation_opt=1
+    fi
+fi
+
 selected_case="$tests"
 if [[ $record = 1 ]]; then
     selected_case="$record_case"
 fi
 
-if [[ -z "$selected_case" || "$selected_case" = "all" ]]; then
-    if [[ "${TIDB_TEST_STORE_NAME}" != "tikv" ]]; then
+if [[ -n "$profile" ]]; then
+    if [[ "$selected_case" = "$diagnostic_test_case" ]]; then
+        echo "Error: $diagnostic_test_case does not support -p." >&2
+        exit 1
+    fi
+elif [[ -z "$selected_case" || "$selected_case" = "all" ]]; then
+    if [[ "${TIDB_TEST_STORE_NAME}" != "tikv" && "$test_root" = "." ]]; then
         run_diagnostic_after_regular=1
     fi
 elif [[ "$selected_case" = "$diagnostic_test_case" ]]; then
@@ -264,6 +339,15 @@ fi
 
 rm -rf $mysql_tester_log
 
+init_sql_file="init.sql"
+if [[ -n "$profile" ]]; then
+    rm -rf "$profile_out"
+    mkdir -p "$profile_out"
+    find -H "$test_root/r" -name "*.$profile_ext" -delete
+    init_sql_file="$profile_out/init.sql"
+    go run ./profiletest init-sql -profile "$profile" -base init.sql -out "$init_sql_file"
+fi
+
 if [ "$runs_on_port" -eq 0 ]
 then
     ports=($(find_multiple_available_ports 4000 2))
@@ -286,7 +370,7 @@ function start_tidb_server()
     fi
 
     # Golden results inspect literal values in errors and EXPLAIN output.
-    start_options="-P $port -status $status -config $config_file -initialize-sql-file init.sql"
+    start_options="-P $port -status $status -config $config_file -initialize-sql-file $init_sql_file"
     if [ "${TIDB_TEST_STORE_NAME}" = "tikv" ]; then
         start_options="$start_options -store tikv -path ${TIKV_PATH}"
     elif [[ $diagnostic_mode = 1 ]]; then
@@ -358,6 +442,17 @@ function bootstrap_diagnostic_store()
     start_in_diagnostic_mode=1
 }
 
+# Run mysql-tester in the directory that holds t/ and r/, which it reads
+# relative to its working directory.
+function mysql_tester_in_test_root()
+{
+    local bin="$mysql_tester"
+    if [[ "$bin" != /* ]]; then
+        bin="$PWD/${bin#./}"
+    fi
+    (cd "$test_root" && "$bin" "$@")
+}
+
 function run_mysql_tester()
 {
     coll_disabled="false"
@@ -369,10 +464,10 @@ function run_mysql_tester()
     if [ $record -eq 1 ]; then
       if [ "$record_case" = 'all' ]; then
           echo "record all cases"
-          "$mysql_tester" -port "$port" --check-error=true --collation-disable="$coll_disabled" --record
+          mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" --record
       else
           echo "record result for case: \"$record_case\""
-          "$mysql_tester" -port "$port" --check-error=true --collation-disable="$coll_disabled" --record "$record_case"
+          mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" --record "$record_case"
       fi
     else
       if [ -z "$tests" ]; then
@@ -380,7 +475,7 @@ function run_mysql_tester()
       else
           echo "run integration test cases($coll_msg): $tests"
       fi
-      "$mysql_tester" -port "$port" --check-error=true --collation-disable="$coll_disabled" $tests
+      mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" $tests
     fi
 }
 
@@ -410,9 +505,32 @@ function run_diagnostic_tester()
     fi
 }
 
+# Record the results under the profile next to the default results, then move
+# them out of r/. A failing statement stops only its own test file, and the
+# comparison reports that file as aborted.
+function run_profile_tester()
+{
+    coll_disabled="false"
+    if [[ $enabled_new_collation = 0 ]]; then
+        coll_disabled="true"
+    fi
+    wait_for_tidb_server
+    go run ./profiletest verify -profile "$profile" -port "$port"
+    echo "record results under profile $profile"
+    mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" \
+        --record --extension "$profile_ext" $tests 2>&1 | tee -a "$profile_out/mysql_tester.log" || true
+    while IFS= read -r recorded; do
+        target="$profile_out/${recorded%.$profile_ext}.result"
+        mkdir -p "$(dirname "$target")"
+        mv "$test_root/$recorded" "$target"
+    done < <(cd "$test_root" && find -H r -name "*.$profile_ext")
+}
+
 function run_tester()
 {
-    if [[ $diagnostic_mode = 1 ]]; then
+    if [[ -n "$profile" ]]; then
+        run_profile_tester
+    elif [[ $diagnostic_mode = 1 ]]; then
         run_diagnostic_tester
     else
         run_mysql_tester
@@ -424,6 +542,13 @@ function check_data_race() {
         return
     fi
     race=`grep 'DATA RACE' $mysql_tester_log || true`
+    if [[ ! -z "$race" && -n "$profile" ]]; then
+        # Keep going: the comparison is still useful, and the race is reported with it.
+        cp "$mysql_tester_log" "$profile_out/tidb-server.log"
+        grep -A 80 'WARNING: DATA RACE' "$mysql_tester_log" > "$profile_out/data_race.log" || true
+        profile_race=1
+        return
+    fi
     if [ ! -z "$race" ]; then
         echo "tidb-server DATA RACE!"
         cat $mysql_tester_log
@@ -501,6 +626,28 @@ if [[ $run_diagnostic_after_regular = 1 ]]; then
     run_diagnostic_tester
     stop_tidb_server
     check_data_race
+fi
+
+if [[ -n "$profile" ]]; then
+    if [[ $profile_race = 1 ]]; then
+        echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
+    fi
+    if [[ $profile_record = 1 ]]; then
+        go run ./profiletest pin -profile "$profile" -baseline "$test_root/r" -actual "$profile_out/r" \
+            -tester-log "$profile_out/mysql_tester.log"
+        exit "$profile_race"
+    fi
+    diff_status=0
+    go run ./profiletest diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
+        -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $tests || diff_status=$?
+    if [[ $profile_race = 1 ]]; then
+        exit 1
+    fi
+    if [[ $diff_status -ne 0 ]]; then
+        exit "$diff_status"
+    fi
+    echo "integrationtest passed under profile $profile!"
+    exit 0
 fi
 
 echo "integrationtest passed!"
