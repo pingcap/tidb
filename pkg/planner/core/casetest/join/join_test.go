@@ -478,3 +478,70 @@ func TestIssue70757IndexJoinInnerIndexSelection(t *testing.T) {
 	plan.CheckContain("table:i, index:idx_k(k)")
 	plan.CheckNotContain("table:i, index:idx_c(c)")
 }
+
+func TestIndexJoinSingleProbeCost(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_cost_model_version = 2, tidb_index_lookup_join_concurrency = 5")
+	tk.MustExec("create table probe_outer (id int primary key, hot int not null)")
+	tk.MustExec("create table probe_inner (id int primary key, k int not null, payload varchar(64) not null, key idx_k(k))")
+	tk.MustExec("insert into probe_outer values (1,1),(2,0),(3,0),(4,0)")
+	tk.MustExec("set cte_max_recursion_depth = 5000")
+	tk.MustExec("insert into probe_inner with recursive s(n) as (select 1 union all select n+1 from s where n<4096) select n, 1+mod(n,2), repeat('x',64) from s")
+	tk.MustExec("analyze table probe_outer, probe_inner")
+
+	const sql = "select /*+ inl_hash_join(i) */ sum(length(i.payload)) from probe_outer o join probe_inner i force index (idx_k) on i.k=o.id where o.hot=1"
+	probeCosts := func() (float64, float64) {
+		var parent, child float64
+		for _, row := range tk.MustQuery("explain format='verbose' " + sql).Rows() {
+			id := row[0].(string)
+			value, err := strconv.ParseFloat(row[2].(string), 64)
+			require.NoError(t, err)
+			switch {
+			case strings.Contains(id, "IndexHashJoin"):
+				parent = value
+			case strings.Contains(id, "IndexLookUp"):
+				child = value
+			}
+		}
+		require.Positive(t, child)
+		require.Positive(t, parent)
+		return parent, child
+	}
+	defaultParent, defaultChild := probeCosts()
+	tk.MustExec("set tidb_opt_fix_control = '74300:OFF'")
+	parent, child := probeCosts()
+	require.Equal(t, defaultParent, parent)
+	require.Equal(t, defaultChild, child)
+	require.Less(t, parent, child)
+	tk.MustExec("set tidb_opt_fix_control = '74300:ON'")
+	parent, child = probeCosts()
+	require.GreaterOrEqual(t, parent, child)
+	tk.MustQuery(sql).Check(testkit.Rows("131072"))
+}
+
+func TestIndexJoinProbeRowsBeforeResidualFilter(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_cost_model_version = 2, tidb_stats_load_sync_wait = 5000, tidb_opt_fix_control = '74300:ON'")
+	tk.MustExec("create table outer_keys(k int not null)")
+	tk.MustExec("create table inner_data(id int primary key, k int not null, flag int not null, key idx_k(k))")
+	tk.MustExec("insert into outer_keys values (2), (3)")
+	tk.MustExec("insert into inner_data with recursive s(n) as (select 1 union all select n+1 from s where n<104) select n, if(n<=100,1,2), if(n=1,1,0) from s")
+	tk.MustExec("analyze table outer_keys all columns")
+	tk.MustExec("analyze table inner_data all columns")
+	// Load the column histogram as well as the index statistics.
+	tk.MustQuery("explain select * from inner_data ignore index(idx_k) where k=1")
+	const sql = "select /*+ inl_hash_join(i) */ count(*) from outer_keys o join inner_data i force index(idx_k) on i.k=o.k where i.flag=1"
+	// Key 2 reads four table rows, none of which pass flag=1. Key 3 has no matches.
+	seen := 0
+	for _, row := range tk.MustQuery("explain format='verbose' " + sql).Rows() {
+		id := row[0].(string)
+		if strings.Contains(id, "IndexRangeScan") || strings.Contains(id, "TableRowIDScan") {
+			require.Equal(t, "4.00", row[1])
+			seen++
+		}
+	}
+	require.Equal(t, 2, seen)
+	tk.MustQuery(sql).Check(testkit.Rows("0"))
+}
