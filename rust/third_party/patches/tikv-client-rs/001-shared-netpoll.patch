@@ -21,7 +21,7 @@ index edb09c0..abaa64f 100644
  tonic-prost = "0.14"
  url = "2"
 diff --git a/src/async_util.rs b/src/async_util.rs
-index e75d2c7..65efd0a 100644
+index e75d2c7..aa60021 100644
 --- a/src/async_util.rs
 +++ b/src/async_util.rs
 @@ -29,6 +29,22 @@ pub(crate) fn with_rpc_cancellation<T>(
@@ -47,6 +47,125 @@ index e75d2c7..65efd0a 100644
  /// The operation-owned cancellation scope of the current background RPC.
  /// Injected transports use this instead of inheriting a foreground statement.
  pub fn background_rpc_cancellation() -> Option<Cancellation> {
+@@ -207,6 +223,57 @@ pub enum RunLoopError {
+     Cancelled,
+ }
+ 
++/// A cancellation scope's waiters. A scope waited on from one thread (a
++/// transaction's, a request's) keeps one list; a scope waited on from
++/// several (the store's background scope, which every request in flight
++/// waits on) grows one list per thread shard on the second thread's first
++/// wait, so the workers stop sharing one `Notify` mutex. A cancel sets the
++/// flag, then wakes the first list and every shard; a waiter registers, then
++/// checks the flag. The SeqCst fences on both sides make a cancel that does
++/// not see the shards one whose flag the waiter sees.
++#[derive(Default)]
++struct ShardedNotify {
++    first: Notify,
++    /// The thread token of the first waiter (0: none yet).
++    owner: std::sync::atomic::AtomicUsize,
++    shards: std::sync::OnceLock<Box<[CachePadded<Notify>; NOTIFY_SHARDS]>>,
++}
++
++const NOTIFY_SHARDS: usize = 8;
++
++#[repr(align(64))]
++#[derive(Default)]
++struct CachePadded<T>(T);
++
++impl ShardedNotify {
++    fn waiters(&self) -> &Notify {
++        thread_local! {
++            static TOKEN: usize = {
++                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            };
++        }
++        let me = TOKEN.with(|token| *token);
++        match self.owner.compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(_) => &self.first,
++            Err(owner) if owner == me => &self.first,
++            Err(_) => &self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())))
++                [me % NOTIFY_SHARDS]
++                .0,
++        }
++    }
++
++    fn notify_waiters(&self) {
++        std::sync::atomic::fence(Ordering::SeqCst);
++        self.first.notify_waiters();
++        if let Some(shards) = self.shards.get() {
++            for shard in shards.iter() {
++                shard.0.notify_waiters();
++            }
++        }
++    }
++}
++
+ /// One scope of a cancellation tree: a single shared allocation that also
+ /// holds its parent, so a child costs one allocation and a clone one
+ /// reference.
+@@ -218,7 +285,7 @@ pub struct Cancellation {
+ #[derive(Default)]
+ struct CancellationInner {
+     cancelled: AtomicBool,
+-    notify: Notify,
++    notify: ShardedNotify,
+     /// Go `ctx.Deadline()`: the earliest of this scope's own deadline
+     /// (`context.WithDeadline`) and its parents', fixed when it is created.
+     deadline: Option<std::time::Instant>,
+@@ -317,9 +384,10 @@ impl Cancellation {
+             // notify_waiters does not retain a permit for a future waiter.
+             // Register before checking state so cancellation cannot fall into
+             // the gap between the check and suspending this task.
+-            let notified = self.inner.notify.notified();
++            let notified = self.inner.notify.waiters().notified();
+             tokio::pin!(notified);
+             notified.as_mut().enable();
++            std::sync::atomic::fence(Ordering::SeqCst);
+             if self.is_cancel_requested() {
+                 return;
+             }
+@@ -494,6 +562,39 @@ impl Executor for RunLoop {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// Waiters on many threads (so on several of the scope's waiter shards),
++    /// some registered before and some after a child was made, are all woken
++    /// by one cancel of the root.
++    #[test]
++    fn a_cancel_wakes_waiters_on_every_thread() {
++        let root = super::Cancellation::default();
++        let child = root.child();
++        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
++        let waiters: Vec<_> = (0..24)
++            .map(|index| {
++                let scope = if index % 2 == 0 { root.clone() } else { child.clone() };
++                let ready = ready_tx.clone();
++                std::thread::spawn(move || {
++                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
++                        let _ = ready.send(());
++                        tokio::time::timeout(std::time::Duration::from_secs(10), scope.cancelled())
++                            .await
++                            .expect("woken by the cancel");
++                    });
++                })
++            })
++            .collect();
++        for _ in 0..24 {
++            ready_rx.recv().unwrap();
++        }
++        std::thread::sleep(std::time::Duration::from_millis(20));
++        root.cancel();
++        for waiter in waiters {
++            waiter.join().unwrap();
++        }
++        assert!(child.is_cancelled());
++    }
++
+     use super::*;
+     use std::sync::atomic::{AtomicU32, Ordering};
+     use std::time::Duration;
 diff --git a/src/common/security.rs b/src/common/security.rs
 index 9c053f1..370fc07 100644
 --- a/src/common/security.rs
