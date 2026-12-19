@@ -165,7 +165,7 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 	for _, col := range t.WritableCols() {
 		// if there is a changing column, append the dependency column for index fetch values
 		if col.ChangeStateInfo != nil && col.State != model.StatePublic {
-			value, err := table.CastValue(ctx, row[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+			value, err := table.CastChangingColumnValue(ctx.GetExprCtx(), row[col.DependencyColumnOffset], col)
 			if err != nil {
 				return nil, err
 			}
