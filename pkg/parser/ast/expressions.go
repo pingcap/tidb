@@ -30,6 +30,7 @@ var (
 	_ ExprNode = &BinaryOperationExpr{}
 	_ ExprNode = &CaseExpr{}
 	_ ExprNode = &ColumnNameExpr{}
+	_ ExprNode = &FTSQueryFieldExpr{}
 	_ ExprNode = &TableNameExpr{}
 	_ ExprNode = &CompareSubqueryExpr{}
 	_ ExprNode = &DefaultExpr{}
@@ -625,6 +626,54 @@ type ColumnNameExpr struct {
 	Name *ColumnName
 }
 
+// FTSQueryFieldExpr is a column reference with an optional full-text analyzer
+// selector. It is only produced for FTS_MATCH_WORD arguments.
+type FTSQueryFieldExpr struct {
+	exprNode
+
+	// Expr starts as a column reference. Name resolution may replace it with the expression behind a SELECT alias.
+	Expr       ExprNode
+	ParserName string
+}
+
+// Restore implements Node interface.
+func (n *FTSQueryFieldExpr) Restore(ctx *format.RestoreCtx) error {
+	if err := n.Expr.Restore(ctx); err != nil {
+		return errors.Trace(err)
+	}
+	if n.ParserName != "" {
+		ctx.WriteKeyWord(" WITH PARSER ")
+		ctx.WriteKeyWord(n.ParserName)
+	}
+	return nil
+}
+
+// Format formats the expression into a writer.
+func (n *FTSQueryFieldExpr) Format(w io.Writer) {
+	n.Expr.Format(w)
+	if n.ParserName != "" {
+		fmt.Fprintf(w, " WITH PARSER %s", n.ParserName)
+	}
+}
+
+// Accept implements Node interface.
+func (n *FTSQueryFieldExpr) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*FTSQueryFieldExpr)
+	// Visit through ColumnNameExpr so ORDER BY/HAVING resolvers can append the
+	// referenced column as an auxiliary select field, matching unqualified
+	// column resolution for FTS_MATCH_WORD arguments.
+	node, ok := n.Expr.Accept(v)
+	if !ok {
+		return n, false
+	}
+	n.Expr = node.(ExprNode)
+	return v.Leave(n)
+}
+
 // Restore implements Node interface.
 func (n *ColumnNameExpr) Restore(ctx *format.RestoreCtx) error {
 	if err := n.Name.Restore(ctx); err != nil {
@@ -977,7 +1026,8 @@ func (n *PatternLikeOrIlikeExpr) Restore(ctx *format.RestoreCtx) error {
 		return errors.Annotate(err, "An error occurred while restore PatternLikeOrIlikeExpr.Pattern")
 	}
 
-	if n.EscapeExplicit && n.Escape != '\\' {
+	// Under NO_BACKSLASH_ESCAPES an implicit escape can differ from an explicit backslash.
+	if n.EscapeExplicit && (n.Escape != '\\' || ctx.Flags.HasRestoreForExpressionKey()) {
 		ctx.WriteKeyWord(" ESCAPE ")
 		if n.Escape == 0 {
 			// ESCAPE '' means no escape character

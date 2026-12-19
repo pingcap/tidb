@@ -276,20 +276,7 @@ type BatchCleaner interface {
 	BatchClean(ctx context.Context, tasks []*proto.Task) error
 }
 
-// ExpiredFileCleaner optionally adds owner-side expired-file cleanup to
-// a Cleaner implementation. Implementations must honor ctx promptly;
-// Manager.Stop waits for an active callback to return after ownership is lost.
-type ExpiredFileCleaner interface {
-	Cleaner
-	CleanExpiredFiles(ctx context.Context, taskInfoGetter storage.TaskCleanupInfoGetter, cloudStorageURI string) error
-}
-
 type cleanerFactoryFn func() Cleaner
-
-type registeredCleanerFactory struct {
-	taskType proto.TaskType
-	ctor     cleanerFactoryFn
-}
 
 var cleanerFactoryMap = struct {
 	syncutil.RWMutex
@@ -310,21 +297,6 @@ func getCleanerFactory(taskType proto.TaskType) cleanerFactoryFn {
 	cleanerFactoryMap.RLock()
 	defer cleanerFactoryMap.RUnlock()
 	return cleanerFactoryMap.m[taskType]
-}
-
-// getCleanerFactories returns a snapshot of registered cleaner factories.
-func getCleanerFactories() []registeredCleanerFactory {
-	cleanerFactoryMap.RLock()
-	defer cleanerFactoryMap.RUnlock()
-
-	factories := make([]registeredCleanerFactory, 0, len(cleanerFactoryMap.m))
-	for taskType, ctor := range cleanerFactoryMap.m {
-		factories = append(factories, registeredCleanerFactory{
-			taskType: taskType,
-			ctor:     ctor,
-		})
-	}
-	return factories
 }
 
 // ClearCleanerFactory is only used in test.

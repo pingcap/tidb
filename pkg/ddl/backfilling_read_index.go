@@ -174,7 +174,7 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 	subtask *proto.Subtask,
 	sm *BackfillSubTaskMeta,
 	concurrency int,
-) error {
+) (retErr error) {
 	bCtx, err := ingest.NewBackendCtxBuilder(ctx, r.store, r.job).
 		WithImportDistributedLock(r.etcdCli, sm.TS).
 		WithDistTaskCheckpointManagerParam(
@@ -188,6 +188,19 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 		return err
 	}
 	defer bCtx.Close()
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		// DistTask local ingest resumes from the imported checkpoint (GlobalSyncKey)
+		// rather than reusing local engine files, so clean up local engines and release
+		// Pebble directory locks on error before retrying.
+		if err1 := bCtx.FinishAndUnregisterEngines(ingest.OptCleanData); err1 != nil {
+			logutil.DDLLogger().Warn("read index executor unregister engine failed", zap.Error(err1))
+		}
+		bCtx.GetLocalBackend().CleanupAllLocalEngines(context.Background())
+	}()
+
 	pipe, err := r.buildLocalStorePipeline(wctx, bCtx, sm, concurrency)
 	if err != nil {
 		return err
@@ -198,12 +211,6 @@ func (r *readIndexStepExecutor) runLocalPipeline(
 	}()
 	err = executeAndClosePipeline(wctx, pipe, nil, nil, r.avgRowSize)
 	if err != nil {
-		// For dist task local based ingest, checkpoint is unsupported.
-		// If there is an error we should keep local sort dir clean.
-		err1 := bCtx.FinishAndUnregisterEngines(ingest.OptCleanData)
-		if err1 != nil {
-			logutil.DDLLogger().Warn("read index executor unregister engine failed", zap.Error(err1))
-		}
 		return err
 	}
 

@@ -1,0 +1,202 @@
+CREATE TABLE vector_src (id INT PRIMARY KEY, emb VECTOR(3), note VARCHAR(10));
+INSERT INTO vector_src VALUES (1, '[1,2,3]', 'a'), (2, '[0.5,-1,2]', 'b');
+CREATE TABLE vector_dst LIKE vector_src;
+SELECT * FROM vector_src ORDER BY id INTO OUTFILE 'outfile_vector_roundtrip.csv'
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"';
+LOAD DATA LOCAL INFILE 'outfile_vector_roundtrip.csv' INTO TABLE vector_dst
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"';
+SELECT id, emb, note FROM vector_dst ORDER BY id;
+id	emb	note
+1	[1,2,3]	a
+2	[0.5,-1,2]	b
+CREATE TABLE bit_src (id INT PRIMARY KEY, flags BIT(8));
+INSERT INTO bit_src VALUES (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000000');
+CREATE TABLE bit_dst LIKE bit_src;
+SELECT * FROM bit_src ORDER BY id INTO OUTFILE 'outfile_bit_roundtrip.txt';
+LOAD DATA LOCAL INFILE 'outfile_bit_roundtrip.txt' INTO TABLE bit_dst;
+SELECT id, BIN(flags) FROM bit_dst ORDER BY id;
+id	BIN(flags)
+1	1010
+2	1011100
+3	1001
+4	0
+CREATE TABLE bit_multibyte_src (flags BIT(32));
+INSERT INTO bit_multibyte_src VALUES (x'416E0042');
+CREATE TABLE bit_multibyte_dst LIKE bit_multibyte_src;
+SELECT flags FROM bit_multibyte_src INTO OUTFILE 'outfile_bit_multibyte.txt'
+FIELDS ESCAPED BY '!' LINES TERMINATED BY 'n!';
+LOAD DATA LOCAL INFILE 'outfile_bit_multibyte.txt' INTO TABLE bit_multibyte_dst
+FIELDS ESCAPED BY '!' LINES TERMINATED BY 'n!';
+SELECT HEX(flags) FROM bit_multibyte_dst;
+HEX(flags)
+416E0042
+INSERT INTO bit_multibyte_src VALUES (x'41222242');
+SELECT flags FROM bit_multibyte_src WHERE HEX(flags) = '41222242' INTO OUTFILE 'outfile_bit_double_quote.txt'
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
+LOAD DATA LOCAL INFILE 'outfile_bit_double_quote.txt' INTO TABLE bit_multibyte_dst
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '';
+SELECT HEX(flags) FROM bit_multibyte_dst ORDER BY flags;
+HEX(flags)
+41222242
+416E0042
+INSERT INTO vector_src VALUES (3, '[10,2,3]', 'c');
+SELECT emb FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_quoted.txt'
+FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_quoted.txt' INTO TABLE vector_dst
+FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0' (emb) SET id = 3;
+SELECT emb FROM vector_dst WHERE id = 3;
+emb
+[10,2,3]
+INSERT INTO vector_src VALUES (4, '[100,2,3]', 'd');
+SELECT emb FROM vector_src WHERE id = 4 INTO OUTFILE 'outfile_vector_digit_no_escape.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '';
+LOAD DATA LOCAL INFILE 'outfile_vector_digit_no_escape.txt' INTO TABLE vector_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' ESCAPED BY '' (emb) SET id = 4;
+SELECT emb FROM vector_dst WHERE id = 4;
+emb
+[100,2,3]
+SELECT emb FROM vector_src WHERE id = 3 INTO OUTFILE 'outfile_vector_digit_default_escape.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_digit_default_escape.txt' INTO TABLE vector_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' (emb) SET id = 5;
+SELECT emb FROM vector_dst WHERE id = 5;
+emb
+[10,2,3]
+CREATE TABLE vector_line_dst (emb VECTOR(3));
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_enclosure_line.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_vector_enclosure_line.txt' INTO TABLE vector_line_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+row_count
+1
+SELECT emb FROM vector_line_dst;
+emb
+[1,2,3]
+TRUNCATE TABLE vector_line_dst;
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_opening_line_prefix.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0[';
+LOAD DATA LOCAL INFILE 'outfile_vector_opening_line_prefix.txt' INTO TABLE vector_line_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0[';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+row_count
+1
+SELECT emb FROM vector_line_dst;
+emb
+[1,2,3]
+TRUNCATE TABLE vector_line_dst;
+SELECT emb FROM vector_src WHERE id = 1 INTO OUTFILE 'outfile_vector_closing_line_prefix.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0|';
+LOAD DATA LOCAL INFILE 'outfile_vector_closing_line_prefix.txt' INTO TABLE vector_line_dst
+FIELDS OPTIONALLY ENCLOSED BY '0' LINES TERMINATED BY '0|';
+SELECT COUNT(*) AS row_count FROM vector_line_dst;
+row_count
+1
+SELECT emb FROM vector_line_dst;
+emb
+[1,2,3]
+DROP TABLE vector_line_dst;
+INSERT INTO bit_src VALUES (5, x'30');
+TRUNCATE TABLE bit_dst;
+SELECT id, flags FROM bit_src WHERE id IN (4, 5) ORDER BY id INTO OUTFILE 'outfile_bit_quoted.txt'
+FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_quoted.txt' INTO TABLE bit_dst
+FIELDS ENCLOSED BY '"' LINES TERMINATED BY '0';
+SELECT id, LPAD(HEX(flags), 2, '0') AS flags_hex FROM bit_dst ORDER BY id;
+id	flags_hex
+4	00
+5	30
+INSERT INTO bit_src VALUES (6, x'4E'), (7, x'41'), (8, NULL);
+SELECT * FROM bit_src WHERE id BETWEEN 6 AND 8 ORDER BY id INTO OUTFILE 'outfile_bit_null_enclosure_required.txt'
+FIELDS ENCLOSED BY 'N';
+LOAD DATA LOCAL INFILE 'outfile_bit_null_enclosure_required.txt' INTO TABLE bit_dst
+FIELDS ENCLOSED BY 'N';
+SELECT id, HEX(flags) FROM bit_dst WHERE id BETWEEN 6 AND 8 ORDER BY id;
+id	HEX(flags)
+6	4E
+7	41
+8	NULL
+DELETE FROM bit_dst WHERE id BETWEEN 6 AND 8;
+SELECT * FROM bit_src WHERE id BETWEEN 6 AND 8 ORDER BY id INTO OUTFILE 'outfile_bit_null_enclosure_optional.txt'
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+LOAD DATA LOCAL INFILE 'outfile_bit_null_enclosure_optional.txt' INTO TABLE bit_dst
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+SELECT id, HEX(flags) FROM bit_dst WHERE id BETWEEN 6 AND 8 ORDER BY id;
+id	HEX(flags)
+6	4E
+7	41
+8	NULL
+CREATE TABLE bit_null_word (id INT PRIMARY KEY, flags BIT(32));
+INSERT INTO bit_null_word VALUES (1, x'4E554C4C'), (2, x'4E554C58'), (3, NULL);
+SELECT * FROM bit_null_word ORDER BY id INTO OUTFILE 'outfile_bit_null_word.txt'
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+TRUNCATE TABLE bit_null_word;
+LOAD DATA LOCAL INFILE 'outfile_bit_null_word.txt' INTO TABLE bit_null_word
+FIELDS OPTIONALLY ENCLOSED BY 'N';
+SELECT id, HEX(flags) FROM bit_null_word ORDER BY id;
+id	HEX(flags)
+1	4E554C4C
+2	4E554C58
+3	NULL
+DROP TABLE bit_null_word;
+CREATE TABLE bit_enclosure (id INT AUTO_INCREMENT PRIMARY KEY, opt_flags BIT(16), required_flags BIT(24));
+INSERT INTO bit_enclosure (opt_flags, required_flags) VALUES (x'4130', x'413042'), (x'4100', x'410042');
+SELECT opt_flags FROM bit_enclosure WHERE id <= 2 ORDER BY id INTO OUTFILE 'outfile_bit_digit_optional.txt'
+FIELDS OPTIONALLY ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_digit_optional.txt' INTO TABLE bit_enclosure
+FIELDS OPTIONALLY ENCLOSED BY '0' (opt_flags);
+SELECT HEX(opt_flags) FROM bit_enclosure WHERE id > 2 ORDER BY id;
+HEX(opt_flags)
+4130
+4100
+SELECT required_flags FROM bit_enclosure WHERE id <= 2 ORDER BY id INTO OUTFILE 'outfile_bit_digit_required.txt'
+FIELDS ENCLOSED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_digit_required.txt' INTO TABLE bit_enclosure
+FIELDS ENCLOSED BY '0' (required_flags);
+SELECT HEX(required_flags) FROM bit_enclosure WHERE id > 4 ORDER BY id;
+HEX(required_flags)
+413042
+410042
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_line.txt'
+FIELDS ESCAPED BY '!' LINES TERMINATED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_line.txt' INTO TABLE bit_enclosure
+FIELDS ESCAPED BY '!' LINES TERMINATED BY '!' (required_flags) SET id = 10;
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_field.txt'
+FIELDS TERMINATED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_field.txt' INTO TABLE bit_enclosure
+FIELDS TERMINATED BY '!' ESCAPED BY '!' (required_flags) SET id = 11;
+SELECT id, HEX(required_flags) FROM bit_enclosure WHERE id IN (10, 11) ORDER BY id;
+id	HEX(required_flags)
+10	410042
+11	410042
+INSERT INTO bit_enclosure (id, opt_flags) VALUES (12, x'0041');
+SELECT opt_flags FROM bit_enclosure WHERE id = 12 INTO OUTFILE 'outfile_bit_escape_enclosure.txt'
+FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_enclosure.txt' INTO TABLE bit_enclosure
+FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!' (opt_flags) SET id = 13;
+SELECT LPAD(HEX(opt_flags), 4, '0') AS flags_hex FROM bit_enclosure WHERE id = 13;
+flags_hex
+0041
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_suffix_line.txt'
+FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_suffix_line.txt' INTO TABLE bit_enclosure
+FIELDS OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!' LINES TERMINATED BY '0' (required_flags) SET id = 14;
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_escape_suffix_field.txt'
+FIELDS TERMINATED BY '0' OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_escape_suffix_field.txt' INTO TABLE bit_enclosure
+FIELDS TERMINATED BY '0' OPTIONALLY ENCLOSED BY '!' ESCAPED BY '!' (required_flags) SET id = 15;
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_quoted_escape_line.txt'
+FIELDS ENCLOSED BY '!' ESCAPED BY '!' LINES TERMINATED BY '0';
+LOAD DATA LOCAL INFILE 'outfile_bit_quoted_escape_line.txt' INTO TABLE bit_enclosure
+FIELDS ENCLOSED BY '!' ESCAPED BY '!' LINES TERMINATED BY '0' (required_flags) SET id = 16;
+SELECT required_flags FROM bit_enclosure WHERE id = 2 INTO OUTFILE 'outfile_bit_quoted_escape_field.txt'
+FIELDS TERMINATED BY '0' ENCLOSED BY '!' ESCAPED BY '!';
+LOAD DATA LOCAL INFILE 'outfile_bit_quoted_escape_field.txt' INTO TABLE bit_enclosure
+FIELDS TERMINATED BY '0' ENCLOSED BY '!' ESCAPED BY '!' (required_flags) SET id = 17;
+SELECT id, HEX(required_flags) FROM bit_enclosure WHERE id BETWEEN 14 AND 17 ORDER BY id;
+id	HEX(required_flags)
+14	410042
+15	410042
+16	410042
+17	410042
+DROP TABLE vector_dst, vector_src, bit_dst, bit_src, bit_multibyte_src, bit_multibyte_dst, bit_enclosure;

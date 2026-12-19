@@ -825,6 +825,15 @@ func TestRootRuntimeStats(t *testing.T) {
 		require.Zero(t, zeroRows.Rows)
 	})
 
+	t.Run("index join range rows", func(t *testing.T) {
+		coll := NewRuntimeStatsColl(nil)
+		coll.RecordIndexJoinRangeRows(1, 3)
+		coll.RecordIndexJoinRangeRows(1, 5)
+		require.Equal(t, int64(8), coll.GetIndexJoinRangeRows(1))
+		require.Zero(t, coll.GetIndexJoinRangeRows(2))
+		require.Zero(t, NewRuntimeStatsColl(coll).GetIndexJoinRangeRows(1))
+	})
+
 	t.Run("joined rows across workers and opens", func(t *testing.T) {
 		coll := NewRuntimeStatsColl(nil)
 		_, found := coll.GetRootJoinedRows(1)

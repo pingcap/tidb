@@ -15,7 +15,7 @@
 package domain
 
 import (
-	"github.com/pingcap/tidb/pkg/statistics/handle"
+	"github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
 )
 
@@ -30,7 +30,7 @@ func GetDomain(ctx contextutil.ValueStoreContext) *Domain {
 }
 
 // GetAnalyzeStatsHandle returns the stats handle that ANALYZE uses in the session.
-func GetAnalyzeStatsHandle(ctx contextutil.ValueStoreContext) *handle.AnalyzeHandle {
+func GetAnalyzeStatsHandle(ctx contextutil.ValueStoreContext) *analyze.Handle {
 	h := GetDomain(ctx).StatsHandle()
 	if h == nil {
 		return nil

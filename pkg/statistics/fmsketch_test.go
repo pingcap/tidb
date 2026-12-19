@@ -287,7 +287,7 @@ func SubTestSampledNDV() func(*testing.T) {
 		}
 		sketch := newSampledFMSketch(&tipb.FMSketch{Hashset: singles}, ndvCounts{rows: 3000, samples: 15})
 		collector := &SampleCollector{Samples: distinct, FMSketch: sketch, Count: 3000, Unique: true}
-		hist, _, err := BuildHistAndTopN(mock.NewContext(), 256, 0, 1, collector, types.NewFieldType(mysql.TypeLonglong), true, nil)
+		hist, _, err := BuildHistAndTopN(mock.NewContext(), HistogramOptions{NumBuckets: 256, AllowBucketReduction: true}, 1, collector, types.NewFieldType(mysql.TypeLonglong), true, nil)
 		require.NoError(t, err)
 		require.Equal(t, int64(3000), hist.NDV)
 	}

@@ -267,6 +267,11 @@ func (pe JSONPathExpression) CouldMatchMultipleValues() bool {
 	return pe.flags.containsAnyAsterisk() || pe.flags.containsAnyRange()
 }
 
+// ContainsRecursiveDescent reports whether the path has a ** leg.
+func (pe JSONPathExpression) ContainsRecursiveDescent() bool {
+	return pe.flags&jsonPathExpressionContainsDoubleAsterisk != 0
+}
+
 type jsonPathStream struct {
 	pathExpr []rune
 	pos      int

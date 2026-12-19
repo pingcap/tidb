@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -454,6 +455,351 @@ func (s *tableRestoreSuite) TestRestoreEngineFailed() {
 	// open engine failed after write rows failed, should return write rows error
 	_, err = s.tr.preprocessEngine(ctx, rc, openedIdxEngine, 0, cp.Engines[0])
 	require.Equal(s.T(), "mock write rows failed", err.Error())
+}
+
+func (s *tableRestoreSuite) TestCanceledPendingChunkCheckpoints() {
+	t := s.T()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	backendObj := mock.NewMockBackend(ctrl)
+	dataWriter := mock.NewMockEngineWriter(ctrl)
+	indexWriter := mock.NewMockEngineWriter(ctrl)
+	dataFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	indexFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	var closed atomic.Int32
+	var flushed atomic.Bool
+	// Chunk workers check dataFlushStatus first (short-circuiting before indexFlushStatus),
+	// whereas the producer's backlog poll checks indexFlushStatus first. Triggering cancel
+	// inside indexFlushStatus guarantees cancellation happens only after the producer is
+	// actively draining the 32-chunk backlog, avoiding a race with ChunkLoop's ctx.Done check.
+	dataFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		return flushed.Load()
+	}).AnyTimes()
+	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		// With RegionConcurrency=1, 66 closes guarantees chunks 0..31 have finished
+		// appending to flushPendingChunks and recycled the worker before chunk 32 closes.
+		if closed.Load() < 66 {
+			return false
+		}
+		if flushed.CompareAndSwap(false, true) {
+			cancel()
+			// Allow a canceled receiver to exit before publishing the backlog.
+			time.Sleep(100 * time.Millisecond)
+		}
+		return true
+	}).AnyTimes()
+	for _, w := range []*mock.MockEngineWriter{dataWriter, indexWriter} {
+		w.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		w.EXPECT().IsSynced().Return(false).AnyTimes()
+	}
+	dataWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return dataFlushStatus, nil
+	}).AnyTimes()
+	indexWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return indexFlushStatus, nil
+	}).AnyTimes()
+	_, indexUUID := backend.MakeUUID(s.tr.tableName, common.IndexEngineID)
+	backendObj.EXPECT().OpenEngine(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), indexUUID).Return(indexWriter, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(dataWriter, nil).AnyTimes()
+	rc := &Controller{
+		cfg: s.cfg, pauser: DeliverPauser, store: s.store,
+		ioWorkers: worker.NewPool(ctx, 1, "io"), regionWorkers: worker.NewPool(ctx, 1, "region"),
+		engineMgr: backend.MakeEngineManager(backendObj), encBuilder: tidb.NewEncodingBuilder(),
+		saveCpCh: make(chan saveCp, 256),
+	}
+	cp := &checkpoints.EngineCheckpoint{Status: checkpoints.CheckpointStatusLoaded}
+	for i := range 36 {
+		path := fmt.Sprintf("cancel-%d.sql", i)
+		require.NoError(t, s.store.WriteFile(ctx, path, []byte("INSERT INTO `table` VALUES (1, 2, 3);")))
+		cp.Chunks = append(cp.Chunks, &checkpoints.ChunkCheckpoint{
+			Key:      checkpoints.ChunkCheckpointKey{Path: path},
+			FileMeta: mydump.SourceFileMeta{Path: path, Type: mydump.SourceTypeSQL, FileSize: 37, RealSize: 37},
+			Chunk:    mydump.Chunk{EndOffset: 37, PrevRowIDMax: int64(i), RowIDMax: int64(i + 1)},
+		})
+	}
+	indexEngine, err := rc.engineMgr.OpenEngine(ctx, nil, s.tr.tableName, -1)
+	require.NoError(t, err)
+	_, err = s.tr.preprocessEngine(ctx, rc, indexEngine, 0, cp)
+	require.ErrorIs(t, err, context.Canceled)
+	// Each queued chunk saves both its auto-ID base and its position.
+	require.GreaterOrEqual(t, len(rc.saveCpCh), 64)
+	saved := make(map[string]bool)
+	for len(rc.saveCpCh) > 0 {
+		if merger, ok := (<-rc.saveCpCh).merger.(*checkpoints.ChunkCheckpointMerger); ok {
+			saved[merger.Key.Path] = true
+		}
+	}
+	for i := range 32 {
+		require.True(t, saved[fmt.Sprintf("cancel-%d.sql", i)])
+	}
+}
+
+func (s *tableRestoreSuite) TestImportTablesCanceledWhileSubmitting() {
+	t := s.T()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ctrl := gomock.NewController(t)
+	backendObj := mock.NewMockBackend(ctrl)
+	dataWriter := mock.NewMockEngineWriter(ctrl)
+	indexWriter := mock.NewMockEngineWriter(ctrl)
+	dataFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	indexFlushStatus := mock.NewMockChunkFlushStatus(ctrl)
+	var closed atomic.Int32
+	var flushed atomic.Bool
+	waitFinishedCh := make(chan struct{})
+	// Trigger cancel from the producer's backlog poll (indexFlushStatus) so all 32 queued
+	// chunks are published before ChunkLoop can observe cancellation.
+	dataFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		return flushed.Load()
+	}).AnyTimes()
+	indexFlushStatus.EXPECT().Flushed().DoAndReturn(func() bool {
+		// With RegionConcurrency=1, 66 closes guarantees chunks 0..31 are already in
+		// flushPendingChunks before cancellation triggers during the producer's poll.
+		if closed.Load() < 66 {
+			return false
+		}
+		if flushed.CompareAndSwap(false, true) {
+			cancel()
+			// If importTables returns before joining table workers, waitCheckpointFinish
+			// closes saveCpCh and waitFinishedCh immediately, exposing the send-on-closed panic.
+			select {
+			case <-waitFinishedCh:
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		return true
+	}).AnyTimes()
+	for _, w := range []*mock.MockEngineWriter{dataWriter, indexWriter} {
+		w.EXPECT().AppendRows(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		w.EXPECT().IsSynced().Return(false).AnyTimes()
+	}
+	dataWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return dataFlushStatus, nil
+	}).AnyTimes()
+	indexWriter.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) (common.ChunkFlushStatus, error) {
+		closed.Add(1)
+		return indexFlushStatus, nil
+	}).AnyTimes()
+	_, indexUUID := backend.MakeUUID(common.UniqueTable("db", "table"), common.IndexEngineID)
+	backendObj.EXPECT().OpenEngine(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), indexUUID).Return(indexWriter, nil).AnyTimes()
+	backendObj.EXPECT().LocalWriter(gomock.Any(), gomock.Any(), gomock.Any()).Return(dataWriter, nil).AnyTimes()
+
+	cfg := config.NewConfig()
+	cfg.TikvImporter.Backend = config.BackendTiDB
+	cfg.Checkpoint.Enable = true
+	cfg.App.IndexConcurrency = 1
+	cfg.App.TableConcurrency = 1
+	cfg.App.RegionConcurrency = 1
+	cfg.App.IOConcurrency = 1
+
+	tableMeta3 := *s.tableMeta2
+	tableMeta3.Name = "table3"
+	dbInfo := &importdef.DBInfo{
+		Name: s.dbInfo.Name,
+		Tables: map[string]*importdef.TableInfo{
+			"table":  s.dbInfo.Tables["table"],
+			"table2": s.dbInfo.Tables["table2"],
+			"table3": {Name: "table3", DB: "db", Core: s.dbInfo.Tables["table2"].Core},
+		},
+	}
+	dbMetas := []*mydump.MDDatabaseMeta{{
+		Name:   "db",
+		Tables: []*mydump.MDTableMeta{s.tableMeta, s.tableMeta2, &tableMeta3},
+	}}
+
+	cpBaseStore, err := objstore.NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	cpStore := &contextAwareStorage{Storage: cpBaseStore, taskCtx: ctx}
+	cpDB, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(ctx, "file://cp", cpStore, "cp.pb")
+	require.NoError(t, err)
+	require.NoError(t, cpDB.Initialize(ctx, cfg, map[string]*importdef.DBInfo{"db": dbInfo}))
+
+	chunks := make([]*checkpoints.ChunkCheckpoint, 0, 36)
+	for i := range 36 {
+		path := fmt.Sprintf("submit-cancel-%02d.sql", i)
+		require.NoError(t, s.store.WriteFile(context.Background(), path, []byte("INSERT INTO `table` VALUES (1, 2, 3);")))
+		chunks = append(chunks, &checkpoints.ChunkCheckpoint{
+			Key:      checkpoints.ChunkCheckpointKey{Path: path},
+			FileMeta: mydump.SourceFileMeta{Path: path, Type: mydump.SourceTypeSQL, FileSize: 37, RealSize: 37},
+			Chunk:    mydump.Chunk{EndOffset: 37, PrevRowIDMax: int64(i), RowIDMax: int64(i + 1)},
+		})
+	}
+	for _, tblName := range []string{"table", "table2", "table3"} {
+		fullName := common.UniqueTable("db", tblName)
+		engCps := map[int32]*checkpoints.EngineCheckpoint{
+			common.IndexEngineID: {Status: checkpoints.CheckpointStatusLoaded},
+			0:                    {Status: checkpoints.CheckpointStatusLoaded, Chunks: chunks},
+		}
+		require.NoError(t, cpDB.InsertEngineCheckpoints(ctx, fullName, engCps))
+	}
+
+	progress.BroadcastInitProgress(dbMetas)
+	rc := &Controller{
+		taskCtx:        ctx,
+		cfg:            cfg,
+		dbMetas:        dbMetas,
+		dbInfos:        map[string]*importdef.DBInfo{"db": dbInfo},
+		tableWorkers:   worker.NewPool(ctx, 1, "table"),
+		indexWorkers:   worker.NewPool(ctx, 1, "index"),
+		regionWorkers:  worker.NewPool(ctx, 1, "region"),
+		ioWorkers:      worker.NewPool(ctx, 1, "io"),
+		pauser:         DeliverPauser,
+		store:          s.store,
+		engineMgr:      backend.MakeEngineManager(backendObj),
+		backend:        backendObj,
+		errorSummaries: makeErrorSummaries(log.L()),
+		checkpointsDB:  cpDB,
+		saveCpCh:       make(chan saveCp),
+		metaMgrBuilder: noopMetaMgrBuilder{},
+		errorMgr:       errormanager.New(nil, cfg, log.L()),
+		encBuilder:     tidb.NewEncodingBuilder(),
+	}
+	rc.checkpointsWg.Add(1)
+	go rc.listenCheckpointUpdates(log.L())
+
+	err = rc.importTables(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	rc.waitCheckpointFinish()
+	close(waitFinishedCh)
+	require.Greater(t, cpStore.writesAfterCancel.Load(), int32(0))
+
+	// Reopen from storage to verify updates were persisted, not only mutated in memory.
+	reopened, err := checkpoints.NewFileCheckpointsDBWithExstorageFileName(context.Background(), "file://cp", cpBaseStore, "cp.pb")
+	require.NoError(t, err)
+	savedTableCp, err := reopened.Get(context.Background(), common.UniqueTable("db", "table"))
+	require.NoError(t, err)
+	savedPaths := make(map[string]int64, len(savedTableCp.Engines[0].Chunks))
+	for _, chunk := range savedTableCp.Engines[0].Chunks {
+		savedPaths[chunk.Key.Path] = chunk.Chunk.Offset
+	}
+	for i := range 32 {
+		require.Equal(t, int64(37), savedPaths[fmt.Sprintf("submit-cancel-%02d.sql", i)])
+	}
+}
+
+type contextAwareStorage struct {
+	storeapi.Storage
+	taskCtx           context.Context
+	writesAfterCancel atomic.Int32
+}
+
+func (s *contextAwareStorage) WriteFile(ctx context.Context, name string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.Storage.WriteFile(ctx, name, data); err != nil {
+		return err
+	}
+	if s.taskCtx != nil && s.taskCtx.Err() != nil {
+		s.writesAfterCancel.Add(1)
+	}
+	return nil
+}
+
+func (s *tableRestoreSuite) TestCheckpointUpdateAfterCancelWithMySQLBackend() {
+	t := s.T()
+
+	// 1. Verify MySQLCheckpointsDB.Update succeeds when taskCtx is canceled before draining.
+	db, mockDB, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mockDB.ExpectExec("CREATE DATABASE IF NOT EXISTS `cp_schema`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameTask + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameEngine + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mockDB.ExpectExec("CREATE TABLE IF NOT EXISTS `cp_schema`\\.`" + checkpoints.CheckpointTableNameChunk + "`").WillReturnResult(sqlmock.NewResult(0, 0))
+
+	cpDB, err := checkpoints.NewMySQLCheckpointsDB(context.Background(), db, "cp_schema")
+	require.NoError(t, err)
+
+	mockDB.ExpectBegin()
+	chunkStmt := mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameChunk + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameTable + "`")
+	mockDB.ExpectPrepare("UPDATE `cp_schema`\\.`" + checkpoints.CheckpointTableNameEngine + "`")
+	chunkStmt.ExpectExec().
+		WithArgs(int64(37), int64(37), int64(1), uint64(0), uint64(0), uint64(0), []byte("null"), "`db`.`table`", int32(0), "chunk-1.sql", int64(0)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mockDB.ExpectCommit()
+
+	taskCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tableName := common.UniqueTable("db", "table")
+	progress.BroadcastInitProgress([]*mydump.MDDatabaseMeta{{
+		Name:   "db",
+		Tables: []*mydump.MDTableMeta{s.tableMeta},
+	}})
+	progress.BroadcastTableCheckpoint(tableName, &checkpoints.TableCheckpoint{
+		Engines: map[int32]*checkpoints.EngineCheckpoint{
+			0: {
+				Chunks: []*checkpoints.ChunkCheckpoint{{
+					Key: checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+				}},
+			},
+		},
+	})
+	rc := &Controller{
+		taskCtx:       taskCtx,
+		checkpointsDB: cpDB,
+		saveCpCh:      make(chan saveCp, 4),
+	}
+	rc.checkpointsWg.Add(1)
+	go rc.listenCheckpointUpdates(log.L())
+
+	waitCh := make(chan error, 1)
+	rc.saveCpCh <- saveCp{
+		tableName: "`db`.`table`",
+		merger: &checkpoints.ChunkCheckpointMerger{
+			EngineID: 0,
+			Key:      checkpoints.ChunkCheckpointKey{Path: "chunk-1.sql", Offset: 0},
+			Pos:      37,
+			RealPos:  37,
+			RowID:    1,
+		},
+		waitCh: waitCh,
+	}
+	require.NoError(t, <-waitCh)
+	rc.waitCheckpointFinish()
+	require.NoError(t, mockDB.ExpectationsWereMet())
+
+	// 2. Verify newCheckpointUpdateContext preserves context values and enforces a bounded grace timeout.
+	type ctxKey struct{}
+	parentWithVal, cancelParent := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep"))
+	uCtx, cancelUpdate := newCheckpointUpdateContext(parentWithVal, 50*time.Millisecond)
+	defer cancelUpdate()
+	require.Equal(t, "keep", uCtx.Value(ctxKey{}))
+	require.NoError(t, uCtx.Err())
+
+	cancelParent()
+	// Still live immediately after parent cancellation, then bounded by grace timeout.
+	require.Eventually(t, func() bool {
+		return uCtx.Err() != nil
+	}, time.Second, 5*time.Millisecond)
+	require.ErrorIs(t, uCtx.Err(), context.Canceled)
+
+	// Already-canceled parent returns a bounded timeout context immediately.
+	preCanceled, cancelPre := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "keep2"))
+	cancelPre()
+	uCtx2, cancelUpdate2 := newCheckpointUpdateContext(preCanceled, 50*time.Millisecond)
+	defer cancelUpdate2()
+	require.Equal(t, "keep2", uCtx2.Value(ctxKey{}))
+	require.NoError(t, uCtx2.Err())
+	_, hasDeadline := uCtx2.Deadline()
+	require.True(t, hasDeadline)
+	require.Eventually(t, func() bool {
+		return uCtx2.Err() != nil
+	}, time.Second, 5*time.Millisecond)
+	require.ErrorIs(t, uCtx2.Err(), context.DeadlineExceeded)
 }
 
 func (s *tableRestoreSuite) TestPopulateChunksCSVHeader() {

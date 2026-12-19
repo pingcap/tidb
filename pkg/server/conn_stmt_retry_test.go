@@ -372,13 +372,14 @@ func TestTextFallbackReusesWarningBuffer(t *testing.T) {
 func TestLoadDataLocalRetrySafety(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	for _, tt := range []struct {
-		name   string
-		local  bool
-		err    error
-		action sessiontxn.StmtErrorAction
+		name     string
+		local    bool
+		readLoop bool
+		err      error
+		action   sessiontxn.StmtErrorAction
 	}{
 		{name: "transaction retry", local: true, err: errors.New("execution failed"), action: sessiontxn.StmtActionRetryReady},
-		{name: "TiFlash fallback", local: true, err: storeerr.ErrTiFlashServerTimeout, action: sessiontxn.StmtActionNoIdea},
+		{name: "TiFlash fallback", local: true, readLoop: true, err: storeerr.ErrTiFlashServerTimeout, action: sessiontxn.StmtActionNoIdea},
 		{name: "server file", err: errors.New("execution failed"), action: sessiontxn.StmtActionNoIdea},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -388,15 +389,26 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			vars.TxnManager = &stmtAttemptTxnManager{onError: func(context.Context, sessiontxn.StmtErrorHandlePoint, error) (sessiontxn.StmtErrorAction, error) {
 				return tt.action, nil
 			}}
-			// The client terminates its file response with an empty packet, after
-			// the server sends the sequence-0 local-infile request.
-			input := &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{0, 0, 0, 1})}
+			// Upload contents may begin with a command byte. The failed upload
+			// must drain through the empty terminator while preserving the next
+			// command, even when the background reader is enabled.
+			input := &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{
+				2, 0, 0, 1, mysql.ComQuery, 'x',
+				0, 0, 0, 2,
+				1, 0, 0, 0, mysql.ComPing,
+			})}
+			buffered := serverutil.NewBufferedReadConn(input)
 			var output bytes.Buffer
 			cc := &clientConn{
 				capability: mysql.ClientLocalFiles,
 				alloc:      arena.NewAllocator(1024),
 				chunkAlloc: chunk.NewAllocator(),
-				pkt:        packetio.New(serverutil.NewBufferedReadConn(input)),
+				pkt:        packetio.New(buffered),
+			}
+			if tt.readLoop {
+				cc.bufReadConn = buffered
+				cc.pkt.StartReadLoop()
+				t.Cleanup(func() { _ = buffered.Close() })
 			}
 			cc.pkt.SetBufWriter(bufio.NewWriter(&output))
 			attempts := 0
@@ -427,6 +439,10 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			require.Nil(t, se.Value(executor.LoadDataReaderBuilderKey))
 			if tt.local {
 				require.Equal(t, append([]byte{9, 0, 0, 0, mysql.LocalInFileHeader}, []byte("file.csv")...), output.Bytes())
+				cc.pkt.SetSequence(0)
+				next, err := cc.readCommand()
+				require.NoError(t, err)
+				require.Equal(t, packetio.Command{Type: mysql.ComPing, Data: []byte{}}, next)
 			} else {
 				require.Empty(t, output.Bytes())
 			}

@@ -33,13 +33,12 @@ import (
 // not sum per-task sort costs or multiply merged rows by task concurrency.
 // Missing evidence contributes zero without proving that no work occurred;
 // partial results remain calibration-Incomplete, while invalid evidence fails
-// the calculation. Every supported flat-plan occurrence adds one OperatorNum,
+// the calculation. Every supported MPP occurrence adds one OperatorNum,
 // even if its other units are zero, regardless of the number of MPP tasks.
 //
 // MPP operator units belong to TiFlash. The TiDB TableReader separately collects
-// its subtree's scan bytes once and attributes them to TiFlash; its own operator
-// count remains TiDB work. Statement frontend and write units keep their existing
-// ownership and are not charged again at each MPP operator.
+// its subtree's scan bytes once and attributes them to TiFlash. Statement frontend
+// and write units keep their existing ownership.
 func statementRUOperatorRunsAtMPP(operator *plannercore.FlatOperator) bool {
 	return !operator.IsRoot && operator.StoreType == kv.TiFlash && operator.ReqType == physicalop.MPP
 }

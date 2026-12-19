@@ -144,14 +144,7 @@ func (ctx *Context) HandleErrorWithAlias(internalErr error, err error, warnErr e
 		return nil
 	}
 
-	internalErr = errors.Cause(internalErr)
-
-	e, ok := internalErr.(*errors.Error)
-	if !ok {
-		return err
-	}
-
-	eg, ok := errGroupMap[e.Code()]
+	eg, ok := GroupForError(internalErr)
 	if !ok {
 		return err
 	}
@@ -165,6 +158,16 @@ func (ctx *Context) HandleErrorWithAlias(internalErr error, err error, warnErr e
 	}
 
 	return nil
+}
+
+// GroupForError returns the SQL error group, if the error has a configurable level.
+func GroupForError(err error) (ErrGroup, bool) {
+	e, ok := errors.Cause(err).(*errors.Error)
+	if !ok {
+		return 0, false
+	}
+	group, ok := errGroupMap[e.Code()]
+	return group, ok
 }
 
 // NewContext creates an error context to handle the errors and warnings

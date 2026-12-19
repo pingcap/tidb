@@ -11,7 +11,7 @@
 * [Detailed Design](#detailed-design)
     * [Current Implementation](#current-implementation)
     * [Introducing a New Task Type for Stats Maintenance](#introducing-a-new-task-type-for-stats-maintenance)
-    * [Limit `ANALYZE` Resource Usage by Default](#limit-analyze-resource-usage-by-default)
+    * [Limit `ANALYZE` Resource Usage on Demand](#limit-analyze-resource-usage-on-demand)
 * [Test Design](#test-design)
     * [Functional Tests](#functional-tests)
     * [Scenario Tests](#scenario-tests)
@@ -25,7 +25,7 @@
 
 ## Introduction
 
-This document proposes introducing a new internal task type for stats maintenance work other than `ANALYZE`, so that `ANALYZE` requests can be integrated into Resource Control separately. It also proposes enabling background throttling for `ANALYZE` by default without setting a fixed `UTILIZATION_LIMIT`.
+This document proposes introducing a new internal task type for stats maintenance work other than `ANALYZE`, so that `ANALYZE` requests can be integrated into Resource Control separately. Background throttling for `ANALYZE` is opt-in: it is not enabled by default, and users who need it can add `stats` to the default background `TASK_TYPES` without setting a fixed `UTILIZATION_LIMIT`.
 
 ## Motivation
 
@@ -125,28 +125,38 @@ func ExecRows(sctx sessionctx.Context, sql string, args ...any) (rows []chunk.Ro
 
 **`ANALYZE` requests remain unchanged and continue to use the existing `stats` task type.**
 
-### Limit `ANALYZE` Resource Usage by Default
+### Limit `ANALYZE` Resource Usage on Demand
 
-Currently, `ANALYZE` resource usage is not limited by default. However, we should generally enforce an upper bound for it. `ANALYZE` is not latency-sensitive, so delaying an `ANALYZE` request for a short period of time is acceptable. This is especially reasonable for auto-analyze, whose default statement timeout is 12 hours.
+`ANALYZE` resource usage is not limited by default. Users who need an upper bound for it can enable background throttling. `ANALYZE` is not latency-sensitive, so delaying an `ANALYZE` request for a short period of time is acceptable. This is especially reasonable for auto-analyze, whose default statement timeout is 12 hours.
 
 Even for manually triggered `ANALYZE` statements, foreground user queries should always take priority. Statistics are collected only to improve query optimization and better serve user queries. Therefore, statistics collection should not negatively impact user query execution.
 
-Based on this reasoning, this design enables background resource limiting for `ANALYZE` by default by adding `stats` to the default background `TASK_TYPES`, while keeping `UTILIZATION_LIMIT` unset. We should rely on TiKV's `bg-cpu-throttle-threshold` and `fg-cpu-throttle-threshold` instead of setting a fixed utilization limit from TiDB.
+To enable it, add `stats` to the background `TASK_TYPES` of the `default` resource group and keep `UTILIZATION_LIMIT` unset. TiKV's `bg-cpu-throttle-threshold` and `fg-cpu-throttle-threshold` then decide the budget, instead of a fixed utilization limit from TiDB:
 
-With the current TiKV defaults, background throttling starts when CPU utilization exceeds `60.0%` and linearly tightens until `70.0%`, where the background CPU budget reaches its minimum floor. This is a better fit for `ANALYZE` than a fixed low `UTILIZATION_LIMIT`: it allows `ANALYZE` to use available resources when the node is not busy, but quickly reduces its budget when foreground workload pressure rises.
+```sql
+ALTER RESOURCE GROUP `default` BACKGROUND=(TASK_TYPES='stats');
+```
+
+With the current TiKV defaults, background throttling starts when CPU utilization exceeds `60.0%` and linearly tightens until `70.0%`, where the background CPU budget reaches its minimum floor. This is a better fit for `ANALYZE` than a fixed low `UTILIZATION_LIMIT`, because the budget follows the CPU pressure of the node instead of a fixed cap.
 
 The following [threshold flow](https://editor.plantuml.com/uml/ZLB1JiCm3BtdAtpi3lk15SG44a8QI0WDxcdhjDRIk4eSfF7rEDa4azY1InGxp-yzszaciL7ox8sGU8I7rtVOJn7Jn7v8u3Z2lUqFO-GS1jZRT4Z6r1gpUK6RSaJOq-wZ5cOXJrzMY4Dh33beIlRc5hfntIzvBLDaKPLoEIdShK0c3D0SCQqCm6Q7k9GKkEmzTB_INHv6bBPWBWn9CGIz3P0JWlsqv6sdRIWzvzXZQWrwVMa25_eVI-3-wqZrdYcWZVweh4FkiTgxwaonJpHE6Eiq5cMiyvdHXWHUe-jbbmwLuksayWSAmbLwfa1pdi5vvdYMVUI8P_2Y7M5VTb3d8lQ0cYEE9CUg5WPovdJg9danMmtq1tm3) summarizes the core idea:
 
 ![](https://img.plantuml.biz/plantuml/png/ZLB1JiCm3BtdAtpi3lk15SG44a8QI0WDxcdhjDRIk4eSfF7rEDa4azY1InGxp-yzszaciL7ox8sGU8I7rtVOJn7Jn7v8u3Z2lUqFO-GS1jZRT4Z6r1gpUK6RSaJOq-wZ5cOXJrzMY4Dh33beIlRc5hfntIzvBLDaKPLoEIdShK0c3D0SCQqCm6Q7k9GKkEmzTB_INHv6bBPWBWn9CGIz3P0JWlsqv6sdRIWzvzXZQWrwVMa25_eVI-3-wqZrdYcWZVweh4FkiTgxwaonJpHE6Eiq5cMiyvdHXWHUe-jbbmwLuksayWSAmbLwfa1pdi5vvdYMVUI8P_2Y7M5VTb3d8lQ0cYEE9CUg5WPovdJg9danMmtq1tm3)
 
-That said, we still need more testing to understand the typical CPU usage pattern during table analysis. **If the default behavior needs adjustment, it should be tuned through the TiKV CPU throttle thresholds rather than by setting a low `UTILIZATION_LIMIT` for `ANALYZE`.**
+**If the throttling behavior needs adjustment, it should be tuned through the TiKV CPU throttle thresholds rather than by setting a low `UTILIZATION_LIMIT` for `ANALYZE`.**
+
+#### Why It Is Not Enabled by Default
+
+An earlier version of this design added `stats` to the default background `TASK_TYPES` in newly created clusters. That default was removed after [#74182](https://github.com/pingcap/tidb/issues/74182). In a release performance test, a freshly restored cluster ran `ANALYZE` with no foreground traffic, and `ANALYZE` took about 2.2x to 2.4x longer. Setting `BACKGROUND=NULL` restored the previous duration.
+
+TiKV measures CPU pressure with the CPU usage of the whole process, which includes the CPU used by `ANALYZE` itself. A concurrent `ANALYZE` can therefore push CPU utilization above `bg-cpu-throttle-threshold` and lower its own budget toward the minimum floor, even when there is no foreground workload to protect. Importing or restoring data and then analyzing all tables is a common way to start using a new cluster, so the default would slow down a common path.
 
 ## Test Design
 
 ### Functional Tests
 
 - Ensure that the new task type does not affect the existing background throttling behavior.
-- Ensure that `ANALYZE` requests are throttled by default in newly created clusters when `stats` is added to the default background `TASK_TYPES`.
+- Ensure that newly created clusters do not add `stats` to the default background `TASK_TYPES`, and that `ANALYZE` requests are throttled after users add it.
 
 ### Scenario Tests
 
@@ -162,7 +172,7 @@ The two primary metrics we should focus on are:
 ### Compatibility Tests
 
 - The main risk is upgrade compatibility. We should verify that existing settings are preserved after an upgrade and that background throttling continues to work as expected.
-- For upgraded clusters, if background throttling was not previously configured, the new default background `TASK_TYPES` change should not be applied. The default should only take effect for newly created clusters.
+- Clusters that were bootstrapped by a version that added `stats` by default keep `TASK_TYPES='stats'` after an upgrade, because TiDB cannot tell it apart from a value set by users. To remove it, run ``ALTER RESOURCE GROUP `default` BACKGROUND=NULL``.
 
 ### Benchmark Tests
 
@@ -170,7 +180,7 @@ We should reuse the same workload from the scenario test and evaluate it with di
 
 ## Impacts & Risks
 
-The impact of this change is limited to `ANALYZE` requests. Since `ANALYZE` is background work and throttling helps protect foreground user queries, most users should benefit from this change. We also preserve backward compatibility. Therefore, the overall risk is manageable.
+Because throttling is opt-in, the default behavior of `ANALYZE` does not change. Users who enable it trade `ANALYZE` duration for foreground protection. With the current TiKV pressure signal, `ANALYZE` can also be throttled on a node that has no foreground workload, so users can disable it while they import data and analyze all tables, and enable it again afterwards.
 
 ## Investigation & Alternatives
 
@@ -179,12 +189,13 @@ None
 ## Unresolved Questions
 
 - Are the current TiKV default CPU throttle thresholds sufficient for `ANALYZE`, or do they need TiKV-side tuning?
+- Can TiKV measure foreground CPU pressure without counting the CPU used by the throttled background tasks? Without that, `ANALYZE` can throttle itself on an idle node.
 
 ## Future Possibility
 
 Another possible future improvement is to make `ANALYZE` more cooperative with the scheduler. `ANALYZE` contains a large amount of computation, and once the data scan succeeds, some phases may perform substantial synchronous computation before yielding control back to the async runtime. In that shape, background throttling can only delay later polls and has fewer opportunities to intervene while CPU-heavy work is already running.
 
-If testing shows this to be a bottleneck, we can consider adding explicit yield points or quota checkpoints in CPU-intensive `ANALYZE` phases. This would allow `ANALYZE` to return control to the scheduler more frequently, making it easier for Resource Control to pace the task. This is complementary to the task-type separation and default background throttling proposed in this document, and is not required for the initial change.
+If testing shows this to be a bottleneck, we can consider adding explicit yield points or quota checkpoints in CPU-intensive `ANALYZE` phases. This would allow `ANALYZE` to return control to the scheduler more frequently, making it easier for Resource Control to pace the task. This is complementary to the task-type separation and opt-in background throttling described in this document, and is not required for the initial change.
 
 ## FAQ
 

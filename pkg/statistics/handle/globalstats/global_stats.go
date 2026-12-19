@@ -18,7 +18,6 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
@@ -44,7 +43,7 @@ func NewMerger(pool util.SessionPool, tables util.TableInfoGetter, saver statsty
 
 // MergePartitionStats2GlobalStatsByTableID merge the partition-level stats to global-level stats based on the tableID.
 func (sg *Merger) MergePartitionStats2GlobalStatsByTableID(sc sessionctx.Context,
-	opts map[ast.AnalyzeOptionType]uint64, is infoschema.InfoSchema,
+	opts statistics.HistogramOptions, is infoschema.InfoSchema,
 	info *statstypes.GlobalStatsInfo,
 	physicalID int64,
 ) (err error) {
@@ -66,7 +65,6 @@ func (sg *Merger) MergePartitionStats2GlobalStatsByTableID(sc sessionctx.Context
 // In the index statistics, the variable `num` is always equal to one.
 type GlobalStats struct {
 	Hg                    []*statistics.Histogram
-	Cms                   []*statistics.CMSketch
 	TopN                  []*statistics.TopN
 	MissingPartitionStats []string
 	Num                   int
@@ -79,7 +77,6 @@ func newGlobalStats(histCount int) *GlobalStats {
 	globalStats.Num = histCount
 	globalStats.Count = 0
 	globalStats.Hg = make([]*statistics.Histogram, globalStats.Num)
-	globalStats.Cms = make([]*statistics.CMSketch, globalStats.Num)
 	globalStats.TopN = make([]*statistics.TopN, globalStats.Num)
 
 	return globalStats
@@ -90,7 +87,7 @@ func MergePartitionStats2GlobalStats(
 	sc sessionctx.Context,
 	pool util.SessionPool,
 	tables util.TableInfoGetter,
-	opts map[ast.AnalyzeOptionType]uint64,
+	opts statistics.HistogramOptions,
 	is infoschema.InfoSchema,
 	globalTableInfo *model.TableInfo,
 	isIndex bool,
@@ -109,7 +106,7 @@ func MergePartitionStats2GlobalStatsByTableID(
 	sc sessionctx.Context,
 	pool util.SessionPool,
 	tables util.TableInfoGetter,
-	opts map[ast.AnalyzeOptionType]uint64,
+	opts statistics.HistogramOptions,
 	is infoschema.InfoSchema,
 	tableID int64,
 	isIndex bool,
@@ -165,7 +162,7 @@ func uniqueGlobalNDV(partitionHists []*statistics.Histogram, count int64) int64 
 func WriteGlobalStatsToStorage(saver statstypes.ColOrIdxStatsSaver, globalStats *GlobalStats, info *statstypes.GlobalStatsInfo, gid int64) (err error) {
 	// Dump global-level stats to kv.
 	for i := range globalStats.Num {
-		hg, cms, topN := globalStats.Hg[i], globalStats.Cms[i], globalStats.TopN[i]
+		hg, topN := globalStats.Hg[i], globalStats.TopN[i]
 		if hg == nil {
 			// All partitions have no stats so global stats are not created.
 			continue
@@ -176,7 +173,7 @@ func WriteGlobalStatsToStorage(saver statstypes.ColOrIdxStatsSaver, globalStats 
 			globalStats.ModifyCount,
 			info.IsIndex,
 			hg,
-			cms,
+			nil,
 			topN,
 			nil,
 			info.StatsVersion,

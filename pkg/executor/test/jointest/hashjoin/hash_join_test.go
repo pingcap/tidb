@@ -1035,3 +1035,134 @@ func TestIssue56825(t *testing.T) {
 		tk.MustQuery("select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id").Check(testkit.Rows("1 2 1 2 3 4 5 6", "<nil> <nil> 3 4 5 6 7 8", "<nil> <nil> 4 5 6 7 8 9"))
 	}
 }
+
+func TestNullAwareLeftOuterSemiJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_init_chunk_size=1, tidb_hash_join_concurrency=3")
+	tk.MustExec("create table l(id int primary key, a int, b varchar(10) collate utf8mb4_general_ci, c int)")
+	tk.MustExec("create table r(a int, b varchar(10) collate utf8mb4_general_ci, c int)")
+	tk.MustExec("insert into l values (1,1,'a',1),(2,1,'x',1),(3,2,'x',1),(4,null,'a',1),(5,2,null,1),(6,1,'a',null)")
+	single := "select a in (select a from r) from l order by id"
+	tuple := "select b, id, (a,b) in (select a,b from r where l.c < r.c) from l order by id"
+	plan := func(sql string) string {
+		return fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
+	}
+	// Toggle switch, plan selection, and empty build side.
+	tk.MustExec("set tidb_enable_null_aware_anti_join=off")
+	require.Contains(t, plan(single), "CARTESIAN left outer semi join")
+	tk.MustExec("set tidb_enable_null_aware_anti_join=on")
+	require.Contains(t, plan(single), "Null-aware left outer semi join")
+	require.Contains(t, plan(tuple), "Null-aware left outer semi join")
+	tk.MustQuery(single).Check(testkit.Rows("0", "0", "0", "0", "0", "0"))
+
+	// Non-null build row: single-key and multi-key three-valued matching with collation.
+	tk.MustExec("insert into r values (1,'A',2)")
+	tk.MustQuery(single).Check(testkit.Rows("1", "1", "0", "<nil>", "0", "1"))
+	tk.MustQuery(tuple).Check(testkit.Rows("a 1 1", "x 2 0", "x 3 0", "a 4 <nil>", "<nil> 5 0", "a 6 0"))
+
+	// After decorrelation the second comparison depends on both inputs.
+	mixedKeys := "(l.a,l.c) not in (select r.a,r.c+l.a from r)"
+	tk.MustQuery("select " + mixedKeys + " from l order by id").
+		Check(testkit.Rows("1", "1", "1", "<nil>", "1", "<nil>"))
+	tk.MustQuery("select id from l where " + mixedKeys + " order by id").
+		Check(testkit.Rows("1", "2", "3", "5"))
+
+	// Build side with NULL rows: IN / NOT IN symmetry and outer-side left cond.
+	tk.MustExec("insert into r values (null,'z',3)")
+	wantSingle := testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "1")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=off")
+	tk.MustQuery(single).Check(wantSingle)
+	tk.MustExec("set tidb_opt_enable_hash_join=on")
+	tk.MustQuery("select /*+ no_hash_join(l, r) */ a in (select a from r) from l order by id").Check(wantSingle)
+	require.Contains(t, plan("select /*+ merge_join(r@sel_2) */ a in (select a from r) from l"), "Null-aware left outer semi join")
+	require.Contains(t, fmt.Sprint(tk.MustQuery("show warnings").Rows()), "is inapplicable")
+	tk.MustQuery("select a not in (select a from r) from l order by id").
+		Check(testkit.Rows("0", "0", "<nil>", "<nil>", "<nil>", "0"))
+	outerFilter := "select a in (select r.a from r where l.a > 1) from l order by id"
+	filterPlan := plan(outerFilter)
+	require.Contains(t, filterPlan, "Null-aware left outer semi join")
+	require.Contains(t, filterPlan, "left cond:")
+	tk.MustQuery(outerFilter).Check(testkit.Rows("0", "0", "<nil>", "0", "<nil>", "0"))
+
+	// Full build side with duplicates and partial NULLs.
+	tk.MustExec("insert into r values (1,'A',2),(1,null,2),(2,'x',null)")
+	tk.MustQuery(single).Check(testkit.Rows("1", "1", "1", "<nil>", "1", "1"))
+	want := testkit.Rows("a 1 1", "x 2 <nil>", "x 3 0", "a 4 <nil>", "<nil> 5 <nil>", "a 6 0")
+	tk.MustQuery(tuple).Check(want)
+
+	// Fallback paths that must stay off null-aware hash join.
+	ordinaryKey := "select l.b in (select r.b from r where r.a=l.a) from l order by id"
+	require.NotContains(t, plan(ordinaryKey), "Null-aware")
+	tk.MustQuery(ordinaryKey).Check(testkit.Rows("1", "<nil>", "1", "0", "<nil>", "1"))
+	apply := "select a in (select /*+ no_decorrelate() */ r.a from r where l.c < r.c) from l order by id"
+	require.Contains(t, plan(apply), "Apply")
+	tk.MustQuery(apply).Check(testkit.Rows("1", "1", "<nil>", "<nil>", "<nil>", "0"))
+	mutableKey := "select (a + rand(), b) in (select a,b from r) from l"
+	require.NotContains(t, plan(mutableKey), "Null-aware")
+
+	t.Run("tuple membership across output chunks", func(t *testing.T) {
+		tk.MustExec("create table probe_keys(id int, a int, b int)")
+		tk.MustExec("create table build_keys(a int, b int)")
+		tk.MustExec("insert into probe_keys values (1,1,1),(2,7,2),(3,3,7),(4,7,7),(5,null,7),(6,7,null)")
+		tk.MustExec("insert into build_keys values (1,1),(null,2),(3,null)")
+		q := "select (a,b) in (select a,b from build_keys) from probe_keys"
+		require.Contains(t, plan(q), "Null-aware left outer semi join")
+		tk.MustQuery(q + " order by id").Check(testkit.Rows("1", "<nil>", "<nil>", "0", "<nil>", "<nil>"))
+
+		// Return only the IN flag. With 48 rows and a 32-row limit the result spans chunks.
+		for range 3 {
+			tk.MustExec("insert into probe_keys select * from probe_keys")
+		}
+		tk.MustExec("set tidb_max_chunk_size=32")
+		defer tk.MustExec("set tidb_max_chunk_size=default")
+		rs, err := tk.Exec(q)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rs.Close()) }()
+		chk := rs.NewChunk(nil)
+		var batches, matches, misses, unknowns int
+		for {
+			require.NoError(t, rs.Next(context.Background(), chk))
+			if chk.NumRows() == 0 {
+				break
+			}
+			batches++
+			for i := range chk.NumRows() {
+				row := chk.GetRow(i)
+				switch {
+				case row.IsNull(0):
+					unknowns++
+				case row.GetInt64(0) == 1:
+					matches++
+				default:
+					require.Zero(t, row.GetInt64(0))
+					misses++
+				}
+			}
+		}
+		require.Greater(t, batches, 1)
+		require.Equal(t, 8, matches)
+		require.Equal(t, 8, misses)
+		require.Equal(t, 32, unknowns)
+	})
+
+	// Re-run the multi-key probe after spilling its build rows.
+	fp := "github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill"
+	require.NoError(t, failpoint.Enable(fp, "return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(fp)) })
+	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
+	tk.MustExec("set global tidb_mem_oom_action='LOG'")
+	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
+	tk.MustExec("set tidb_mem_quota_query=1")
+	spilled := false
+	for _, row := range tk.MustQuery("explain analyze " + tuple).Rows() {
+		if strings.Contains(fmt.Sprint(row[0]), "HashJoin") {
+			disk := fmt.Sprint(row[len(row)-1])
+			spilled = disk != "0 Bytes" && disk != "N/A"
+		}
+	}
+	require.True(t, spilled)
+	tk.MustQuery(tuple).Check(want)
+}

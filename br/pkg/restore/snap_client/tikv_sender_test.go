@@ -15,6 +15,8 @@
 package snapclient_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -24,12 +26,15 @@ import (
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/br/pkg/restore"
 	snapclient "github.com/pingcap/tidb/br/pkg/restore/snap_client"
+	"github.com/pingcap/tidb/br/pkg/restore/split"
 	restoreutils "github.com/pingcap/tidb/br/pkg/restore/utils"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/testutils"
+	"github.com/tikv/pd/client/pkg/circuitbreaker"
 )
 
 func newPartitionID(ids []int64) *model.PartitionInfo {
@@ -87,6 +92,8 @@ type MockUpdateCh struct {
 func (m MockUpdateCh) IncBy(cnt int64) {}
 
 func (m MockUpdateCh) Inc() {}
+
+func (m MockUpdateCh) Close() {}
 
 func generateCreatedTables(t *testing.T, upstreamTableIDs []int64, upstreamPartitionIDs map[int64][]int64,
 	filesmap map[int64]map[int64][]*backuppb.File, downstreamID func(upstream int64) int64) []*restoreutils.CreatedTable {
@@ -634,5 +641,79 @@ func TestSortAndValidateFileRanges(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type splitTestGlue struct{ glue.Glue }
+
+func (splitTestGlue) StartProgress(context.Context, string, int64, bool) glue.Progress {
+	return MockUpdateCh{}
+}
+
+type splitTestRestorer struct {
+	restore.SstRestorer
+	started bool
+	files   []*backuppb.File
+	err     error
+}
+
+func (r *splitTestRestorer) GoRestore(_ func(int64), batches ...restore.BatchBackupFileSet) error {
+	r.started = true
+	for _, batch := range batches {
+		for _, set := range batch {
+			r.files = append(r.files, set.SSTFiles...)
+		}
+	}
+	return nil
+}
+
+func (r *splitTestRestorer) WaitUntilFinish() error { return r.err }
+
+func TestRestoreTablesSplitRegionCallback(t *testing.T) {
+	client, cluster, pdClient, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	defer client.Close()
+	defer pdClient.Close()
+
+	const id = 100
+	cf := restoreutils.WriteCFName
+	ssts := []*backuppb.File{file(id, 1, 2, 1, 1, cf), file(id, 2, 3, 1, 1, cf)}
+	tables := generateCreatedTables(t, []int64{id}, nil, map[int64]map[int64][]*backuppb.File{
+		id: {id: ssts},
+	}, downstreamID)
+	// A previous attempt split both ranges but only ingested the first file.
+	wantKeys := [][]byte{key(id, 2), key(id, 3)}
+	testutils.BootstrapWithMultiRegions(cluster, wantKeys...)
+	ctx := circuitbreaker.WithCircuitBreaker(context.Background(), circuitbreaker.NewCircuitBreaker("split", circuitbreaker.Settings{}))
+	for _, tc := range []struct {
+		name      string
+		ingestErr error
+	}{
+		{"success", nil},
+		{"ingest failure", errors.New("ingestion failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := snapclient.NewRestoreClient(pdClient, nil, nil, split.DefaultTestKeepaliveCfg)
+			restorer := &splitTestRestorer{err: tc.ingestErr}
+			rc.SetRestorer(restorer)
+			calls := 0
+			err := rc.RestoreTables(ctx, snapclient.RestoreTablesContext{
+				Glue:           splitTestGlue{},
+				CreatedTables:  tables,
+				SplitSizeBytes: 1,
+				SplitKeyCount:  1,
+				CheckpointSetWithTableID: map[int64]map[string]struct{}{
+					downstreamID(id): {cptKey(id, 1, cf): {}},
+				},
+				InvalidateSplitRegions: func(_ context.Context, keys [][]byte) {
+					require.False(t, restorer.started)
+					require.Equal(t, wantKeys, keys)
+					calls++
+				},
+			})
+			require.ErrorIs(t, err, tc.ingestErr)
+			require.Equal(t, ssts[1:], restorer.files)
+			require.Equal(t, 1, calls)
+		})
 	}
 }

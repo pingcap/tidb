@@ -243,7 +243,7 @@ func TestMergeRebuildsNonPromotedTopNAcrossTypes(t *testing.T) {
 				sc, &killer,
 				[]*statistics.TopN{p0TopN, statistics.NewTopN(0)},
 				[]*statistics.Histogram{p0Hist, p1Hist},
-				1, 2, false,
+				statistics.HistogramOptions{NumTopN: 1, NumBuckets: 2}, false,
 			)
 			require.NoError(t, err)
 
@@ -307,7 +307,7 @@ func TestMergeIndexPathAcrossTypes(t *testing.T) {
 				sc, &killer,
 				[]*statistics.TopN{p0TopN, statistics.NewTopN(0)},
 				[]*statistics.Histogram{p0Hist, p1Hist},
-				3, 2, true,
+				statistics.HistogramOptions{NumTopN: 3, NumBuckets: 2}, true,
 			)
 			require.NoError(t, err)
 			require.NotNil(t, gTopN)
@@ -352,7 +352,7 @@ func TestMergeAggregatesBothValuesAcrossTypes(t *testing.T) {
 				sc, &killer,
 				[]*statistics.TopN{p0TopN, statistics.NewTopN(0)},
 				[]*statistics.Histogram{p0Hist, p1Hist},
-				4, 2, false,
+				statistics.HistogramOptions{NumTopN: 4, NumBuckets: 2}, false,
 			)
 			require.NoError(t, err)
 			require.NotNil(t, gTopN)

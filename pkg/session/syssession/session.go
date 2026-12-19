@@ -49,13 +49,6 @@ type sessionOwner interface {
 	onResignOwner(sessionctx.Context) error
 }
 
-func resignOwnerAndCloseSctx(owner sessionOwner, sctx SessionContext) error {
-	intest.AssertNotNil(owner)
-	intest.AssertNotNil(sctx)
-	defer sctx.Close()
-	return owner.onResignOwner(sctx)
-}
-
 func objectStr(obj any) string {
 	if obj == nil {
 		return "<nil>"
@@ -114,6 +107,8 @@ type session struct {
 	mu sync.Mutex
 	// sctx is the raw state of the session.
 	sctx SessionContext
+	// The source of a session determines how to destroy it, even after ownership changes.
+	destroy func(SessionContext)
 	// owner is the one that holds the current session.
 	// In most cases, only the "owner" can do operations on the session.
 	// If `owner == nil`, it means the session is closed and should not be used.
@@ -149,13 +144,14 @@ type session struct {
 	avoidReuse bool
 }
 
-func newInternalSession(sctx SessionContext, owner sessionOwner) (*session, error) {
+func newInternalSession(sctx SessionContext, owner sessionOwner, destroy func(SessionContext)) (*session, error) {
 	intest.AssertNotNil(sctx)
 	intest.AssertNotNil(owner)
+	intest.AssertNotNil(destroy)
 	if err := owner.onBecameOwner(sctx); err != nil {
 		return nil, err
 	}
-	return &session{sctx: sctx, owner: owner}, nil
+	return &session{sctx: sctx, owner: owner, destroy: destroy}, nil
 }
 
 // Owner returns the current owner of the session.
@@ -356,11 +352,11 @@ func (s *session) EnterOperation(caller sessionOwner, threadSafe bool) (SessionC
 
 		if s.owner == nil && s.inUse == 0 {
 			// `s.owner == nil` here indicates the session is closed, but to avoid data race
-			// it did not call `s.sctx.Close()` in `doCloseWithoutLock` before.
-			// So when the `inUse` decreased to 0, we need to call `s.sctx.Close()` make sure the session is closed.
+			// it did not call `s.destroy` in `doCloseWithoutLock` before.
+			// So when the `inUse` decreased to 0, we need to call `s.destroy` make sure the session is closed.
 			// The first argument `resignOwnerAndCloseSctx` is the owner that should call the hook `resignOwner`,
 			// and we use the `caller` here which is exactly the owner before session closing.
-			if err := resignOwnerAndCloseSctx(caller, s.sctx); err != nil {
+			if err := s.resignOwnerAndCloseSctx(caller); err != nil {
 				s.reportErrorWithoutLock(
 					"ExitOperation error: error occurs when close context and resigning the owner",
 					zap.Error(err),
@@ -427,7 +423,7 @@ func (s *session) doCloseWithoutLock(seq uint64) {
 	if s.inUse > 0 {
 		// `s.inUse > 0` indicates some operation(s) are still ongoing on the session.
 		// Though unexpected, it's better to avoid unnecessary data race here to postpone
-		// the `p.sctx.Close` after all operations are finished (i.e. `s.inuse` decreased to 0).
+		// the `s.destroy` after all operations are finished (i.e. `s.inuse` decreased to 0).
 		s.reportErrorWithoutLock(
 			"session owner is still in use when closing",
 			zap.Uint64("inUse", s.inUse),
@@ -436,13 +432,20 @@ func (s *session) doCloseWithoutLock(seq uint64) {
 		return
 	}
 
-	if err := resignOwnerAndCloseSctx(s.owner, s.sctx); err != nil {
+	if err := s.resignOwnerAndCloseSctx(s.owner); err != nil {
 		s.reportErrorWithoutLock(
 			"error occurs when close context and resigning the owner",
 			zap.Uint64("seq", seq),
 			zap.Error(err),
 		)
 	}
+}
+
+func (s *session) resignOwnerAndCloseSctx(owner sessionOwner) error {
+	intest.AssertNotNil(owner)
+	intest.AssertNotNil(s.sctx)
+	defer s.destroy(s.sctx)
+	return owner.onResignOwner(s.sctx)
 }
 
 // checkNotInuseWithoutLock returns an error if the session is still in use.

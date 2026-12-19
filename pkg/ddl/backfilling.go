@@ -476,9 +476,13 @@ func (w *backfillWorker) run(d *ddlCtx, bf backfiller, job *model.Job) {
 		d.attachTopProfilingInfo(job.ID, job.Query)
 
 		logger.Debug("backfill worker got task", zap.Int("workerID", w.GetCtx().id), zap.Stringer("task", task))
-		failpoint.Inject("mockBackfillRunErr", func() {
+		failpoint.Inject("mockBackfillRunErr", func(val failpoint.Value) {
 			if w.GetCtx().id == 0 {
-				result := &backfillResult{taskID: task.id, addedCount: 0, nextKey: nil, err: errors.Errorf("mock backfill error")}
+				err := errors.Errorf("mock backfill error")
+				if s, ok := val.(string); ok && s == "txnRetryable" {
+					err = kv.ErrTxnRetryable
+				}
+				result := &backfillResult{taskID: task.id, addedCount: 0, nextKey: nil, err: err}
 				w.sendResult(result)
 				failpoint.Continue()
 			}
@@ -1001,6 +1005,7 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 	if err := dc.isReorgRunnable(ctx, false); err != nil {
 		return errors.Trace(err)
 	}
+	failpoint.InjectCall("beforeWritePhysicalTableRecord", reorgInfo.Job, startKey)
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = context.Cause(ctx)
@@ -1164,24 +1169,29 @@ type recordIterFunc func(h kv.Handle, rowKey kv.Key, rawRecord []byte) (more boo
 
 func iterateSnapshotKeys(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
 	startKey kv.Key, endKey kv.Key, fn recordIterFunc) error {
-	isRecord := tablecodec.IsRecordKey(keyPrefix.Next())
-	var firstKey kv.Key
-	if startKey == nil {
-		firstKey = keyPrefix
-	} else {
-		firstKey = startKey
-	}
-
 	var upperBound kv.Key
 	if endKey == nil {
 		upperBound = keyPrefix.PrefixNext()
 	} else {
 		upperBound = endKey.PrefixNext()
 	}
+	return iterateSnapshotKeyInterval(ctx, store, priority, keyPrefix, version, startKey, upperBound, 0, fn)
+}
+
+func iterateSnapshotKeyInterval(ctx *ReorgContext, store kv.Storage, priority int, keyPrefix kv.Key, version uint64,
+	startKey kv.Key, upperBound kv.Key, scanBatchSize int, fn recordIterFunc) error {
+	isRecord := tablecodec.IsRecordKey(keyPrefix.Next())
+	firstKey := startKey
+	if firstKey == nil {
+		firstKey = keyPrefix
+	}
 
 	ver := kv.Version{Ver: version}
 	snap := store.GetSnapshot(ver)
 	snap.SetOption(kv.Priority, priority)
+	if scanBatchSize > 0 {
+		snap.SetOption(kv.ScanBatchSize, max(scanBatchSize, 2))
+	}
 	snap.SetOption(kv.RequestSourceInternal, true)
 	snap.SetOption(kv.RequestSourceType, ctx.ddlJobSourceType())
 	snap.SetOption(kv.ExplicitRequestSourceType, kvutil.ExplicitTypeDDL)

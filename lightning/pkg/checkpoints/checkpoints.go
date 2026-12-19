@@ -1263,16 +1263,26 @@ func separateCompletePath(completePath string) (fileName string, newPath string,
 	return fileName, newPath, nil
 }
 
-func (cpdb *FileCheckpointsDB) save() error {
+func (cpdb *FileCheckpointsDB) effectiveCtx(ctx context.Context) context.Context {
+	if ctx != nil {
+		return ctx
+	}
+	if cpdb.ctx != nil {
+		return cpdb.ctx
+	}
+	return context.Background()
+}
+
+func (cpdb *FileCheckpointsDB) save(ctx context.Context) error {
 	serialized, err := cpdb.checkpoints.Marshal()
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return cpdb.exStorage.WriteFile(cpdb.ctx, cpdb.fileName, serialized)
+	return cpdb.exStorage.WriteFile(cpdb.effectiveCtx(ctx), cpdb.fileName, serialized)
 }
 
 // Initialize implements CheckpointsDB.Initialize.
-func (cpdb *FileCheckpointsDB) Initialize(_ context.Context, cfg *config.Config, dbInfo map[string]*importdef.DBInfo) error {
+func (cpdb *FileCheckpointsDB) Initialize(ctx context.Context, cfg *config.Config, dbInfo map[string]*importdef.DBInfo) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
@@ -1320,7 +1330,7 @@ func (cpdb *FileCheckpointsDB) Initialize(_ context.Context, cfg *config.Config,
 		}
 	}
 
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.save(ctx))
 }
 
 // TaskCheckpoint implements CheckpointsDB.TaskCheckpoint.
@@ -1349,7 +1359,7 @@ func (cpdb *FileCheckpointsDB) Close() error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.save(cpdb.ctx))
 }
 
 // Get implements CheckpointsDB.Get.
@@ -1427,7 +1437,7 @@ func (cpdb *FileCheckpointsDB) Get(_ context.Context, tableName string) (*TableC
 }
 
 // InsertEngineCheckpoints implements CheckpointsDB.InsertEngineCheckpoints.
-func (cpdb *FileCheckpointsDB) InsertEngineCheckpoints(_ context.Context, tableName string, checkpoints map[int32]*EngineCheckpoint) error {
+func (cpdb *FileCheckpointsDB) InsertEngineCheckpoints(ctx context.Context, tableName string, checkpoints map[int32]*EngineCheckpoint) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
@@ -1464,11 +1474,11 @@ func (cpdb *FileCheckpointsDB) InsertEngineCheckpoints(_ context.Context, tableN
 		tableModel.Engines[engineID] = engineModel
 	}
 
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.save(ctx))
 }
 
 // Update implements CheckpointsDB.Update.
-func (cpdb *FileCheckpointsDB) Update(_ context.Context, checkpointDiffs map[string]*TableCheckpointDiff) error {
+func (cpdb *FileCheckpointsDB) Update(ctx context.Context, checkpointDiffs map[string]*TableCheckpointDiff) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
@@ -1506,7 +1516,7 @@ func (cpdb *FileCheckpointsDB) Update(_ context.Context, checkpointDiffs map[str
 		}
 	}
 
-	return cpdb.save()
+	return cpdb.save(ctx)
 }
 
 // Management functions ----------------------------------------------------------------------------
@@ -1915,26 +1925,26 @@ func (cpdb *MySQLCheckpointsDB) DumpChunks(ctx context.Context, writer io.Writer
 }
 
 // RemoveCheckpoint implements CheckpointsDB.RemoveCheckpoint.
-func (cpdb *FileCheckpointsDB) RemoveCheckpoint(_ context.Context, tableName string) error {
+func (cpdb *FileCheckpointsDB) RemoveCheckpoint(ctx context.Context, tableName string) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
 	if tableName == allTables {
 		cpdb.checkpoints.Reset()
-		return errors.Trace(cpdb.exStorage.DeleteFile(cpdb.ctx, cpdb.fileName))
+		return errors.Trace(cpdb.exStorage.DeleteFile(cpdb.effectiveCtx(ctx), cpdb.fileName))
 	}
 
 	delete(cpdb.checkpoints.Checkpoints, tableName)
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.save(ctx))
 }
 
 // MoveCheckpoints implements CheckpointsDB.MoveCheckpoints.
-func (cpdb *FileCheckpointsDB) MoveCheckpoints(_ context.Context, taskID int64) error {
+func (cpdb *FileCheckpointsDB) MoveCheckpoints(ctx context.Context, taskID int64) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
 	newFileName := fmt.Sprintf("%s.%d.bak", cpdb.fileName, taskID)
-	return cpdb.exStorage.Rename(cpdb.ctx, cpdb.fileName, newFileName)
+	return cpdb.exStorage.Rename(cpdb.effectiveCtx(ctx), cpdb.fileName, newFileName)
 }
 
 // GetLocalStoringTables implements CheckpointsDB.GetLocalStoringTables.
@@ -1968,7 +1978,7 @@ func (cpdb *FileCheckpointsDB) GetLocalStoringTables(_ context.Context) (map[str
 }
 
 // IgnoreErrorCheckpoint implements CheckpointsDB.IgnoreErrorCheckpoint.
-func (cpdb *FileCheckpointsDB) IgnoreErrorCheckpoint(_ context.Context, targetTableName string) error {
+func (cpdb *FileCheckpointsDB) IgnoreErrorCheckpoint(ctx context.Context, targetTableName string) error {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
@@ -1983,7 +1993,7 @@ func (cpdb *FileCheckpointsDB) IgnoreErrorCheckpoint(_ context.Context, targetTa
 				}
 			}
 		}
-		return errors.Trace(cpdb.save())
+		return errors.Trace(cpdb.save(ctx))
 	}
 
 	tableModel, ok := cpdb.checkpoints.Checkpoints[targetTableName]
@@ -1998,11 +2008,11 @@ func (cpdb *FileCheckpointsDB) IgnoreErrorCheckpoint(_ context.Context, targetTa
 			engineModel.Status = uint32(CheckpointStatusLoaded)
 		}
 	}
-	return errors.Trace(cpdb.save())
+	return errors.Trace(cpdb.save(ctx))
 }
 
 // DestroyErrorCheckpoint implements CheckpointsDB.DestroyErrorCheckpoint.
-func (cpdb *FileCheckpointsDB) DestroyErrorCheckpoint(_ context.Context, targetTableName string) ([]DestroyedTableCheckpoint, error) {
+func (cpdb *FileCheckpointsDB) DestroyErrorCheckpoint(ctx context.Context, targetTableName string) ([]DestroyedTableCheckpoint, error) {
 	cpdb.lock.Lock()
 	defer cpdb.lock.Unlock()
 
@@ -2057,7 +2067,7 @@ func (cpdb *FileCheckpointsDB) DestroyErrorCheckpoint(_ context.Context, targetT
 	for _, dtcp := range targetTables {
 		delete(cpdb.checkpoints.Checkpoints, dtcp.TableName)
 	}
-	if err := cpdb.save(); err != nil {
+	if err := cpdb.save(ctx); err != nil {
 		return nil, errors.Trace(err)
 	}
 

@@ -45,7 +45,6 @@ func (w *worker) recoverSchemaMaterializedViewInfos(jobCtx *jobContext, tables [
 	if len(mviewIDs) == 0 && len(mlogIDs) == 0 {
 		return nil
 	}
-	jobCtx.mustRollbackTxnOnError = true
 	readCtx, err := w.sessPool.Get()
 	if err != nil {
 		return errors.Trace(err)

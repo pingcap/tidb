@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -181,7 +180,7 @@ func TestBuildStatsOnRowSample(t *testing.T) {
 		TotalSize: int64(len(data)) * 8,
 	}
 	tp := types.NewFieldType(mysql.TypeLonglong)
-	hist, topN, err := BuildHistAndTopN(ctx, 5, 4, 1, collector, tp, true, nil)
+	hist, topN, err := BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 5, NumTopN: 4}, 1, collector, tp, true, nil)
 	require.Nilf(t, err, "%+v", err)
 	topNStr, err := topN.DecodedString(ctx, []byte{tp.GetType()})
 	require.NoError(t, err)
@@ -245,7 +244,7 @@ func TestBuildSampleFullNDV(t *testing.T) {
 
 	tp := types.NewFieldType(mysql.TypeLonglong)
 	// Build histogram buckets with 0 buckets, and default 100 TopN.
-	_, topN, err := BuildHistAndTopN(ctx, 0, 100, 1, collector, tp, true, nil)
+	_, topN, err := BuildHistAndTopN(ctx, HistogramOptions{NumTopN: 100, AllowTopNPruning: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	topNStr, err := topN.DecodedString(ctx, []byte{tp.GetType()})
 	require.NoError(t, err)
@@ -259,16 +258,7 @@ func TestBuildSampleFullNDV(t *testing.T) {
 	require.Equal(t, 2, len(topN.TopN), "TopN should be trimmed to sampleNDV-1 items when ndv > sampleNDV")
 }
 
-func TestBuildHistAndTopNUsesAnalyzeDefaultGlobals(t *testing.T) {
-	origBuckets := vardef.AnalyzeDefaultNumBuckets.Load()
-	origTopN := vardef.AnalyzeDefaultNumTopN.Load()
-	defer func() {
-		vardef.AnalyzeDefaultNumBuckets.Store(origBuckets)
-		vardef.AnalyzeDefaultNumTopN.Store(origTopN)
-	}()
-	vardef.AnalyzeDefaultNumBuckets.Store(4)
-	vardef.AnalyzeDefaultNumTopN.Store(4)
-
+func TestBuildHistAndTopNAdjustmentPolicy(t *testing.T) {
 	ctx := mock.NewContext()
 	sketch := NewFMSketch(1000)
 	data := make([]*SampleItem, 0, 35)
@@ -296,17 +286,18 @@ func TestBuildHistAndTopNUsesAnalyzeDefaultGlobals(t *testing.T) {
 	}
 
 	tp := types.NewFieldType(mysql.TypeLonglong)
-	hist, topN, err := BuildHistAndTopN(ctx, 4, 4, 1, collector, tp, true, nil)
+	opts := HistogramOptions{NumBuckets: 4, NumTopN: 4, AllowTopNPruning: true, AllowBucketReduction: true}
+	hist, topN, err := BuildHistAndTopN(ctx, opts, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, topN.TopN, 1)
 	require.Equal(t, 2, hist.Len())
 
-	explicitHist, explicitTopN, err := BuildHistAndTopN(ctx, 4, 5, 1, collector, tp, true, nil)
+	explicitHist, explicitTopN, err := BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 4, NumTopN: 5, AllowBucketReduction: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, explicitTopN.TopN, 5)
 	require.NotNil(t, explicitHist)
 
-	explicitHist, explicitTopN, err = BuildHistAndTopN(ctx, 5, 4, 1, collector, tp, true, nil)
+	explicitHist, explicitTopN, err = BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 5, NumTopN: 4, AllowTopNPruning: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, explicitTopN.TopN, 1)
 	require.Greater(t, explicitHist.Len(), hist.Len())
@@ -360,8 +351,6 @@ func SubTestCollectColumnStats(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   10000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 1),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -371,7 +360,6 @@ func SubTestCollectColumnStats(s *testSampleSuite) func(*testing.T) {
 
 		require.Equal(t, int64(s.count), collectors[0].NullCount+collectors[0].Count)
 		require.Equal(t, int64(6232), collectors[0].FMSketch.NDV())
-		require.Equal(t, uint64(collectors[0].Count), collectors[0].CMSketch.TotalCount())
 		require.Equal(t, int64(s.count), pkBuilder.Count)
 		require.Equal(t, int64(s.count), pkBuilder.Hist().NDV)
 	}
@@ -386,8 +374,6 @@ func SubTestMergeSampleCollector(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   1000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 2),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong), types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -403,7 +389,6 @@ func SubTestMergeSampleCollector(s *testSampleSuite) func(*testing.T) {
 		require.Len(t, collectors[0].Samples, 1000)
 		require.Equal(t, int64(1000), collectors[0].NullCount)
 		require.Equal(t, int64(19000), collectors[0].Count)
-		require.Equal(t, uint64(collectors[0].Count), collectors[0].CMSketch.TotalCount())
 	}
 }
 
@@ -416,8 +401,6 @@ func SubTestCollectorProtoConversion(s *testSampleSuite) func(*testing.T) {
 			MaxSampleSize:   10000,
 			MaxBucketSize:   256,
 			MaxFMSketchSize: 1000,
-			CMSketchWidth:   2048,
-			CMSketchDepth:   8,
 			Collators:       make([]collate.Collator, 2),
 			ColsFieldType:   []*types.FieldType{types.NewFieldType(mysql.TypeLonglong), types.NewFieldType(mysql.TypeLonglong)},
 		}
@@ -430,7 +413,6 @@ func SubTestCollectorProtoConversion(s *testSampleSuite) func(*testing.T) {
 			s := SampleCollectorFromProto(p)
 			require.Equal(t, s.Count, collector.Count)
 			require.Equal(t, s.NullCount, collector.NullCount)
-			require.Equal(t, s.CMSketch.TotalCount(), collector.CMSketch.TotalCount())
 			require.Equal(t, s.FMSketch.NDV(), collector.FMSketch.NDV())
 			require.Equal(t, s.TotalSize, collector.TotalSize)
 			require.Equal(t, len(s.Samples), len(collector.Samples))

@@ -905,14 +905,35 @@ func TestCartesianProduct(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t(c1 int)")
-	plannercore.AllowCartesianProduct.Store(false)
+	previous := plannercore.AllowCartesianProduct.Swap(false)
+	t.Cleanup(func() { plannercore.AllowCartesianProduct.Store(previous) })
 	err := tk.ExecToErr("select * from t t1, t t2")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
 	err = tk.ExecToErr("select * from t t1 left join t t2 on 1")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
 	err = tk.ExecToErr("select * from t t1 right join t t2 on 1")
 	require.True(t, plannererrors.ErrCartesianProductUnsupported.Equal(err))
-	plannercore.AllowCartesianProduct.Store(true)
+
+	tk.MustExec("insert into t values (1), (2)")
+	tk.MustExec("create table r (k varchar(8) collate utf8mb4_general_ci, n int)")
+	tk.MustExec("insert into r values ('a',1), ('A',1)")
+	for _, predicate := range []string{
+		"'a' collate utf8mb4_general_ci in (select k from r)",
+		"1 in (select n from r)",
+	} {
+		query := "select c1 from t where " + predicate
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2"))
+		tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
+	}
+	// One cross-table equality still permits grouping the RHS keys.
+	query := "select c1 from t where (1, c1) in (select 1, n from r)"
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("explain format='brief' " + query).CheckContain("inner join")
+
+	// The same equality cannot enable outer-handle dedup when RHS grouping is unsafe.
+	query = "select c1 from t where ('a' collate utf8mb4_general_ci, c1) in (select k, n from r)"
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustQuery("explain format='brief' " + query).CheckContain("semi join")
 }
 
 func TestBatchInsertDelete(t *testing.T) {
@@ -922,8 +943,6 @@ func TestBatchInsertDelete(t *testing.T) {
 	defer func() {
 		kv.TxnTotalSizeLimit.Store(originLimit)
 	}()
-	// Set the limitation to a small value, make it easier to reach the limitation.
-	kv.TxnTotalSizeLimit.Store(8050)
 
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -931,6 +950,10 @@ func TestBatchInsertDelete(t *testing.T) {
 	tk.MustExec("create table batch_insert (c int)")
 	tk.MustExec("drop table if exists batch_insert_on_duplicate")
 	tk.MustExec("create table batch_insert_on_duplicate (id int primary key, c int)")
+	tk.MustExec("drop table if exists com_batch_insert")
+	tk.MustExec("create table com_batch_insert (c int)")
+	// Limit DML transaction size after DDL setup to avoid limiting DDL job metadata.
+	kv.TxnTotalSizeLimit.Store(8050)
 	// Insert 10 rows.
 	tk.MustExec("insert into batch_insert values (1),(1),(1),(1),(1),(1),(1),(1),(1),(1)")
 	r := tk.MustQuery("select count(*) from batch_insert;")
@@ -1013,8 +1036,6 @@ func TestBatchInsertDelete(t *testing.T) {
 	r = tk.MustQuery("select count(*) from batch_insert;")
 	r.Check(testkit.Rows("640"))
 
-	tk.MustExec("drop table if exists com_batch_insert")
-	tk.MustExec("create table com_batch_insert (c int)")
 	sql := "insert into com_batch_insert values "
 	values := make([]string, 0, 200)
 	for range 200 {

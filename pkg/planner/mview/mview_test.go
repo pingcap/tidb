@@ -20,7 +20,9 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -1269,6 +1271,7 @@ func TestBuildMissingOldNew(t *testing.T) {
 }
 
 func TestBuildCompleteDiffSourceLayout(t *testing.T) {
+	t.Run("string_payload", testBuildCompleteDiffSourceStringPayload)
 	sctx := mviewTestContext()
 
 	baseID := int64(11)
@@ -1360,6 +1363,93 @@ func TestBuildCompleteDiffSourceLayout(t *testing.T) {
 		"cnt": opcode.EQ,
 		"s":   opcode.NullEQ,
 	}, payloadCmpOps)
+}
+
+func testBuildCompleteDiffSourceStringPayload(t *testing.T) {
+	sctx := mviewTestContext()
+	base := &model.TableInfo{
+		ID: 31, Name: ast.NewCIStr("t_string_diff"), State: model.StatePublic,
+		Columns: []*model.ColumnInfo{
+			mkCol(1, "g", 0, mysql.TypeVarchar),
+			mkCol(2, "v", 1, mysql.TypeVarchar),
+		},
+	}
+	mv := &model.TableInfo{
+		ID: 32, Name: ast.NewCIStr("mv_string_diff"), State: model.StatePublic,
+		Columns: []*model.ColumnInfo{
+			mkCol(1, "g", 0, mysql.TypeVarchar),
+			mkCol(2, "cnt", 1, mysql.TypeLonglong),
+			mkCol(3, "mn", 2, mysql.TypeVarchar),
+			mkCol(4, "mx", 3, mysql.TypeVarchar),
+		},
+		MaterializedView: &model.MaterializedViewInfo{
+			BaseTableIDs: []int64{base.ID},
+			SQLContent:   "select g, count(*), min(v), max(v) from t_string_diff group by g",
+		},
+	}
+	for _, tbl := range []*model.TableInfo{base, mv} {
+		for _, col := range tbl.Columns {
+			if col.FieldType.EvalType() == types.ETString {
+				col.FieldType.SetCharset("utf8mb4")
+				col.FieldType.SetCollate("utf8mb4_general_ci")
+			}
+		}
+	}
+	mv.Columns[1].FieldType.AddFlag(mysql.NotNullFlag)
+	mv.Columns[3].FieldType.AddFlag(mysql.NotNullFlag)
+	is := infoschema.MockInfoSchema([]*model.TableInfo{base, mv})
+	domain.GetDomain(sctx).MockInfoCacheAndLoadInfoSchema(is)
+	res, err := mview.BuildCompleteDiffSource(sctx.GetPlanCtx(), is, mv)
+	require.NoError(t, err)
+
+	// Group identity still follows the declared collation.
+	joinPredicates := collectAndPredicates(t, res.DiffSourceSelect.From.TableRefs.On.Expr)
+	require.Len(t, joinPredicates, 1)
+	require.Equal(t, opcode.NullEQ, joinPredicates[0].Op)
+	_, groupCol := columnNameRef(t, joinPredicates[0].L)
+	require.Equal(t, "g", groupCol)
+	where, ok := res.DiffSourceSelect.Where.(*ast.BinaryOperationExpr)
+	require.True(t, ok)
+	changed, ok := where.R.(*ast.UnaryOperationExpr)
+	require.True(t, ok)
+	predicates := collectAndPredicates(t, changed.V)
+	require.Len(t, predicates, 3)
+	require.Equal(t, opcode.EQ, predicates[0].Op)
+	_, countCol := columnNameRef(t, predicates[0].L)
+	require.Equal(t, "cnt", countCol)
+	for i, name := range []string{"mn", "mx"} {
+		pred := predicates[i+1]
+		if name == "mn" {
+			require.Equal(t, opcode.NullEQ, pred.Op)
+		} else {
+			require.Equal(t, opcode.EQ, pred.Op)
+		}
+		for _, side := range []ast.ExprNode{pred.L, pred.R} {
+			hex, ok := side.(*ast.FuncCallExpr)
+			require.True(t, ok, "%s must compare stored string bytes", name)
+			require.Equal(t, ast.Hex, hex.FnName.L)
+			require.Len(t, hex.Args, 1)
+			_, col := columnNameRef(t, hex.Args[0])
+			require.Equal(t, name, col)
+		}
+	}
+	sctx.GetSessionVars().EnableFullOuterJoin = true
+	plan, _, err := optimizeForTest(sctx, is)(context.Background(), res.DiffSourceSelect)
+	require.NoError(t, err)
+	// Check TiFlash pushdown compatibility for the generated diff filter.
+	var conditions []expression.Expression
+	plans := []corebase.PhysicalPlan{plan}
+	for len(plans) > 0 {
+		p := plans[0]
+		plans = plans[1:]
+		if selection, ok := p.(*physicalop.PhysicalSelection); ok {
+			conditions = append(conditions, selection.Conditions...)
+		}
+		plans = append(plans, p.Children()...)
+	}
+	require.NotEmpty(t, conditions)
+	pushDownCtx := expression.NewPushDownContextFromSessionVars(sctx.GetExprCtx().GetEvalCtx(), sctx.GetSessionVars(), sctx.GetClient())
+	require.True(t, expression.CanExprsPushDown(pushDownCtx, conditions, kv.TiFlash))
 }
 
 func TestBuildCompleteDiffSourceNullableGroupKeyUsesNullEQ(t *testing.T) {

@@ -118,7 +118,7 @@ func benchmarkGlobalStatsMergeWith(b *testing.B, partitions int, prepare func(*t
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, _, err := statistics.MergePartTopNAndHistToGlobal(
-			sc, &killer, topNs, hists, 100, 256, false,
+			sc, &killer, topNs, hists, statistics.HistogramOptions{NumTopN: 100, NumBuckets: 256, AllowTopNPruning: true}, false,
 		); err != nil {
 			b.Fatalf("MergePartTopNAndHistToGlobal: %v", err)
 		}

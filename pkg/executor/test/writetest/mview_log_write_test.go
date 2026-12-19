@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -111,6 +112,13 @@ func skipMLogTestRequiringMDLDisabled(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("MDL is always enabled and read only in nextgen")
 	}
+}
+
+func disableMDLForExistingMLogTest(t *testing.T) {
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	// Model a legacy installation whose MLogs already exist with MDL disabled.
+	vardef.SetEnableMDL(false)
 }
 
 func TestMLogInsertGeneratedColumn(t *testing.T) {
@@ -583,10 +591,10 @@ func TestMLogOnlineDDLAddUntrackedColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set tidb_mview_enable = on")
-	tk.MustExec("set @@global.tidb_enable_metadata_lock=0")
 
 	tk.MustExec("create table t (id int primary key, tracked int, untracked int)")
 	tk.MustExec("create materialized view log on t (id, tracked)")
+	disableMDLForExistingMLogTest(t)
 	tk.MustExec("insert into t values (1, 10, 100)")
 	execAsMViewMaintenance(tk, "delete from `$mlog$t`")
 
@@ -634,10 +642,10 @@ func TestMLogAddColumnRejectsNonPublicBaseColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set tidb_mview_enable = on")
-	tk.MustExec("set @@global.tidb_enable_metadata_lock=0")
 
 	tk.MustExec("create table t (id int primary key, tracked int)")
 	tk.MustExec("create materialized view log on t (id)")
+	disableMDLForExistingMLogTest(t)
 
 	tkDDL := testkit.NewTestKit(t, store)
 	tkDDL.MustExec("use test")
@@ -676,10 +684,12 @@ func TestMLogOnlineDDLAddTrackedColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set tidb_mview_enable = on")
-	tk.MustExec("set @@global.tidb_enable_metadata_lock=0")
 
 	tk.MustExec("create table t (id int primary key, tracked int, added int, untracked int)")
 	tk.MustExec("create materialized view log on t (id, tracked)")
+	tk.MustExec("create table t_drop_race (id int primary key, tracked int, added int)")
+	tk.MustExec("create materialized view log on t_drop_race (id)")
+	disableMDLForExistingMLogTest(t)
 	tk.MustExec("insert into t values (1, 10, 100, 1000)")
 	execAsMViewMaintenance(tk, "delete from `$mlog$t`")
 
@@ -720,8 +730,6 @@ func TestMLogOnlineDDLAddTrackedColumn(t *testing.T) {
 		"1 11 101 U 1",
 	))
 
-	tk.MustExec("create table t_drop_race (id int primary key, tracked int, added int)")
-	tk.MustExec("create materialized view log on t_drop_race (id)")
 	tkDDL2 := testkit.NewTestKit(t, store)
 	tkDDL2.MustExec("use test")
 	tkDDL2.MustExec("set tidb_mview_enable = on")
@@ -765,10 +773,10 @@ func TestMLogOnlineDDLDropUntrackedColumn(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set tidb_mview_enable = on")
-	tk.MustExec("set @@global.tidb_enable_metadata_lock=0")
 
 	tk.MustExec("create table t (id int primary key, to_drop int, tracked int)")
 	tk.MustExec("create materialized view log on t (id, tracked)")
+	disableMDLForExistingMLogTest(t)
 	tk.MustExec("insert into t values (1, 100, 10)")
 	execAsMViewMaintenance(tk, "delete from `$mlog$t`")
 

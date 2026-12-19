@@ -44,11 +44,9 @@ func TestExecAutoAnalyzes(t *testing.T) {
 	sctx := se.(sessionctx.Context)
 	handle := dom.StatsHandle()
 
-	exec.AutoAnalyze(
+	exec.NewRunner(handle.ProcIDs(), dom.SysProcTracker(), nil).AutoAnalyze(
 		sctx,
-		handle.ProcIDs(),
-		dom.SysProcTracker(),
-		2, false, "analyze table %n", "t",
+		2, false, 0, "analyze table %n", "t",
 	)
 
 	// Check the result of analyze.
@@ -77,12 +75,11 @@ func TestExecAutoAnalyzeRewritesLegacyStatsVersionToV2(t *testing.T) {
 	handle := dom.StatsHandle()
 
 	require.NotPanics(t, func() {
-		ok := exec.AutoAnalyze(
+		ok := exec.NewRunner(handle.ProcIDs(), dom.SysProcTracker(), nil).AutoAnalyze(
 			sctx,
-			handle.ProcIDs(),
-			dom.SysProcTracker(),
 			statistics.Version2,
 			true,
+			0,
 			"analyze table %n",
 			"t",
 		)
@@ -125,12 +122,11 @@ partition by range (a) (
 	require.Equal(t, statistics.Version1, handle.GetPhysicalTableStats(pi.Definitions[1].ID, partitionedTbl.Meta()).StatsVer)
 
 	require.NotPanics(t, func() {
-		ok := exec.AutoAnalyze(
+		ok := exec.NewRunner(handle.ProcIDs(), dom.SysProcTracker(), nil).AutoAnalyze(
 			sctx,
-			handle.ProcIDs(),
-			dom.SysProcTracker(),
 			statistics.Version2,
 			true,
+			0,
 			"analyze table %n partition %n",
 			"pt",
 			"p0",

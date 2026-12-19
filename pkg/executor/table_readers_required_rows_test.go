@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
@@ -220,6 +221,44 @@ func buildIndexReader(sctx sessionctx.Context) exec.Executor {
 		selectResultHook:           selectResultHook{mockSelectResult},
 	}
 	return e
+}
+
+// closeTrackingSelectResult records whether it was closed.
+type closeTrackingSelectResult struct {
+	requiredRowsSelectResult
+	closed bool
+}
+
+func (r *closeTrackingSelectResult) Close() error {
+	r.closed = true
+	return nil
+}
+
+// TestIndexReaderClosesResultsWhenMergeSortOpenFails checks that when the index
+// reader opens one result per range group for the merge sort and a later
+// request fails, the results opened so far are closed.
+func TestIndexReaderClosesResultsWhenMergeSortOpenFails(t *testing.T) {
+	sctx := defaultCtx()
+	e := buildIndexReader(sctx).(*IndexReaderExecutor)
+	var opened []*closeTrackingSelectResult
+	e.selectResultHook = selectResultHook{func(context.Context, *distsqlctx.DistSQLContext, *kv.Request,
+		[]*types.FieldType, []int) (distsql.SelectResult, error) {
+		if len(opened) == 1 {
+			return nil, errors.New("mock select error")
+		}
+		result := &closeTrackingSelectResult{}
+		opened = append(opened, result)
+		return result, nil
+	}}
+	e.byItems = []*plannerutil.ByItems{{Expr: &expression.Column{Index: 0, RetType: types.NewFieldType(mysql.TypeLonglong)}}}
+	kvRanges := []kv.KeyRange{
+		{StartKey: kv.Key("a"), EndKey: kv.Key("b")},
+		{StartKey: kv.Key("c"), EndKey: kv.Key("d")},
+	}
+	require.ErrorContains(t, e.open(context.Background(), kvRanges), "mock select error")
+	require.Len(t, opened, 1)
+	require.True(t, opened[0].closed)
+	require.NoError(t, e.Close())
 }
 
 func TestIndexReaderRequiredRows(t *testing.T) {

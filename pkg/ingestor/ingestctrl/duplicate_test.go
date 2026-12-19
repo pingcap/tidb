@@ -61,6 +61,7 @@ func TestBuildDupTask(t *testing.T) {
 		{&encode.SessionOptions{}, true, nil},
 		{&encode.SessionOptions{IndexID: info.Indices[0].ID}, false, []int64{info.Indices[0].ID}},
 		{&encode.SessionOptions{IndexID: info.Indices[1].ID}, false, []int64{info.Indices[1].ID}},
+		{&encode.SessionOptions{IndexID: -1}, false, nil},
 	}
 	for _, tc := range testCases {
 		dupMgr, err := ingestctrl.NewDupeDetector(
@@ -79,6 +80,9 @@ func TestBuildDupTask(t *testing.T) {
 		require.NoError(t, err)
 		tasks, err := ingestctrl.BuildDuplicateTaskForTest(dupMgr)
 		require.NoError(t, err)
+		if tc.sessOpt.IndexID == -1 {
+			require.Nil(t, tasks)
+		}
 		var hasRecordKey bool
 		var gotIndexIDs []int64
 		for _, task := range tasks {
@@ -95,19 +99,21 @@ func TestBuildDupTask(t *testing.T) {
 		require.Equal(t, tc.expectedIndexIDs, gotIndexIDs)
 	}
 
-	// test non-unique index is skipped
+	// Test non-unique and non-public indexes are skipped.
 	node, _, err = p.ParseSQL(`CREATE TABLE t (
 		a INT, b INT, c INT,
 		PRIMARY KEY(a) NONCLUSTERED,
 		INDEX idx1(b),
-		UNIQUE INDEX idx2(c));`)
+		UNIQUE INDEX idx2(c),
+		UNIQUE INDEX idx3(a, b));`)
 	require.NoError(t, err)
 	info, err = ddl.MockTableInfo(mock.NewContext(), node[0].(*ast.CreateTableStmt), 1)
 	require.NoError(t, err)
 	info.State = model.StatePublic
+	info.Indices[3].State = model.StateWriteOnly
 	tbl, err = tables.TableFromMeta(lkv.NewPanickingAllocators(info.SepAutoInc()), info)
 	require.NoError(t, err)
-	require.Len(t, tbl.Meta().Indices, 3)
+	require.Len(t, tbl.Meta().Indices, 4)
 	require.Equal(t, "primary", tbl.Meta().Indices[0].Name.L)
 	require.Equal(t, "idx2", tbl.Meta().Indices[2].Name.L)
 	expectedIndexIDs := []int64{info.Indices[0].ID, info.Indices[2].ID}
@@ -147,49 +153,74 @@ func TestBuildDupTask(t *testing.T) {
 
 func TestBuildIndexDupTaskEncodesKeyspaceRange(t *testing.T) {
 	p := parser.New()
-	node, _, err := p.ParseSQL("create table t (a int, b int, index idx(a));")
-	require.NoError(t, err)
-	info, err := ddl.MockTableInfo(mock.NewContext(), node[0].(*ast.CreateTableStmt), 1)
-	require.NoError(t, err)
-	info.State = model.StatePublic
-	tbl, err := tables.TableFromMeta(lkv.NewPanickingAllocators(info.SepAutoInc()), info)
-	require.NoError(t, err)
-
 	tikvCodec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42},
 		Name:     "test_keyspace",
 	})
 	require.NoError(t, err)
 
-	indexInfo := info.Indices[0]
-	dupMgr, err := ingestctrl.NewDupeDetector(
-		tbl,
-		"t",
-		nil,
-		nil,
-		tikvCodec,
-		nil,
-		&encode.SessionOptions{IndexID: indexInfo.ID},
-		4,
-		log.Wrap(logutil.Logger(context.Background())),
-		"test",
-		"lightning",
-	)
-	require.NoError(t, err)
-	tasks, err := ingestctrl.BuildDuplicateTaskForTest(dupMgr)
-	require.NoError(t, err)
-	require.Len(t, tasks, 1)
+	for _, tc := range []struct {
+		name      string
+		partition *model.PartitionInfo
+	}{
+		{name: "unpartitioned"},
+		{
+			name: "partitioned",
+			partition: &model.PartitionInfo{
+				Type: ast.PartitionTypeHash, Expr: "a", Num: 2, Enable: true,
+				Definitions: []model.PartitionDefinition{
+					{ID: 10, Name: ast.NewCIStr("p0")},
+					{ID: 11, Name: ast.NewCIStr("p1")},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, _, err := p.ParseSQL("create table t (a int, b int, index idx(a))")
+			require.NoError(t, err)
+			info, err := ddl.MockTableInfo(mock.NewContext(), node[0].(*ast.CreateTableStmt), 1)
+			require.NoError(t, err)
+			info.State = model.StatePublic
+			tbl, err := tables.TableFromMeta(lkv.NewPanickingAllocators(info.SepAutoInc()), info)
+			require.NoError(t, err)
+			// Task construction needs partition metadata, without partition expression evaluation.
+			info.Partition = tc.partition
+			expectedTableIDs := []int64{info.ID}
+			if info.Partition != nil {
+				for _, def := range info.Partition.Definitions {
+					expectedTableIDs = append(expectedTableIDs, def.ID)
+				}
+			}
+			indexInfo := info.Indices[0]
+			sessOpt := &encode.SessionOptions{IndexID: indexInfo.ID}
+			logger := log.Wrap(logutil.Logger(context.Background()))
+			dupMgr, err := ingestctrl.NewDupeDetector(tbl, "t", nil, nil, tikvCodec, nil, sessOpt, 4, logger, "test", "lightning")
+			require.NoError(t, err)
+			tasks, err := ingestctrl.BuildDuplicateTaskForTest(dupMgr)
+			require.NoError(t, err)
+			require.Len(t, tasks, len(expectedTableIDs))
 
-	expectedStartPrefix := tikvCodec.EncodeKey(tablecodec.EncodeTableIndexPrefix(info.ID, indexInfo.ID))
-	require.True(t, bytes.HasPrefix(tasks[0].StartKey, expectedStartPrefix))
+			v1DupMgr, err := ingestctrl.NewDupeDetector(tbl, "t", nil, nil, keyspace.CodecV1, nil, sessOpt, 4, logger, "test", "lightning")
+			require.NoError(t, err)
+			expectedTasks, err := ingestctrl.BuildDuplicateTaskForTest(v1DupMgr)
+			require.NoError(t, err)
+			for i := range tasks {
+				expectedStartPrefix := tikvCodec.EncodeKey(tablecodec.EncodeTableIndexPrefix(expectedTableIDs[i], indexInfo.ID))
+				require.True(t, bytes.HasPrefix(tasks[i].StartKey, expectedStartPrefix))
 
-	startKey, _, err := tikvCodec.DecodeRange(tasks[0].StartKey, tasks[0].EndKey)
-	require.NoError(t, err)
-	tableID, indexID, isRecordKey, err := tablecodec.DecodeKeyHead(startKey)
-	require.NoError(t, err)
-	require.Equal(t, info.ID, tableID)
-	require.Equal(t, indexInfo.ID, indexID)
-	require.False(t, isRecordKey)
+				startKey, endKey, err := tikvCodec.DecodeRange(tasks[i].StartKey, tasks[i].EndKey)
+				require.NoError(t, err)
+				tableID, indexID, isRecordKey, err := tablecodec.DecodeKeyHead(startKey)
+				require.NoError(t, err)
+				require.Equal(t, expectedTableIDs[i], tableID)
+				require.Equal(t, indexInfo.ID, indexID)
+				require.False(t, isRecordKey)
+				tasks[i].StartKey, tasks[i].EndKey = startKey, endKey
+			}
+			// Decoding V2 ranges must leave the same tasks, including physical table IDs.
+			require.Equal(t, expectedTasks, tasks)
+		})
+	}
 }
 
 func buildTableForTestConvertToErrFoundConflictRecords(t *testing.T, node []ast.StmtNode) (table.Table, *lkv.Pairs) {

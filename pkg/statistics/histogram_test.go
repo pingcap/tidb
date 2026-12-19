@@ -463,7 +463,7 @@ func TestMergePartitionLevelHist(t *testing.T) {
 			topNs[i] = NewTopN(0)
 		}
 		_, globalHist, err := MergePartTopNAndHistToGlobal(
-			sc, &killer, topNs, hists, 0, int64(tt.expBucketNumber), true,
+			sc, &killer, topNs, hists, HistogramOptions{NumBuckets: uint64(tt.expBucketNumber)}, true,
 		)
 		require.NoError(t, err)
 		require.Equal(t, tt.expBucketNumber, len(globalHist.Buckets))

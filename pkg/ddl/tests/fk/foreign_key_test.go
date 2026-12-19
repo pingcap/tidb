@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -30,7 +31,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -472,6 +476,104 @@ func TestRenameTableWithForeignKeyMetaInfo(t *testing.T) {
 		"  KEY `fk_b` (`b`),\n" +
 		"  CONSTRAINT `fk_b` FOREIGN KEY (`b`) REFERENCES `test3`.`tt1` (`id`)\n" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+}
+
+func TestRenameReferredTableToAnotherDatabaseWithSameName(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("create database db0")
+	tk.MustExec("create database db1")
+	tk.MustExec("use db0")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec("create table child (id int, constraint fk0 foreign key (id) references parent(id))")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("rename table parent to db1.parent")
+
+	childInfo := getTableInfo(t, dom, "db0", "child")
+	require.Equal(t, 1, len(childInfo.ForeignKeys))
+	require.Equal(t, "db1", childInfo.ForeignKeys[0].RefSchema.L)
+	require.Equal(t, "parent", childInfo.ForeignKeys[0].RefTable.L)
+	tk.MustQuery("select unique_constraint_schema, referenced_table_name from information_schema.referential_constraints " +
+		"where constraint_schema = 'db0' and constraint_name = 'fk0'").Check(testkit.Rows("db1 parent"))
+	require.Equal(t, 1, len(getTableInfoReferredForeignKeys(t, dom, "db1", "parent")))
+	require.Equal(t, 0, len(getTableInfoReferredForeignKeys(t, dom, "db0", "parent")))
+
+	tk.MustExec("insert into child values (1)")
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+	tk.MustGetDBError("delete from db1.parent where id = 1", plannererrors.ErrRowIsReferenced2)
+
+	tk.MustExec("create table db1.other (id int)")
+	tk.MustExec("rename table db1.parent to db0.parent, db1.other to db0.other")
+	childInfo = getTableInfo(t, dom, "db0", "child")
+	require.Equal(t, "db0", childInfo.ForeignKeys[0].RefSchema.L)
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+}
+
+func TestRenameReferredTableInSameDatabase(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec("create table child (id int, constraint fk0 foreign key (id) references parent(id))")
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("rename table parent to parent2")
+
+	childInfo := getTableInfo(t, dom, "test", "child")
+	require.Equal(t, "test", childInfo.ForeignKeys[0].RefSchema.L)
+	require.Equal(t, "parent2", childInfo.ForeignKeys[0].RefTable.L)
+	require.Equal(t, 1, len(getTableInfoReferredForeignKeys(t, dom, "test", "parent2")))
+	tk.MustExec("insert into child values (1)")
+	tk.MustGetDBError("insert into child values (2)", plannererrors.ErrNoReferencedRow2)
+}
+
+func TestRenameTablesMovesChildBetweenReferredTables(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	testkit.NewTestKit(t, store).MustExec("set @@global.tidb_enable_foreign_key=1")
+
+	cases := []struct {
+		rename string
+		schema string
+		child  string
+		p, r   string
+	}{
+		{"rename table d0.p to d1.p, d0.c to d1.c, d0.r to d1.r", "d1", "c", "p", "r"},
+		{"rename table d0.p to d0.p2, d0.c to d0.c2, d0.r to d0.r2", "d0", "c2", "p2", "r2"},
+		{"rename table d0.p to d1.p, d0.c to d1.c, d1.c to d1.c2, d0.r to d1.r", "d1", "c2", "p", "r"},
+	}
+	for _, ca := range cases {
+		t.Run(ca.rename, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("set @@foreign_key_checks=1")
+			tk.MustExec("drop database if exists d0")
+			tk.MustExec("drop database if exists d1")
+			tk.MustExec("create database d0")
+			tk.MustExec("create database d1")
+			tk.MustExec("create table d0.p (id int primary key)")
+			tk.MustExec("create table d0.r (id int primary key)")
+			tk.MustExec("create table d0.c (a int, b int, " +
+				"constraint fk_p foreign key (a) references d0.p(id), constraint fk_r foreign key (b) references d0.r(id))")
+			tk.MustExec(ca.rename)
+
+			childInfo := getTableInfo(t, dom, ca.schema, ca.child)
+			require.Equal(t, ca.child, childInfo.Name.L)
+			require.Equal(t, 2, len(childInfo.ForeignKeys))
+			for _, fk := range childInfo.ForeignKeys {
+				require.Equal(t, ca.schema, fk.RefSchema.L)
+			}
+			require.Equal(t, ca.p, model.FindFKInfoByName(childInfo.ForeignKeys, "fk_p").RefTable.L)
+			require.Equal(t, ca.r, model.FindFKInfoByName(childInfo.ForeignKeys, "fk_r").RefTable.L)
+
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1)", ca.schema, ca.p))
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1)", ca.schema, ca.r))
+			tk.MustExec(fmt.Sprintf("insert into %s.%s values (1, 1)", ca.schema, ca.child))
+			tk.MustGetDBError(fmt.Sprintf("insert into %s.%s values (2, 1)", ca.schema, ca.child), plannererrors.ErrNoReferencedRow2)
+			tk.MustGetDBError(fmt.Sprintf("insert into %s.%s values (1, 2)", ca.schema, ca.child), plannererrors.ErrNoReferencedRow2)
+		})
+	}
 }
 
 func TestCreateTableWithForeignKeyError(t *testing.T) {
@@ -1476,6 +1578,22 @@ func TestAlterTableAddForeignKeyError(t *testing.T) {
 			alter: "alter  table t2 add constraint fk foreign key (b) references t1(id)",
 			err:   "[ddl:8200]TiDB doesn't support ALTER TABLE for local temporary table",
 		},
+		{
+			prepares: []string{
+				"create table t1 (id int primary key)",
+				"create table t2 (id int primary key, foreign key (id) references t1(id))",
+			},
+			alter: "alter table t1 partition by hash(id) partitions 2",
+			err:   "[schema:1506]Foreign key clause is not yet supported in conjunction with partitioning",
+		},
+		{
+			prepares: []string{
+				"create table t1 (id int primary key)",
+				"create table t2 (id int primary key, foreign key (id) references t1(id))",
+			},
+			alter: "alter table t2 partition by hash(id) partitions 2",
+			err:   "[schema:1506]Foreign key clause is not yet supported in conjunction with partitioning",
+		},
 		// Test foreign key with partition table
 		{
 			prepares: []string{
@@ -1860,6 +1978,203 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustGetErrCode("delete from parent_3 where id = 3", errno.ErrProtectedTableMode)
 	tk.MustGetErrCode("update parent_4 set id = 44 where id = 4", errno.ErrProtectedTableMode)
 	tk.MustGetErrCode("insert into parent_4 values (4, 'parent_44') on duplicate key update id =44", errno.ErrProtectedTableMode)
+
+	// 3. Parent in Import mode rejects child INSERT / UPDATE that checks the parent FK,
+	// including in a two-session pessimistic RR transaction that read an unrelated table
+	// and when reusing a warm session-cached prepared INSERT plan.
+	tk.MustExec("create table t_fk_unrelated(id int primary key)")
+	tk.MustExec("insert into t_fk_unrelated values(1)")
+	parent1Info := getTableInfo(t, domain, "test", "parent_1")
+	childCascadeInfo := getTableInfo(t, domain, "test", "child_delete_cascade")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeNormal)
+
+	tkStale := testkit.NewTestKit(t, store)
+	tkStale.MustExec("use test")
+	tkStale.MustExec("begin pessimistic")
+	tkStale.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tk.MustGetErrCode("insert into child_delete_cascade values(999, 1)", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("update child_delete_cascade set parent_id = 1 where id = 111", errno.ErrProtectedTableMode)
+	tkStale.MustGetErrCode("insert into child_delete_cascade values(999, 1)", errno.ErrProtectedTableMode)
+	tkStale.MustGetErrCode("update child_delete_cascade set parent_id = 1 where id = 111", errno.ErrProtectedTableMode)
+	_, hasLeakedMDL := tkStale.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+	require.False(t, hasLeakedMDL)
+
+	// Switching parent_1 back to Normal allows tkStale to write and registers parent_1 in MDL.
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+	tkStale.MustExec("insert into child_delete_cascade values(996, 1)")
+	_, hasParentMDL := tkStale.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+	require.True(t, hasParentMDL)
+	tkStale.MustExec("rollback")
+
+	// Verify a transaction that snapshotted parent_1 in Import mode refreshes it once
+	// parent_1 returns to Normal, while still rejecting while parent_1 remains in Import mode.
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tkObsolete := testkit.NewTestKit(t, store)
+	tkObsolete.MustExec("use test")
+	tkObsolete.MustExec("begin pessimistic")
+	tkObsolete.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tkObsolete.MustGetErrCode("insert into child_delete_cascade values(993, 1)", errno.ErrProtectedTableMode)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+	tkObsolete.MustExec("insert into child_delete_cascade values(993, 1)")
+	tkObsolete.MustExec("rollback")
+
+	// Verify a stale referral in a transaction snapshot does not cascade when a same-name
+	// FK on the child table has been repointed to a different parent table.
+	tk.MustExec("create table p_repoint_1(id int primary key)")
+	tk.MustExec("create table p_repoint_2(id int primary key)")
+	tk.MustExec("create table c_repoint(id int primary key, pid int, constraint fk_repoint foreign key (pid) references p_repoint_1(id))")
+	tk.MustExec("insert into p_repoint_1 values(1)")
+	tk.MustExec("insert into p_repoint_2 values(1)")
+	tk.MustExec("insert into c_repoint values(10, 1)")
+	tkRef := testkit.NewTestKit(t, store)
+	tkRef.MustExec("use test")
+	tkRef.MustExec("begin pessimistic")
+	tkRef.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tk.MustExec("alter table c_repoint drop foreign key fk_repoint")
+	tk.MustExec("alter table c_repoint add constraint fk_repoint foreign key (pid) references p_repoint_2(id) on delete cascade")
+	tkRef.MustExec("delete from p_repoint_1 where id = 1")
+	tkRef.MustExec("commit")
+	tk.MustQuery("select * from c_repoint").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_repoint, p_repoint_1, p_repoint_2")
+
+	// Verify that a failed FK mode check in a subsequent statement preserves an MDL
+	// registration that already existed in the transaction's MDL map.
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	priorSchemaVer := domain.InfoSchema().SchemaMetaVersion()
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+	tkPriorMDL := testkit.NewTestKit(t, store)
+	tkPriorMDL.MustExec("use test")
+	tkPriorMDL.MustExec("begin pessimistic")
+	tkPriorMDL.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tkPriorMDL.Session().GetSessionVars().GetRelatedTableForMDL().Store(parent1Info.ID, priorSchemaVer)
+	tkPriorMDL.MustGetErrCode("insert into child_delete_cascade values(991, 1)", errno.ErrProtectedTableMode)
+	afterFailMDLVal, stillHasPriorMDL := tkPriorMDL.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+	require.True(t, stillHasPriorMDL)
+	require.Equal(t, priorSchemaVer, afterFailMDLVal)
+	tkPriorMDL.MustExec("rollback")
+	parent1Info = getTableInfo(t, domain, "test", "parent_1")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+
+	// Verify warm session-cached prepared child INSERT plans reject a protected parent
+	// both with metadata lock enabled and disabled (Classic) or enabled (NextGen).
+	tkCache := testkit.NewTestKit(t, store)
+	tkCache.MustExec("use test")
+	tkCache.MustExec("prepare stmt_fk_ins from 'insert into child_delete_cascade values(?, ?)'")
+	mdlVals := []string{"ON", "OFF"}
+	if kerneltype.IsNextGen() {
+		mdlVals = []string{"ON"}
+	}
+	for _, mdlVal := range mdlVals {
+		if !kerneltype.IsNextGen() {
+			tk.MustExec("set global tidb_enable_metadata_lock = " + mdlVal)
+		}
+		tkCache.MustExec("set @id = 994, @pid = 1")
+		tkCache.MustExec("execute stmt_fk_ins using @id, @pid")
+		tkCache.MustExec("set @id = 995, @pid = 1")
+		tkCache.MustExec("execute stmt_fk_ins using @id, @pid")
+		tkCache.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tkCache.MustExec("delete from child_delete_cascade where id in (994, 995)")
+
+		tkCache.MustExec("begin pessimistic")
+		tkCache.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+		parent1Info = getTableInfo(t, domain, "test", "parent_1")
+		testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeImport)
+		tkCache.MustExec("set @id = 998, @pid = 1")
+		tkCache.MustGetErrCode("execute stmt_fk_ins using @id, @pid", errno.ErrProtectedTableMode)
+		_, hasLeakedParentMDL := tkCache.Session().GetSessionVars().GetRelatedTableForMDL().Load(parent1Info.ID)
+		require.False(t, hasLeakedParentMDL)
+		// Verify the failed prepared child INSERT does not hold MDL on parent_1,
+		// so parent_1 can return to Normal before tkCache rolls back.
+		parent1Info = getTableInfo(t, domain, "test", "parent_1")
+		testutil.SetTableMode(ctx, t, store, de, dbInfo, parent1Info, model.TableModeNormal)
+		tkCache.MustExec("rollback")
+	}
+	if !kerneltype.IsNextGen() {
+		tk.MustExec("set global tidb_enable_metadata_lock = ON")
+	}
+	tkCache.MustExec("deallocate prepare stmt_fk_ins")
+
+	// Verify a concurrent RENAME TABLE on an FK child table does not cause a
+	// pessimistic RR transaction to skip the FK check and leave orphan rows.
+	tk.MustExec("create table p_rename(id int primary key)")
+	tk.MustExec("create table c_rename(id int primary key, pid int, constraint fk_rename foreign key (pid) references p_rename(id))")
+	tk.MustExec("insert into p_rename values(1)")
+	tk.MustExec("insert into c_rename values(10, 1)")
+	tkRename := testkit.NewTestKit(t, store)
+	tkRename.MustExec("use test")
+	tkRename.MustExec("begin pessimistic")
+	tkRename.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	tk.MustExec("rename table c_rename to c_rename_2")
+	tkRename.MustGetErrCode("delete from p_rename where id = 1", errno.ErrRowIsReferenced2)
+	tkRename.MustExec("rollback")
+	tk.MustQuery("select * from p_rename").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from c_rename_2").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_rename_2, p_rename")
+
+	// Verify a concurrent RENAME TABLE racing with MDL lookup returns a schema
+	// change error instead of skipping the FK check.
+	tk.MustExec("create table p_rename_race(id int primary key)")
+	tk.MustExec("create table c_rename_race(id int primary key, pid int, constraint fk_rename_race foreign key (pid) references p_rename_race(id))")
+	tk.MustExec("insert into p_rename_race values(1)")
+	tk.MustExec("insert into c_rename_race values(10, 1)")
+	cRenameRaceInfo := getTableInfo(t, domain, "test", "c_rename_race")
+	tkRenameRace := testkit.NewTestKit(t, store)
+	tkRenameRace.MustExec("use test")
+	tkRenameRace.MustExec("begin pessimistic")
+	tkRenameRace.MustQuery("select * from t_fk_unrelated").Check(testkit.Rows("1"))
+	origTryLockMDL := physicalop.TryLockMDLAndUpdateSchemaIfNecessary
+	defer func() {
+		physicalop.TryLockMDLAndUpdateSchemaIfNecessary = origTryLockMDL
+	}()
+	renameTriggered := false
+	physicalop.TryLockMDLAndUpdateSchemaIfNecessary = func(
+		hookCtx context.Context,
+		sctx base.PlanContext,
+		dbName ast.CIStr,
+		tbl table.Table,
+		is infoschema.InfoSchema,
+	) (table.Table, error) {
+		if tbl.Meta().ID == cRenameRaceInfo.ID && !renameTriggered {
+			renameTriggered = true
+			tk.MustExec("rename table c_rename_race to c_rename_race_2")
+		}
+		return origTryLockMDL(hookCtx, sctx, dbName, tbl, is)
+	}
+	renameErr := tkRenameRace.ExecToErr("delete from p_rename_race where id > 0")
+	physicalop.TryLockMDLAndUpdateSchemaIfNecessary = origTryLockMDL
+	require.True(t, renameTriggered)
+	require.Error(t, renameErr)
+	require.True(t, plannererrors.ErrSchemaChanged.Equal(renameErr), "unexpected error: %v", renameErr)
+	tkRenameRace.MustExec("rollback")
+	tk.MustQuery("select * from p_rename_race").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from c_rename_race_2").Check(testkit.Rows("10 1"))
+	tk.MustExec("drop table c_rename_race_2, p_rename_race")
+
+	// Verify a prepared parent DELETE remains executable after dropping its FK
+	// child table, both with prepared plan cache enabled and disabled.
+	for _, cacheEnabled := range []string{"ON", "OFF"} {
+		tk.MustExec("create table p_drop_child(id int primary key)")
+		tk.MustExec("create table c_drop_child(id int primary key, pid int, foreign key (pid) references p_drop_child(id))")
+		tk.MustExec("insert into p_drop_child values(1), (2)")
+		tk.MustExec("insert into c_drop_child values(10, 1)")
+		tkDrop := testkit.NewTestKit(t, store)
+		tkDrop.MustExec("use test")
+		tkDrop.MustExec("set @@tidb_enable_prepared_plan_cache = " + cacheEnabled)
+		tkDrop.MustExec("prepare stmt_del_p from 'delete from p_drop_child where id = ?'")
+		tkDrop.MustExec("set @id = 2")
+		tkDrop.MustExec("execute stmt_del_p using @id")
+		tk.MustExec("drop table c_drop_child")
+		tkDrop.MustExec("set @id = 1")
+		tkDrop.MustExec("execute stmt_del_p using @id")
+		tkDrop.MustExec("deallocate prepare stmt_del_p")
+		tk.MustQuery("select * from p_drop_child").Check(testkit.Rows())
+		tk.MustExec("drop table p_drop_child")
+	}
+
+	tk.MustExec("drop table t_fk_unrelated")
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, childCascadeInfo, model.TableModeImport)
 
 	// set table mode to normal, expect all operations are allowed
 	for _, tbl := range childTables {

@@ -1041,3 +1041,14 @@ tab0	CREATE TABLE `tab0` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 SELECT TIDB_MVCC_INFO();
 Error 1582 (42000): Incorrect parameter count in the call to native function 'tidb_mvcc_info'
+select substring_index(version_with_update(), '-', 1);
+substring_index(version_with_update(), '-', 1)
+8.0.11.0
+select version_with_update() = concat(substring_index(version(), '-', 1), '.0', substring(version(), length(substring_index(version(), '-', 1)) + 1));
+version_with_update() = concat(substring_index(version(), '-', 1), '.0', substring(version(), length(substring_index(version(), '-', 1)) + 1))
+1
+select coercibility(version_with_update()), charset(version_with_update());
+coercibility(version_with_update())	charset(version_with_update())
+3	utf8mb4
+select version_with_update(1);
+Error 1582 (42000): Incorrect parameter count in the call to native function 'version_with_update'

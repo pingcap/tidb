@@ -19,6 +19,7 @@ import (
 	"math/bits"
 
 	"github.com/pingcap/errors"
+	executil "github.com/pingcap/tidb/pkg/executor/internal/util"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 )
@@ -30,7 +31,8 @@ func (noopWriter) WriteChunk(_ context.Context, _ *ChunkResult) error {
 }
 
 type tableResultWriter struct {
-	exec *Exec
+	exec   *Exec
+	caster executil.MViewRowCaster
 
 	writableColIDs     []int
 	writableFieldTypes []*types.FieldType
@@ -131,6 +133,7 @@ func (e *Exec) buildTableResultWriter() (ResultWriter, error) {
 
 	return &tableResultWriter{
 		exec:               e,
+		caster:             executil.NewMViewRowCaster(e.Ctx().GetExprCtx(), writableCols),
 		writableColIDs:     colIDs,
 		writableFieldTypes: writableFieldTypes,
 		nonAggWritableIDs:  nonAggWritableIDs,
@@ -183,6 +186,9 @@ func (w *tableResultWriter) WriteChunk(_ context.Context, result *ChunkResult) e
 		case RowOpInsert:
 			stats.insertRows++
 			w.buildInsertRow(result, op.RowIdx)
+			if err := w.caster.CastInsert(w.newRow); err != nil {
+				return err
+			}
 
 			sizeHint := 0
 			if insertOrdinal%insertSizeHintStep == 0 {
@@ -212,8 +218,16 @@ func (w *tableResultWriter) WriteChunk(_ context.Context, result *ChunkResult) e
 				continue
 			}
 
-			stats.updateRows++
 			w.buildUpdateRows(result, op.RowIdx)
+			changed, err := w.caster.CastUpdate(w.oldRow, w.newRow, w.touched)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				stats.noopRows++
+				continue
+			}
+			stats.updateRows++
 			handle, err := w.exec.TargetHandleCols.BuildHandle(stmtCtx, result.Input.GetRow(op.RowIdx))
 			if err != nil {
 				return err

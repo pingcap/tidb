@@ -630,3 +630,10 @@ show create table tab0;
 # TestTiDBMVCCInfo
 -- error 1582
 SELECT TIDB_MVCC_INFO();
+
+# TestVersionWithUpdate
+select substring_index(version_with_update(), '-', 1);
+select version_with_update() = concat(substring_index(version(), '-', 1), '.0', substring(version(), length(substring_index(version(), '-', 1)) + 1));
+select coercibility(version_with_update()), charset(version_with_update());
+-- error 1582
+select version_with_update(1);

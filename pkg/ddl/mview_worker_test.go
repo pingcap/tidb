@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -125,6 +127,71 @@ func TestInitCreateMaterializedViewBuildSessionAppliesDefinitionDivPrecisionIncr
 	}
 	require.Equal(t, defaultVars.SQLMode, sessVars.SQLMode)
 	require.Equal(t, defaultVars.DivPrecisionIncrement, sessVars.DivPrecisionIncrement)
+}
+
+func TestInitCreateMaterializedViewBuildSessionReadOnlyAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name, authorizedSchema, wantError string
+		invalidTimeZone                   bool
+		legacyCodec                       bool
+		version                           model.JobVersion
+	}{
+		{name: "Authorized", authorizedSchema: "test"},
+		{name: "LegacyOwnerRoundTripV1", authorizedSchema: "test", legacyCodec: true, version: model.JobVersion1},
+		{name: "LegacyOwnerRoundTripV2", authorizedSchema: "test", legacyCodec: true, version: model.JobVersion2},
+		{name: "MissingAuthorization"},
+		{name: "LegacyOwnerMissingAuthorization", legacyCodec: true},
+		{name: "DifferentSchema", authorizedSchema: "other", wantError: "read-only authorization does not match job schema"},
+		{name: "LegacyOwnerDifferentSchema", authorizedSchema: "other", legacyCodec: true, wantError: "read-only authorization does not match job schema"},
+		{name: "InitializationFailure", authorizedSchema: "test", invalidTimeZone: true, wantError: "invalid definition timezone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessCtx := mock.NewContext()
+			defer privilege.WithInternalSchemaReadOnlyBypass(sessCtx, "previous")()
+			job := &model.Job{
+				Version:     tc.version,
+				SchemaName:  "test",
+				SessionVars: map[string]string{mviewBuildReadOnlySchemaKey: tc.authorizedSchema},
+				ReorgMeta:   &model.DDLReorgMeta{},
+			}
+			mviewTableInfo := &model.TableInfo{MaterializedView: &model.MaterializedViewInfo{
+				DefinitionDivPrecisionIncrement: 4,
+				DefinitionTimeZone:              model.TimeZoneLocation{Name: "UTC"},
+			}}
+			if tc.invalidTimeZone {
+				mviewTableInfo.MaterializedView.DefinitionTimeZone.Name = "invalid"
+			}
+			if tc.legacyCodec {
+				// The pre-fix owner knows these fields, but drops unknown top-level fields.
+				var legacyJob struct {
+					Version     model.JobVersion    `json:"version"`
+					SchemaName  string              `json:"schema_name"`
+					ReorgMeta   *model.DDLReorgMeta `json:"reorg_meta"`
+					SessionVars map[string]string   `json:"session_vars,omitempty"`
+				}
+				data, err := job.Encode(false)
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(data, &legacyJob))
+				data, err = json.Marshal(legacyJob)
+				require.NoError(t, err)
+				job = &model.Job{}
+				require.NoError(t, job.Decode(data))
+				require.Equal(t, tc.version, job.Version)
+			}
+			restore, err := initCreateMaterializedViewBuildSession(sessCtx, job, mviewTableInfo, "test")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, restore)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.authorizedSchema == "test", privilege.CanWriteReadOnlySchema(sessCtx, "test"))
+				require.False(t, privilege.CanWriteReadOnlySchema(sessCtx, "other"))
+				restore()
+			}
+			require.False(t, privilege.CanWriteReadOnlySchema(sessCtx, "test"))
+			require.True(t, privilege.CanWriteReadOnlySchema(sessCtx, "previous"))
+		})
+	}
 }
 
 func TestAnalyzeMVColumnUsageGroupByAlias(t *testing.T) {

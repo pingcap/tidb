@@ -247,6 +247,8 @@ const (
 	// intended for canonicalization paths such as binding normalization; default
 	// SQL restore keeps user-written parentheses for stable round-tripping.
 	RestoreSkipRedundantParentheses
+	// RestoreForExpressionKey preserves literal syntax distinctions for statement-local expression keys.
+	RestoreForExpressionKey
 )
 
 const (
@@ -367,6 +369,11 @@ func (rf RestoreFlags) HasRestoreWithTTLEnableOff() bool {
 // HasRestoreForNonPrepPlanCache returns a boolean indicating whether `rf` has `RestoreForNonPrepPlanCache` flag.
 func (rf RestoreFlags) HasRestoreForNonPrepPlanCache() bool {
 	return rf.has(RestoreForNonPrepPlanCache)
+}
+
+// HasRestoreForExpressionKey reports whether to preserve syntax for a statement-local expression key.
+func (rf RestoreFlags) HasRestoreForExpressionKey() bool {
+	return rf.has(RestoreForExpressionKey)
 }
 
 // RestoreWriter is the interface for `Restore` to write.

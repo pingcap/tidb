@@ -73,6 +73,12 @@ type statusConn struct {
 	listener *statusListener
 }
 
+// NetConn returns the wrapped connection, so that HTTP handlers can reach the
+// underlying TLS connection state.
+func (c *statusConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 func (c *statusConn) Close() error {
 	err := c.Conn.Close()
 	c.listener.mu.Lock()

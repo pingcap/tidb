@@ -212,7 +212,7 @@ func FuzzMergePartTopNAndHistToGlobal(f *testing.F) {
 		}
 
 		gTopN, hist, err := MergePartTopNAndHistToGlobal(
-			sc, &killer, topNs, hists, uint32(globalTopN), int64(expBuckets), isIndex,
+			sc, &killer, topNs, hists, HistogramOptions{NumTopN: uint64(globalTopN), NumBuckets: uint64(expBuckets)}, isIndex,
 		)
 		require.NoError(t, err)
 		if hist == nil {

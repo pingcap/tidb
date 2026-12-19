@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/stretchr/testify/require"
@@ -40,10 +41,59 @@ func TestFindBestTaskSuite(t *testing.T) {
 	t.Run("TestCostOverflow", testCostOverflow)
 	t.Run("TestEnforcedProperty", testEnforcedProperty)
 	t.Run("TestHintCannotFitProperty", testHintCannotFitProperty)
+	t.Run("SkipScanHintDoesNotEnforceOrder", testSkipScanHintDoesNotEnforceOrder)
 	t.Run("RangeCountComparison", testRangeCountComparison)
 	t.Run("RangeCountSkyline", testRangeCountSkyline)
 	t.Run("MissingStatsIndexVsFullScan", testMissingStatsIndexVsFullScan)
 	t.Run("MergeJoinLazyFD", testMergeJoinLazyFD)
+	t.Run("PhysPlanPartInfoColumnNames", testPhysPlanPartInfoColumnNames)
+}
+
+// testPhysPlanPartInfoColumnNames checks that buildPhysPlanPartInfo only
+// reconstructs the column names, which only partition pruning reads, for
+// partitioned tables.
+func testPhysPlanPartInfoColumnNames(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	for _, tc := range []struct {
+		name      string
+		tblInfo   *model.TableInfo
+		wantNames bool
+	}{
+		{"non-partitioned", coretestsdk.MockSignedTable(), false},
+		{"range partitioned", coretestsdk.MockRangePartitionTable(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := logicalop.DataSource{
+				TableInfo: tc.tblInfo,
+				Table:     tables.MockTableFromMeta(tc.tblInfo),
+				DBName:    ast.NewCIStr("test"),
+			}.Init(ctx.GetPlanCtx(), 0)
+			for _, col := range tc.tblInfo.Columns {
+				ds.TblCols = append(ds.TblCols, &expression.Column{
+					ID:       col.ID,
+					UniqueID: ctx.GetSessionVars().AllocPlanColumnID(),
+					RetType:  &col.FieldType,
+				})
+			}
+			ds.AllConds = []expression.Expression{expression.NewOne()}
+			ds.PartitionNames = []ast.CIStr{ast.NewCIStr("p1")}
+
+			info := buildPhysPlanPartInfo(ds)
+			require.Equal(t, ds.AllConds, info.PruningConds)
+			require.Equal(t, ds.PartitionNames, info.PartitionNames)
+			require.Equal(t, ds.TblCols, info.Columns)
+			if !tc.wantNames {
+				require.Nil(t, info.ColumnNames)
+				return
+			}
+			require.Len(t, info.ColumnNames, len(ds.TblCols))
+			for i, col := range tc.tblInfo.Columns {
+				require.Equal(t, col.Name, info.ColumnNames[i].ColName)
+				require.Equal(t, tc.tblInfo.Name, info.ColumnNames[i].TblName)
+			}
+		})
+	}
 }
 
 // fdCountingChild is a join child that counts how often its FDs are extracted.
@@ -246,6 +296,49 @@ func testEnforcedProperty(t *testing.T) {
 	task, err = physicalop.FindBestTask(mockPlan, prop1)
 	require.NoError(t, err)
 	require.False(t, task.Invalid())
+}
+
+func testSkipScanHintDoesNotEnforceOrder(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	vars := ctx.GetSessionVars()
+	vars.SQLMode = mysql.ModeOnlyFullGroupBy
+	vars.SetEnableSkipScan(true)
+
+	a := &expression.Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+	b := &expression.Column{UniqueID: 2, RetType: a.RetType}
+	schema := expression.NewSchema(a, b)
+	stats := &property.StatsInfo{RowCount: 1}
+	ds := (logicalop.DataSource{TableInfo: &model.TableInfo{}, TblCols: schema.Columns}).Init(ctx.GetPlanCtx(), 0)
+	ds.SetSchema(schema)
+	agg := (logicalop.LogicalAggregation{GroupByItems: []expression.Expression{a, b}, InputCount: 1}).Init(ctx.GetPlanCtx(), 0)
+	agg.SetSchema(schema)
+	agg.SetStats(stats)
+	agg.SetChildren(ds)
+	agg.PossibleProperties.Orders = [][]*expression.Column{{a, b}}
+
+	// The hinted scan can satisfy GROUP BY a, b but cannot deliver ORDER BY b, a.
+	skipProp := property.NewPhysicalProperty(property.RootTaskType, schema.Columns, false, math.MaxFloat64, false)
+	skipProp.SkipScanInfo = &property.SkipScanInfo{}
+	skipProp.NoCopPushDown = true
+	scan := (&physicalop.PhysicalIndexScan{SkipScan: true, SkipScanHinted: true}).Init(ctx.GetPlanCtx(), 0)
+	scan.SetSchema(schema)
+	scan.SetStats(stats)
+	scanTask := &physicalop.RootTask{}
+	scanTask.SetPlan(scan)
+	ds.StoreTask(skipProp, scanTask)
+	ds.StoreTask(skipProp.CloneEssentialFields(), base.InvalidTask)
+	unordered := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64, NoCopPushDown: true}
+	ds.StoreTask(unordered, base.InvalidTask)
+	task, err := physicalop.FindBestTask(agg, unordered)
+	require.NoError(t, err)
+	require.True(t, applySkipScanHint(task))
+
+	prop := property.NewPhysicalProperty(property.RootTaskType, []*expression.Column{b, a}, false, math.MaxFloat64, false)
+	prop.NoCopPushDown = true
+	task, err = physicalop.FindBestTask(agg, prop)
+	require.NoError(t, err)
+	require.True(t, task.Invalid(), "SKIP_SCAN should not add a Sort to satisfy the required order")
 }
 
 func testHintCannotFitProperty(t *testing.T) {

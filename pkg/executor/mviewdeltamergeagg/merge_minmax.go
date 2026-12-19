@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -1568,6 +1569,18 @@ func (m *minMaxStringMerger) mergeChunk(input *chunk.Chunk, computedByOrder []*c
 				)
 			}
 			if cmpOld == 0 {
+				decision = minMaxDecisionRecompute
+			}
+		}
+
+		// For collations other than binary, equal extrema may have different bytes.
+		// A matching removal can delete the chosen old or added representation even
+		// with positive net counts, so recompute to find a surviving representation.
+		if m.retTp.GetCollate() != charset.CollationBin {
+			if decision == minMaxDecisionUseOld && oldExists && removeExists &&
+				m.collator.Compare(removeVal, oldVal) == 0 {
+				decision = minMaxDecisionRecompute
+			} else if decision == minMaxDecisionUseAdded && sameExtremumValue {
 				decision = minMaxDecisionRecompute
 			}
 		}

@@ -19,24 +19,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/testutils"
 )
 
 func TestBuildStorageClassSettingsFromJSON(t *testing.T) {
@@ -976,12 +983,22 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 
 			// Read durable metadata and history before the failed step is retried.
 			checkTK := testkit.NewTestKit(t, store)
-			var retryTable *model.TableInfo
-			var retryHistory [][]any
-			var retryErr error
-			var retrySchemaVersion int64
+			var (
+				mu                 sync.Mutex
+				retryTable         *model.TableInfo
+				retryHistory       [][]any
+				retryErr           error
+				retrySchemaVersion int64
+				retryJobState      model.JobState
+				retrySubStates     []model.JobState
+			)
 			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-				if job.Query != tc.sql || job.ErrorCount != 1 || retryTable != nil {
+				if job.Query != tc.sql || job.ErrorCount != 1 {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if retryTable != nil {
 					return
 				}
 				txn, err := store.Begin()
@@ -992,6 +1009,12 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 				defer func() { _ = txn.Rollback() }()
 				retryTable, retryErr = meta.NewMutator(txn).GetTable(job.SchemaID, job.TableID)
 				retrySchemaVersion = job.LastSchemaVersion
+				retryJobState = job.State
+				if job.MultiSchemaInfo != nil {
+					for _, sub := range job.MultiSchemaInfo.SubJobs {
+						retrySubStates = append(retrySubStates, sub.State)
+					}
+				}
 				retryHistory = checkTK.MustQuery(`SELECT direction, state, total_replicas, completed_replicas
 					FROM mysql.tidb_storage_class_transition_history
 					WHERE table_name = 't' ORDER BY start_ts`).Rows()
@@ -1000,20 +1023,39 @@ func TestStorageClassTransitionHistoryInsertionRetry(t *testing.T) {
 			// Fail after superseding the old operation, then let the DDL retry.
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockInsertStorageClassTransitionError", "1*return(true)")
 			tk.MustExec(tc.sql)
-			require.NoError(t, retryErr)
-			require.NotNil(t, retryTable)
-			require.Equal(t, model.StorageClassTierIA, retryTable.StorageClassTier)
-			require.Zero(t, retrySchemaVersion)
-			require.Equal(t, testkit.Rows("TO_IA RUNNING <nil> <nil>"), retryHistory)
-			for _, column := range retryTable.Columns {
-				if column.Name.L == "c" {
-					require.NotEqual(t, model.StatePublic, column.State)
+			mu.Lock()
+			gotErr := retryErr
+			gotTable := retryTable
+			gotSchemaVersion := retrySchemaVersion
+			gotJobState := retryJobState
+			gotSubStates := append([]model.JobState(nil), retrySubStates...)
+			gotHistory := retryHistory
+			mu.Unlock()
+			require.NoError(t, gotErr)
+			require.NotNil(t, gotTable)
+			require.Equal(t, model.JobStateRunning, gotJobState)
+			require.Equal(t, model.StorageClassTierIA, gotTable.StorageClassTier)
+			require.Zero(t, gotSchemaVersion)
+			require.Equal(t, testkit.Rows("TO_IA RUNNING <nil> <nil>"), gotHistory)
+			if tc.name == "multi-schema DDL" {
+				require.Len(t, gotSubStates, 2)
+				for _, st := range gotSubStates {
+					require.NotEqual(t, model.JobStateDone, st)
 				}
+				foundColC := false
+				for _, column := range gotTable.Columns {
+					if column.Name.L == "c" {
+						foundColC = true
+						require.Equal(t, model.StateWriteReorganization, column.State)
+					}
+				}
+				require.True(t, foundColC)
 			}
 			tk.MustQuery(`SELECT direction, state, total_replicas, completed_replicas
 				FROM mysql.tidb_storage_class_transition_history
 				WHERE table_name = 't' ORDER BY start_ts`).Check(testkit.Rows(
 				"TO_IA SUPERSEDED 4 3", "TO_STANDARD RUNNING <nil> <nil>"))
+			tk.MustExec("ADMIN CHECK TABLE t")
 		})
 	}
 }
@@ -1305,4 +1347,346 @@ func TestStorageClassTransitionUsesSystemTableState(t *testing.T) {
 		context.Background(), ast.NewCIStr("test"), ast.NewCIStr("multi_fail_t"))
 	require.NoError(t, err)
 	require.Equal(t, model.StorageClassTierIA, tbl.Meta().StorageClassTier)
+}
+
+func TestStorageClassMultiSchemaBatchFailureRollbackAndRetry(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	if !kerneltype.IsNextGen() {
+		t.Skip("storage class transition history is NextGen-only")
+	}
+
+	var cluster testutils.Cluster
+	store := testkit.CreateMockStore(t, mockstore.WithClusterInspector(func(c testutils.Cluster) {
+		mockstore.BootstrapWithSingleStore(c)
+		cluster = c
+	}))
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+
+	t.Run("multi-schema add index recovers from missing reorg element", func(t *testing.T) {
+		tkHelper := testkit.NewTestKit(t, store)
+		tk.MustExec("CREATE TABLE t_reorg (id INT PRIMARY KEY, c1 INT)")
+		tk.MustExec("INSERT INTO t_reorg VALUES (1, 10), (2, 20)")
+		tk.MustExec("ALTER TABLE t_reorg STORAGE_CLASS IA")
+
+		var (
+			deletedReorgOnce atomic.Bool
+			sawResetSnapshot atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange || job.MultiSchemaInfo == nil || len(job.MultiSchemaInfo.SubJobs) != 2 {
+				return
+			}
+			sub0 := job.MultiSchemaInfo.SubJobs[0]
+			if deletedReorgOnce.Load() && sub0.SnapshotVer == 0 {
+				sawResetSnapshot.Store(true)
+			}
+			if sub0.SchemaState == model.StateWriteReorganization && sub0.SnapshotVer != 0 && !deletedReorgOnce.Swap(true) {
+				tkHelper.MustExec(fmt.Sprintf("DELETE FROM mysql.tidb_ddl_reorg WHERE job_id = %d", job.ID))
+			}
+		})
+
+		tk.MustExec("ALTER TABLE t_reorg ADD INDEX idx_c1(c1), STORAGE_CLASS STANDARD")
+		require.True(t, deletedReorgOnce.Load())
+		require.True(t, sawResetSnapshot.Load(), "SnapshotVer = 0 recovery must survive step-savepoint restoration")
+		tk.MustExec("ADMIN CHECK TABLE t_reorg")
+	})
+
+	t.Run("multi-schema backfill error restores RowCount and preserves Warnings", func(t *testing.T) {
+		if cluster == nil {
+			t.Skip("region split via mock cluster inspector requires mockstore")
+		}
+		tk.MustExec("CREATE TABLE t_warn (id INT PRIMARY KEY, c1 VARCHAR(20))")
+		for i := 1; i <= 40; i++ {
+			tk.MustExec(fmt.Sprintf("INSERT INTO t_warn VALUES (%d, 'abc')", i))
+		}
+		warnTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_warn"))
+		require.NoError(t, err)
+		tableStart := tablecodec.GenTableRecordPrefix(warnTbl.Meta().ID)
+		if kerneltype.IsNextGen() {
+			tableStart = store.GetCodec().EncodeKey(tableStart)
+		}
+		cluster.SplitKeys(tableStart, tableStart.PrefixNext(), 4)
+		tk.MustQuery("SELECT COUNT(*) FROM t_warn").Check(testkit.Rows("40"))
+		tk.MustExec("ALTER TABLE t_warn STORAGE_CLASS IA")
+
+		oldBatch := tk.MustQuery("SELECT @@global.tidb_ddl_reorg_batch_size").Rows()[0][0]
+		oldWorker := tk.MustQuery("SELECT @@global.tidb_ddl_reorg_worker_cnt").Rows()[0][0]
+		tk.MustExec("SET GLOBAL tidb_ddl_reorg_batch_size = 32")
+		tk.MustExec("SET GLOBAL tidb_ddl_reorg_worker_cnt = 1")
+		defer func() {
+			tk.MustExec(fmt.Sprintf("SET GLOBAL tidb_ddl_reorg_batch_size = %v", oldBatch))
+			tk.MustExec(fmt.Sprintf("SET GLOBAL tidb_ddl_reorg_worker_cnt = %v", oldWorker))
+		}()
+		tk.MustExec("SET sql_mode = ''")
+
+		var (
+			jobID             atomic.Int64
+			injectedErrOnce   atomic.Bool
+			sawPreservedState atomic.Bool
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", func(m *model.DDLReorgMeta) {
+			m.SetConcurrency(1)
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask", func(id int64) {
+			if id == jobID.Load() && !injectedErrOnce.Swap(true) {
+				require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr", `1*return("txnRetryable")`))
+			}
+		})
+		t.Cleanup(func() {
+			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr")
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange || job.MultiSchemaInfo == nil || len(job.MultiSchemaInfo.SubJobs) != 2 {
+				return
+			}
+			jobID.Store(job.ID)
+			if job.ErrorCount > 0 &&
+				job.MultiSchemaInfo.SubJobs[0].RowCount == 0 &&
+				job.ReorgMeta != nil && len(job.ReorgMeta.Warnings) > 0 {
+				sawPreservedState.Store(true)
+			}
+		})
+
+		tk.MustExec("ALTER TABLE t_warn MODIFY COLUMN c1 INT, STORAGE_CLASS STANDARD")
+		require.True(t, injectedErrOnce.Load())
+		require.True(t, sawPreservedState.Load(), "retry must keep entry RowCount while preserving Warnings")
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Positive(t, historyJob.MultiSchemaInfo.SubJobs[0].RowCount)
+		require.LessOrEqual(t, historyJob.MultiSchemaInfo.SubJobs[0].RowCount, int64(40))
+		warnings := tk.MustQuery("SHOW WARNINGS").Rows()
+		require.NotEmpty(t, warnings)
+		tk.MustExec("ADMIN CHECK TABLE t_warn")
+	})
+}
+
+func TestStorageClassMultiSchemaKVDiskFullPausePrefix(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableStorageClass = true
+	})
+	if !kerneltype.IsNextGen() {
+		t.Skip("storage class transition history is NextGen-only")
+	}
+
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("USE test")
+
+	t.Run("commits prefix history and shared schema diff on KVDiskFull pause", func(t *testing.T) {
+		const ddlSQL = "ALTER TABLE t_pause_commit ADD COLUMN c INT, STORAGE_CLASS STANDARD, COMMENT 'paused'"
+		tkRun := testkit.NewTestKit(t, store)
+		tkRun.MustExec("USE test")
+		tk.MustExec("CREATE TABLE t_pause_commit (id INT PRIMARY KEY)")
+		tk.MustExec("ALTER TABLE t_pause_commit STORAGE_CLASS IA")
+
+		var pausedOnce atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate",
+			func(_ *model.Job, proxyJob *model.Job) {
+				if proxyJob.Type == model.ActionModifyTableComment && !pausedOnce.Swap(true) {
+					proxyJob.State = model.JobStatePausing
+					proxyJob.AdminOperator = model.AdminCommandBySystem
+					proxyJob.SetPauseReason(model.JobPauseReasonKVDiskFull, "mock kv disk full")
+				}
+			},
+		)
+
+		doneErr := make(chan error, 1)
+		go func() {
+			doneErr <- tkRun.ExecToErr(ddlSQL)
+		}()
+
+		var pausedJob *model.Job
+		require.Eventually(t, func() bool {
+			rows := tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_job").Rows()
+			for _, row := range rows {
+				raw, ok := row[0].([]byte)
+				if !ok {
+					raw = []byte(fmt.Sprint(row[0]))
+				}
+				var job model.Job
+				if err := job.Decode(raw); err == nil && job.Query == ddlSQL && job.State == model.JobStatePaused {
+					pausedJob = &job
+					return true
+				}
+			}
+			return false
+		}, 15*time.Second, 50*time.Millisecond)
+
+		require.NotNil(t, pausedJob)
+		require.True(t, pausedJob.IsPausedBySystemForKVDiskFull())
+		require.Positive(t, pausedJob.LastSchemaVersion)
+		require.NotNil(t, pausedJob.MultiSchemaInfo)
+		require.Len(t, pausedJob.MultiSchemaInfo.SubJobs, 3)
+		require.Equal(t, model.JobStateDone, pausedJob.MultiSchemaInfo.SubJobs[0].State)
+		require.Equal(t, model.JobStateDone, pausedJob.MultiSchemaInfo.SubJobs[1].State)
+		require.Equal(t, model.JobStateRunning, pausedJob.MultiSchemaInfo.SubJobs[2].State)
+
+		// Verify the shared multi-schema diff and committed writes are readable at pausedJob.LastSchemaVersion.
+		var diff *model.SchemaDiff
+		require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+			var getErr error
+			diff, getErr = meta.NewMutator(txn).GetSchemaDiff(pausedJob.LastSchemaVersion)
+			return getErr
+		}))
+		require.NotNil(t, diff)
+		require.Equal(t, model.ActionMultiSchemaChange, diff.Type)
+		require.Equal(t, []model.ActionType{model.ActionAddColumn, model.ActionModifyEngineAttribute}, diff.SubActionTypes)
+
+		// Confirm updateGlobalVersionAndWaitSynced synced the committed batch prefix
+		// without manual domain reload, and ADMIN CANCEL rejects cancelling the
+		// already-committed non-revertible prefix.
+		pausedTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_pause_commit"))
+		require.NoError(t, err)
+		require.Len(t, pausedTbl.Meta().Columns, 2)
+		require.Equal(t, model.StorageClassTierStandard, pausedTbl.Meta().StorageClassTier)
+		require.Equal(t, "paused", pausedTbl.Meta().Comment)
+		require.False(t, pausedJob.MultiSchemaInfo.Revertible)
+
+		cancelErrs, cancelErr := ddl.CancelJobs(context.Background(), tk.Session(), []int64{pausedJob.ID})
+		require.NoError(t, cancelErr)
+		require.Len(t, cancelErrs, 1)
+		require.True(t, dbterror.ErrCannotCancelDDLJob.Equal(cancelErrs[0]), "%v", cancelErrs[0])
+
+		tk.MustQuery(fmt.Sprintf(`SELECT direction, state, schema_version = %d
+			FROM mysql.tidb_storage_class_transition_history
+			WHERE table_schema = 'test' AND table_name = 't_pause_commit' ORDER BY start_ts`, pausedJob.LastSchemaVersion)).Check(testkit.Rows(
+			"TO_IA SUPERSEDED 0",
+			"TO_STANDARD RUNNING 1",
+		))
+
+		pausedErr := <-doneErr
+		require.Error(t, pausedErr)
+		require.True(t, dbterror.ErrDDLAutoPausedByKVDiskFull.Equal(pausedErr), "%v", pausedErr)
+
+		tk.MustExec(fmt.Sprintf("ADMIN RESUME DDL JOBS %d", pausedJob.ID))
+		require.Eventually(t, func() bool {
+			historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), pausedJob.ID)
+			return histErr == nil && historyJob != nil && historyJob.IsSynced()
+		}, 15*time.Second, 50*time.Millisecond)
+		require.NoError(t, domain.GetDomain(tk.Session()).Reload())
+
+		resumedTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_pause_commit"))
+		require.NoError(t, err)
+		require.Equal(t, "paused", resumedTbl.Meta().Comment)
+		tk.MustExec("ADMIN CHECK TABLE t_pause_commit")
+	})
+
+	t.Run("discards batch without pausing when prefix history flush fails", func(t *testing.T) {
+		const ddlSQL = "ALTER TABLE t_pause_discard ADD COLUMN c INT, STORAGE_CLASS STANDARD, COMMENT 'paused'"
+		tkInspect := testkit.NewTestKit(t, store)
+		tk.MustExec("CREATE TABLE t_pause_discard (id INT PRIMARY KEY)")
+		tk.MustExec("ALTER TABLE t_pause_discard STORAGE_CLASS IA")
+
+		is := domain.GetDomain(tk.Session()).InfoSchema()
+		dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+		require.True(t, ok)
+		tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_pause_discard"))
+		require.NoError(t, err)
+
+		var pausedOnce atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate",
+			func(_ *model.Job, proxyJob *model.Job) {
+				if proxyJob.Type == model.ActionModifyTableComment && !pausedOnce.Swap(true) {
+					proxyJob.State = model.JobStatePausing
+					proxyJob.AdminOperator = model.AdminCommandBySystem
+					proxyJob.SetPauseReason(model.JobPauseReasonKVDiskFull, "mock kv disk full")
+				}
+			},
+		)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockInsertStorageClassTransitionError", "1*return(true)")
+
+		var (
+			mu                 sync.Mutex
+			sawRetryEntry      bool
+			retryJobState      model.JobState
+			retryLastSchemaVer int64
+			retrySubStates     []model.JobState
+			retryPublicCols    int
+			retryPendingColSt  model.SchemaState
+			retryStorageTier   string
+			retryComment       string
+			retryHistory       [][]any
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange || job.ErrorCount != 1 {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if sawRetryEntry {
+				return
+			}
+			sawRetryEntry = true
+			retryJobState = job.State
+			retryLastSchemaVer = job.LastSchemaVersion
+			if job.MultiSchemaInfo != nil {
+				for _, sub := range job.MultiSchemaInfo.SubJobs {
+					retrySubStates = append(retrySubStates, sub.State)
+				}
+			}
+			_ = kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+				m := meta.NewMutator(txn)
+				tblInfo, getErr := m.GetTable(dbInfo.ID, tbl.Meta().ID)
+				if getErr == nil && tblInfo != nil {
+					retryPublicCols = 0
+					for _, col := range tblInfo.Columns {
+						if col.State == model.StatePublic {
+							retryPublicCols++
+						} else if col.Name.L == "c" {
+							retryPendingColSt = col.State
+						}
+					}
+					retryStorageTier = tblInfo.StorageClassTier
+					retryComment = tblInfo.Comment
+				}
+				return nil
+			})
+			retryHistory = tkInspect.MustQuery(
+				"SELECT direction, state FROM mysql.tidb_storage_class_transition_history WHERE table_schema = 'test' AND table_name = 't_pause_discard' ORDER BY start_ts",
+			).Rows()
+		})
+
+		tk.MustExec(ddlSQL)
+		require.True(t, pausedOnce.Load())
+		mu.Lock()
+		gotSawRetryEntry := sawRetryEntry
+		gotRetryJobState := retryJobState
+		gotRetryLastSchemaVer := retryLastSchemaVer
+		gotRetrySubStates := append([]model.JobState(nil), retrySubStates...)
+		gotRetryPublicCols := retryPublicCols
+		gotRetryPendingColSt := retryPendingColSt
+		gotRetryStorageTier := retryStorageTier
+		gotRetryComment := retryComment
+		gotRetryHistory := retryHistory
+		mu.Unlock()
+		require.True(t, gotSawRetryEntry)
+		require.Equal(t, model.JobStateRunning, gotRetryJobState)
+		require.Zero(t, gotRetryLastSchemaVer)
+		require.Len(t, gotRetrySubStates, 3)
+		for _, st := range gotRetrySubStates {
+			require.NotEqual(t, model.JobStateDone, st)
+		}
+		require.Equal(t, 1, gotRetryPublicCols)
+		require.Equal(t, model.StateWriteReorganization, gotRetryPendingColSt)
+		require.Equal(t, model.StorageClassTierIA, gotRetryStorageTier)
+		require.Empty(t, gotRetryComment)
+		require.Equal(t, testkit.Rows("TO_IA RUNNING"), gotRetryHistory)
+
+		finalTbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_pause_discard"))
+		require.NoError(t, err)
+		require.Len(t, finalTbl.Meta().Columns, 2)
+		require.Equal(t, model.StorageClassTierStandard, finalTbl.Meta().StorageClassTier)
+		require.Equal(t, "paused", finalTbl.Meta().Comment)
+		tk.MustExec("ADMIN CHECK TABLE t_pause_discard")
+	})
 }

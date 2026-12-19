@@ -229,7 +229,7 @@ func (e *executor) checkHistoryJobInTest(ctx sessionctx.Context, historyJob *mod
 
 	// Check DDL query.
 	switch historyJob.Type {
-	case model.ActionUpdateTiFlashReplicaStatus, model.ActionUnlockTable:
+	case model.ActionUpdateTiFlashReplicaStatus, model.ActionUnlockTable, model.ActionRecalculateStorageClassInterval:
 		if historyJob.Query != "" {
 			panic(fmt.Sprintf("job ID %d, type %s, query %s", historyJob.ID, historyJob.Type.String(), historyJob.Query))
 		}

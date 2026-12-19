@@ -34,6 +34,14 @@ The key requirement is **resumability**:
 - Reorg must persist progress into the job record (row count / ranges / checkpoints).
 - On retry/owner transfer, the worker continues from persisted progress.
 
+Legacy full modify-column jobs may lack `job.ReorgMeta.Stage`. Recovery preserves
+valid row checkpoints and directly resumes a matching single-index checkpoint,
+but restarts index backfill for multiple changing indexes because the legacy
+worker built them serially and the current worker builds them together. Recovery
+keeps transactional backfill even if a multi-schema parent enabled fast reorg.
+See [Legacy full-reorg recovery](07-modify-column.md#legacy-full-reorg-recovery)
+for the checkpoint and stage rules.
+
 ## Distributed backfill (dist task)
 
 TiDB supports distributing backfill work using the dist-task framework (especially for large backfills).

@@ -91,7 +91,7 @@ explain format = 'plan_tree' select sum(t1.c1 in (select c1 from t2)) from t1;
 id	task	access object	operator info
 StreamAgg	root		funcs:sum(Column)->Column
 └─Projection	root		cast(Column, decimal(3,0) BINARY)->Column
-  └─HashJoin	root		CARTESIAN left outer semi join, left side:IndexReader, other cond:eq(explain_easy.t1.c1, explain_easy.t2.c1)
+  └─HashJoin	root		Null-aware left outer semi join, left side:IndexReader, equal:[eq(explain_easy.t1.c1, explain_easy.t2.c1)]
     ├─IndexReader(Build)	root		index:IndexFullScan
     │ └─IndexFullScan	cop[tikv]	table:t2, index:c1(c1)	keep order:false, stats:pseudo
     └─IndexReader(Probe)	root		index:IndexFullScan
@@ -120,10 +120,12 @@ id	task	access object	operator info
 MemTableScan	root	table:COLUMNS	
 explain format = 'plan_tree' select * from information_schema.columns where table_name = 'T1';
 id	task	access object	operator info
-MemTableScan	root	table:COLUMNS	table_name:["t1"]
+Selection	root		eq(Column, "T1")
+└─MemTableScan	root	table:COLUMNS	table_name:["t1"]
 explain format = 'plan_tree' select * from information_schema.columns where table_schema = 'TEST' and table_name = 'T1' and column_name = 'c1';
 id	task	access object	operator info
-MemTableScan	root	table:COLUMNS	column_name:["c1"], table_name:["t1"], table_schema:["test"]
+Selection	root		eq(Column, "T1"), eq(Column, "TEST"), eq(Column, "c1")
+└─MemTableScan	root	table:COLUMNS	column_name:["c1"], table_name:["t1"], table_schema:["test"]
 explain format = 'plan_tree' select c2 = (select c2 from t2 where t1.c1 = t2.c1 order by c1 limit 1) from t1;
 id	task	access object	operator info
 Projection	root		eq(explain_easy.t1.c2, explain_easy.t2.c2)->Column
@@ -237,27 +239,29 @@ explain format = 'plan_tree' select sum(t1.c1 in (select c1 from t2)) from t1;
 id	task	access object	operator info
 StreamAgg	root		funcs:sum(Column)->Column
 └─Projection	root		cast(Column, decimal(3,0) BINARY)->Column
-  └─HashJoin	root		CARTESIAN left outer semi join, left side:IndexReader, other cond:eq(explain_easy.t1.c1, explain_easy.t2.c1)
+  └─HashJoin	root		Null-aware left outer semi join, left side:IndexReader, equal:[eq(explain_easy.t1.c1, explain_easy.t2.c1)]
     ├─IndexReader(Build)	root		index:IndexFullScan
     │ └─IndexFullScan	cop[tikv]	table:t2, index:c1(c1)	keep order:false, stats:pseudo
     └─IndexReader(Probe)	root		index:IndexFullScan
       └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false, stats:pseudo
 explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;
 id	task	access object	operator info
-HashJoin	root		CARTESIAN left outer semi join, left side:IndexReader, other cond:eq(1, explain_easy.t2.c2)
+HashJoin	root		Null-aware left outer semi join, left side:Projection, equal:[eq(Column, explain_easy.t2.c2)]
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-└─IndexReader(Probe)	root		index:IndexFullScan
-  └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false, stats:pseudo
+└─Projection(Probe)	root		1->Column
+  └─IndexReader	root		index:IndexFullScan
+    └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false, stats:pseudo
 explain format = 'plan_tree' select sum(6 in (select c2 from t2)) from t1;
 id	task	access object	operator info
 StreamAgg	root		funcs:sum(Column)->Column
 └─Projection	root		cast(Column, decimal(3,0) BINARY)->Column
-  └─HashJoin	root		CARTESIAN left outer semi join, left side:IndexReader, other cond:eq(6, explain_easy.t2.c2)
+  └─HashJoin	root		Null-aware left outer semi join, left side:Projection, equal:[eq(Column, explain_easy.t2.c2)]
     ├─TableReader(Build)	root		data:TableFullScan
     │ └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-    └─IndexReader(Probe)	root		index:IndexFullScan
-      └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false, stats:pseudo
+    └─Projection(Probe)	root		6->Column
+      └─IndexReader	root		index:IndexFullScan
+        └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false, stats:pseudo
 explain format="dot" select sum(t1.c1 in (select c1 from t2)) from t1;
 dot contents
 
@@ -266,37 +270,10 @@ subgraph cluster13{
 node [style=filled, color=lightgrey]
 color=black
 label = "root"
-"StreamAgg_13" -> "Projection_36"
-"Projection_36" -> "HashJoin_29"
-"HashJoin_29" -> "IndexReader_24"
-"HashJoin_29" -> "IndexReader_28"
-}
-subgraph cluster23{
-node [style=filled, color=lightgrey]
-color=black
-label = "cop"
-"IndexFullScan_23"
-}
-subgraph cluster27{
-node [style=filled, color=lightgrey]
-color=black
-label = "cop"
-"IndexFullScan_27"
-}
-"IndexReader_24" -> "IndexFullScan_23"
-"IndexReader_28" -> "IndexFullScan_27"
-}
-
-explain format="dot" select 1 in (select c2 from t2) from t1;
-dot contents
-
-digraph HashJoin_8 {
-subgraph cluster8{
-node [style=filled, color=lightgrey]
-color=black
-label = "root"
-"HashJoin_8" -> "IndexReader_18"
-"HashJoin_8" -> "TableReader_20"
+"StreamAgg_13" -> "Projection_24"
+"Projection_24" -> "HashJoin_23"
+"HashJoin_23" -> "IndexReader_18"
+"HashJoin_23" -> "IndexReader_22"
 }
 subgraph cluster17{
 node [style=filled, color=lightgrey]
@@ -304,14 +281,42 @@ color=black
 label = "cop"
 "IndexFullScan_17"
 }
-subgraph cluster19{
+subgraph cluster21{
 node [style=filled, color=lightgrey]
 color=black
 label = "cop"
-"TableFullScan_19"
+"IndexFullScan_21"
 }
 "IndexReader_18" -> "IndexFullScan_17"
-"TableReader_20" -> "TableFullScan_19"
+"IndexReader_22" -> "IndexFullScan_21"
+}
+
+explain format="dot" select 1 in (select c2 from t2) from t1;
+dot contents
+
+digraph HashJoin_9 {
+subgraph cluster9{
+node [style=filled, color=lightgrey]
+color=black
+label = "root"
+"HashJoin_9" -> "Projection_10"
+"HashJoin_9" -> "TableReader_16"
+"Projection_10" -> "IndexReader_14"
+}
+subgraph cluster15{
+node [style=filled, color=lightgrey]
+color=black
+label = "cop"
+"TableFullScan_15"
+}
+subgraph cluster13{
+node [style=filled, color=lightgrey]
+color=black
+label = "cop"
+"IndexFullScan_13"
+}
+"TableReader_16" -> "TableFullScan_15"
+"IndexReader_14" -> "IndexFullScan_13"
 }
 
 drop table if exists t1, t2, t3, t4;

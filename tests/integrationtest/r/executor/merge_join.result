@@ -196,7 +196,7 @@ create table s(a int, b int);
 insert into s values(1,1);
 explain format = 'plan_tree' select /*+ TIDB_SMJ(t, s) */ a in (select a from s where s.b >= t.b) from t;
 id	task	access object	operator info
-MergeJoin	root		left outer semi join, left side:TableReader, other cond:eq(executor__merge_join.t.a, executor__merge_join.s.a), ge(executor__merge_join.s.b, executor__merge_join.t.b)
+HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(executor__merge_join.t.a, executor__merge_join.s.a)], other cond:ge(executor__merge_join.s.b, executor__merge_join.t.b)
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
 └─TableReader(Probe)	root		data:TableFullScan
@@ -475,7 +475,7 @@ create table s(a int, b int);
 insert into s values(1,1);
 explain format = 'plan_tree' select /*+ TIDB_SMJ(t, s) */ a in (select a from s where s.b >= t.b) from t;
 id	task	access object	operator info
-MergeJoin	root		left outer semi join, left side:TableReader, other cond:eq(executor__merge_join.t.a, executor__merge_join.s.a), ge(executor__merge_join.s.b, executor__merge_join.t.b)
+HashJoin	root		Null-aware left outer semi join, left side:TableReader, equal:[eq(executor__merge_join.t.a, executor__merge_join.s.a)], other cond:ge(executor__merge_join.s.b, executor__merge_join.t.b)
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:s	keep order:false, stats:pseudo
 └─TableReader(Probe)	root		data:TableFullScan
