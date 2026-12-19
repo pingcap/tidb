@@ -114,13 +114,39 @@ func TestFormatValueText(t *testing.T) {
 	js.SetMysqlJSON(binaryJSON)
 	require.Equal(t, `{"a": 1, "b": 2}`, string(appendValue(t,
 		textrow.ColumnInfo{Type: mysql.TypeJSON}, utf8, js)))
+
+	// geometry: the bare value, the stored value without its version byte, with no charset
+	geomCol := textrow.ColumnInfo{Type: mysql.TypeGeometry, Charset: mysql.BinaryDefaultCollationID}
+	for _, bare := range [][]byte{
+		// POINT(1 2) at 4326, longitude first, as MySQL 9.7.2 returns it
+		[]byte("\xe6\x10\x00\x00\x01\x01\x00\x00\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\x3f"),
+		// POINT Z (1 2 3) at SRID 0
+		[]byte("\x00\x00\x00\x00\x01\x01\x00\x00\x80" +
+			"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40"),
+	} {
+		stored := append([]byte{1}, bare...)
+		require.Equal(t, bare, appendValue(t, geomCol, utf8, types.NewBytesDatum(stored)))
+		require.Equal(t, bare, appendValue(t, geomCol, gbk, types.NewBytesDatum(stored)))
+	}
+}
+
+func TestFormatValueTextGeometryErrors(t *testing.T) {
+	utf8 := textrow.NewResultEncoder(charset.CharsetUTF8MB4)
+	geomCol := textrow.ColumnInfo{Type: mysql.TypeGeometry, Charset: mysql.BinaryDefaultCollationID}
+	// No version byte, and an unknown one.
+	for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}} {
+		row := chunk.MutRowFromDatums([]types.Datum{types.NewBytesDatum(stored)}).ToRow()
+		_, err := textrow.FormatValueText(row, 0, geomCol, utf8)
+		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	}
 }
 
 func TestFormatValueTextInvalidType(t *testing.T) {
 	utf8 := textrow.NewResultEncoder(charset.CharsetUTF8MB4)
 	row := chunk.MutRowFromDatums([]types.Datum{types.NewIntDatum(1)}).ToRow()
-	_, err := textrow.FormatValueText(row, 0, textrow.ColumnInfo{Type: mysql.TypeGeometry}, utf8)
-	require.Error(t, err)
+	_, err := textrow.FormatValueText(row, 0, textrow.ColumnInfo{Type: mysql.TypeUnspecified}, utf8)
+	require.ErrorIs(t, err, textrow.ErrInvalidType)
 }
 
 func TestAppendFormatFloat(t *testing.T) {
