@@ -316,8 +316,11 @@ func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression
 	if !geosrs.Supported(srid) {
 		return nil, 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 	}
-	if err := checkGeometryRange(fn, srid, bare); err != nil {
-		return nil, 0, 0, 0, err
+	// A GEOMETRY was range-checked when built.
+	if !IsGeometry(ctx, arg) {
+		if err := checkGeometryRange(fn, srid, bare); err != nil {
+			return nil, 0, 0, 0, err
+		}
 	}
 	if typ != geocodec.TypePoint {
 		return nil, 0, 0, 0, errNotPoint(fn, typ)
