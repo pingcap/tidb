@@ -3348,3 +3348,51 @@ func TestUnionAllCorrelatedQuantifiedPredicate(t *testing.T) {
 	tk.MustQuery("select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id)").Check(testkit.Rows("1", "1"))
 	tk.MustQuery(corrAllQuery).Sort().Check(testkit.Rows("-1", "-1", "0", "0", "1", "1", "2", "2"))
 }
+
+func TestUnionForUpdateLocksAllBranches(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	tk2.MustExec("use test")
+	tk1.MustExec("create table w1 (id int primary key, v int)")
+	tk1.MustExec("create table w2 (id int primary key, v int)")
+	tk1.MustExec("create table w3 (id int primary key, v int)")
+	tk1.MustExec("insert into w1 values (1, 10), (2, 20)")
+	tk1.MustExec("insert into w2 values (1, 11), (2, 21)")
+	tk1.MustExec("insert into w3 values (1, 12), (2, 22)")
+
+	countSelectLock := func(sql string) int {
+		rows := tk1.MustQuery("explain format='brief' " + sql).Rows()
+		cnt := 0
+		for _, row := range rows {
+			if strings.Contains(fmt.Sprint(row[0]), "SelectLock") {
+				cnt++
+			}
+		}
+		return cnt
+	}
+
+	require.Equal(t, 2, countSelectLock("select * from w1 union all select * from w2 for update"))
+	require.Equal(t, 2, countSelectLock("select * from w1 union select * from w2 for update"))
+	require.Equal(t, 2, countSelectLock("(select * from w1) union all select * from w2 for update"))
+	require.Equal(t, 3, countSelectLock("select * from w1 union all select * from w2 union all select * from w3 for update"))
+
+	tk1.MustExec("begin pessimistic")
+	tk1.MustQuery("select * from w1 union all select * from w2 for update").Sort().Check(testkit.Rows("1 10", "1 11", "2 20", "2 21"))
+
+	tk2.MustExec("set innodb_lock_wait_timeout = 1")
+	err := tk2.ExecToErr("update w1 set v = 99 where id = 1")
+	require.Error(t, err)
+	err = tk2.ExecToErr("update w2 set v = 99 where id = 1")
+	require.Error(t, err)
+	tk1.MustExec("commit")
+
+	// Explicit OF in one branch must not filter out inherited locks on sibling branches.
+	tk1.MustExec("begin pessimistic")
+	tk1.MustQuery("(select w1.id, w1.v from w1, w3 where w1.id = w3.id for update of w1) union all select id, v from w2 union all select id, v from w3 for update").Sort().Check(testkit.Rows("1 10", "1 11", "1 12", "2 20", "2 21", "2 22"))
+	require.Error(t, tk2.ExecToErr("update w1 set v = 99 where id = 1"))
+	require.Error(t, tk2.ExecToErr("update w2 set v = 99 where id = 1"))
+	require.Error(t, tk2.ExecToErr("update w3 set v = 99 where id = 1"))
+	tk1.MustExec("commit")
+}

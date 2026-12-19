@@ -115,6 +115,14 @@ func TestUnionReadOnly(t *testing.T) {
 
 	setOprStmt.SelectList.Selects = []Node{selectReadOnly, selectForUpdate, selectForUpdateNoWait}
 	require.False(t, IsReadOnly(setOprStmt, true))
+
+	setOprStmt.SelectList.Selects = []Node{selectReadOnly, selectReadOnly}
+	setOprStmt.LockInfo = &SelectLockInfo{LockType: SelectLockForUpdate}
+	require.False(t, IsReadOnly(setOprStmt, true))
+	setOprStmt.LockInfo = &SelectLockInfo{LockType: SelectLockNone}
+	require.True(t, IsReadOnly(setOprStmt, true))
+	setOprStmt.SelectList.LockInfo = &SelectLockInfo{LockType: SelectLockForUpdate}
+	require.False(t, IsReadOnly(setOprStmt, true))
 }
 
 // CleanNodeText set the text of node and all child node empty.

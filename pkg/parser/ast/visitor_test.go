@@ -733,7 +733,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 	require.Empty(t, inPlaceStopContractViolations,
 		"in-place child traversal results must stop the current traversal when false: %s",
 		strings.Join(inPlaceStopContractViolations, ", "))
-	require.Len(t, candidates, 301, "writeback candidates: %s", formatWritebackCandidates(candidates))
+	require.Len(t, candidates, 303, "writeback candidates: %s", formatWritebackCandidates(candidates))
 
 	var guarded []writebackCandidate
 	for _, candidate := range candidates {
@@ -742,7 +742,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}
 	}
 	require.Empty(t, guarded, "guarded writebacks: %s", formatWritebackCandidates(guarded))
-	require.Equal(t, 301, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
+	require.Equal(t, 303, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
 }
 
 func unpropagatedInPlaceTraversalCalls(function *goast.FuncDecl) (int, []*goast.CallExpr) {
