@@ -79,17 +79,15 @@ pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMet
 
 /// [`ColumnDefaultMeta`] of one stored column.
 pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnDefaultMeta {
+    // One read of the shared ColumnInfo for all its fields, not one each.
+    let info = column.read();
     ColumnDefaultMeta {
         default_value: column.default_value.clone(),
-        not_null: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
-        no_default_value: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
-        name: column.read().name.original().to_owned(),
-        field_type: column.read().field_type.clone(),
-        column_info_version: column.read().version,
+        not_null: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
+        no_default_value: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
+        name: info.name.original().to_owned(),
+        field_type: info.field_type.clone(),
+        column_info_version: info.version,
         generated: column.generated.is_some(),
     }
 }

@@ -205,10 +205,10 @@ fn statements_stay_within_their_lock_budgets() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-19 (238, 987, 1162, 604, 659, 772, 2259, 203 and 395
+/// Measured 2026-12-19 (238, 987, 1162, 580, 635, 700, 2139, 203 and 395
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 617, 673, 788, 2305, 208, 403];
+const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 592, 648, 714, 2182, 208, 403];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
