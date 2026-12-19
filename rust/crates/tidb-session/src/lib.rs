@@ -1738,12 +1738,10 @@ impl Session {
     pub fn transaction_lock_state_observer(
         &self,
     ) -> Option<tidb_sessionctx::select_lock::LockStateObserver> {
-        let process = self.process.as_ref()?;
-        let registry = process.registry().clone();
-        let id = process.id();
+        let process = self.process.as_ref()?.transaction_updater();
         Some(tidb_sessionctx::select_lock::LockStateObserver::new(
             move |waiting| {
-                registry.transaction_state(id, if waiting { "LockWaiting" } else { "Running" });
+                process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
             },
         ))
     }
@@ -1913,7 +1911,7 @@ impl Session {
         let process = self
             .process
             .as_ref()
-            .map(|process| (process.registry().clone(), process.id()));
+            .map(tidb_sessmgr::ProcessGuard::transaction_updater);
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
@@ -1926,8 +1924,8 @@ impl Session {
                 return;
             }
             sink.record_table(table_id, version.as_ref().map_or(0, |source| source()));
-            if let Some((registry, id)) = &process {
-                registry.transaction_related_table(*id, table_id);
+            if let Some(process) = &process {
+                process.transaction_related_table(table_id);
             }
         }))
     }

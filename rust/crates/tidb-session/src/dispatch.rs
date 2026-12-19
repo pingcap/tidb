@@ -1461,9 +1461,7 @@ impl Session {
                     };
                     sink.record_table(table_id, version);
                     if let Some(process) = &self.process {
-                        process
-                            .registry()
-                            .transaction_related_table(process.id(), table_id);
+                        process.transaction_related_table(table_id);
                     }
                     if let (true, Some(latest)) = (implicit_mlogs, &latest_info_schema) {
                         if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {

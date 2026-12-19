@@ -915,7 +915,7 @@ impl Session {
             observer.activated(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_started(process.id(), ts);
+            process.transaction_started(ts);
         }
         // Go `StalenessTxnContextProvider.activateStaleTxn`:
         // `SetSystemVar(TiDBSnapshot, "")`, so `SnapshotTS` and

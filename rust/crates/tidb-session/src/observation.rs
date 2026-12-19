@@ -629,7 +629,7 @@ impl Session {
             observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
+                guard.retarget_statement_digest(observation.digest.as_str());
             }
         }
         self.publish_statement_kv_context();
@@ -736,7 +736,7 @@ impl Session {
             // statement's secure text once its node is known.
             observation.secure_text = statement_secure_text(stmt, &observation.text);
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
-                process.registry().redact_statement_info(process.id(), text);
+                process.redact_statement_info(text);
             }
         }
     }

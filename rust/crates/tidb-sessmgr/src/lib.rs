@@ -302,6 +302,43 @@ struct ProcessEntry {
 
 type SharedProcessEntry = Arc<Mutex<ProcessEntry>>;
 
+fn transaction_state_of(entry: &SharedProcessEntry, state: &'static str) {
+    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(transaction) = &mut entry.transaction {
+        transaction.state = state;
+        transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+    }
+}
+
+fn transaction_related_table_of(entry: &SharedProcessEntry, table_id: i64) {
+    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &mut entry.transaction {
+        Some(transaction) => {
+            transaction.related_table_ids.insert(table_id);
+        }
+        None => {
+            entry.pending_related_table_ids.insert(table_id);
+        }
+    }
+}
+
+/// [`ProcessGuard::transaction_updater`]: one process's transaction state
+/// and related tables, updated on its entry.
+#[derive(Clone)]
+pub struct ProcessTransactionUpdater(SharedProcessEntry);
+
+impl ProcessTransactionUpdater {
+    /// [`ProcessGuard::transaction_state`].
+    pub fn transaction_state(&self, state: &'static str) {
+        transaction_state_of(&self.0, state);
+    }
+
+    /// [`ProcessGuard::transaction_related_table`].
+    pub fn transaction_related_table(&self, table_id: i64) {
+        transaction_related_table_of(&self.0, table_id);
+    }
+}
+
 impl ProcessEntry {
 
     /// `digest` is the statement's known digest -- a prepared statement's,
@@ -1584,30 +1621,20 @@ impl ProcessGuard {
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_state`].
     pub fn transaction_state(&self, state: &'static str) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(transaction) = &mut entry.transaction {
-            transaction.state = state;
-            transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
-        }
+        transaction_state_of(&self.entry, state);
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].
     pub fn transaction_related_table(&self, table_id: i64) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut entry.transaction {
-            Some(transaction) => {
-                transaction.related_table_ids.insert(table_id);
-            }
-            None => {
-                entry.pending_related_table_ids.insert(table_id);
-            }
-        }
+        transaction_related_table_of(&self.entry, table_id);
+    }
+
+    /// This process's transaction updates for an observer that outlives the
+    /// borrow: they go to its entry directly, never through the registry's
+    /// node-wide map lock.
+    #[must_use]
+    pub fn transaction_updater(&self) -> ProcessTransactionUpdater {
+        ProcessTransactionUpdater(Arc::clone(&self.entry))
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_buffer_metrics`].
