@@ -88,6 +88,31 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	tk.MustExec("insert into t1 values (1, 'this is title', 'this is body')")
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
+	t.Run("score projection over an empty result", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		const query = "select id, fts_match_word('hello', title) as score from t1 where "
+		const match = "fts_match_word('hello', title)"
+		for _, predicate := range []string{match + " and false", "1 = 0 and " + match, match + " and null"} {
+			rs, err := tk.Exec(query + predicate)
+			require.NoError(t, err)
+			fields := rs.Fields()
+			tk.ResultSetToResult(rs, predicate).Check(testkit.Rows())
+			require.Len(t, fields, 2)
+			require.Equal(t, "id", fields[0].ColumnAsName.O)
+			require.Equal(t, "score", fields[1].ColumnAsName.O)
+			require.Equal(t, logicalop.NewFTSScoreFieldType().GetType(), fields[1].Column.GetType())
+		}
+		for _, predicate := range []string{
+			"false",
+			"fts_match_word('other', title) and false",
+			"false and fts_match_word('hello', body)",
+			match + " and fts_match_word('other', body) and false",
+			"(" + match + " or id = 1) and false",
+		} {
+			tk.MustContainErrMsg(query+predicate, "matching 'FTS_MATCH_WORD()' in WHERE")
+		}
+	})
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
 		const match = "fts_match_word('starter', title)"
 		for _, tc := range []struct {
