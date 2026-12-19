@@ -214,7 +214,7 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 		sc := ctx.GetSessionVars().StmtCtx
 		iter := v.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), colVals, kv.IntHandle(0), nil)
 		for iter.Valid() {
-			key, _, distinct, err1 := iter.Next(nil, nil)
+			key, distinct, err1 := iter.NextKey(nil)
 			if err1 != nil {
 				return nil, err1
 			}

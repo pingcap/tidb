@@ -293,14 +293,18 @@ func TestIndexKVGeneratorErrors(t *testing.T) {
 	require.True(t, iter.Valid())
 	require.Equal(t, values, iter.PeekIndexedValues())
 
+	_, _, err = iter.NextKey(nil)
+	require.ErrorIs(t, err, keyErr)
+	require.True(t, iter.Valid())
+
 	idx.keyErr = nil
 	_, _, _, err = iter.Next(nil, nil)
 	require.ErrorIs(t, err, valueErr)
 	require.True(t, iter.Valid())
 	require.Equal(t, values, iter.PeekIndexedValues())
 
-	idx.valueErr = nil
-	key, _, distinct, err := iter.Next(nil, nil)
+	// Key-only iteration succeeds even though value encoding would fail.
+	key, distinct, err := iter.NextKey(nil)
 	require.NoError(t, err)
 	require.Equal(t, []byte("key"), key)
 	require.True(t, distinct)
