@@ -300,8 +300,10 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let privilege_requests = self.collect_table_privileges(&statement, true)?;
         let planner_context = self.statement_context_for_stmt(&statement, false);
         // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
-        // not plan is refused now, against the schema it resolves in.
-        {
+        // not plan is refused now, against the schema it resolves in. The
+        // entry keys on the tables the build resolved
+        // (`StmtCtx.RelatedTableIDs`), a view's base tables included.
+        let related_tables: Vec<tidb_infoschema::CatalogTableKey> = {
             use super::prepared::PrepareExec as _;
             let validated_query = self.prepare_validated_query(&statement)?;
             let catalog = match &stale_info_schema {
@@ -309,7 +311,15 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
             };
             self.check_prepare_plan(validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
-        }
+            self.statement_related_table_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let (database, table) = catalog.table_by_id(id)?;
+                    let name = table.meta().read().name.original().to_owned();
+                    Some(tidb_infoschema::CatalogTableKey::new(database, &name))
+                })
+                .collect()
+        };
         let (dml_plan, select_plan, cacheable) = {
             let guard;
             let catalog = match &stale_info_schema {
@@ -332,7 +342,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
                         &catalog,
                         self.session_vars().current_db.as_str(),
                     )?
-                    .map(|plan| plan.with_sql(sql))
+                    .map(|plan| plan.with_related_tables(related_tables.iter().cloned()).with_sql(sql))
                 } else {
                     None
                 },
@@ -345,7 +355,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
                             self.session_vars().current_db.as_str(),
                             &planner_context,
                         )
-                        .map(|plan| plan.with_sql(sql))
+                        .map(|plan| plan.with_related_tables(related_tables.iter().cloned()).with_sql(sql))
                     })
                     .flatten(),
                 cacheable,

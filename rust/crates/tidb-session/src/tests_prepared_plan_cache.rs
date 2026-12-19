@@ -3429,15 +3429,17 @@ fn prepared_plan_cache_invalidates_on_dirty_subquery_table() {
     session.run("rollback").unwrap();
 }
 
-/// When a prepared statement reads through a VIEW, `PlanCacheStmt.table_keys`
-/// holds the view itself rather than its underlying table(s). Modifying an
-/// underlying table inside an open transaction must still invalidate the clean
-/// cached plan so `UnionScan` reads the transaction-local rows.
+/// Go keys a prepared plan on the tables its PREPARE build resolved
+/// (`StmtCtx.RelatedTableIDs`), so a statement over a VIEW keys on the view's
+/// base table: writing that table in the open transaction makes the next
+/// EXECUTE miss and plan its `UnionScan`, while writing an unrelated table
+/// still hits (gorun-master: `@@last_plan_from_cache` 1, then 0).
 #[test]
 fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
     let mut session = Session::new();
     for sql in [
         "set tidb_enable_prepared_plan_cache = 1",
+        "create table view_unrelated_t (a int)",
         "create table view_base_t (c_int int, c_k int, c_str varchar(20), primary key (c_int, c_k))",
         "create view view_over_t as select * from view_base_t",
         "insert into view_base_t values (1, 1, 'a'), (2, 2, 'b')",
@@ -3452,6 +3454,11 @@ fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
     session.run("begin").unwrap();
     assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
     assert_eq!(cache_flag(&mut session), "0");
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // A table the view does not read is dirty: the clean plan still serves.
+    session.run("insert into view_unrelated_t values (1)").unwrap();
     assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
     assert_eq!(cache_flag(&mut session), "1");
 

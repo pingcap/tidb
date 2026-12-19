@@ -498,6 +498,18 @@ pub trait PrepareExec: super::CompilerSession {
         let (cacheable, select_plan, dml_plan, skip_reason) = {
             let cacheable = self.prepared_statement_cacheable(&mut statement, &catalog);
             self.check_prepare_plan(validated_query.as_ref(), param_count, &catalog, &planner_context)?;
+            // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
+            // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
+            // tables included.
+            let related_tables: Vec<tidb_infoschema::CatalogTableKey> = self
+                .statement_related_table_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let (database, table) = catalog.table_by_id(id)?;
+                    let name = table.meta().read().name.original().to_owned();
+                    Some(tidb_infoschema::CatalogTableKey::new(database, &name))
+                })
+                .collect();
             // go's plan cache records the refusal as a statement warning at
             // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
             // answers (ok) with `skip prepared plan-cache: not a
@@ -514,7 +526,7 @@ pub trait PrepareExec: super::CompilerSession {
                     self.session_vars().current_db.as_str(),
                     &planner_context,
                 )
-                .map(|plan| std::sync::Arc::new(plan.with_sql(&text)))
+                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
             } else {
                 None
             };
@@ -525,7 +537,7 @@ pub trait PrepareExec: super::CompilerSession {
                     &catalog,
                     self.session_vars().current_db.as_str(),
                 )?
-                .map(|plan| std::sync::Arc::new(plan.with_sql(&text)))
+                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
             } else {
                 None
             };
