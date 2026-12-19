@@ -1044,11 +1044,13 @@ var geometryFuncs = map[string]functionClass{
 	ast.StGeomFromWKB:      &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeomFromWKB, 1, 3}},
 	ast.StGeometryFromWKB:  &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeometryFromWKB, 1, 3}},
 	ast.StGeomFromEWKB:     &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
+	ast.StGeomFromEWKT:     &stGeomFromEWKTFunctionClass{baseFunctionClass{ast.StGeomFromEWKT, 1, 1}},
 	ast.StAsText:           &stAsTextFunctionClass{baseFunctionClass{ast.StAsText, 1, 2}},
 	ast.StAsWKT:            &stAsTextFunctionClass{baseFunctionClass{ast.StAsWKT, 1, 2}},
 	ast.StAsBinary:         &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsBinary, 1, 2}},
 	ast.StAsWKB:            &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsWKB, 1, 2}},
 	ast.StAsEWKB:           &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+	ast.StAsEWKT:           &stAsEWKTFunctionClass{baseFunctionClass{ast.StAsEWKT, 1, 1}},
 }
 
 // TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly

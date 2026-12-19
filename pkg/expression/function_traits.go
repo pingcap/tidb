@@ -162,10 +162,12 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	// Geometry functions, until generated columns support them.
 	ast.StAsBinary:         {},
 	ast.StAsEWKB:           {},
+	ast.StAsEWKT:           {},
 	ast.StAsText:           {},
 	ast.StAsWKB:            {},
 	ast.StAsWKT:            {},
 	ast.StGeomFromEWKB:     {},
+	ast.StGeomFromEWKT:     {},
 	ast.StGeomFromText:     {},
 	ast.StGeomFromWKB:      {},
 	ast.StGeometryFromText: {},

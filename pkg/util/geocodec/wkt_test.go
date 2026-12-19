@@ -17,6 +17,7 @@ package geocodec
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -132,6 +133,90 @@ var mysqlBadWKT = []string{
 	"POINT(1 2)\x00x", "POINT(1 2)\x00POINT(3 4)", "GEOMETRYCOLLECTION EMPTY\x00x", "\x00POINT(1 2)",
 }
 
+// EWKT as PostGIS 3.6.1's ST_GeomFromEWKT reads it, and what its ST_AsEWKT writes back.
+var postgisEWKT = []struct{ in, out string }{
+	{"SRID=4326;POINT(1 2)", "SRID=4326;POINT(1 2)"},
+	{"srid=4326;POINT(1 2)", "SRID=4326;POINT(1 2)"},
+	{" SRID=4326 ;POINT(1 2)", "SRID=4326;POINT(1 2)"},
+	{"SRID=04326;POINT(1 2)", "SRID=4326;POINT(1 2)"},
+	{"SRID=0;POINT(1 2)", "POINT(1 2)"},
+	{"SRID=3857;POINT(1 2)", "SRID=3857;POINT(1 2)"},
+	{"SRID=999999;POINT(1 2)", "SRID=999999;POINT(1 2)"},
+	{"SRID=4326;POINT EMPTY", "SRID=4326;POINT EMPTY"},
+	{"POINT Z (1 2 3)", "POINT(1 2 3)"},
+	{"POINTZ(1 2 3)", "POINT(1 2 3)"},
+	{"POINT  Z(1 2 3)", "POINT(1 2 3)"},
+	{"POINT M (1 2 3)", "POINTM(1 2 3)"},
+	{"pointm(1 2 3)", "POINTM(1 2 3)"},
+	{"POINT ZM (1 2 3 4)", "POINT(1 2 3 4)"},
+	{"POINT ZM(1 2 3 4)", "POINT(1 2 3 4)"},
+	{"POINTZM(1 2 3 4)", "POINT(1 2 3 4)"},
+	{"POINT(.5 1.)", "POINT(0.5 1)"},
+	{"POINT(1e-400 1)", "POINT(0 1)"},
+	{"point empty", "POINT EMPTY"},
+	{"POINT M EMPTY", "POINTM EMPTY"},
+	{"POINTM EMPTY", "POINTM EMPTY"},
+	{"LINESTRING EMPTY", "LINESTRING EMPTY"},
+	{"LINESTRING M EMPTY", "LINESTRINGM EMPTY"},
+	{"POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))", "POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))"},
+	{"MULTIPOINT((1 2),(3 4))", "MULTIPOINT(1 2,3 4)"},
+	{"MULTIPOINT(1 2,(3 4))", "MULTIPOINT(1 2,3 4)"},
+	{"MULTIPOINT M ((1 2 3),(4 5 6))", "MULTIPOINTM(1 2 3,4 5 6)"},
+	{"MULTIPOINTM(1 2 3,4 5 6)", "MULTIPOINTM(1 2 3,4 5 6)"},
+	{"MULTIPOINT(EMPTY,(1 2))", "MULTIPOINT(EMPTY,1 2)"},
+	{"MULTIPOINT(EMPTY,1 2)", "MULTIPOINT(EMPTY,1 2)"},
+	{"MULTIPOINT((1 2),EMPTY)", "MULTIPOINT(1 2,EMPTY)"},
+	{"MULTIPOINT EMPTY", "MULTIPOINT EMPTY"},
+	{"MULTILINESTRING((0 0,1 1),EMPTY)", "MULTILINESTRING((0 0,1 1),EMPTY)"},
+	{"MULTILINESTRING(EMPTY)", "MULTILINESTRING(EMPTY)"},
+	{"MULTILINESTRING(EMPTY,EMPTY)", "MULTILINESTRING(EMPTY,EMPTY)"},
+	{"MULTIPOLYGON(EMPTY)", "MULTIPOLYGON(EMPTY)"},
+	{"MULTIPOLYGON(EMPTY,((0 0,1 0,1 1,0 0)))", "MULTIPOLYGON(EMPTY,((0 0,1 0,1 1,0 0)))"},
+	{"SRID=4326;MULTIPOLYGON M (((0 0 1,1 0 2,1 1 3,0 0 4)))", "SRID=4326;MULTIPOLYGONM(((0 0 1,1 0 2,1 1 3,0 0 4)))"},
+	{"GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION EMPTY"},
+	{"GEOMETRYCOLLECTION M EMPTY", "GEOMETRYCOLLECTIONM EMPTY"},
+	{"GEOMETRYCOLLECTION(POINT(1 2),LINESTRING EMPTY,GEOMETRYCOLLECTION EMPTY)", "GEOMETRYCOLLECTION(POINT(1 2),LINESTRING EMPTY,GEOMETRYCOLLECTION EMPTY)"},
+	{"GEOMETRYCOLLECTION(MULTIPOINT(EMPTY))", "GEOMETRYCOLLECTION(MULTIPOINT(EMPTY))"},
+	{"GEOMETRYCOLLECTION M (POINT M (1 2 3),LINESTRING M (0 0 1,1 1 2))", "GEOMETRYCOLLECTIONM(POINTM(1 2 3),LINESTRINGM(0 0 1,1 1 2))"},
+	{"GEOMETRYCOLLECTIONM(POINTM(1 2 3))", "GEOMETRYCOLLECTIONM(POINTM(1 2 3))"},
+	{"GEOMETRYCOLLECTION M (POINT EMPTY)", "GEOMETRYCOLLECTIONM(POINTM EMPTY)"},
+}
+
+// Z on an empty geometry: PostGIS 3.6.1's ST_AsEWKT drops it, so its output reads back as 2D
+// or, for the second, not at all. PostGIS reads these.
+var zEmptyEWKT = []struct{ in, out string }{
+	{"POINT Z EMPTY", "POINTZ EMPTY"},
+	{"GEOMETRYCOLLECTION Z (POINT EMPTY,POINT(1 2 3))", "GEOMETRYCOLLECTIONZ(POINTZ EMPTY,POINTZ(1 2 3))"},
+	{"POINTZM EMPTY", "POINTZM EMPTY"},
+	{"POLYGON ZM EMPTY", "POLYGONZM EMPTY"},
+	{"MULTIPOINT Z EMPTY", "MULTIPOINTZ EMPTY"},
+	{"MULTIPOINT Z (EMPTY,1 2 3)", "MULTIPOINTZ(EMPTY,1 2 3)"},
+	{"MULTILINESTRING ZM (EMPTY,(0 0 1 2,1 1 3 4))", "MULTILINESTRINGZM(EMPTY,(0 0 1 2,1 1 3 4))"},
+	{"GEOMETRYCOLLECTION Z EMPTY", "GEOMETRYCOLLECTIONZ EMPTY"},
+	{"GEOMETRYCOLLECTION(POINT Z EMPTY,POINT(1 2 3))", "GEOMETRYCOLLECTIONZ(POINTZ EMPTY,POINTZ(1 2 3))"},
+	{"GEOMETRYCOLLECTION Z (MULTIPOINT Z (EMPTY))", "GEOMETRYCOLLECTIONZ(MULTIPOINTZ(EMPTY))"},
+	{"GEOMETRYCOLLECTION ZM (POINT ZM (1 2 3 4),POLYGON ZM EMPTY)", "GEOMETRYCOLLECTIONZM(POINTZM(1 2 3 4),POLYGONZM EMPTY)"},
+}
+
+// EWKT that PostGIS 3.6.1's ST_GeomFromEWKT rejects.
+var postgisBadEWKT = []string{
+	"SRID = 4326 ; POINT(1 2)", "SRID=;POINT(1 2)", "SRID=+4326;POINT(1 2)", "SRID=4326.5;POINT(1 2)",
+	"SRID=4326;", "POINT(1 2)SRID=4326;", "SRID=4326;GEOMETRYCOLLECTION(SRID=3857;POINT(1 2))",
+	"POINTM(1 2)", "POINT M (1 2 3 4)", "POINT(1 2 3 4 5)", "POINT(1 2,3 4)", "POINT(1 2) x", "POINT()",
+	"LINESTRING()", "LINESTRING(0 0)", "LINESTRING(0 0,1 1 1)", "POLYGON((0 0,1 0,0 0))",
+	"POLYGON((0 0,1 0,1 1,0 1))", "POLYGON(EMPTY)", "MULTIPOLYGON((EMPTY))", "MULTIPOINT(EMPTY,1 2 3)",
+	"MULTIPOINT(1 2 3,EMPTY)", "MULTIPOINT((1 2 3),(4 5))", "MULTIPOINT M (1 2,3 4)",
+	"GEOMETRYCOLLECTION(POINT EMPTY,POINT(1 2 3))", "GEOMETRYCOLLECTION(POINT(1 2 3),POINT EMPTY)",
+	"GEOMETRYCOLLECTION(POINT(1 2),POINT(1 2 3))", "GEOMETRYCOLLECTION M (POINT(1 2 3))",
+}
+
+// EWKT that TiDB rejects and PostGIS 3.6.1 does not: an SRID outside 32 bits unsigned, which
+// PostGIS reads as 0, numbers that are not finite, curves, a prefix without its semicolon.
+var tidbBadEWKT = []string{
+	"SRID=-1;POINT(1 2)", "SRID=4294967296;POINT(1 2)", "POINT(nan nan)", "POINT(1e400 1)",
+	"CIRCULARSTRING(0 0,1 1,2 0)", "SRID=4326POINT(1 2)",
+}
+
 func mustFromWKT(t testing.TB, wkt string) []byte {
 	stored, err := FromWKT(wkt, 0, false, nil)
 	require.NoError(t, err, wkt)
@@ -234,6 +319,65 @@ func TestWriteWKT(t *testing.T) {
 	}
 }
 
+func TestParseEWKT(t *testing.T) {
+	for _, c := range append(postgisEWKT, zEmptyEWKT...) {
+		stored, _, _, err := FromEWKT(c.in)
+		require.NoError(t, err, c.in)
+		out, err := ToEWKT(stored[1:])
+		require.NoError(t, err, c.in)
+		require.Equal(t, c.out, out, c.in)
+	}
+	// EWKT reads the WKT that FromWKT reads, to the same value.
+	for _, c := range append(mysqlWKT, zmWKT...) {
+		stored, srid, _, err := FromEWKT(c.in)
+		require.NoError(t, err, c.in)
+		require.Zero(t, srid)
+		require.Equal(t, mustFromWKT(t, c.in), stored, c.in)
+	}
+	for _, ewkt := range append(postgisBadEWKT, tidbBadEWKT...) {
+		_, _, _, err := FromEWKT(ewkt)
+		require.ErrorIs(t, err, ErrInvalid, "%q", ewkt)
+	}
+	stored, srid, env, err := FromEWKT("SRID=4294967295;LINESTRING M (1 2 3,-4 5 6)")
+	require.NoError(t, err)
+	require.Equal(t, uint32(math.MaxUint32), srid)
+	require.Equal(t, storedOf(math.MaxUint32, line(dimsXYM, 1, 2, 3, -4, 5, 6)), stored)
+	require.Equal(t, Envelope{MinX: -4, MinY: 2, MaxX: 1, MaxY: 5, NotEmpty: true}, env)
+	stored, _, env, err = FromEWKT("MULTIPOINT Z (EMPTY)")
+	require.NoError(t, err)
+	require.Equal(t, storedOf(0, collectionOf(TypeMultiPoint, dimsXYZ, emptyPoint(dimsXYZ))), stored)
+	require.False(t, env.NotEmpty)
+}
+
+func TestWriteEWKT(t *testing.T) {
+	// Numbers as ST_AsText writes them; PostGIS rounds to 15 digits and writes -0 as 0.
+	for _, c := range []struct {
+		g    []byte
+		want string
+	}{
+		{bareOf(4326, le(TypePoint, dimsXY, coords(0.1, 0.30000000000000004))), "SRID=4326;POINT(0.1 0.30000000000000004)"},
+		{bareOf(0, le(TypePoint, dimsXYZ, coords(1e20, 1e-20, math.Copysign(0, -1)))), "POINT(1e20 1e-20 -0)"},
+		{bareOf(math.MaxUint32, le(TypePoint, dimsXYM, coords(1, 2, 3))), "SRID=4294967295;POINTM(1 2 3)"},
+	} {
+		out, err := ToEWKT(c.g)
+		require.NoError(t, err)
+		require.Equal(t, c.want, out)
+	}
+	for _, g := range [][]byte{
+		le(TypePoint, dimsXY, coords(math.NaN(), 1)),
+		le(TypePoint, dimsXYZ, coords(math.NaN(), math.NaN(), 1)),
+		collectionOf(TypeMultiPoint, dimsXY, le(TypePoint, dimsXY, coords(1, math.Inf(1)))),
+		le(TypeLineString, dimsXY, count(1)),
+		le(TypePolygon, dimsXY, count(1), count(0)),
+		le(TypePoint, dimsXY, coords(1, 2), []byte{0}),
+	} {
+		_, err := ToEWKT(bareOf(0, g))
+		require.ErrorIs(t, err, ErrInvalid, "%X", g)
+	}
+	_, err := ToEWKT([]byte{0, 0, 0})
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
 func TestWKTDepthBound(t *testing.T) {
 	// GEOMETRYCOLLECTIONs nested depth deep, the innermost holding inner.
 	nested := func(depth int, inner string) string {
@@ -253,6 +397,13 @@ func TestWKTDepthBound(t *testing.T) {
 	}
 	_, err := FromWKT(nested(MaxDepth, "MULTIPOINT(1 2)"), 0, false, nil)
 	require.ErrorIs(t, err, ErrTooDeep)
+	_, _, _, err = FromEWKT(nested(MaxDepth, "MULTIPOINT(EMPTY)"))
+	require.ErrorIs(t, err, ErrTooDeep)
+	s, _, _, err := FromEWKT(nested(MaxDepth, "MULTIPOINT EMPTY"))
+	require.NoError(t, err)
+	out, err := ToEWKT(s[1:])
+	require.NoError(t, err)
+	require.Equal(t, nested(MaxDepth, "MULTIPOINT EMPTY"), out)
 	require.NoError(t, CheckBare(mustFromWKT(t, nested(MaxDepth-1, "MULTIPOINT(1 2)"))[1:]))
 	// Far deeper input fails without a deep recursion.
 	_, err = FromWKT(strings.Repeat("GEOMETRYCOLLECTION(", 1_000_000), 0, false, nil)
@@ -260,6 +411,27 @@ func TestWKTDepthBound(t *testing.T) {
 	// MySQL's structure rules apply after reading, so a later depth error wins.
 	_, err = FromWKT("GEOMETRYCOLLECTION(LINESTRING(0 0),"+nested(MaxDepth, "POINT(1 2)")+")", 0, false, nil)
 	require.ErrorIs(t, err, ErrTooDeep)
+}
+
+func FuzzParseEWKT(f *testing.F) {
+	for _, c := range slices.Concat(postgisEWKT, zEmptyEWKT, mysqlWKT, zmWKT) {
+		f.Add(c.in)
+	}
+	for _, ewkt := range append(postgisBadEWKT, tidbBadEWKT...) {
+		f.Add(ewkt)
+	}
+	f.Fuzz(func(t *testing.T, ewkt string) {
+		s, srid, _, err := FromEWKT(ewkt)
+		if err != nil {
+			return
+		}
+		out, err := ToEWKT(s[1:])
+		require.NoError(t, err, "%q", ewkt)
+		again, againSRID, _, err := FromEWKT(out)
+		require.NoError(t, err, out)
+		require.Equal(t, s, again, out)
+		require.Equal(t, srid, againSRID, out)
+	})
 }
 
 func FuzzParseWKT(f *testing.F) {
@@ -292,6 +464,11 @@ func checkFormatsRoundTrip(t testing.TB, s []byte) {
 	fromWKB, err := FromWKB(wkb, 0, false, nil)
 	require.NoError(t, err, wkt)
 	require.Equal(t, s, fromWKB, wkt)
+	ewkt, err := ToEWKT(s[1:])
+	require.NoError(t, err, wkt)
+	fromEWKT, _, _, err := FromEWKT(ewkt)
+	require.NoError(t, err, ewkt)
+	require.Equal(t, s, fromEWKT, ewkt)
 }
 
 // TestFormatsRoundTrip runs checkFormatsRoundTrip on generated values of every type and
