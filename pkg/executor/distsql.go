@@ -29,6 +29,7 @@ import (
 	"unsafe"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/distsql"
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/executor/internal/builder"
@@ -105,6 +106,14 @@ type lookupTableTask struct {
 
 	// partitionTable indicates whether this task belongs to a partition table and which partition table it is.
 	partitionTable table.PhysicalTable
+
+	// scannedEntries is the number of index entries read to build this task. With a helper
+	// result it can exceed len(handles).
+	scannedEntries int
+	// helperFiltered is set when the handles were filtered by the helper result.
+	helperFiltered bool
+	// helperAccounted is set once the helper has counted this task as consumed.
+	helperAccounted bool
 
 	// memUsage records the memory usage of this task calculated by table worker.
 	// memTracker is used to release memUsage after task is done and unused.
@@ -596,6 +605,9 @@ type IndexLookUpExecutor struct {
 
 	// Whether to push down the index lookup to TiKV
 	indexLookUpPushDown bool
+
+	// helper (PROTOTYPE) is the helper scan state, see index_lookup_helper.go.
+	helper *indexLookUpHelper
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -797,7 +809,33 @@ func (e *IndexLookUpExecutor) startWorkers(ctx context.Context, initBatchSize in
 			return workers < uint32(e.indexLookupConcurrency) && tasks > 1
 		},
 	}
-	if err := e.startIndexWorker(ctx, initBatchSize); err != nil {
+	idxCtx := ctx
+	if e.helper != nil {
+		// The fallback stops the index worker without closing the executor, so the worker
+		// must be cancellable on its own, also while it waits for adaptive-limit admission.
+		idxCtx = e.workerCtx
+	}
+	if e.helper != nil {
+		// Before the index worker, which reads the state that startHelper resets.
+		e.startHelper(e.workerCtx)
+		failpoint.Inject("indexLookUpHelperFirst", func() {
+			// Finish the helper before the walk starts, so that tests can rely on the
+			// walk seeing its result from the first entry.
+			if e.helper.launch != nil {
+				e.helper.launch()
+			}
+			select {
+			case <-e.helper.ready:
+			case <-e.workerCtx.Done():
+			}
+		})
+	}
+	if err := e.startIndexWorker(idxCtx, initBatchSize); err != nil {
+		if e.helper != nil {
+			// Close does not reach the helper when the workers did not start.
+			e.cancelFunc()
+			e.helper.wg.Wait()
+		}
 		return err
 	}
 	e.workerStarted = true
@@ -1299,6 +1337,11 @@ func (e *IndexLookUpExecutor) Close() error {
 	channel.Clear(e.resultCh)
 	e.idxWorkerWg.Wait()
 	e.tblWorkerWg.Wait()
+	if e.helper != nil {
+		e.helper.wg.Wait()
+		e.helper.handles.Store(nil)
+		e.helper.fallbackRows = nil
+	}
 	e.finished = nil
 	e.workerStarted = false
 	e.resultCurr = nil
@@ -1318,19 +1361,47 @@ func (e *IndexLookUpExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 		}
 	}
 	req.Reset()
+	if e.helper != nil && e.helper.fallbackActive {
+		e.helper.emitFallback(req)
+		return nil
+	}
 	for {
+		if e.helper != nil {
+			switched, err := e.tryFallback(ctx)
+			if err != nil {
+				return err
+			}
+			if switched {
+				e.helper.emitFallback(req)
+				return nil
+			}
+		}
 		resultTask, err := e.getResultTask()
+		if err == errIndexLookUpHelperReady {
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if resultTask == nil {
 			return nil
 		}
+		if e.helper != nil {
+			e.helper.taskConsumed(resultTask)
+		}
 		if resultTask.cursor < len(resultTask.rows) {
 			numToAppend := min(len(resultTask.rows)-resultTask.cursor, req.RequiredRows()-req.NumRows())
+			if e.helper != nil {
+				if err := e.recordEmitted(resultTask, resultTask.rows[resultTask.cursor:resultTask.cursor+numToAppend]); err != nil {
+					return err
+				}
+			}
 			req.AppendRows(resultTask.rows[resultTask.cursor : resultTask.cursor+numToAppend])
 			resultTask.cursor += numToAppend
 			e.completeAdaptiveLookupTask(resultTask)
+			if e.helper != nil {
+				e.helper.taskConsumed(resultTask)
+			}
 			if req.IsFull() {
 				return nil
 			}
@@ -1353,7 +1424,29 @@ func (e *IndexLookUpExecutor) getResultTask() (*lookupTableTask, error) {
 	if enableStats {
 		start = time.Now()
 	}
-	task, ok := <-e.resultCh
+	var (
+		task *lookupTableTask
+		ok   bool
+	)
+	if h := e.helper; h != nil {
+		// Wake up when the helper result arrives, and then as the filtered walk proceeds:
+		// it may take long to deliver its next task, and what is known by then may show
+		// that it should be abandoned.
+		var ready <-chan struct{}
+		if !h.woken {
+			ready = h.ready
+		}
+		select {
+		case task, ok = <-e.resultCh:
+		case <-ready:
+			h.woken = true
+			return nil, errIndexLookUpHelperReady
+		case <-h.tick:
+			return nil, errIndexLookUpHelperReady
+		}
+	} else {
+		task, ok = <-e.resultCh
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -1376,6 +1469,9 @@ func (e *IndexLookUpExecutor) getResultTask() (*lookupTableTask, error) {
 	// Release the memory usage of last task before we handle a new task.
 	if e.resultCurr != nil {
 		e.resultCurr.memTracker.Consume(-e.resultCurr.memUsage)
+		if e.helper != nil {
+			e.helper.taskConsumed(e.resultCurr)
+		}
 	}
 	e.resultCurr = task
 	e.completeAdaptiveLookupTask(e.resultCurr)
@@ -1447,6 +1543,12 @@ type indexWorker struct {
 	// memTracker is borrowed from the executor. Pending-handle charges must be
 	// released as handles are consumed or when this worker exits.
 	memTracker *memory.Tracker
+
+	// extractScanned is the number of index entries read by the last extractTaskHandles,
+	// helperSkipped the entries dropped so far because the helper result excludes them.
+	extractScanned  int
+	extractFiltered bool
+	helperSkipped   int64
 }
 
 func (w *indexWorker) syncErr(err error) {
@@ -1769,6 +1871,14 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 			metrics.IndexLookUpNormalRowsCounter.Add(float64(rowCnt))
 		}
 		tableLookUpTask = w.buildTableTask(*taskID, data.handles, data.retChunk)
+		tableLookUpTask.scannedEntries = w.extractScanned
+		if w.extractFiltered {
+			tableLookUpTask.helperFiltered = true
+			w.idxLookup.helper.filteredDispatched.Add(int64(rowCnt))
+		}
+		if w.idxLookup.stats != nil {
+			atomic.StoreInt64(&w.idxLookup.stats.helperSkipped, w.helperSkipped)
+		}
 		if w.idxLookup.partitionTableMode {
 			tableLookUpTask.partitionTable = w.idxLookup.prunedPartitions[curResultIdx]
 		}
@@ -1905,6 +2015,17 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 	}
 	// PushedLimit would always be nil for CheckIndex or CheckTable, we add this check just for insurance.
 	checkLimit := (w.PushedLimit != nil) && (w.checkIndexValue == nil)
+	// With a complete helper result, an entry whose handle is not in it cannot pass the
+	// table filters, so it is not looked up.
+	helperHandles := w.idxLookup.loadHelperHandles()
+	w.extractScanned, w.extractFiltered = 0, helperHandles != nil
+	if helperHandles != nil {
+		budget, ok := w.idxLookup.helper.filteredBudget(ctx, w.finished)
+		if !ok {
+			return nil, nil, nil
+		}
+		w.batchSize = min(w.batchSize, budget)
+	}
 	handles = w.takePendingHandles(handles)
 	for len(handles) < w.batchSize {
 		requiredRows := w.batchSize - len(handles)
@@ -1932,6 +2053,7 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 		if handles == nil {
 			handles = make([]kv.Handle, 0, chk.NumRows())
 		}
+		skippedBefore := w.helperSkipped
 		for i := range chk.NumRows() {
 			w.scannedKeys++
 			if checkLimit {
@@ -1947,9 +2069,19 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 			if err != nil {
 				return handles, retChk, err
 			}
+			w.extractScanned++
+			if helperHandles != nil {
+				if _, ok := helperHandles.Get(h); !ok {
+					w.helperSkipped++
+					continue
+				}
+			}
 			var pendingHandleMemUsage int64
 			handles, pendingHandleMemUsage = w.appendExtractedHandle(handles, h)
 			pendingHandlesMemUsage += pendingHandleMemUsage
+		}
+		if w.idxLookup.helper != nil {
+			w.idxLookup.helper.observeScan(chk.NumRows(), chk.NumRows()-int(w.helperSkipped-skippedBefore), helperHandles != nil)
 		}
 		if w.checkIndexValue != nil {
 			if retChk == nil {
@@ -2205,6 +2337,10 @@ type IndexLookUpRunTimeStats struct {
 	// adaptiveLimitSnapshot is the close-time diagnostic snapshot rendered by
 	// EXPLAIN ANALYZE. Runtime-stat merges retain one copy instead of adding it.
 	adaptiveLimitSnapshot *exec.AdaptiveLimitSnapshot
+	// PROTOTYPE helper scan: time to read the helper range and its handles, ordered index
+	// entries skipped because of it, and the fallback's time, handles looked up and rows.
+	helperBuild, helperHandles, helperSkipped   int64
+	fallbackTime, fallbackHandles, fallbackRows int64
 }
 
 func (e *IndexLookUpRunTimeStats) String() string {
@@ -2236,6 +2372,18 @@ func (e *IndexLookUpRunTimeStats) String() string {
 				execdetails.FormatDuration(e.NextWaitTableLookUpBuild),
 				execdetails.FormatDuration(e.NextWaitTableLookUpResp))
 		}
+	}
+	if build := atomic.LoadInt64(&e.helperBuild); build > 0 {
+		if buf.Len() > 0 {
+			buf.WriteString(", ")
+		}
+		fmt.Fprintf(&buf, "helper:{build:%s, handles:%d, skipped:%d", execdetails.FormatDuration(time.Duration(build)),
+			atomic.LoadInt64(&e.helperHandles), atomic.LoadInt64(&e.helperSkipped))
+		if fallback := atomic.LoadInt64(&e.fallbackTime); fallback > 0 {
+			fmt.Fprintf(&buf, ", fallback:{time:%s, handles:%d, rows:%d}", execdetails.FormatDuration(time.Duration(fallback)),
+				atomic.LoadInt64(&e.fallbackHandles), atomic.LoadInt64(&e.fallbackRows))
+		}
+		buf.WriteString("}")
 	}
 	if e.adaptiveLimitSnapshot != nil {
 		separator := ""
@@ -2277,6 +2425,12 @@ func (e *IndexLookUpRunTimeStats) Merge(other execdetails.RuntimeStats) {
 	e.NextWaitIndexScan += tmp.NextWaitIndexScan
 	e.NextWaitTableLookUpBuild += tmp.NextWaitTableLookUpBuild
 	e.NextWaitTableLookUpResp += tmp.NextWaitTableLookUpResp
+	e.helperBuild += tmp.helperBuild
+	e.helperHandles += tmp.helperHandles
+	e.helperSkipped += tmp.helperSkipped
+	e.fallbackTime += tmp.fallbackTime
+	e.fallbackHandles += tmp.fallbackHandles
+	e.fallbackRows += tmp.fallbackRows
 	// The snapshot describes one executor lifecycle, so retain the first copy
 	// instead of accumulating the same statement-local counters during merges.
 	if e.adaptiveLimitSnapshot == nil && tmp.adaptiveLimitSnapshot != nil {

@@ -85,6 +85,16 @@
         "SQL": "explain explore select * from t1, t2 where t1.a=t2.a",
         "Plan": [
           [
+            "IndexHashJoin  12487.50  root    inner join, helper:IndexLookUp(lazy), inner:IndexLookUp, outer key:test.t1.a, inner key:test.t2.a, equal cond:eq(test.t1.a, test.t2.a)",
+            "├─IndexLookUp(Build)  9990.00  root    ",
+            "│ ├─IndexFullScan(Build)  9990.00  cop[tikv]  table:t1, index:a(a)  keep order:false, stats:pseudo",
+            "│ └─TableRowIDScan(Probe)  9990.00  cop[tikv]  table:t1  keep order:false, stats:pseudo",
+            "└─IndexLookUp(Probe)  12487.50  root    ",
+            "  ├─Selection(Build)  12487.50  cop[tikv]    not(isnull(test.t2.a))",
+            "  │ └─IndexRangeScan  12500.00  cop[tikv]  table:t2, index:a(a)  range: decided by [eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
+            "  └─TableRowIDScan(Probe)  12487.50  cop[tikv]  table:t2  keep order:false, stats:pseudo"
+          ],
+          [
             "IndexHashJoin  12487.50  root    inner join, inner:IndexLookUp, outer key:test.t2.a, inner key:test.t1.a, equal cond:eq(test.t2.a, test.t1.a)",
             "├─IndexLookUp(Probe)  12487.50  root    ",
             "│ ├─Selection(Build)  12487.50  cop[tikv]    not(isnull(test.t1.a))",
@@ -113,6 +123,16 @@
             "  └─TableRowIDScan(Probe)  9990.00  cop[tikv]  table:t2  keep order:false, stats:pseudo"
           ],
           [
+            "IndexHashJoin  12487.50  root    inner join, helper:IndexLookUp(lazy), inner:IndexLookUp, outer key:test.t2.a, inner key:test.t1.a, equal cond:eq(test.t2.a, test.t1.a)",
+            "├─IndexLookUp(Probe)  12487.50  root    ",
+            "│ ├─Selection(Build)  12487.50  cop[tikv]    not(isnull(test.t1.a))",
+            "│ │ └─IndexRangeScan  12500.00  cop[tikv]  table:t1, index:a(a)  range: decided by [eq(test.t1.a, test.t2.a)], keep order:false, stats:pseudo",
+            "│ └─TableRowIDScan(Probe)  12487.50  cop[tikv]  table:t1  keep order:false, stats:pseudo",
+            "└─TableReader(Build)  9990.00  root    data:Selection",
+            "  └─Selection  9990.00  cop[tikv]    not(isnull(test.t2.a))",
+            "    └─TableFullScan  10000.00  cop[tikv]  table:t2  keep order:false, stats:pseudo"
+          ],
+          [
             "HashJoin  12487.50  root    inner join, equal:[eq(test.t1.a, test.t2.a)]",
             "├─IndexLookUp(Probe)  9990.00  root    ",
             "│ ├─IndexFullScan(Build)  9990.00  cop[tikv]  table:t1, index:a(a)  keep order:false, stats:pseudo",
@@ -134,6 +154,16 @@
           ],
           [
             "IndexHashJoin  12487.50  root    inner join, inner:IndexLookUp, outer key:test.t1.a, inner key:test.t2.a, equal cond:eq(test.t1.a, test.t2.a)",
+            "├─TableReader(Build)  9990.00  root    data:Selection",
+            "│ └─Selection  9990.00  cop[tikv]    not(isnull(test.t1.a))",
+            "│   └─TableFullScan  10000.00  cop[tikv]  table:t1  keep order:false, stats:pseudo",
+            "└─IndexLookUp(Probe)  12487.50  root    ",
+            "  ├─Selection(Build)  12487.50  cop[tikv]    not(isnull(test.t2.a))",
+            "  │ └─IndexRangeScan  12500.00  cop[tikv]  table:t2, index:a(a)  range: decided by [eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
+            "  └─TableRowIDScan(Probe)  12487.50  cop[tikv]  table:t2  keep order:false, stats:pseudo"
+          ],
+          [
+            "IndexHashJoin  12487.50  root    inner join, helper:TableReader(lazy), inner:IndexLookUp, outer key:test.t1.a, inner key:test.t2.a, equal cond:eq(test.t1.a, test.t2.a)",
             "├─TableReader(Build)  9990.00  root    data:Selection",
             "│ └─Selection  9990.00  cop[tikv]    not(isnull(test.t1.a))",
             "│   └─TableFullScan  10000.00  cop[tikv]  table:t1  keep order:false, stats:pseudo",
@@ -177,11 +207,11 @@
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_rowid_scan_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_rowid_scan_cost_factor]",
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_full_scan_cost_factor tidb_opt_table_reader_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_full_scan_cost_factor tidb_opt_table_reader_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
         "Fixes": "[45132 52869]"
       },
       {
@@ -189,7 +219,7 @@
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_selectivity_factor tidb_opt_table_rowid_scan_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_selectivity_factor tidb_opt_table_rowid_scan_cost_factor]",
         "Fixes": "[52869]"
       },
       {
@@ -197,27 +227,27 @@
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_hash_agg_cost_factor tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_stream_agg_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_hash_agg_cost_factor tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_stream_agg_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_sort_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_sort_cost_factor tidb_opt_table_rowid_scan_cost_factor]",
         "Fixes": "[45132 52869]"
       },
       {
-        "Vars": "[tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_range_scan_cost_factor tidb_opt_table_rowid_scan_cost_factor tidb_opt_topn_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_index_lookup_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_range_scan_cost_factor tidb_opt_table_rowid_scan_cost_factor tidb_opt_topn_cost_factor]",
         "Fixes": "[52869]"
       },
       {
-        "Vars": "[tidb_opt_hash_join_cost_factor tidb_opt_index_join_cost_factor tidb_opt_index_reader_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_merge_join_cost_factor tidb_opt_prefer_range_scan]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_hash_join_cost_factor tidb_opt_index_join_cost_factor tidb_opt_index_reader_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_merge_join_cost_factor tidb_opt_prefer_range_scan]",
         "Fixes": "[44855 45132 52869]"
       },
       {
-        "Vars": "[tidb_opt_hash_join_cost_factor tidb_opt_index_join_cost_factor tidb_opt_index_reader_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_merge_join_cost_factor tidb_opt_prefer_range_scan]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_hash_join_cost_factor tidb_opt_index_join_cost_factor tidb_opt_index_reader_cost_factor tidb_opt_index_scan_cost_factor tidb_opt_merge_join_cost_factor tidb_opt_prefer_range_scan]",
         "Fixes": "[44855 45132 52869]"
       },
       {
-        "Vars": "[tidb_opt_hash_join_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_full_scan_cost_factor tidb_opt_table_reader_cost_factor]",
+        "Vars": "[tidb_enable_adaptive_plan tidb_opt_hash_join_cost_factor tidb_opt_prefer_range_scan tidb_opt_table_full_scan_cost_factor tidb_opt_table_reader_cost_factor]",
         "Fixes": "[52869]"
       }
     ]

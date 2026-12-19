@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -211,4 +212,146 @@ func TestIndexReaderLimitConcurrencyWithUniqueKeyPoints(t *testing.T) {
 	q = "select listing_id, object_id from t force index(idx_lo) where listing_id is null " +
 		"order by listing_id, object_id limit 100"
 	require.Len(t, tk.MustQueryWithContext(expectConcurrency(1), q).Rows(), 0)
+}
+
+func TestIndexLookUpHelperScan(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	// t has an integer handle, tc a common handle. created is a permutation of id, so the
+	// required order is not the key order; v < x matches x/1000 of the rows.
+	tk.MustExec("create table t (id int primary key, grp int, created int, v int, key idx_created (grp, created, id), key idx_v (grp, v))")
+	tk.MustExec("create table tc (id varchar(20), grp int, created int, v int, primary key (grp, id) clustered, key idx_created (grp, created, id), key idx_v (grp, v))")
+	tk.MustExec("set @@cte_max_recursion_depth = 10000")
+	tk.MustExec("insert into t with recursive r(n) as (select 1 union all select n + 1 from r where n < 8000) select n, 1, (n * 7919) % 8009, n % 1000 from r")
+	tk.MustExec("insert into tc select concat('k', id), grp, created, v from t")
+	tk.MustExec("analyze table t, tc")
+
+	const (
+		fpFirst = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperFirst"
+		fpNever = "github.com/pingcap/tidb/pkg/executor/indexLookUpHelperNever"
+	)
+	query := func(tbl string, x int, order string, limit string) string {
+		return fmt.Sprintf("select id, created, v from %s where grp = 1 and v < %d order by %s limit %s", tbl, x, order, limit)
+	}
+	planText := func(sql string) string {
+		var sb strings.Builder
+		for _, row := range tk.MustQuery(sql).Rows() {
+			sb.WriteString(fmt.Sprint(row...))
+			sb.WriteString("\n")
+		}
+		return sb.String()
+	}
+
+	// Expected results from the optimizer's own plan, without the variable.
+	type testCase struct {
+		sql      string
+		expected [][]any
+	}
+	var cases []testCase
+	for _, tbl := range []string{"t", "tc"} {
+		for _, x := range []int{0, 1, 10, 500, 1000} {
+			for _, order := range []string{"created, id", "created desc, id desc"} {
+				for _, limit := range []string{"1", "10", "100", "5, 20", "7000"} {
+					sql := query(tbl, x, order, limit)
+					cases = append(cases, testCase{sql: sql, expected: tk.MustQuery(sql).Rows()})
+				}
+			}
+		}
+	}
+
+	// Force the ordered scan; with the variable it gets the helper.
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	walkPlan := planText("explain " + query("t", 10, "created, id", "100"))
+	require.Contains(t, walkPlan, "idx_created", walkPlan)
+	require.NotContains(t, walkPlan, "helper:", walkPlan)
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+	for _, tbl := range []string{"t", "tc"} {
+		plan := planText("explain " + query(tbl, 10, "created, id", "100"))
+		require.Contains(t, plan, "idx_created", plan)
+		require.Contains(t, plan, "helper:idx_v", plan)
+	}
+	// Without table filters, or without a limit, there is nothing for a helper to do.
+	require.NotContains(t, planText("explain select id from t use index (idx_created) where grp = 1 order by created, id limit 10"), "helper:")
+	require.NotContains(t, planText("explain select /*+ use_index(t, idx_created) */ id, v from t where grp = 1 and v < 10"), "helper:")
+	// An index hint decides which index the plan walks; the helper may still read an index the
+	// hint left out, but never one that IGNORE INDEX names.
+	tk.MustExec("set tidb_opt_topn_cost_factor = default")
+	for _, tbl := range []string{"t", "tc"} {
+		for _, hintedSQL := range []string{
+			"select /*+ use_index(%[1]s, idx_created), order_index(%[1]s, idx_created) */ id, created, v from %[1]s where grp = 1 and v < 10 order by created, id limit 100",
+			"select id, created, v from %[1]s force index (idx_created) where grp = 1 and v < 10 order by created, id limit 100",
+		} {
+			sql := fmt.Sprintf(hintedSQL, tbl)
+			plan := planText("explain " + sql)
+			require.Contains(t, plan, "idx_created", plan)
+			require.Contains(t, plan, "helper:idx_v", plan)
+			tk.MustQuery(sql).Check(tk.MustQuery(query(tbl, 10, "created, id", "100")).Rows())
+		}
+		plan := planText(fmt.Sprintf("explain select id, created, v from %[1]s use index (idx_created) ignore index (idx_v) where grp = 1 and v < 10 order by created, id limit 100", tbl))
+		require.Contains(t, plan, "idx_created", plan)
+		require.NotContains(t, plan, "helper:", plan)
+	}
+	tk.MustExec("set tidb_opt_topn_cost_factor = 1000000")
+	// The helper starts with the walk when it is estimated to read no more entries than the
+	// walk. When the walk is estimated to end first, the helper is deferred until the walk has
+	// consumed twice its estimate (or as much as the helper would read, if that is less).
+	require.NotContains(t, planText("explain "+query("t", 10, "created, id", "100")), "helper start after:")
+	require.Regexp(t, `helper:idx_v, helper start after:\d+`, planText("explain "+query("t", 500, "created, id", "10")))
+	require.Regexp(t, `helper:idx_v, helper start after:\d+`, planText("explain "+query("t", 1000, "created, id", "10")))
+	// idx_v can only apply grp = 1 here, which the ordered scan applies too, so it is no helper.
+	plan := planText("explain select id, created, v from t where grp = 1 and v % 2 = 0 order by created, id limit 100")
+	require.Contains(t, plan, "idx_created", plan)
+	require.NotContains(t, plan, "helper:", plan)
+	// The hint enables it for one statement.
+	tk.MustExec("set tidb_enable_adaptive_plan = 0")
+	hinted := "select /*+ set_var(tidb_enable_adaptive_plan=1) */ id, created, v from t where grp = 1 and v < 10 order by created, id limit 100"
+	require.Contains(t, planText("explain "+hinted), "helper:idx_v")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustExec("set tidb_enable_adaptive_plan = 1")
+
+	checkAll := func() {
+		for _, c := range cases {
+			tk.MustQuery(c.sql).Check(c.expected)
+		}
+	}
+	// Whatever the helper's timing is.
+	checkAll()
+
+	// The helper result is there before the walk starts.
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	checkAll()
+	for _, tbl := range []string{"t", "tc"} {
+		// 80 matching rows for a limit of 100: the walk cannot stop early, so it falls back.
+		analyze := planText("explain analyze " + query(tbl, 10, "created, id", "100"))
+		require.Contains(t, analyze, "fallback:{", analyze)
+		// Half the rows match and 10 are needed: the walk goes on, filtered by the handles.
+		analyze = planText("explain analyze " + query(tbl, 500, "created, id", "10"))
+		require.NotContains(t, analyze, "fallback:{", analyze)
+		require.Regexp(t, "skipped:[1-9]", analyze)
+	}
+	require.NoError(t, failpoint.Disable(fpFirst))
+
+	// The helper never finishes.
+	require.NoError(t, failpoint.Enable(fpNever, "return"))
+	checkAll()
+	analyze := planText("explain analyze " + query("t", 10, "created, id", "100"))
+	require.NotContains(t, analyze, "fallback:{", analyze)
+	require.NoError(t, failpoint.Disable(fpNever))
+
+	// A statement in a transaction that changed the table gets no helper at run time.
+	tk.MustExec("begin")
+	tk.MustExec("update t set v = 0 where id = 4000")
+	tk.MustQuery(query("t", 1, "created, id", "100")).Check(func() [][]any {
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("use test")
+		rows := tk2.MustQuery("select id, created, v from t where grp = 1 and (v < 1 or id = 4000) order by created, id limit 100").Rows()
+		for _, r := range rows {
+			if r[0] == "4000" {
+				r[2] = "0"
+			}
+		}
+		return rows
+	}())
+	tk.MustExec("rollback")
 }

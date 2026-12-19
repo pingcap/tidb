@@ -87,6 +87,10 @@ type DataSource struct {
 
 	// AllPossibleAccessPaths stores all the possible access path from build datasource phase.
 	AllPossibleAccessPaths []*util.AccessPath
+	// HintPrunedPaths are the ordinary TiKV index paths a USE/FORCE INDEX hint removed from
+	// AllPossibleAccessPaths. They are never chosen as the access path of a plan and are not
+	// filled by DeriveStats; an adaptive plan fills one on demand to use it as a helper index.
+	HintPrunedPaths []*util.AccessPath
 	// PossibleAccessPaths stores all the possible access path for one specific logical alternative.
 	// because different logical alternative may have different filter condition, so the possible access path may be different.
 	// like:
