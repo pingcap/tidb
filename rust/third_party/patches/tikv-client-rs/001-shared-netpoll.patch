@@ -1011,6 +1011,106 @@ index 7337551..bb8dd21 100644
  #[derive(Clone, Debug, Default, Eq, PartialEq)]
  #[doc(hidden)]
  pub struct ReplicaSelectorState {
+diff --git a/src/metrics.rs b/src/metrics.rs
+index c6fe9ca..ba48e15 100644
+--- a/src/metrics.rs
++++ b/src/metrics.rs
+@@ -536,19 +536,49 @@ impl SummaryObserver {
+ struct HistogramShard {
+     count: std::sync::atomic::AtomicU64,
+     sum_bits: std::sync::atomic::AtomicU64,
+-    buckets: Box<[std::sync::atomic::AtomicU64]>,
++    buckets: ShardBuckets,
++}
++
++/// Eight bucket counters on a cache line of their own.
++#[repr(align(64))]
++#[derive(Debug, Default)]
++struct BucketLine([std::sync::atomic::AtomicU64; 8]);
++
++/// One shard's bucket counters, in whole cache lines: a shard's counters
++/// never share a line with another shard's (or with another allocation),
++/// so threads that observe into their own shards do not contend. A plain
++/// `Box<[AtomicU64]>` of, say, 20 counters (160 bytes) sits in a 160-byte
++/// allocator class whose slots straddle cache lines.
++#[derive(Debug)]
++struct ShardBuckets {
++    lines: Box<[BucketLine]>,
++    len: usize,
++}
++
++impl ShardBuckets {
++    fn new(len: usize) -> Self {
++        Self { lines: (0..len.div_ceil(8)).map(|_| BucketLine::default()).collect(), len }
++    }
++
++    fn len(&self) -> usize {
++        self.len
++    }
++
++    fn get(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
++        &self.lines[index / 8].0[index % 8]
++    }
++
++    fn iter(&self) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
++        self.lines.iter().flat_map(|line| line.0.iter()).take(self.len)
++    }
+ }
+ 
+ impl HistogramShard {
+     fn new(bucket_count: usize) -> Self {
+-        let mut buckets = Vec::with_capacity(bucket_count);
+-        for _ in 0..bucket_count {
+-            buckets.push(std::sync::atomic::AtomicU64::new(0));
+-        }
+         Self {
+             count: std::sync::atomic::AtomicU64::new(0),
+             sum_bits: std::sync::atomic::AtomicU64::new(0),
+-            buckets: buckets.into_boxed_slice(),
++            buckets: ShardBuckets::new(bucket_count),
+         }
+     }
+ }
+@@ -574,7 +604,7 @@ impl ShardedHistogramValue {
+         if !value.is_nan() {
+             let idx = self.upper_bounds.partition_point(|&bound| value > bound);
+             if idx < shard.buckets.len() {
+-                shard.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                shard.buckets.get(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             }
+         }
+         let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
+@@ -1545,6 +1575,30 @@ pub fn find_next_stale_store_id(
+ 
+ #[cfg(test)]
+ mod tests {
++    /// A shard's bucket counters start a cache line and fill whole lines, so
++    /// no two shards (threads) write the same line, whatever the bucket count.
++    #[test]
++    fn histogram_shards_never_share_a_cache_line() {
++        for buckets in [1, 7, 8, 9, 20, 29] {
++            let value = ShardedHistogramValue::new(&(0..buckets).map(|bound| bound as f64).collect::<Vec<_>>());
++            let mut lines = std::collections::HashSet::new();
++            for shard in value.shards.iter() {
++                let first = shard.buckets.get(0) as *const _ as usize;
++                assert_eq!(first % 64, 0, "{buckets} buckets: a shard's counters start a line");
++                for index in 0..shard.buckets.len() {
++                    let line = shard.buckets.get(index) as *const _ as usize / 64;
++                    lines.insert((line, std::ptr::addr_of!(*shard) as usize));
++                }
++            }
++            let mut owners = std::collections::HashMap::new();
++            for (line, shard) in lines {
++                assert_eq!(*owners.entry(line).or_insert(shard), shard, "{buckets} buckets: a line holds two shards' counters");
++            }
++            value.observe(0.5);
++            assert_eq!(value.sample_count(), 1);
++        }
++    }
++
+     use super::*;
+ 
+     fn child_values(labels: &[&str], store_id: &str) -> Vec<String> {
 diff --git a/src/mock.rs b/src/mock.rs
 index b2136dc..fcbcafa 100644
 --- a/src/mock.rs
@@ -3332,6 +3432,165 @@ index 0ec909e..69e1f6f 100644
          controller: controller.as_ref(),
          request: request_info,
      })
+diff --git a/src/stats.rs b/src/stats.rs
+index 1a48555..6bade2d 100644
+--- a/src/stats.rs
++++ b/src/stats.rs
+@@ -5,12 +5,10 @@ use std::sync::Arc;
+ use std::time::Duration;
+ use crate::util::monotonic::Instant;
+ 
+-use prometheus::register_histogram_vec;
+ use prometheus::register_int_counter_vec;
+ use prometheus::Gauge;
+ use prometheus::GaugeVec;
+ use prometheus::Histogram;
+-use prometheus::HistogramVec;
+ use prometheus::IntCounterVec;
+ use prometheus::{Counter, CounterVec};
+ 
+@@ -118,7 +116,7 @@ thread_local! {
+         std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
+     > = std::cell::RefCell::default();
+     static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
+-        std::collections::HashMap<(usize, &'static str), Histogram>,
++        std::collections::HashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
+     > = std::cell::RefCell::default();
+ }
+ 
+@@ -426,8 +424,8 @@ static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
+ 
+ struct ResolvedTikvCmdMetrics {
+     counter: prometheus::IntCounter,
+-    duration: Histogram,
+-    failed_duration: Histogram,
++    duration: crate::metrics::ShardedHistogram,
++    failed_duration: crate::metrics::ShardedHistogram,
+     failed_counter: prometheus::IntCounter,
+ }
+ 
+@@ -474,17 +472,17 @@ pub struct RequestStats {
+     start: Instant,
+     cmd: &'static str,
+     resolved: Option<&'static ResolvedTikvCmdMetrics>,
+-    duration: &'static HistogramVec,
+-    failed_duration: &'static HistogramVec,
++    duration: &'static crate::metrics::ShardedHistogramVec,
++    failed_duration: &'static crate::metrics::ShardedHistogramVec,
+     failed_counter: &'static IntCounterVec,
+ }
+ 
+ impl RequestStats {
+     pub fn new(
+         cmd: &'static str,
+-        duration: &'static HistogramVec,
++        duration: &'static crate::metrics::ShardedHistogramVec,
+         counter: &'static IntCounterVec,
+-        failed_duration: &'static HistogramVec,
++        failed_duration: &'static crate::metrics::ShardedHistogramVec,
+         failed_counter: &'static IntCounterVec,
+     ) -> Self {
+         Self::new_with_start(
+@@ -500,9 +498,9 @@ impl RequestStats {
+     pub fn new_with_start(
+         cmd: &'static str,
+         start: Instant,
+-        duration: &'static HistogramVec,
++        duration: &'static crate::metrics::ShardedHistogramVec,
+         counter: &'static IntCounterVec,
+-        failed_duration: &'static HistogramVec,
++        failed_duration: &'static crate::metrics::ShardedHistogramVec,
+         failed_counter: &'static IntCounterVec,
+     ) -> Self {
+         let key = (counter as *const IntCounterVec as usize, cmd);
+@@ -539,7 +537,7 @@ impl RequestStats {
+             return r;
+         }
+         if r.is_ok() {
+-            let key = (self.duration as *const HistogramVec as usize, self.cmd);
++            let key = (self.duration as *const crate::metrics::ShardedHistogramVec as usize, self.cmd);
+             RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
+                 cache
+                     .borrow_mut()
+@@ -549,7 +547,7 @@ impl RequestStats {
+             });
+         } else {
+             let dkey = (
+-                self.failed_duration as *const HistogramVec as usize,
++                self.failed_duration as *const crate::metrics::ShardedHistogramVec as usize,
+                 self.cmd,
+             );
+             RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
+@@ -1724,25 +1722,31 @@ pub fn observe_tso_batch(batch_size: usize) {
+         .observe(batch_size as f64);
+ }
+ 
++/// A `type`-labelled histogram vector in the default registry, as
++/// `register_histogram_vec!` with the default buckets, sharded per thread.
++fn register_sharded_histogram_vec(name: &str, help: &str) -> crate::metrics::ShardedHistogramVec {
++    let vec = crate::metrics::ShardedHistogramVec::new(prometheus::HistogramOpts::new(name, help), &["type"])
++        .expect("a valid histogram");
++    prometheus::register(Box::new(vec.clone())).expect("registered once");
++    vec
++}
++
+ lazy_static::lazy_static! {
+-    static ref TIKV_REQUEST_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
++    // Sharded per thread: every request observes these, from every worker.
++    static ref TIKV_REQUEST_DURATION_HISTOGRAM_VEC: crate::metrics::ShardedHistogramVec = register_sharded_histogram_vec(
+         "tikv_request_duration_seconds",
+         "Bucketed histogram of TiKV requests duration",
+-        &["type"]
+-    )
+-    .unwrap();
++    );
+     static ref TIKV_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+         "tikv_request_total",
+         "Total number of requests sent to TiKV",
+         &["type"]
+     )
+     .unwrap();
+-    static ref TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
++    static ref TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC: crate::metrics::ShardedHistogramVec = register_sharded_histogram_vec(
+         "tikv_failed_request_duration_seconds",
+         "Bucketed histogram of failed TiKV requests duration",
+-        &["type"]
+-    )
+-    .unwrap();
++    );
+     static ref TIKV_FAILED_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+         "tikv_failed_request_total",
+         "Total number of failed requests sent to TiKV",
+@@ -1761,6 +1765,29 @@ fn duration_to_sec(d: Duration) -> f64 {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// The per-request duration histograms are exported from the default
++    /// registry with their `type` label, sharded or not: a request's
++    /// observation shows in the gathered family.
++    #[test]
++    fn request_durations_are_gathered_by_type() {
++        let stats = super::tikv_stats_with_start("kv_get", Instant::now());
++        let _ = stats.done_with_elapsed(Ok::<(), crate::Error>(()), std::time::Duration::from_millis(3));
++        let stats = super::tikv_stats_with_start("kv_unusual_command", Instant::now());
++        let _ = stats.done_with_elapsed(Err::<(), _>(crate::Error::StringError("x".into())), std::time::Duration::from_millis(5));
++        let families = prometheus::gather();
++        let count = |family: &str, kind: &str| {
++            families
++                .iter()
++                .filter(|f| f.name() == family)
++                .flat_map(|f| f.get_metric().iter())
++                .filter(|m| m.get_label().iter().any(|l| l.name() == "type" && l.value() == kind))
++                .map(|m| m.get_histogram().get_sample_count())
++                .sum::<u64>()
++        };
++        assert!(count("tikv_request_duration_seconds", "kv_get") >= 1);
++        assert!(count("tikv_failed_request_duration_seconds", "kv_unusual_command") >= 1);
++    }
++
+     use super::*;
+     #[test]
+     fn pd_batch_adapter_uses_go_collector_and_exact_buckets() {
 diff --git a/src/store/batch.rs b/src/store/batch.rs
 index e39d368..d33db13 100644
 --- a/src/store/batch.rs
