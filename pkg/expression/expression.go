@@ -1099,13 +1099,13 @@ func TableInfo2SchemaAndNames(ctx BuildContext, dbName ast.CIStr, tbl *model.Tab
 	return schema, names, nil
 }
 
-// ColumnInfos2ColumnsAndNames converts the ColumnInfo to the *Column and NameSlice.
-func ColumnInfos2ColumnsAndNames(
+// ColumnInfos2ColumnsNoExpr converts column metadata to columns and names without
+// resolving virtual generated expressions.
+func ColumnInfos2ColumnsNoExpr(
 	ctx BuildContext,
 	dbName, tblName ast.CIStr,
 	colInfos []*model.ColumnInfo,
-	tblInfo *model.TableInfo,
-) ([]*Column, types.NameSlice, error) {
+) ([]*Column, types.NameSlice) {
 	columns := make([]*Column, 0, len(colInfos))
 	names := make([]*types.FieldName, 0, len(colInfos))
 	for i, col := range colInfos {
@@ -1126,6 +1126,17 @@ func ColumnInfos2ColumnsAndNames(
 		}
 		columns = append(columns, newCol)
 	}
+	return columns, names
+}
+
+// ColumnInfos2ColumnsAndNames converts the ColumnInfo to the *Column and NameSlice.
+func ColumnInfos2ColumnsAndNames(
+	ctx BuildContext,
+	dbName, tblName ast.CIStr,
+	colInfos []*model.ColumnInfo,
+	tblInfo *model.TableInfo,
+) ([]*Column, types.NameSlice, error) {
+	columns, names := ColumnInfos2ColumnsNoExpr(ctx, dbName, tblName, colInfos)
 	// Resolve virtual generated column.
 	mockSchema := NewSchema(columns...)
 
