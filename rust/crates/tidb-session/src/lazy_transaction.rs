@@ -97,6 +97,7 @@ struct Shared {
 }
 
 impl Shared {
+    #[track_caller]
     fn state(&self) -> MutexGuard<'_, Pending> {
         self.state
             .lock()
@@ -635,6 +636,7 @@ struct LazySnapshot {
 }
 
 impl LazySnapshot {
+    #[track_caller]
     fn state(&self) -> MutexGuard<'_, LazySnapshotState> {
         self.inner
             .lock()

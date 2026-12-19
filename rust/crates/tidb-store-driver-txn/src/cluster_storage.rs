@@ -951,6 +951,7 @@ impl MutationBuffer {
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
+    #[track_caller]
     fn state(&self) -> Arc<BufferState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1172,6 +1173,7 @@ impl SwappableSnapshot {
     }
 
     /// The bound snapshot, if any.
+    #[track_caller]
     fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
         self.bound
             .read()

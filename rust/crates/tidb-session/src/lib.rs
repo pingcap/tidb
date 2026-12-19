@@ -310,6 +310,7 @@ impl SharedCatalog {
     }
 
     /// Locks the catalog image.
+    #[track_caller]
     pub fn lock(&self) -> std::sync::LockResult<tidb_goruntime::sync::MutexGuard<'_, SessionExtendedInfoSchema>> {
         self.catalog.lock()
     }
