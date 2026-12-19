@@ -31,9 +31,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// ResourceTracker reports the current local disk usage in bytes.
+// ResourceTracker reports backend disk usage and estimated buffered output in bytes.
 type ResourceTracker interface {
-	GetDiskUsage() uint64
+	// memSize estimates the disk space needed for buffered writes, not allocated memory.
+	GetDiskUsage() (diskSize, memSize uint64)
 }
 
 // DiskRoot is used to track the disk usage for the lightning backfill process.
@@ -50,7 +51,6 @@ type DiskRoot interface {
 }
 
 const (
-	capacityThreshold = 0.9
 	// localSortHeadroomBytesPerSlot is a heuristic admission allowance per runtime
 	// slot, not an estimate of total task growth. TiDB nodes typically have 2 GiB
 	// memory per CPU slot, and local sort flushes a similar-sized batch.
@@ -63,9 +63,11 @@ type diskRootImpl struct {
 	capacity uint64
 	used     uint64
 	bcUsed   uint64
-	mu       sync.RWMutex
-	items    map[int64]ResourceTracker
-	updating atomic.Bool
+	// bcPending estimates the disk space needed to flush buffered writes.
+	bcPending uint64
+	mu        sync.RWMutex
+	items     map[int64]ResourceTracker
+	updating  atomic.Bool
 }
 
 // NewDiskRootImpl creates a new DiskRoot.
@@ -116,11 +118,14 @@ func (d *diskRootImpl) UpdateUsage() {
 	}
 	d.updating.Store(false)
 	d.mu.Lock()
-	var totalUsage uint64
+	var totalUsage, totalPending uint64
 	for _, tracker := range d.items {
-		totalUsage += tracker.GetDiskUsage()
+		diskSize, memSize := tracker.GetDiskUsage()
+		totalUsage += diskSize
+		totalPending += memSize
 	}
 	d.bcUsed = totalUsage
+	d.bcPending = totalPending
 	d.capacity = capacity
 	d.used = used
 	d.mu.Unlock()
@@ -130,7 +135,7 @@ func (d *diskRootImpl) UpdateUsage() {
 func (d *diskRootImpl) ShouldImport() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.bcUsed > vardef.DDLDiskQuota.Load() {
+	if d.bcUsed+d.bcPending > vardef.DDLDiskQuota.Load() {
 		logutil.DDLIngestLogger().Info("disk usage is over quota",
 			zap.Uint64("quota", vardef.DDLDiskQuota.Load()),
 			zap.String("usage", d.usageInfo()))
@@ -139,8 +144,12 @@ func (d *diskRootImpl) ShouldImport() bool {
 	if d.used == 0 && d.capacity == 0 {
 		return false
 	}
-	if float64(d.used) >= float64(d.capacity)*capacityThreshold {
-		logutil.DDLIngestLogger().Warn("available disk space is less than 10%, "+
+	// d.used already includes backend files. Writing an SST and clearing the
+	// writer's estimate after close are not atomic, so d.used and d.bcPending
+	// can count the same bytes during a flush. We accept an early partial import
+	// to reduce the risk of filling the disk.
+	if float64(d.used+d.bcPending) >= float64(d.capacity)*lcom.DiskCapacityThreshold {
+		logutil.DDLIngestLogger().Warn("estimated disk usage after flushing buffered data reaches 90%, "+
 			"this may degrade the performance, "+
 			"please make sure the disk available space is larger than @@tidb_ddl_disk_quota before adding index",
 			zap.String("usage", d.usageInfo()))
@@ -157,7 +166,8 @@ func (d *diskRootImpl) UsageInfo() string {
 }
 
 func (d *diskRootImpl) usageInfo() string {
-	return fmt.Sprintf("disk usage: %d/%d, backend usage: %d", d.used, d.capacity, d.bcUsed)
+	return fmt.Sprintf("disk usage: %d/%d, backend usage: %d, estimated buffered output: %d",
+		d.used, d.capacity, d.bcUsed, d.bcPending)
 }
 
 // PreCheckUsage implements DiskRoot interface.
@@ -201,13 +211,8 @@ func (d *diskRootImpl) StartupCheck() error {
 	return nil
 }
 
-// minFreeDiskBytes returns the minimum space that must remain free (10% of capacity).
-func minFreeDiskBytes(capacity uint64) uint64 {
-	return capacity - uint64(float64(capacity)*capacityThreshold)
-}
-
 func riskOfDiskFull(available, capacity uint64) bool {
-	return available < minFreeDiskBytes(capacity)
+	return available < lcom.MinFreeDiskBytes(capacity)
 }
 
 // CheckLocalSortDiskSpace performs a best-effort precheck of the current task's
@@ -262,7 +267,7 @@ func checkLocalSortDiskSpace(p localSortDiskSpaceCheck) error {
 		uint64(p.currentTaskRuntimeSlots)*localSortHeadroomBytesPerSlot,
 		vardef.DDLDiskQuota.Load(),
 	)
-	freeThresholdBytes := minFreeDiskBytes(p.totalCapacityBytes) + currentTaskHeadroomBytes
+	freeThresholdBytes := lcom.MinFreeDiskBytes(p.totalCapacityBytes) + currentTaskHeadroomBytes
 	if p.availableBytes > freeThresholdBytes {
 		logutil.DDLIngestLogger().Info("local sort disk space check passed",
 			zap.Uint64("freeDiskThresholdBytes", freeThresholdBytes),
