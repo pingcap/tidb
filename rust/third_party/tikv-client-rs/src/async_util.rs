@@ -223,6 +223,41 @@ pub enum RunLoopError {
     Cancelled,
 }
 
+/// A cancellation scope's waiters, kept in one list per thread shard: the
+/// store's background scope is waited on by every request in flight, and one
+/// `Notify` made every worker take the same mutex to register and leave.
+/// A waiter registers on its own thread's shard; a cancel sets the flag and
+/// then wakes every shard, so a waiter that registered before checking the
+/// flag is woken whichever shard it used.
+#[derive(Default)]
+struct ShardedNotify {
+    shards: [CachePadded<Notify>; NOTIFY_SHARDS],
+}
+
+const NOTIFY_SHARDS: usize = 8;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePadded<T>(T);
+
+impl ShardedNotify {
+    fn shard(&self) -> &Notify {
+        thread_local! {
+            static SHARD: usize = {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed) % NOTIFY_SHARDS
+            };
+        }
+        &self.shards[SHARD.with(|shard| *shard)].0
+    }
+
+    fn notify_waiters(&self) {
+        for shard in &self.shards {
+            shard.0.notify_waiters();
+        }
+    }
+}
+
 /// One scope of a cancellation tree: a single shared allocation that also
 /// holds its parent, so a child costs one allocation and a clone one
 /// reference.
@@ -234,7 +269,7 @@ pub struct Cancellation {
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
-    notify: Notify,
+    notify: ShardedNotify,
     /// Go `ctx.Deadline()`: the earliest of this scope's own deadline
     /// (`context.WithDeadline`) and its parents', fixed when it is created.
     deadline: Option<std::time::Instant>,
@@ -333,7 +368,7 @@ impl Cancellation {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
             // the gap between the check and suspending this task.
-            let notified = self.inner.notify.notified();
+            let notified = self.inner.notify.shard().notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.is_cancel_requested() {
@@ -510,6 +545,39 @@ impl Executor for RunLoop {
 
 #[cfg(test)]
 mod tests {
+    /// Waiters on many threads (so on several of the scope's waiter shards),
+    /// some registered before and some after a child was made, are all woken
+    /// by one cancel of the root.
+    #[test]
+    fn a_cancel_wakes_waiters_on_every_thread() {
+        let root = super::Cancellation::default();
+        let child = root.child();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiters: Vec<_> = (0..24)
+            .map(|index| {
+                let scope = if index % 2 == 0 { root.clone() } else { child.clone() };
+                let ready = ready_tx.clone();
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                        let _ = ready.send(());
+                        tokio::time::timeout(std::time::Duration::from_secs(10), scope.cancelled())
+                            .await
+                            .expect("woken by the cancel");
+                    });
+                })
+            })
+            .collect();
+        for _ in 0..24 {
+            ready_rx.recv().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        root.cancel();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert!(child.is_cancelled());
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
