@@ -863,6 +863,25 @@ Review of this plan (2026-12-18):
 - 2026-12-19: an idle worker spins 20 us, not 50 (CPU per point select at
   16 threads 274 -> 226 us for under 1% QPS; Go 244), and Go `main`'s
   GOMAXPROCS (the quota rounded down) is the worker count.
+- 2026-12-19: encoding a batched request at submit (no copy) cost 4% at
+  256 threads on the testbed, because the per-worker pools went through
+  tonic's typed stream: the encoded frame was decoded back and encoded
+  again (prost merge under the body's poll, 0.8% of CPU). Two root causes:
+  tonic needed a codec over the encoded type, and the raw stream opener
+  asked for the pool's connector, which only the shared pool holds, so the
+  worker pools never used raw streams at all. Profiles taken with the code
+  on huge pages show no symbols: profile with `TIDB_HUGE_TEXT=0`.
+- 2026-12-19: same-instance repeated runs differ less than the cluster
+  drifts over minutes (one process: 46.5k-48.9k QPS within 15 minutes), so
+  variants are compared in alternated rounds; and a stopped measurement
+  script left its server holding the port, so a whole comparison measured
+  the previous build (rt.sh now kills by executable and checks the pid).
+- 2026-12-19: a statement takes hundreds of locks (sysbench's write
+  transaction 2,259), 4.8% of CPU at 256 threads, none above 0.4%.
+  tidb-session's lock budgets count them (`lock_sites_of_a_statement`
+  lists them by caller); most are Go-faithful mutexes on session-owned
+  state, the shared ones (resource-group metadata, histogram shards that
+  shared cache lines) were the costly ones.
 
 ## Decision Log
 
