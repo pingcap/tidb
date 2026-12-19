@@ -1669,7 +1669,8 @@ func (e *memtableRetriever) setDataFromIndex(
 			}
 
 			var predicate any
-			if idxInfo.ConditionExprString != "" {
+			// The predicate may name columns the user holds no privilege on.
+			if idxInfo.ConditionExprString != "" && colAllowed == nil {
 				predicate = idxInfo.ConditionExprString
 			}
 
