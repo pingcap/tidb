@@ -4579,6 +4579,7 @@ func checkExchangePartitionRecordValidation(
 	ptbl, ntbl table.Table,
 	pschemaName, nschemaName, partitionName string,
 ) error {
+	pt, nt := ptbl.Meta(), ntbl.Meta()
 	verifyFunc := func(sql string, params ...any) error {
 		sctx, err := w.sessPool.Get()
 		if err != nil {
@@ -4586,12 +4587,8 @@ func checkExchangePartitionRecordValidation(
 		}
 		defer w.sessPool.Put(sctx)
 
-		rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(
-			ctx,
-			nil,
-			sql,
-			params...,
-		)
+		failpoint.InjectCall("beforeExchangePartitionValidationQuery", sql, params)
+		rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql, params...)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -4619,7 +4616,6 @@ func checkExchangePartitionRecordValidation(
 		WritableConstraint() []*table.Constraint
 	}
 
-	pt := ptbl.Meta()
 	index, _, err := getPartitionDef(pt, partitionName)
 	if err != nil {
 		return errors.Trace(err)
@@ -4627,27 +4623,37 @@ func checkExchangePartitionRecordValidation(
 
 	var buf strings.Builder
 	buf.WriteString("select 1 from %n.%n where ")
-	paramList := []any{nschemaName, ntbl.Meta().Name.L}
+	paramList := []any{nschemaName, nt.Name.L}
 	checkNt := true
 
 	pi := pt.Partition
 	switch pi.Type {
 	case ast.PartitionTypeHash:
-		if pi.Num == 1 {
-			checkNt = false
-		} else {
-			buf.WriteString("mod(")
+		hashTable, ok := ptbl.(interface {
+			PartitionExpr() *tables.PartitionExpr
+		})
+		if !ok {
+			return errors.New("missing HASH partition expression during exchange validation")
+		}
+		col, ok := hashTable.PartitionExpr().Expr.(*expression.Column)
+		checkNt = pi.Num > 1
+		if checkNt {
+			// HASH routing uses a signed remainder, including for unsigned
+			// operands, and routes NULL to p0. Take ABS after MOD for MinInt64.
+			buf.WriteString("ifnull(abs(mod(cast(")
 			buf.WriteString(pi.Expr)
-			buf.WriteString(", %?) != %?")
+			buf.WriteString(" as signed), %?)), 0) != %?")
 			paramList = append(paramList, pi.Num, index)
-			if index != 0 {
-				// TODO: if hash result can't be NULL, we can remove the check part.
-				// For example hash(id), but id is defined not NULL.
-				buf.WriteString(" or mod(")
-				buf.WriteString(pi.Expr)
-				buf.WriteString(", %?) is null")
-				paramList = append(paramList, pi.Num, index)
+		}
+		// Only a bare BIT column uses the checked datum conversion to int64.
+		// Only BIT(64) can store a value greater than MaxInt64.
+		if ok && col.RetType.GetType() == mysql.TypeBit && col.RetType.GetFlen() == mysql.MaxBitDisplayWidth {
+			if checkNt {
+				buf.WriteString(" or ")
 			}
+			buf.WriteString("cast(%n as signed) < 0")
+			paramList = append(paramList, pt.Columns[col.Index].Name.L)
+			checkNt = true
 		}
 	case ast.PartitionTypeRange:
 		// Table has only one partition and has the maximum value

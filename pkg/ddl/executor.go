@@ -1566,6 +1566,12 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {
@@ -2615,6 +2621,7 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 	err = checkMultiSchemaInfo(info, t, e.infoCache.GetLatest(), ctx, schema.Name)
 	if err != nil {
 		return errors.Trace(err)
@@ -3560,12 +3567,15 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// int(1) could match the type with int(8)
+	// Integer display widths may differ. A BIT length must match for either
+	// validation mode, even when both lengths fit in the same number of bytes.
+	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
+		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
-		(ft.GetFlen() == other.GetFlen() || ft.StorageLength() != types.VarStorageLen) &&
+		lengthCompatible &&
 		mysql.HasUnsignedFlag(ft.GetFlag()) == mysql.HasUnsignedFlag(other.GetFlag()) &&
 		mysql.HasAutoIncrementFlag(ft.GetFlag()) == mysql.HasAutoIncrementFlag(other.GetFlag()) &&
 		mysql.HasNotNullFlag(ft.GetFlag()) == mysql.HasNotNullFlag(other.GetFlag()) &&
@@ -4014,6 +4024,7 @@ func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -4158,6 +4169,7 @@ func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
 	err = e.DoDDLJobWrapper(sctx, jobW)
@@ -4332,6 +4344,21 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
+	// Combined ALTER reaches its actual column states in the owner's batch.
+	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+		for _, col := range tb.Meta().Columns {
+			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				continue
+			}
+			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if masked {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
+	}
 
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
@@ -4350,6 +4377,7 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 		ToCollate:          toCollate,
 		NeedsOverwriteCols: needsOverwriteCols,
 	}
+	failpoint.InjectCall("beforeSubmitModifyTableCharsetAndCollateJob")
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
 }
@@ -5879,12 +5907,6 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
 	}
@@ -6127,6 +6149,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	job.CDCWriteSource = ctx.GetSessionVars().CDCWriteSource
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	err = initJobReorgMetaFromVariables(e.ctx, job, t, ctx)
 	if err != nil {
@@ -7776,7 +7799,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -8909,4 +8932,8 @@ func checkAndWarnMissingRegionSplitPolicy(ctx sessionctx.Context, tblInfo *model
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
 			"It is recommended to add a region split strategy to the new index '" + newIndexName.O + "' to avoid write hotspots"))
 	}
+}
+
+func checkTableModeIsNormal(tblInfo *model.TableInfo) error {
+	return dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode)
 }

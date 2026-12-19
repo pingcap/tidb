@@ -16,6 +16,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -599,14 +600,13 @@ type AnalyzeInfo struct {
 	PartitionName string
 	TableID       statistics.AnalyzeTableID
 	StatsVersion  int
-	V2Options     *V2AnalyzeOptions
 }
 
 // V2AnalyzeOptions is used to hold analyze options information.
 type V2AnalyzeOptions struct {
 	PhyTableID  int64
 	RawOpts     map[ast.AnalyzeOptionType]uint64
-	FilledOpts  map[ast.AnalyzeOptionType]uint64
+	FilledOpts  statistics.AnalyzeOptions
 	ResetOpts   map[ast.AnalyzeOptionType]struct{}
 	ColChoice   ast.ColumnChoice
 	ColumnList  []*model.ColumnInfo
@@ -635,9 +635,10 @@ type AnalyzeIndexTask struct {
 type Analyze struct {
 	physicalop.SimpleSchemaProducer
 
-	ColTasks []AnalyzeColumnsTask
-	IdxTasks []AnalyzeIndexTask
-	Opts     map[ast.AnalyzeOptionType]uint64
+	ColTasks            []AnalyzeColumnsTask
+	IdxTasks            []AnalyzeIndexTask
+	Opts                statistics.AnalyzeOptions
+	SampledNDVThreshold int64
 	// OptionsMap is used to store the options for each partition.
 	OptionsMap map[int64]V2AnalyzeOptions
 }
@@ -896,14 +897,21 @@ func JSONToString(j []*ExplainInfoForEncode) (string, error) {
 type Explain struct {
 	physicalop.SimpleSchemaProducer
 
-	TargetPlan       base.Plan
-	Format           string
-	Analyze          bool
-	Explore          bool   // EXPLAIN EXPLORE statement
-	SQLDigest        string // "EXPLAIN EXPLORE <sql_digest>"
-	ReplayerFile     string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
-	ExecStmt         ast.StmtNode
-	RuntimeStatsColl *execdetails.RuntimeStatsColl
+	TargetPlan base.Plan
+	Format     string
+	Analyze    bool
+	Explore    bool // EXPLAIN EXPLORE statement
+	// relevantOptVars and relevantOptFixes are the optimizer variables and fix controls that the
+	// optimizer consulted for the statement, sorted. Only recorded for "EXPLAIN FORMAT='vars'".
+	relevantOptVars  []string
+	relevantOptFixes []uint64
+	// relevantOptFixDefaults maps each relevant fix control to the default(s) it was read with.
+	relevantOptFixDefaults  map[uint64]string
+	relevantOptVarsRecorded bool
+	SQLDigest               string // "EXPLAIN EXPLORE <sql_digest>"
+	ReplayerFile            string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
+	ExecStmt                ast.StmtNode
+	RuntimeStatsColl        *execdetails.RuntimeStatsColl
 
 	Rows            [][]string
 	BriefBinaryPlan string
@@ -1007,6 +1015,8 @@ func (e *Explain) prepareSchema() error {
 		fieldNames = []string{"binary plan"}
 	case format == types.ExplainFormatTiDBJSON:
 		fieldNames = []string{"TiDB_JSON"}
+	case format == types.ExplainFormatVars:
+		fieldNames = []string{"type", "name", "value", "default"}
 	case format == types.ExplainFormatRU:
 		// TODO: Populate RU-specific columns after per-operator RU attribution is available.
 		fieldNames = []string{"id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"}
@@ -1084,6 +1094,39 @@ func (e *Explain) renderResultForExplore() error {
 	return nil
 }
 
+// renderResultForVars lists the optimizer variables and fix controls that are relevant to the
+// statement, with their current and default values. A fix control has no registered default: the
+// default is the one the optimizer applied where it read the fix, and a fix that is read with
+// different defaults in different places lists all of them. A fix control that is not set in
+// tidb_opt_fix_control runs at its default, so its value is the same as its default.
+func (e *Explain) renderResultForVars() error {
+	if !e.relevantOptVarsRecorded {
+		return errors.Errorf("'explain format=%v' is not supported for this statement", types.ExplainFormatVars)
+	}
+	vars := e.SCtx().GetSessionVars()
+	for _, name := range e.relevantOptVars {
+		val, err := vars.GetSessionOrGlobalSystemVar(context.Background(), name)
+		if err != nil {
+			return err
+		}
+		var def string
+		if sv := variable.GetSysVar(name); sv != nil {
+			def = sv.Value
+		}
+		e.Rows = append(e.Rows, []string{"variable", name, val, def})
+	}
+	fixControls := vars.GetOptimizerFixControlMap()
+	for _, fixID := range e.relevantOptFixes {
+		def := e.relevantOptFixDefaults[fixID]
+		val, ok := fixControls[fixID]
+		if !ok {
+			val = def
+		}
+		e.Rows = append(e.Rows, []string{"fix_control", strconv.FormatUint(fixID, 10), val, def})
+	}
+	return nil
+}
+
 func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 	if e.BriefBinaryPlan == "" {
 		return false
@@ -1101,6 +1144,10 @@ func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 func (e *Explain) RenderResult() error {
 	if e.Explore {
 		return e.renderResultForExplore()
+	}
+
+	if e.Format == types.ExplainFormatVars {
+		return e.renderResultForVars()
 	}
 
 	if e.TargetPlan == nil {

@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -181,7 +180,7 @@ func TestBuildStatsOnRowSample(t *testing.T) {
 		TotalSize: int64(len(data)) * 8,
 	}
 	tp := types.NewFieldType(mysql.TypeLonglong)
-	hist, topN, err := BuildHistAndTopN(ctx, 5, 4, 1, collector, tp, true, nil)
+	hist, topN, err := BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 5, NumTopN: 4}, 1, collector, tp, true, nil)
 	require.Nilf(t, err, "%+v", err)
 	topNStr, err := topN.DecodedString(ctx, []byte{tp.GetType()})
 	require.NoError(t, err)
@@ -245,7 +244,7 @@ func TestBuildSampleFullNDV(t *testing.T) {
 
 	tp := types.NewFieldType(mysql.TypeLonglong)
 	// Build histogram buckets with 0 buckets, and default 100 TopN.
-	_, topN, err := BuildHistAndTopN(ctx, 0, 100, 1, collector, tp, true, nil)
+	_, topN, err := BuildHistAndTopN(ctx, HistogramOptions{NumTopN: 100, AllowTopNPruning: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	topNStr, err := topN.DecodedString(ctx, []byte{tp.GetType()})
 	require.NoError(t, err)
@@ -259,16 +258,7 @@ func TestBuildSampleFullNDV(t *testing.T) {
 	require.Equal(t, 2, len(topN.TopN), "TopN should be trimmed to sampleNDV-1 items when ndv > sampleNDV")
 }
 
-func TestBuildHistAndTopNUsesAnalyzeDefaultGlobals(t *testing.T) {
-	origBuckets := vardef.AnalyzeDefaultNumBuckets.Load()
-	origTopN := vardef.AnalyzeDefaultNumTopN.Load()
-	defer func() {
-		vardef.AnalyzeDefaultNumBuckets.Store(origBuckets)
-		vardef.AnalyzeDefaultNumTopN.Store(origTopN)
-	}()
-	vardef.AnalyzeDefaultNumBuckets.Store(4)
-	vardef.AnalyzeDefaultNumTopN.Store(4)
-
+func TestBuildHistAndTopNAdjustmentPolicy(t *testing.T) {
 	ctx := mock.NewContext()
 	sketch := NewFMSketch(1000)
 	data := make([]*SampleItem, 0, 35)
@@ -296,17 +286,18 @@ func TestBuildHistAndTopNUsesAnalyzeDefaultGlobals(t *testing.T) {
 	}
 
 	tp := types.NewFieldType(mysql.TypeLonglong)
-	hist, topN, err := BuildHistAndTopN(ctx, 4, 4, 1, collector, tp, true, nil)
+	opts := HistogramOptions{NumBuckets: 4, NumTopN: 4, AllowTopNPruning: true, AllowBucketReduction: true}
+	hist, topN, err := BuildHistAndTopN(ctx, opts, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, topN.TopN, 1)
 	require.Equal(t, 2, hist.Len())
 
-	explicitHist, explicitTopN, err := BuildHistAndTopN(ctx, 4, 5, 1, collector, tp, true, nil)
+	explicitHist, explicitTopN, err := BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 4, NumTopN: 5, AllowBucketReduction: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, explicitTopN.TopN, 5)
 	require.NotNil(t, explicitHist)
 
-	explicitHist, explicitTopN, err = BuildHistAndTopN(ctx, 5, 4, 1, collector, tp, true, nil)
+	explicitHist, explicitTopN, err = BuildHistAndTopN(ctx, HistogramOptions{NumBuckets: 5, NumTopN: 4, AllowTopNPruning: true}, 1, collector, tp, true, nil)
 	require.NoError(t, err)
 	require.Len(t, explicitTopN.TopN, 1)
 	require.Greater(t, explicitHist.Len(), hist.Len())

@@ -1226,7 +1226,7 @@ func pushLimitDownToTiDBCop(p *physicalop.PhysicalTopN, copTsk *physicalop.CopTa
 	if tblScan.HandleCols == nil {
 		return nil, false
 	}
-	if len(colsProp.SortItems) != 1 || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
+	if len(colsProp.SortItems) != 1 || colsProp.SortItems[0].NullsHigh || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
 		return nil, false
 	}
 	if selOnTblScan != nil && tblScan.StatsInfo().RowCount > 0 {
@@ -1535,9 +1535,7 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 		}
 	} else if mpp, ok := t.(*physicalop.MppTask); ok {
 		if expression.CanExprsPushDown(util.GetPushDownCtx(p.SCtx()), p.Exprs, kv.TiFlash) {
-			p.SetChildren(mpp.Plan())
-			mpp.SetPlan(p)
-			return mpp
+			return p.Attach2MPPTask(mpp)
 		}
 	}
 	t = t.ConvertToRootTask(p.SCtx())
@@ -1555,8 +1553,7 @@ func attach2Task4PhysicalExpand(pp base.PhysicalPlan, tasks ...base.Task) base.T
 	// current expand can only be run in MPP TiFlash mode or Root Tidb mode.
 	// if expr inside could not be pushed down to tiFlash, it will error in converting to pb side.
 	if mpp, ok := t.(*physicalop.MppTask); ok {
-		p.SetChildren(mpp.Plan())
-		mpp.SetPlan(p)
+		p.Attach2MPPTask(mpp)
 		return mpp
 	}
 	// For root task
@@ -2021,7 +2018,7 @@ func adjust3StagePhaseAgg(p *physicalop.PhysicalHashAgg, partialAgg, finalAgg ba
 	physicalExpand.Schema().Append(groupingIDCol.(*expression.Column))
 	physicalExpand.GroupingIDCol = groupingIDCol.(*expression.Column)
 	// attach PhysicalExpand to mpp
-	attachPlan2Task(physicalExpand, mpp)
+	physicalExpand.Attach2MPPTask(mpp)
 
 	// having group sets
 	clonedAgg, err := finalAgg.Clone(p.SCtx())
