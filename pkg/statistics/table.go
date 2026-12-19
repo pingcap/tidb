@@ -736,7 +736,8 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 		if idx == nil {
 			continue
 		}
-		if idx.Info != nil && idx.Info.MVIndex {
+		if idx.Info != nil && (idx.Info.MVIndex || idx.Info.HasCondition()) {
+			// These indexes do not have one entry for each row of the table.
 			continue
 		}
 		if idx.IsFullLoad() {
@@ -747,7 +748,8 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 }
 
 // GetScaledRealtimeAndModifyCnt scale the RealtimeCount and ModifyCount for some special indexes where the total row
-// count is different from the total row count of the table. Currently, only the mv index is this case.
+// count is different from the total row count of the table: an mv index, which has an entry for each array element, and
+// a partial index, which has entries only for the rows its condition accepts.
 // Because we will use the RealtimeCount and ModifyCount during the estimation for ranges on this index (like the upper
 // bound for the out-of-range estimation logic and the IncreaseFactor logic), we can't directly use the RealtimeCount and
 // ModifyCount of the table. Instead, we should scale them before using.
@@ -758,10 +760,18 @@ func (coll *HistColl) GetAnalyzeRowCount() float64 {
 func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCnt, modifyCnt int64) {
 	// In theory, we can apply this scale logic on all indexes. But currently, we only apply it on the mv index to avoid
 	// any unexpected changes caused by factors like precision difference.
-	if idxStats == nil || idxStats.Info == nil || !idxStats.Info.MVIndex || !idxStats.IsFullLoad() {
+	if idxStats == nil || idxStats.Info == nil || !(idxStats.Info.MVIndex || idxStats.Info.HasCondition()) || !idxStats.IsFullLoad() {
 		return coll.RealtimeCount, coll.ModifyCount
 	}
 	analyzeRowCount := coll.GetAnalyzeRowCount()
+	if analyzeRowCount <= 0 {
+		// No statistics that count every row of the table are loaded yet, for example
+		// when histograms are loaded asynchronously and only this index has arrived.
+		// Returning the table's counts as they are would scale the estimates on this
+		// index by the ratio between the table and the index. Assume the table had
+		// its current row count when it was analyzed, which is off only by its growth.
+		analyzeRowCount = float64(coll.RealtimeCount)
+	}
 	if analyzeRowCount <= 0 {
 		return coll.RealtimeCount, coll.ModifyCount
 	}
