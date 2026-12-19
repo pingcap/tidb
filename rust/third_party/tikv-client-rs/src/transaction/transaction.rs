@@ -2325,14 +2325,30 @@ impl Default for AggressiveLockingContext {
 #[derive(Clone, Default)]
 struct PipelinedTransactionState {
     /// client-go `InitPipelinedMemDB`'s `CommitDetails`, which the pipelined
-    /// committer's flushes and commit charge and its commit publishes.
-    commit_detail: Arc<Mutex<crate::util::CommitDetails>>,
+    /// committer's flushes and commit charge and its commit publishes;
+    /// created with the pipelined MemDB ([`Self::init_pipelined`]), as Go's.
+    commit_detail: Option<Arc<Mutex<crate::util::CommitDetails>>>,
     generation: u64,
     range_start: Option<Vec<u8>>,
     range_end: Option<Vec<u8>>,
     flush_wait_duration: Duration,
     flush_duration_ewma_ms: f64,
-    min_commit_ts: MinCommitTsManager,
+    /// The pipelined committer's min commit ts, created with the pipelined
+    /// MemDB ([`Self::init_pipelined`]).
+    min_commit_ts: Option<MinCommitTsManager>,
+}
+
+impl PipelinedTransactionState {
+    /// client-go `InitPipelinedMemDB`: the pipelined committer's shared
+    /// state, made once the transaction is pipelined.
+    fn init_pipelined(&mut self) {
+        self.commit_detail.get_or_insert_with(Default::default);
+        self.min_commit_ts.get_or_insert_with(Default::default);
+    }
+
+    fn min_commit_ts(&self) -> u64 {
+        self.min_commit_ts.as_ref().map_or(0, MinCommitTsManager::get)
+    }
 }
 
 /// An undo-able set of actions on the dataset.
@@ -2857,6 +2873,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         if !self.is_pipelined() {
             return;
         }
+        self.pipelined_state.init_pipelined();
         let primary_hint = self.buffer.get_primary_key();
         let start_version = self.timestamp.clone();
         let rpc = self.rpc.clone();
@@ -8573,7 +8590,11 @@ impl<PdC: PdClient> Committer<PdC> {
     /// A pipelined transaction's one committer detail (client-go keeps the
     /// `InitPipelinedMemDB` detail; `Commit` skips `initKeysAndMutations`).
     fn with_pipelined_commit_detail(mut self) -> Self {
-        self.detail = Arc::clone(&self.pipelined_state.commit_detail);
+        self.detail = Arc::clone(
+            self.pipelined_state
+                .commit_detail
+                .get_or_insert_with(Default::default),
+        );
         self
     }
 
@@ -9195,9 +9216,9 @@ impl<PdC: PdClient> Committer<PdC> {
             );
             return Ok(true);
         }
-        self.pipelined_state
-            .min_commit_ts
-            .try_update(now.version(), WriteAccessLevel::Ttl);
+        if let Some(min_commit_ts) = &self.pipelined_state.min_commit_ts {
+            min_commit_ts.try_update(now.version(), WriteAccessLevel::Ttl);
+        }
         let new_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
         log::info!(
             startTS = self.start_version.version(),
@@ -9206,7 +9227,7 @@ impl<PdC: PdClient> Committer<PdC> {
             "send TxnHeartBeat"
         );
         let mut request = new_heart_beat_request(self.start_version.clone(), primary, new_ttl);
-        request.min_commit_ts = self.pipelined_state.min_commit_ts.get();
+        request.min_commit_ts = self.pipelined_state.min_commit_ts();
         self.settings
             .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
         plan_with_keyspace_name(
@@ -9595,7 +9616,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let status = kvrpcpb::TxnStatus {
             start_ts: self.start_version.version(),
             min_commit_ts: include_min_commit_ts
-                .then(|| self.pipelined_state.min_commit_ts.get())
+                .then(|| self.pipelined_state.min_commit_ts())
                 .unwrap_or_default(),
             commit_ts: commit_version,
             rolled_back,
