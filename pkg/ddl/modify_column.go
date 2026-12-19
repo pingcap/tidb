@@ -1045,6 +1045,9 @@ func adjustTableInfoAfterModifyColumn(
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
+	// An earlier subjob may have published or dropped an index since submission.
+	const keyFlags = mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
 	preserveOriginDefaultValue(newCol, oldCol)
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
 		// For cases like `modify column b after b`, it should report this error.

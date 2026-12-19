@@ -1165,32 +1165,28 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 	if len(baseCols) == 0 {
 		return nil
 	}
-	if len(baseCols) == 1 {
-		return e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[0], afterCol)
-	}
-
-	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
-	stmtCtx := sessionVars.StmtCtx
-	originalMultiSchemaInfo := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
-	defer func() {
-		stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	}()
-
+	ident := ast.Ident{Schema: schemaName, Name: mlogName}
 	// Each sub-job inserts after the same existing tracked column. Submit them in
 	// reverse so the final public column order matches the ADD COLUMN list.
+	specs := make([]*ast.AlterTableSpec, 0, len(baseCols))
 	for i := len(baseCols) - 1; i >= 0; i-- {
-		if err := e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[i], afterCol); err != nil {
-			return err
-		}
+		specs = append(specs, materializedViewLogColumnSpec(baseCols[i], afterCol))
 	}
-
-	info := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	return e.multiSchemaChange(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, info)
+	if len(specs) == 1 {
+		return e.addColumn(nil, ctx, ident, specs[0])
+	}
+	_, t, err := e.getSchemaAndTableByIdent(ident)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	planner := newMultiSchemaPlanner(t.Meta())
+	if err := planner.prepare(specs); err != nil {
+		return err
+	}
+	return planner.execute(e.ctx, e, ctx, ident)
 }
 
-func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaName, mlogName ast.CIStr, baseCol *model.ColumnInfo, afterCol ast.CIStr) error {
+func materializedViewLogColumnSpec(baseCol *model.ColumnInfo, afterCol ast.CIStr) *ast.AlterTableSpec {
 	ft := FieldTypeForMaterializedViewLogColumn(baseCol)
 	spec := &ast.AlterTableSpec{
 		Tp: ast.AlterTableAddColumns,
@@ -1206,7 +1202,7 @@ func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaNa
 			RelativeColumn: &ast.ColumnName{Name: afterCol},
 		}
 	}
-	return e.AddColumn(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, spec)
+	return spec
 }
 
 func buildMaterializedViewLogInvolvingSchemaInfo(ctx context.Context, is infoschema.InfoSchema, schemaName string, mlogInfo *model.TableInfo) []model.InvolvingSchemaInfo {

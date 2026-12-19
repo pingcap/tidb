@@ -203,7 +203,30 @@ ALTER TABLE t DROP COLUMN b, RENAME COLUMN a TO b, ADD INDEX i(b), DROP INDEX i;
 ERROR 1060 (42S21): Duplicate column name 'b'
 ```
 
-TiDB validates the schema changes against a snapshot schema structure retrieved before the execution, regardless of the previous changes in the same DDL statement. This may affect some common use cases. For example, `ALTER TABLE t ADD COLUMN a, ADD INDEX i1(a);` is not supported. However, it is not difficult to support such statements: removing the specific validation is enough. 
+### Planning column dependencies
+
+For a multi-clause `ALTER TABLE`, the DDL executor builds an internal `multiSchemaPlanner`. A column keeps its identity across a rename. New objects have negative IDs local to the statement. The planner applies drops and renames to a copy of the table, binds column additions in statement order, then resolves index keys. The projected table supplies the column count, foreign key coverage and materialized view MIN/MAX index checks.
+
+An `AFTER` target must already exist at that point. An index can refer to a column added anywhere in the statement. Both can use the final name of a renamed column.
+
+```sql
+CREATE TABLE t (a INT, b INT);
+ALTER TABLE t ADD INDEX ic(c), ADD COLUMN c INT;
+ALTER TABLE t RENAME COLUMN b TO x, ADD INDEX ix(x), ADD COLUMN f INT AFTER x;
+```
+
+The planner derives a directed graph of ordering constraints. A new column precedes its consumers. Consumers of a renamed column precede the rename because the owner still sees the old name during backfill. In the last example, TiDB builds `ix` on `b`, adds `f` after `b`, then publishes the rename from `b` to `x`. The planner translates names in job arguments without changing the SQL statement. It emits ordinary sub-jobs in topological order, so rollback can use the reverse order. Planning state stays in the submitting server.
+
+The planner checks every clause against the general multi-schema allow-list. Additional restrictions apply to the endpoints of each dependency. For example, an unrelated `MODIFY COLUMN` or expression index can accompany `ADD COLUMN c INT, ADD INDEX ic(c)`.
+
+- A secondary index, including a unique or global index, can use a newly added ordinary column. Newly added generated columns, both virtual and stored, cannot be producers or consumers in a dependency.
+- A mixed index such as `ADD INDEX imix((a + 1), c)` can use a newly added ordinary column as a plain key part. The expression can reference only existing columns that the statement neither renames nor modifies. The index job publishes only its hidden expression columns. The added column stays in write reorganization until the column job publishes it.
+- A nonclustered primary key can use newly added columns declared `NOT NULL`. For example, `ADD PRIMARY KEY (a, c), ADD COLUMN c INT NOT NULL DEFAULT 1` works in either clause order. A nullable new key column returns error 1171 because the owner cannot convert it to `NOT NULL` before publication.
+- A rename can supply an `AFTER` target or a plain local secondary index key. Dependent primary keys, global indexes and expressions cannot consume a rename. Dependent partial and hypothetical indexes and reuse of released names remain unsupported.
+
+Without dependency edges, the planner keeps statement order. Otherwise, a node becomes ready once all its predecessors have been scheduled. Among ready nodes, the planner gives non-rename clauses (phase 0) priority over `RENAME COLUMN` clauses (phase 1) and preserves statement order within each phase.
+
+If the statement has multiple `ActionAddIndex` sub-jobs and no `ActionAddForeignKey`, `mergeAddIndex` combines all the `ActionAddIndex` sub-jobs into one. It places the merged sub-job immediately before the first `ActionModifyColumn` that follows the last original `ActionAddIndex`. If no such `ActionModifyColumn` follows, it appends the merged sub-job at the end.
 
 ## Future Work
 
