@@ -187,12 +187,22 @@ impl CachedRegion {
     }
 
     /// Source `Region.setSyncFlags`.
+    /// Like the source, a flag already set is not written again.
     fn set_sync_flags(&self, flags: u8) {
-        self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        if self.sync_flags.load(Ordering::Acquire) & flags != flags {
+            self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        }
     }
 
     /// Source `Region.resetSyncFlags`: clears `flags`, returning those set.
+    ///
+    /// Like the source, it reads first and writes only when one of `flags`
+    /// is set: every cached lookup calls it, and an unconditional write made
+    /// each lookup take the region's line from every other thread.
     fn take_sync_flags(&self, flags: u8) -> u8 {
+        if self.sync_flags.load(Ordering::Acquire) & flags == 0 {
+            return 0;
+        }
         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
     }
 
