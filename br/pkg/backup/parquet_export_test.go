@@ -6,18 +6,18 @@ package backup
 import (
 	"bytes"
 	"context"
+	"embed"
 	"testing"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/ingestor/simplesst"
-	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,39 +51,105 @@ func TestColumnsFromTable(t *testing.T) {
 	require.Equal(t, "VARCHAR", cols[1].DatabaseTypeName)
 }
 
+//go:embed testdata/parquet-br/*.sst
+var parquetBackupFixture embed.FS
+
 func TestExportSSTToParquet(t *testing.T) {
 	ctx := context.Background()
 	store := objstore.NewMemStorage()
+	for _, name := range []string{"ints-write.sst", "ints-default.sst", "ints-index-write.sst", "common-write.sst"} {
+		data, err := parquetBackupFixture.ReadFile("testdata/parquet-br/" + name)
+		require.NoError(t, err)
+		require.NoError(t, store.WriteFile(ctx, name, data))
+	}
 
-	tbl := &model.TableInfo{
-		ID: 7,
+	column := func(id int64, name string, tp byte, flags uint, cs string) *model.ColumnInfo {
+		ft := types.NewFieldType(tp)
+		ft.SetFlag(flags)
+		ft.SetCharset(cs)
+		return &model.ColumnInfo{ID: id, Name: ast.NewCIStr(name), FieldType: *ft}
+	}
+	ints := &model.TableInfo{
+		ID: 112, PKIsHandle: true,
 		Columns: []*model.ColumnInfo{
-			{ID: 1, Name: ast.NewCIStr("id"), FieldType: *types.NewFieldType(mysql.TypeLonglong)},
-			{ID: 2, Name: ast.NewCIStr("name"), FieldType: *types.NewFieldType(mysql.TypeVarchar)},
+			column(1, "id", mysql.TypeLonglong, mysql.PriKeyFlag|mysql.NotNullFlag, ""),
+			column(2, "b", mysql.TypeVarchar, 0, charset.CharsetBin),
+			column(3, "payload", mysql.TypeBlob, 0, charset.CharsetBin),
 		},
 	}
-	row, err := tablecodec.EncodeRow(
-		time.UTC,
-		[]types.Datum{types.NewIntDatum(42), types.NewStringDatum("hello")},
-		[]int64{1, 2}, nil, nil, nil, &rowcodec.Encoder{},
-	)
-	require.NoError(t, err)
-	key := tablecodec.EncodeRowKeyWithHandle(tbl.ID, kv.IntHandle(1))
+	common := &model.TableInfo{
+		ID: 114, IsCommonHandle: true,
+		Columns: []*model.ColumnInfo{
+			column(1, "a", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag, ""),
+			column(2, "b", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag, ""),
+			column(3, "v", mysql.TypeBlob, 0, charset.CharsetBin),
+		},
+		Indices: []*model.IndexInfo{{
+			Primary: true, Columns: []*model.IndexColumn{{Offset: 0}, {Offset: 1}},
+		}},
+	}
+	open := func(t *testing.T, tbl *model.TableInfo, write, defaults string) *file.Reader {
+		t.Helper()
+		var out bytes.Buffer
+		require.NoError(t, ExportSSTToParquet(ctx, store, write, defaults, &out, tbl, time.UTC))
+		reader, err := file.NewParquetReader(bytes.NewReader(out.Bytes()))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, reader.Close()) })
+		return reader
+	}
+	readBytes := func(t *testing.T, group *file.RowGroupReader, index, n int, expected []string, expectedLevels []int16) {
+		t.Helper()
+		col, err := group.Column(index)
+		require.NoError(t, err)
+		values := make([]parquet.ByteArray, n)
+		levels := make([]int16, n)
+		total, count, err := col.(*file.ByteArrayColumnChunkReader).ReadBatch(int64(n), values, levels, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, n, total)
+		require.Equal(t, len(expected), count)
+		require.Equal(t, expectedLevels, levels)
+		for i, value := range values[:count] {
+			require.Equal(t, expected[i], string(value))
+		}
+	}
 
-	var sstName string
-	writer := simplesst.NewWriterBuilder().
-		SetOnCloseFunc(func(summary *simplesst.WriterSummary) {
-			sstName = summary.MultipleFilesStats[0].Filenames[0][0]
-		}).
-		BuildOneFile(store, "/backup", "0")
-	writer.InitPartSizeAndLogger(ctx, 5*1024*1024)
-	require.NoError(t, writer.WriteRow(ctx, key, row))
-	require.NoError(t, writer.Close(ctx))
-	require.NotEmpty(t, sstName)
-
-	var out bytes.Buffer
-	require.NoError(t, ExportSSTToParquet(ctx, store, sstName, &out, tbl, time.UTC))
-	require.True(t, bytes.HasPrefix(out.Bytes(), []byte("PAR1")))
-	require.Contains(t, string(out.Bytes()), "id")
-	require.Contains(t, string(out.Bytes()), "name")
+	t.Run("integer handle and binary data", func(t *testing.T) {
+		reader := open(t, ints, "ints-write.sst", "ints-default.sst")
+		require.EqualValues(t, 3, reader.NumRows())
+		rows := reader.RowGroup(0)
+		col, err := rows.Column(0)
+		require.NoError(t, err)
+		ids := make([]int64, 3)
+		total, count, err := col.(*file.Int64ColumnChunkReader).ReadBatch(3, ids, nil, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 3, total)
+		require.Equal(t, 3, count)
+		require.Equal(t, []int64{7, 8, 9}, ids)
+		readBytes(t, rows, 1, 3, []string{"\x00\xffA", "ABC", ""}, []int16{1, 1, 1})
+		readBytes(t, rows, 2, 3, []string{"\x00\xffB", string(bytes.Repeat([]byte("x"), 400))}, []int16{1, 1, 0})
+	})
+	t.Run("composite handle", func(t *testing.T) {
+		reader := open(t, common, "common-write.sst", "")
+		require.EqualValues(t, 1, reader.NumRows())
+		rows := reader.RowGroup(0)
+		for index, want := range []int32{3, 4} {
+			col, err := rows.Column(index)
+			require.NoError(t, err)
+			got := make([]int32, 1)
+			total, count, err := col.(*file.Int32ColumnChunkReader).ReadBatch(1, got, nil, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, total)
+			require.Equal(t, 1, count)
+			require.Equal(t, want, got[0])
+		}
+		readBytes(t, rows, 2, 1, []string{"\x00\x80\xff"}, []int16{1})
+	})
+	t.Run("index entries", func(t *testing.T) {
+		reader := open(t, ints, "ints-index-write.sst", "")
+		require.Zero(t, reader.NumRows())
+	})
+	t.Run("missing default SST", func(t *testing.T) {
+		err := ExportSSTToParquet(ctx, store, "ints-write.sst", "", &bytes.Buffer{}, ints, time.UTC)
+		require.ErrorContains(t, err, "default SST is missing")
+	})
 }

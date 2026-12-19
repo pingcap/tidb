@@ -126,7 +126,7 @@ func DefineBackupFlags(flags *pflag.FlagSet) {
 		" e.g. '400036290571534337', '2018-05-11 01:42:23'")
 	flags.Int64(flagGCTTL, gc.DefaultBRGCSafePointTTL, "the TTL (in seconds) that PD holds for BR's GC safepoint")
 	flags.String(flagOutputFormat, string(backup.FormatSST),
-		"backup data format: 'sst' (default) or 'parquet' (convert snapshot SSTs to open-format parquet)")
+		"backup data format: 'sst' (default); 'parquet' is reserved for snapshot export")
 	flags.String(flagCompressionType, "zstd",
 		"backup sst file compression algorithm, value can be one of 'lz4|zstd|snappy'")
 	flags.Int32(flagCompressionLevel, 0, "compression level used for sst file compression")
@@ -424,6 +424,9 @@ func isFullBackup(cmdName string) bool {
 
 // RunBackup starts a backup task inside the current goroutine.
 func RunBackup(c context.Context, g glue.Glue, cmdName string, cfg *BackupConfig) error {
+	if cfg.OutputFormat == string(backup.FormatParquet) {
+		return errors.Annotate(berrors.ErrInvalidArgument, "Parquet export is not wired into BR backup yet")
+	}
 	cfg.Adjust()
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.KeyspaceName = cfg.KeyspaceName
