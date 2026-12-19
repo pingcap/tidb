@@ -127,8 +127,8 @@ pub fn wrap_table_with_materialized_view_log(
     mlog: TableCommon,
     source_stmt: MLogSourceStmt,
 ) -> Result<MLogTable, KvTableError> {
-    let base_meta = base.meta().read().clone();
-    let mlog_meta = mlog.meta().read().clone();
+    let base_meta = base.read_meta().clone();
+    let mlog_meta = mlog.read_meta().clone();
     let mlog_id = base_meta.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
     if mlog_id == 0 {
         return Err(error("wrap table with mlog: base table has no mlog info".to_owned()));

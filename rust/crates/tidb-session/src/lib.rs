@@ -4366,7 +4366,7 @@ impl PipelinedDmlDecision {
             let tidb_infoschema::TableEntry::Kv(child) = entry else {
                 return false;
             };
-            child.meta().read().foreign_keys.iter_deref().any(|fk| {
+            child.read_meta().foreign_keys.iter_deref().any(|fk| {
                 let fk = fk.read();
                 fk.version >= tidb_model::table::FK_VERSION1
                     && fk.ref_schema.original().go_lower_eq(db)

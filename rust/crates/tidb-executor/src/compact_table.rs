@@ -51,7 +51,7 @@ pub fn build_compact_table(
     };
     let table_name = table.map_or_else(|| name.to_owned(), |table| table.name());
     if !compact.partition_names.is_empty() {
-        let Some(pi) = table.and_then(|table| table.meta().read().get_partition_info()) else {
+        let Some(pi) = table.and_then(|table| table.read_meta().get_partition_info()) else {
             return Err(DriverError::unsupported(format!(
                 "table:{table_name} is not a partition table, but user specify partition name list:[{}]",
                 compact.partition_names.join(" ")

@@ -393,7 +393,7 @@ pub fn partition_indices(
     let partition = table.partition().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
     })?;
-    let pi = table.meta().read().get_partition_info().ok_or_else(|| {
+    let pi = table.read_meta().get_partition_info().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
     })?;
     let pi = pi.read();

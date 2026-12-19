@@ -95,7 +95,7 @@ fn physical_ids(
     target: &Target<'_>,
     partitions: &[String],
 ) -> Result<(Vec<i64>, bool), DriverError> {
-    let Some(pi) = target.table.and_then(|table| table.meta().read().get_partition_info()) else {
+    let Some(pi) = target.table.and_then(|table| table.read_meta().get_partition_info()) else {
         if !partitions.is_empty() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
@@ -321,7 +321,7 @@ fn scheduling(
     let table_placement =
         get_policy_placement(catalog, target.table.and_then(TableCommon::placement_policy).as_ref())?;
     let mut by_id = std::collections::HashMap::new();
-    match target.table.and_then(|table| table.meta().read().get_partition_info()) {
+    match target.table.and_then(|table| table.read_meta().get_partition_info()) {
         Some(pi) => {
             for definition in pi.read().definitions.snapshot() {
                 let policy = definition
@@ -445,7 +445,7 @@ pub fn show_table_distributions(
     let (physical_ids, _) = physical_ids(&target, partitions)?;
     // Go: the named partitions (lowercased) or every definition, else the
     // table's own lowercased name.
-    let partition_names: Vec<String> = match target.table.and_then(|table| table.meta().read().get_partition_info()) {
+    let partition_names: Vec<String> = match target.table.and_then(|table| table.read_meta().get_partition_info()) {
         Some(pi) if partitions.is_empty() => pi
             .read()
             .definitions

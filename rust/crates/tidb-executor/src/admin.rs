@@ -624,7 +624,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ))));
             }
             let table = admin_check_table_mut(catalog, database, name, "admin check index")?;
-            Ok(table.meta().read().clone())
+            Ok(table.read_meta().clone())
         })?;
         let lower = index_name.to_lowercase();
         let cols = table_info.cols();
@@ -755,7 +755,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let table = admin_index_table_mut(catalog, &database, &name)?;
             let table_name = table.name().to_owned();
             // Go `buildCleanupIndex` refuses a columnar index.
-            let columnar = table.meta().read().indices.iter_deref().any(|info| {
+            let columnar = table.read_meta().indices.iter_deref().any(|info| {
                 let info = info.read();
                 info.state == tidb_model::SchemaState::PUBLIC
                     && tidb_hack::GoCaseCompare::go_lower_eq(info.name.original(), &index)
@@ -812,7 +812,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 };
             }
             let table = admin_check_table_mut(catalog, &database, &name, statement)?;
-            Ok(Some(fast_check_plan(&table.meta().read(), only_index.as_deref())))
+            Ok(Some(fast_check_plan(&table.read_meta(), only_index.as_deref())))
         })?;
         // Go `buildAdminCheckTable`: views and sequences have no secondary
         // indexes (`tbl.Indices()` is empty), so `ADMIN CHECK TABLE` is a no-op.

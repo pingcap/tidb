@@ -105,7 +105,7 @@ impl TidbDecodeKeySnapshot {
             use_new_collation: table.use_new_collation(),
         };
         self.tables.insert(table.table_id(), metadata.clone());
-        if let Some(pi) = table.meta().read().get_partition_info() {
+        if let Some(pi) = table.read_meta().get_partition_info() {
             for id in pi.read().definitions.map_visible(|definition| definition.id) {
                 self.tables.insert(id, metadata.clone());
             }

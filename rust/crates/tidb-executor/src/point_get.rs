@@ -37,7 +37,7 @@ pub(crate) fn is_common_handle_read(table: &TableCommon, index_id: i64) -> bool 
 /// Go `tblInfo.GetPartitionInfo().IDsInDDLToIgnore()`; empty for an
 /// unpartitioned table.
 pub(crate) fn ids_in_ddl_to_ignore(table: &TableCommon) -> Vec<i64> {
-    match table.meta().read().get_partition_info() {
+    match table.read_meta().get_partition_info() {
         Some(partition) => partition.read().ids_in_ddl_to_ignore().snapshot(),
         None => Vec::new(),
     }
@@ -45,7 +45,7 @@ pub(crate) fn ids_in_ddl_to_ignore(table: &TableCommon) -> Vec<i64> {
 
 /// Go `idxInfo.Global`.
 pub(crate) fn index_is_global(table: &TableCommon, index_id: i64) -> bool {
-    table.meta().read().find_index_by_id(index_id).is_some_and(|index| index.read().global)
+    table.read_meta().find_index_by_id(index_id).is_some_and(|index| index.read().global)
 }
 
 /// Go `matchPartitionNames(pid, partitionNames, pi)` for a global index
@@ -417,7 +417,7 @@ impl PointGetExecutor {
         let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
             return ExecError::internal("a unique-index point get lost its index");
         };
-        let tbl = self.table.meta().read().clone();
+        let tbl = self.table.read_meta().clone();
         let idx = index.read().clone();
         let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();

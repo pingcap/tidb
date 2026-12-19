@@ -509,7 +509,7 @@ pub trait PrepareExec: super::CompilerSession {
                 .into_iter()
                 .filter_map(|id| {
                     let (database, table) = catalog.table_by_id(id)?;
-                    let name = table.meta().read().name.original().to_owned();
+                    let name = table.read_meta().name.original().to_owned();
                     Some(tidb_infoschema::CatalogTableKey::new(database, &name))
                 })
                 .collect();

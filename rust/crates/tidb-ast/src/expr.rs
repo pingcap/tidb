@@ -212,7 +212,9 @@ impl ParamValue {
     /// The value as `T` to overwrite in place, when it is one and nothing
     /// else holds it (Go sets the marker's embedded datum).
     pub fn downcast_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
-        std::sync::Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut()
+        // Two loads, not `Arc::get_mut`'s compare-and-swap: every execute
+        // binds its markers here.
+        tidb_hack::shared::unique_mut(&mut self.0)?.as_any_mut().downcast_mut()
     }
 }
 

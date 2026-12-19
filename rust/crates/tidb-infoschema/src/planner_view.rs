@@ -911,7 +911,7 @@ impl SessionExtendedInfoSchema {
                 // table outlives its dropped schema under that name.
                 let db_info = self.schema.databases.get(&key.database).map_or_else(
                     || tidb_model::DBInfo {
-                        id: table.meta().read().db_id,
+                        id: table.read_meta().db_id,
                         name: tidb_ast::CiString::new(key.database.clone()),
                         state: tidb_model::SchemaState::PUBLIC,
                         ..tidb_model::DBInfo::default()
@@ -957,7 +957,7 @@ impl SessionExtendedInfoSchema {
                     };
                     table_indexes.insert(
                         table.table_id(),
-                        table.meta().read().indices.iter_deref().collect(),
+                        table.read_meta().indices.iter_deref().collect(),
                     );
                 }
             }

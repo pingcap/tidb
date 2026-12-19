@@ -1501,16 +1501,15 @@ impl Session {
         let Some(tidb_infoschema::TableEntry::Kv(base)) = catalog.get_in(db, table) else {
             return Ok(None);
         };
-        let meta = base.meta();
         let (base_name, base_id, mlog_id) = {
-            let info = meta.read();
+            let info = base.read_meta();
             let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
             if info.state != tidb_model::SchemaState::PUBLIC || mlog_id == 0 {
                 return Ok(None);
             }
             (info.name.original().to_owned(), info.id, mlog_id)
         };
-        let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+        let name_of = |table: &tidb_table::tables::TableCommon| table.read_meta().name.lowercase().to_owned();
         let mlog_name = match catalog.table_by_id(mlog_id) {
             Some((_, mlog)) => name_of(mlog),
             None => {

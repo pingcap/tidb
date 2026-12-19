@@ -440,7 +440,7 @@ fn column_and_index_mutators_keep_the_table_info_in_step() {
         assert_eq!((part.read().name.original(), part.read().offset), ("z", 3));
     }
     assert!(table.drop_index(&mut store, "iz").unwrap());
-    assert!(table.meta().read().find_index_by_id(9).is_none());
+    assert!(table.read_meta().find_index_by_id(9).is_none());
 
     table.set_common_handle_offsets(vec![1]);
     let meta = table.meta();

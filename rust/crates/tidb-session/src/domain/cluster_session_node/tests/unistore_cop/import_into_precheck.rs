@@ -56,7 +56,7 @@ fn controller(stack: &UnistoreClusterStack, path: &str, source_type: &str) -> im
         db_name: "test".to_owned(),
         data_source_type: source_type.to_owned(),
         path: path.to_owned(),
-        table_info: Some(table.meta().read().clone()),
+        table_info: Some(table.read_meta().clone()),
         in_import_into: true,
         format: "csv".to_owned(),
         fields_terminated_by: ",".to_owned(),
@@ -92,7 +92,7 @@ fn test_check_requirements() {
         let pre = PrecheckSession { ctx: &ctx, conn: conn.as_ref(), etcd: Some(&etcd) };
         let mut c = controller(&stack, &source, "file");
         let empty = job::ImportParameters::default();
-        let table_id = c.table.meta().read().id;
+        let table_id = c.table.read_meta().id;
         job::create_job(&ctx, conn.as_ref(), "test", "tttt", table_id, "root", "", &empty, 0).unwrap();
         let job_id = job::create_job(&ctx, conn.as_ref(), "test", "t", table_id, "root", "", &empty, 0).unwrap();
         let active = "there is active job on the target table already";

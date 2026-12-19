@@ -149,7 +149,7 @@ impl LoadDataController {
             parquet_meta: file.parquet_meta.clone(),
             ..Chunk::default()
         };
-        let allocators = PanickingAllocators::new(self.table.meta().read().sep_auto_inc());
+        let allocators = PanickingAllocators::new(self.table.read_meta().sep_auto_inc());
         let mut encoder = self.get_kv_encoder(&chunk, allocators).map_err(other)?;
         let mut parser = self.get_parser(ctx, &chunk).map_err(other)?;
         let parquet = self.plan.format == "parquet";

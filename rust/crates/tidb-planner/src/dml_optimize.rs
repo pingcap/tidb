@@ -1490,7 +1490,7 @@ pub fn referring(
             ) else {
                 continue;
             };
-            if let Some(fk) = child.meta().read().foreign_keys.iter_deref().find(|fk| {
+            if let Some(fk) = child.read_meta().foreign_keys.iter_deref().find(|fk| {
                 let fk = fk.read();
                 fk.name.lowercase() == referred.child_fk_name.lowercase()
                     && fk.state == tidb_model::SchemaState::PUBLIC
@@ -1510,7 +1510,7 @@ pub fn referring(
         let TableEntry::Kv(child) = entry else {
             continue;
         };
-        for foreign_key in child.meta().read().foreign_keys.iter_deref() {
+        for foreign_key in child.read_meta().foreign_keys.iter_deref() {
             let key = foreign_key.read();
             if key.state == tidb_model::SchemaState::PUBLIC
                 && key.version >= tidb_model::table::FK_VERSION1

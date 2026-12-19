@@ -869,7 +869,7 @@ impl SessionExtendedInfoSchema {
         let tables = tables
             .values()
             .filter_map(|entry| match &**entry {
-                TableEntry::Kv(table) => Some(table.meta().read().clone()),
+                TableEntry::Kv(table) => Some(table.read_meta().clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1512,7 +1512,7 @@ impl SessionExtendedInfoSchema {
                     {
                         return true;
                     }
-                    table.meta().read().get_partition_info().is_some_and(|pi| {
+                    table.read_meta().get_partition_info().is_some_and(|pi| {
                         pi.read().definitions.with_visible(|definitions| {
                             definitions.iter().any(|definition| {
                                 definition
@@ -2234,7 +2234,7 @@ impl SessionExtendedInfoSchema {
             let Some(TableEntry::Kv(table)) = self.table_in(database, name) else {
                 return None;
             };
-            let mode = table.meta().read().mode;
+            let mode = table.read_meta().mode;
             (mode != tidb_model::TableMode::NORMAL).then(|| (name.to_owned(), mode))
         })
     }
@@ -2288,7 +2288,7 @@ impl SessionExtendedInfoSchema {
         let (_, schema, entry) = self.v1_table_entry_by_id(partition_id)?;
         match entry {
             TableEntry::Kv(table)
-                if table.meta().read().get_partition_info().is_some_and(|pi| {
+                if table.read_meta().get_partition_info().is_some_and(|pi| {
                     pi.read()
                         .definitions
                         .with_visible(|definitions| {

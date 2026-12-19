@@ -993,7 +993,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             None,
                         ),
                     )];
-                    if let Some(pi) = table.meta().read().get_partition_info() {
+                    if let Some(pi) = table.read_meta().get_partition_info() {
                         targets.extend(pi.read().definitions.snapshot().iter().map(|definition| {
                             (
                                 definition.id,
@@ -1697,7 +1697,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     let crate::TableEntry::Kv(table) = entry else {
                         return Err(unknown());
                     };
-                    let Some(pi) = table.meta().read().get_partition_info() else {
+                    let Some(pi) = table.read_meta().get_partition_info() else {
                         return Err(unknown());
                     };
                     let definitions = pi.read().definitions.snapshot();

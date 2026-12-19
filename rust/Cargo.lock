@@ -4689,6 +4689,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-url",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-jemalloc",
  "tidb-lexer",
  "tidb-mysql",

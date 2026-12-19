@@ -2535,7 +2535,7 @@ impl DataReaderBuilder {
             .map(|(off, key)| (*off, key.id))
             .collect();
         key_col_ids.sort_unstable();
-        let table_info = table.meta().read().clone();
+        let table_info = table.read_meta().clone();
         let global_index = usage_index_id.is_some_and(|index_id| {
             table_info.indices.iter_deref().any(|index| index.read().id == index_id && index.read().global)
         });
@@ -2787,7 +2787,7 @@ impl DataReaderBuilder {
                 if let Some(table) = &self.partitioned {
                     // Go `buildPartitionedTableReaderKVRangesForIndexJoin`
                     // over the condition-pruned partitions.
-                    let table_info = table.meta().read().clone();
+                    let table_info = table.read_meta().clone();
                     let used = crate::index_reader::get_partition_ids_after_pruning(
                         &self.is,
                         &table_info,
@@ -2871,7 +2871,7 @@ impl DataReaderBuilder {
         plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
     ) -> Result<(Vec<i64>, bool, Vec<Option<i64>>), crate::ExecError> {
-        let table_info = table.meta().read().clone();
+        let table_info = table.read_meta().clone();
         let cond_prune_result =
             crate::index_reader::get_partition_ids_after_pruning(&self.is, &table_info, plan_part_info, &self.ctx)?;
         if probes.keys.is_empty() {
@@ -4464,7 +4464,7 @@ fn point_prune_partitions(
         .ok_or_else(|| DriverError::unsupported("point partition metadata is absent"))?;
     // Go: `_tidb_rowid` + one named partition reads that partition, or
     // nothing while the running DDL hides it (`IDsInDDLToIgnore`).
-    if point.index_id.is_none() && !table.meta().read().has_clustered_index() && routing.names.len() == 1 {
+    if point.index_id.is_none() && !table.read_meta().has_clustered_index() && routing.names.len() == 1 {
         let pi = table
             .meta()
             .read()
@@ -4623,7 +4623,7 @@ fn point_prune_partitions(
                 .names
                 .iter()
                 .any(|name| {
-                    table.meta().read().get_partition_info().is_some_and(|pi| {
+                    table.read_meta().get_partition_info().is_some_and(|pi| {
                         pi.read()
                             .definitions
                             .get(ordinal)
@@ -4645,7 +4645,7 @@ fn partition_ids_named(table: &tidb_table::tables::TableCommon, names: &[String]
     if names.is_empty() {
         return None;
     }
-    let pi = table.meta().read().get_partition_info()?;
+    let pi = table.read_meta().get_partition_info()?;
     let definitions = pi.read().definitions.snapshot();
     Some(
         definitions
@@ -5518,7 +5518,7 @@ fn build_index_merge_reader(
     let client = crate::statement_store(ctx)
         .client()
         .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
-    let table_info = table.meta().read().clone();
+    let table_info = table.read_meta().clone();
     // Go `v.HandleCols`.
     let handle_cols = reader
         .handle_cols
@@ -5630,7 +5630,7 @@ fn build_index_merge_reader(
     }
     // Go `buildFinalTableReader`.
     if let PhysicalPlan::TableScan(ts) = table_scan {
-        let table_info = table.meta().read().clone();
+        let table_info = table.read_meta().clone();
         let keep_order = if reader.keep_order {
             // Go `v.HandleCols`, resolved over the reader's schema.
             let handle_cols = reader
@@ -5692,7 +5692,7 @@ fn index_merge_partition_indexes(
         .filter_map(|(index, id)| {
             let selected = access.is_none_or(|access| {
                 access.all_partitions
-                    || table.meta().read().get_partition_info().is_some_and(|pi| {
+                    || table.read_meta().get_partition_info().is_some_and(|pi| {
                         pi.read().definitions.snapshot().iter().any(|definition| {
                             definition.id == *id
                                 && access
@@ -7282,7 +7282,7 @@ fn build_mem_index_merge_reader(
     keep_order: bool,
 ) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let table_info = table.meta().read().clone();
+    let table_info = table.read_meta().clone();
     let columns = merge
         .table_plan
         .as_deref()
@@ -7979,7 +7979,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexLookUpReader(_) => build_mem_index_lookup_reader(
             Arc::clone(&mem_snapshot),
-            table.meta().read().clone(),
+            table.read_meta().clone(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index lookup's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -7988,7 +7988,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexReader(_) => build_mem_index_reader(
             Arc::clone(&mem_snapshot),
-            table.meta().read().clone(),
+            table.read_meta().clone(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index reader's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -7997,7 +7997,7 @@ fn build_union_scan_from_reader(
         )?,
         _ => build_mem_table_reader(
             Arc::clone(&mem_snapshot),
-            table.meta().read().clone(),
+            table.read_meta().clone(),
             union_scan_conditions,
             &schema,
             ctx,
@@ -8333,7 +8333,7 @@ fn build_short_point_get(
     let read_ctx = ctx.statement_read_view();
     let read = read_ctx.as_ref().unwrap_or(ctx);
     let memo = match catalog.physical_kv_table_by_id(point.table_id) {
-        Some(table) if table.meta().read().get_partition_info().is_none() => {
+        Some(table) if table.read_meta().get_partition_info().is_none() => {
             let table = table_with_plan_index(table, point.index_id, read)?;
             Some((point_get_memo(&point.exec_memo, &*plan_schema(plan)?, &table)?, table))
         }

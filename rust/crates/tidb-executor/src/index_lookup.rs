@@ -389,7 +389,7 @@ impl IndexLookUpExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
-        let mut table_info = table.meta().read().clone();
+        let mut table_info = table.read_meta().clone();
         let stored_index = table_info
             .indices
             .iter_deref()

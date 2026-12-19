@@ -340,7 +340,7 @@ impl BatchPointGetExec {
         let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
             return ExecError::internal("a unique-index batch point get lost its index");
         };
-        let tbl = self.table.meta().read().clone();
+        let tbl = self.table.read_meta().clone();
         let idx = index.read().clone();
         let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();

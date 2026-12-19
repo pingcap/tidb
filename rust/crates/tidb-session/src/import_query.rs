@@ -284,7 +284,7 @@ fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
 fn query_source_table(is: &tidb_infoschema::SessionExtendedInfoSchema, id: i64) -> Result<SourceTable, DriverError> {
     query_source::check_not_virtual_source_table(id).map_err(DriverError::from)?;
     let info = if let Some((_, table)) = is.table_by_id(id) {
-        table.meta().read().clone()
+        table.read_meta().clone()
     } else if let Some(info) = is.table_info_by_id(id) {
         info.read().clone()
     } else {

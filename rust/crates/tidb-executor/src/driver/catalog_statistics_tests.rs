@@ -150,7 +150,7 @@
         };
         let table_id = table.table_id();
         let partition_ids = table
-            .meta().read().get_partition_info()
+            .read_meta().get_partition_info()
             .map(|partition| {
                 partition
                     .read().definitions.snapshot()
@@ -1266,7 +1266,7 @@
             panic!("fixture pt1 is not a KV table")
         };
         let partition_ids = table
-            .meta().read().get_partition_info()
+            .read_meta().get_partition_info()
             .expect("partition metadata")
             .read().definitions.snapshot()
             .iter()

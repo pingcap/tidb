@@ -442,7 +442,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         let mut info = tidb_ddl_build::table_info_build::build_table_info_with_like(
             "app",
             "copy",
-            &loaded.meta().read(),
+            &loaded.read_meta(),
             tidb_ast::CreateTableTemporary::None,
             false,
         )
@@ -743,8 +743,8 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         let (_, previous) = old.table_by_id(402).unwrap();
         let (_, changed) = new.table_by_id(402).unwrap();
         assert!(!Arc::ptr_eq(previous, changed));
-        assert_eq!(previous.meta().read().columns.len(), 1);
-        assert_eq!(changed.meta().read().columns.len(), 2);
+        assert_eq!(previous.read_meta().columns.len(), 1);
+        assert_eq!(changed.read_meta().columns.len(), 2);
     }
 
     /// The table this loader used to refuse by name. It is served now: the

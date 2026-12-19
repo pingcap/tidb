@@ -62,7 +62,7 @@ impl MVServiceSessionContext for ClusterStatsSessionContext {
     fn table_info_by_id(&self, id: i64) -> Option<tidb_model::TableInfo> {
         self.with_session(|session| {
             let catalog = session.node.domain().catalog.get_latest();
-            Ok(catalog.table_by_id(id).map(|(_, table)| table.meta().read().clone_like_go()))
+            Ok(catalog.table_by_id(id).map(|(_, table)| table.read_meta().clone_like_go()))
         })
         .ok()
         .flatten()

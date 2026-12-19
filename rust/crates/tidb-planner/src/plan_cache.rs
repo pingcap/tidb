@@ -1372,7 +1372,7 @@ pub fn dirty_statement_tables(
         // writes under the logical table id (mirroring `build_data_source`).
         let table_id = table.table_id();
         let is_dirty = dirty.contains(&table_id)
-            || table.meta().read().get_partition_info().is_some_and(|pi| {
+            || table.read_meta().get_partition_info().is_some_and(|pi| {
                 pi.read()
                     .definitions
                     .map_visible(|definition| definition.id)
@@ -1621,8 +1621,7 @@ impl PlanCacheStmt {
                     if table.temp_table_type() != tidb_model::TempTableType::NONE {
                         return Ok(None);
                     }
-                    let info = table.meta();
-                    let info = info.read();
+                    let info = table.read_meta();
                     if info.is_view() {
                         all_kv_tables = false;
                     }

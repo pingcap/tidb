@@ -1122,7 +1122,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         for (_, _, table) in self.local_temporary_tables_ref() {
             Arc::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
-                table.meta().read().indices.iter_deref().collect(),
+                table.read_meta().indices.iter_deref().collect(),
             );
         }
         Some(schema)

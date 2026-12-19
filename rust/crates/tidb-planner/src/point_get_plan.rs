@@ -519,7 +519,7 @@ fn build_fast_point_physical_plan(
     // decline a table with any generated or non-public column -- an
     // expression index's hidden column included; the ordinary planner builds
     // its point read.
-    if table.meta().read().columns.iter_deref().any(|column| {
+    if table.read_meta().columns.iter_deref().any(|column| {
         let column = column.read();
         column.is_generated() || column.state != tidb_model::SchemaState::PUBLIC
     }) {
@@ -545,7 +545,7 @@ fn build_fast_point_physical_plan(
     let schema = fast_point_schema(table, &output);
     // Go `buildSchemaFromFields`' names, which the point plan carries as its
     // `OutputNames` (the result set's field origins).
-    let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
+    let names = fast_point_output_names(table, &output, database, table.read_meta().name.original());
 
     let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {

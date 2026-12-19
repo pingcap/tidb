@@ -56,7 +56,7 @@ pub fn table_rows(
         .as_ref()
         .map(|placement| row(format!("TABLE {database}.{table_name}"), placement, PENDING));
     let mut rows = Vec::new();
-    if let Some(pi) = table.meta().read().get_partition_info() {
+    if let Some(pi) = table.read_meta().get_partition_info() {
         for definition in pi.read().definitions.snapshot() {
             let policy = definition
                 .placement_policy_ref

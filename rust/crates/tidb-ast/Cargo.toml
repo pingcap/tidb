@@ -31,6 +31,7 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-lexer = { path = "../tidb-lexer" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-hack = { path = "../tidb-hack" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

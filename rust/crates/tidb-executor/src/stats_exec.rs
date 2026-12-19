@@ -132,7 +132,7 @@ pub trait StatsExec: AnalyzeExec {
                     return;
                 };
                 ids.push(table.table_id());
-                if let Some(pi) = table.meta().read().get_partition_info() {
+                if let Some(pi) = table.read_meta().get_partition_info() {
                     ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
                 }
             };
@@ -391,7 +391,7 @@ pub fn get_physical_ids_and_partition_names(
     table: &TableCommon,
     partition_names: &[String],
 ) -> Result<Vec<i64>, DriverError> {
-    let Some(pi) = table.meta().read().get_partition_info() else {
+    let Some(pi) = table.read_meta().get_partition_info() else {
         if !partition_names.is_empty() {
             return Err(DriverError::from(
                 tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED

@@ -1541,7 +1541,7 @@ fn update_table_info_swaps_one_table_and_keeps_the_pinned_version() {
     assert!(schema.update_table_info("testdb", "T", revised(1)));
     let (version, metadata) = (schema.schema_meta_version(), schema.schema_version());
     let revision = |schema: &crate::SessionExtendedInfoSchema| match schema.get_in("testDB", "t") {
-        Some(TableEntry::Kv(table)) => table.meta().read().revision,
+        Some(TableEntry::Kv(table)) => table.read_meta().revision,
         _ => panic!("the table is in the image"),
     };
     assert_eq!(revision(&schema), 1);

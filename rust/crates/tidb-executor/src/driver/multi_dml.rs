@@ -138,7 +138,7 @@ fn selected_partition_ids(
         ));
     };
     tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
+                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
                     partitions)
         .map(Some)
         .map_err(|partition| {
@@ -639,7 +639,7 @@ pub(crate) fn run_multi_delete(
     let partitioned: Vec<_> = tables
         .iter()
         .map(|table| match catalog.get_in(&table.database, &table.table) {
-            Some(TableEntry::Kv(kv)) if kv.partition().is_some() && !kv.meta().read().has_clustered_index() => {
+            Some(TableEntry::Kv(kv)) if kv.partition().is_some() && !kv.read_meta().has_clustered_index() => {
                 Some(kv.clone())
             }
             _ => None,

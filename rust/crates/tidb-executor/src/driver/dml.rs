@@ -868,7 +868,7 @@ fn run_insert_rows(
         };
         Some(
             tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
+                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
                     &insert.partitions)
                 .map_err(|partition| {
                     DriverError::from(
@@ -2400,8 +2400,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
         return Ok(None);
     };
     let (mlog_id, partitioned, table_name, table_id) = {
-        let shared = kv.meta();
-        let meta = shared.read();
+        let meta = kv.read_meta();
         (
             meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
             meta.get_partition_info().is_some(),
@@ -3166,7 +3165,7 @@ fn run_update_with_physical(
             };
             Some(
                 tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
+                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
                     &table_ref.partitions)
                     .map_err(|partition| {
                         DriverError::from(
@@ -3612,7 +3611,7 @@ pub fn compile_delete_plan(
             }
             // Go master `buildDelete`: after the view and sequence refusals.
             Some(TableEntry::Kv(kv)) => {
-                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.meta().read(), &name, "DELETE")
+                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.read_meta(), &name, "DELETE")
                     .map_err(super::planner_error_to_driver)?;
             }
             _ => {}
@@ -3995,7 +3994,7 @@ pub(crate) fn record_write_cpu_work_in(
     rows: u64,
 ) {
     if let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) {
-        dml.record_write_cpu_work(&table.meta().read(), usize::try_from(rows).unwrap_or(usize::MAX));
+        dml.record_write_cpu_work(&table.read_meta(), usize::try_from(rows).unwrap_or(usize::MAX));
     }
 }
 

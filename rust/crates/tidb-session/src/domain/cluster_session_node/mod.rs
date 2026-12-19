@@ -630,15 +630,29 @@ impl crate::txn_manager::SchemaPins for NodeSchemaPins {
 /// What a commit reads off this node: the schema lease checker, the binding
 /// cache and the catalog a write-conflict message is rewritten against.
 struct NodeCommitHooks {
-    /// Go `domain.BindingHandle()`, read at commit.
-    bindings: tidb_domain_core::domain::BindingHandleSlot,
-    schema_validator: Option<Arc<SchemaValidator>>,
+    /// What every statement's hooks share: cloned from the node once per
+    /// session, so building a statement's hooks takes no node-wide count.
+    shared: Arc<NodeCommitShared>,
     schema_version: i64,
     catalog: crate::SharedCatalog,
+}
+
+/// The node's half of a session's [`NodeCommitHooks`].
+pub(crate) struct NodeCommitShared {
+    /// Go `domain.BindingHandle()`, read at commit.
+    pub(crate) bindings: tidb_domain_core::domain::BindingHandleSlot,
+    pub(crate) schema_validator: Option<Arc<SchemaValidator>>,
     /// The node's MDL record and this connection's key in it, where the
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
-    schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
-    connection_id: u64,
+    pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    pub(crate) connection_id: u64,
+}
+
+impl NodeCommitHooks {
+    /// The hooks of one statement over `shared`.
+    pub(crate) fn boxed(shared: &Arc<NodeCommitShared>, schema_version: i64, catalog: crate::SharedCatalog) -> Box<dyn CommitHooks> {
+        Box::new(Self { shared: Arc::clone(shared), schema_version, catalog })
+    }
 }
 
 impl CommitHooks for NodeCommitHooks {
@@ -675,7 +689,7 @@ impl CommitHooks for NodeCommitHooks {
             skipped.sort_unstable();
             skipped.dedup();
         }
-        self.schema_validator.as_ref().map(|validator| {
+        self.shared.schema_validator.as_ref().map(|validator| {
             Arc::new(
                 tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
                     Arc::clone(validator),
@@ -687,18 +701,18 @@ impl CommitHooks for NodeCommitHooks {
     }
 
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        self.schema_pins.skipped_mdl_tables(self.connection_id)
+        self.shared.schema_pins.skipped_mdl_tables(self.shared.connection_id)
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
-        self.bindings
+        self.shared.bindings
             .get()
             .is_some_and(|bindings| bindings.has_changes(buffer))
     }
 
     fn refresh_committed_bindings(&self, changed: bool) {
         if changed {
-            if let Some(bindings) = self.bindings.get() {
+            if let Some(bindings) = self.shared.bindings.get() {
                 if let Err(error) = bindings.reload(false) {
                     // The commit succeeded. Retain the last image and let the
                     // lease worker retry; never replay a committed statement.

@@ -493,7 +493,7 @@ impl LoadDataController {
                         // virtual row ID can still resolve in that later pass.
                         if column.is_none()
                             && (name != tidb_model::column::EXTRA_HANDLE_NAME
-                                || self.table.meta().read().pk_is_handle)
+                                || self.table.read_meta().pk_is_handle)
                         {
                             return Err(missing_column_error(std::mem::take(name)));
                         }
@@ -532,7 +532,7 @@ impl LoadDataController {
                 .collect(),
         );
         let (found, missing) =
-            tidb_model::column::find_cols(&cols, &names, self.table.meta().read().pk_is_handle);
+            tidb_model::column::find_cols(&cols, &names, self.table.read_meta().pk_is_handle);
         let Some(found) = found else {
             return Err(missing_column_error(missing));
         };
@@ -1360,7 +1360,7 @@ impl LoadDataController {
         let target_node_cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx).map_err(dxf_err)?;
         let factors = tidb_dxf_handle::get_schedule_tune_factors(ctx, &self.plan.keyspace).map_err(dxf_err)?;
         let total_size = self.total_real_size;
-        let table_info = self.table.meta().read().clone();
+        let table_info = self.table.read_meta().clone();
         let num_of_index_gen_kv = super::kv_encode::get_num_of_index_gen_kv(&table_info);
         let mut index_size_ratio = 0.0;
         if num_of_index_gen_kv > 0 {
