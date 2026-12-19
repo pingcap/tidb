@@ -986,6 +986,29 @@ fn empty_mpp_query_info() -> Arc<tidb_kv::mpp_query::MppQueryInfo> {
     EMPTY.try_with(Arc::clone).unwrap_or_default()
 }
 
+/// The empty transaction handles a pooled context holds in place of its
+/// statement's, once the statement is over.
+fn empty_staged_writes() -> Arc<tidb_kv::staged_writes::StagedWrites> {
+    thread_local! {
+        static EMPTY: Arc<tidb_kv::staged_writes::StagedWrites> = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
+}
+
+fn empty_temporary_tables() -> tidb_tblctx::temporary_table::TemporaryTables {
+    thread_local! {
+        static EMPTY: tidb_tblctx::temporary_table::TemporaryTables = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
+}
+
+fn empty_cached_tables() -> tidb_tblctx::temporary_table::CachedTables {
+    thread_local! {
+        static EMPTY: tidb_tblctx::temporary_table::CachedTables = Arc::default();
+    }
+    EMPTY.try_with(Arc::clone).unwrap_or_default()
+}
+
 fn reuse_arc<T: Default>(slot: &mut Arc<T>, reset: impl FnOnce(&mut T)) -> Arc<T> {
     if let Some(inner) = Arc::get_mut(slot) {
         reset(inner);
@@ -3181,6 +3204,12 @@ impl StmtContextData {
         self.table_delta = None;
         self.chunk_allocator = None;
         self.result_write_chunk = None;
+        // The transaction's handles go back to the session, which empties
+        // them in place for its next transaction (Go's next `TxnCtx`)
+        // once nothing else holds them.
+        self.staged_writes = empty_staged_writes();
+        self.txn_temporary_tables = empty_temporary_tables();
+        self.txn_cached_tables = empty_cached_tables();
         // The statement's KV-execution counter is left for the next
         // statement's to replace (`build_data`): a new default here would
         // allocate one only to discard it, and nothing runs on its drop.

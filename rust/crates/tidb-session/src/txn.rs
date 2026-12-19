@@ -1258,8 +1258,11 @@ impl Session {
             // its `TemporaryTables` begin empty. The previous transaction's
             // stay until here, because its COMMIT reads them
             // (`commitTxnWithTemporaryData`) after the scope reset above.
-            self.txn_temporary_tables = std::sync::Arc::default();
-            self.txn_cached_tables = std::sync::Arc::default();
+            // A map no other handle reaches any more (the previous
+            // transaction's statement contexts went back to the session's
+            // pool, which releases them) is emptied in place.
+            empty_unshared(&mut self.txn_temporary_tables, std::collections::HashMap::clear);
+            empty_unshared(&mut self.txn_cached_tables, std::collections::BTreeMap::clear);
             self.reset_transaction_scope();
         }
     }
@@ -1477,4 +1480,16 @@ pub(crate) fn need_mock_auto_rand_id_retry() -> bool {
 /// Go `decreaseMockAutoRandIDRetryCount`.
 pub(crate) fn decrease_mock_auto_rand_id_retry_count() {
     MOCK_AUTO_RAND_ID_RETRY_COUNT.fetch_add(-1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Empties a shared map that no other handle reaches, or replaces it with a
+/// new empty one: either way the holder sees an empty map no one else does.
+fn empty_unshared<T: Default>(
+    map: &mut std::sync::Arc<tidb_goruntime::sync::Mutex<T>>,
+    clear: impl FnOnce(&mut T),
+) {
+    match std::sync::Arc::get_mut(map).map(tidb_goruntime::sync::Mutex::get_mut) {
+        Some(Ok(inner)) => clear(inner),
+        _ => *map = std::sync::Arc::default(),
+    }
 }
