@@ -525,6 +525,7 @@ impl<T> GoSharedSlice<T> {
 
     /// Clones one visible element.
     #[must_use]
+    #[track_caller]
     pub fn get(&self, index: usize) -> T
     where
         T: Clone,
