@@ -353,7 +353,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         std::borrow::Cow::Owned(self.summary_user())
     }
     /// The statement's published plan (Go `StmtCtx`'s plan fields).
-    fn process_plan_info_cell(&self) -> Arc<Mutex<crate::ProcessPlanInfo>>;
+    fn process_plan_info_cell(&self) -> &Arc<Mutex<crate::ProcessPlanInfo>>;
 
     /// Go `vardef.ProcessGeneralLog` / `cfg.Instance.*`: an instance-scoped
     /// switch read through the session's variable table.
@@ -1027,7 +1027,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             prepared: observation.prepared,
             keyspace_name: config.keyspace_name.as_str().into(),
             keyspace_id: self.observed_keyspace_id(),
-            resource_group_name: self.observed_resource_group().into(),
+            resource_group_name: self.observed_resource_group_str(),
             ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
@@ -1376,7 +1376,9 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         // The statement's log text, shared by `PrevStmt` and the summary.
         let log_text = self.log_text(observation);
         if phases.compile_finished || phases.execution_started {
-            let plan_info = self.process_plan_info_cell();
+            // Owned: the plan replayer and slow log below take `&mut self`
+            // while the cell is locked.
+            let plan_info = Arc::clone(self.process_plan_info_cell());
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
@@ -1396,7 +1398,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 };
                 let record_db_label =
                     tidb_config::config_tree::config::get_global_config().status.record_db_label;
-                let resource_group = self.observed_resource_group();
+                let resource_group = self.observed_resource_group_str();
                 for db in tidb_metrics::metricsutil::get_db_names(
                     record_db_label,
                     phases.tables.iter().map(|table| table.db.as_str()),

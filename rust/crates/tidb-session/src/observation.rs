@@ -1465,8 +1465,8 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         std::borrow::Cow::Borrowed(self.current_identity().map_or("", |(user, _)| user))
     }
 
-    fn process_plan_info_cell(&self) -> Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
-        Arc::clone(&self.process_plan_info)
+    fn process_plan_info_cell(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+        &self.process_plan_info
     }
 }
 
@@ -1484,7 +1484,7 @@ mod plan_cell_lifetime_tests {
         let mut session = crate::Session::new();
         session.run("create table plan_cell (a int, b int)").unwrap();
         session.run("select a from plan_cell where b > 1 order by a").unwrap();
-        let cell = std::sync::Arc::downgrade(&session.process_plan_info_cell());
+        let cell = std::sync::Arc::downgrade(session.process_plan_info_cell());
         drop(session);
         assert!(cell.upgrade().is_none(), "the dropped session's plan cell is still referenced");
     }
