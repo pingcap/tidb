@@ -703,6 +703,12 @@ mod tests {
     /// spawned from the test's thread is homed on a worker of the runtime's
     /// choosing, and runs beside the goroutines when that is another one).
     fn order_of_goroutines_and_their_transport(goroutines: usize) -> Vec<&'static str> {
+        order_of_goroutines_and_a_transport_of(crate::proc::Priority::Normal, goroutines)
+    }
+
+    /// [`order_of_goroutines_and_their_transport`] for a transport of
+    /// `priority`'s class.
+    fn order_of_goroutines_and_a_transport_of(priority: crate::proc::Priority, goroutines: usize) -> Vec<&'static str> {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         // The worker's own order is what these tests check: an idle worker
         // would otherwise take the waiting transport after 10 us, as
@@ -716,6 +722,7 @@ mod tests {
             let kick = Arc::new(tokio::sync::Notify::new());
             let (transport_kick, transport_log, transport_done) = (Arc::clone(&kick), Arc::clone(&log), done.clone());
             spawn_io(async move {
+                crate::proc::set_priority(priority);
                 transport_kick.notified().await;
                 transport_log.lock().unwrap().push("transport");
                 transport_done.send(()).unwrap();
@@ -768,6 +775,26 @@ mod tests {
         assert_eq!(
             order_of_goroutines_and_their_transport(5),
             ["goroutine", "goroutine", "goroutine", "goroutine", "goroutine", "transport"]
+        );
+    }
+
+    /// A receiver ([`Priority::High`](crate::proc::Priority::High)) is not
+    /// part of that wait: what it reads is what goroutines wait for, so it
+    /// runs as soon as it is ready, ahead of the worker's runnable
+    /// goroutines however many there are.
+    #[test]
+    fn a_receiver_runs_ahead_of_its_workers_runnable_goroutines() {
+        if !super::super::config::tunables().receivers_first {
+            return;
+        }
+        let high = crate::proc::Priority::High;
+        assert_eq!(
+            order_of_goroutines_and_a_transport_of(high, 3),
+            ["goroutine", "transport", "goroutine", "goroutine"]
+        );
+        assert_eq!(
+            order_of_goroutines_and_a_transport_of(high, 5),
+            ["goroutine", "transport", "goroutine", "goroutine", "goroutine", "goroutine"]
         );
     }
 

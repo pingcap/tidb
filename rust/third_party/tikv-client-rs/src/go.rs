@@ -41,9 +41,32 @@ pub struct Spawner {
     /// Go's `time.NewTimer(wait).C` for a short wait, on the calling
     /// goroutine's thread (Go keeps a goroutine's timers on its P).
     pub sleep: fn(std::time::Duration) -> Job,
+    /// Sets the scheduling class of the calling goroutine or task
+    /// ([`set_priority`]).
+    pub set_priority: fn(Priority),
+}
+
+/// A goroutine's or task's scheduling class in the embedder's runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    /// Runs ahead of other work: a loop that reads what goroutines wait for
+    /// (client-go's `batchRecvLoop`, PD's `tsoStream.recvLoop`).
+    High,
+    /// Ordinary work.
+    Normal,
+    /// Background work that yields to the others.
+    Low,
 }
 
 static SPAWNER: OnceLock<Spawner> = OnceLock::new();
+
+/// Sets the scheduling class of the calling goroutine or task in the
+/// embedder's runtime; nothing without an embedder (Go has no classes).
+pub(crate) fn set_priority(priority: Priority) {
+    if let Some(spawner) = SPAWNER.get() {
+        (spawner.set_priority)(priority);
+    }
+}
 
 /// Installs the embedder's spawner; the first installation wins.
 pub fn set_spawner(spawner: Spawner) {
@@ -403,6 +426,7 @@ mod tests {
                 SLEPT.fetch_add(1, Ordering::SeqCst);
                 Box::pin(tokio::time::sleep(wait))
             },
+            set_priority: |_| {},
         });
     }
 

@@ -2553,7 +2553,9 @@ fn run_connection_commands<S: QuerySession>(
         // on its worker that are about to start one, so transactions in
         // flight (which may hold locks) finish first.
         if txn_priority_setting() {
-            tidb_goruntime::proc::set_priority(if engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0 {
+            let in_transaction =
+                engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0;
+            tidb_goruntime::proc::set_priority(if in_transaction {
                 tidb_goruntime::proc::Priority::High
             } else {
                 tidb_goruntime::proc::Priority::Normal

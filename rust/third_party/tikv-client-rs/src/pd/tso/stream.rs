@@ -461,6 +461,8 @@ async fn recv_loop(
     open: futures::future::BoxFuture<'static, std::result::Result<Responses, tonic::Status>>,
     mut pending_requests: mpsc::Receiver<BatchedRequests>,
 ) {
+    // Every transaction's start and commit timestamp arrives through here.
+    crate::go::set_priority(crate::go::Priority::High);
     let metrics = crate::pd::metrics::global_metrics();
     let mut filter = RcFilter::new(FILTER_CUTOFF_FREQ, FILTER_NEW_SAMPLE_WEIGHT_UPPER_BOUND);
     let mut current_req: Option<BatchedRequests> = None;

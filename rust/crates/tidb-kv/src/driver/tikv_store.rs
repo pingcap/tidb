@@ -222,6 +222,13 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 },
                 gosched: tidb_goruntime::proc::yield_now,
                 sleep: tidb_goruntime::proc::sleep_on_worker,
+                set_priority: |priority| {
+                    tidb_goruntime::proc::set_priority(match priority {
+                        tikv_client::go::Priority::High => tidb_goruntime::proc::Priority::High,
+                        tikv_client::go::Priority::Normal => tidb_goruntime::proc::Priority::Normal,
+                        tikv_client::go::Priority::Low => tidb_goruntime::proc::Priority::Low,
+                    });
+                },
             });
             // pd-client's goroutines (its TSO dispatcher and streams, the
             // router, its gRPC connections) are transport tasks of the

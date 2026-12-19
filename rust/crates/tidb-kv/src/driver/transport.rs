@@ -192,6 +192,8 @@ impl Dialer {
         let ended_by_task = Arc::clone(&ended);
         let (keepalive, keepalive_timeout) = (self.keepalive, self.keepalive_timeout);
         proc::spawn_io(async move {
+            // gRPC's HTTP/2 reader: every reply on this connection.
+            proc::set_priority(proc::Priority::High);
             // Driver errors reach the open streams through their halves.
             tokio::select! {
                 _ = connection => {}

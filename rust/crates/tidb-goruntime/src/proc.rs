@@ -936,7 +936,9 @@ pub enum Interest {
     Write,
 }
 
+mod config;
 mod netpoll;
+
 pub use netpoll::{Fd, TcpStream};
 
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
@@ -1458,7 +1460,7 @@ const STARVATION_PICK: u32 = 16;
 const RUN_SLICE_NS: u64 = 100_000;
 
 /// How long an idle worker spins for work before parking, by default
-/// (`TIDB_GOROUTINE_IDLE_SPIN_US` overrides it; 0 parks at once). A
+/// (`TIDB_GOROUTINE_IDLE_SPIN_US` for a measurement; zero parks at once). A
 /// hand-off between goroutines on two workers otherwise parks and wakes a
 /// thread per message: 29 us a round trip against Go's 0.35 us measured on
 /// a 2-vCPU VM, where a futex or eventfd wake is several microseconds.
@@ -1489,25 +1491,8 @@ const SHORT_BUDGET: u32 = 4;
 /// one of them readied to wait for them ([`LocalSched::transport_readied`]).
 const BATCHING_BACKLOG: usize = 2;
 
-/// [`BATCHING_BACKLOG`], or `TIDB_GOROUTINE_BATCHING_BACKLOG` when it is
-/// set (0: a transport never waits for its worker's goroutines).
 fn batching_backlog() -> usize {
-    static BACKLOG: OnceLock<usize> = OnceLock::new();
-    *BACKLOG.get_or_init(|| {
-        match std::env::var("TIDB_GOROUTINE_BATCHING_BACKLOG")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-        {
-            Some(0) => usize::MAX,
-            Some(backlog) => backlog,
-            None => BATCHING_BACKLOG,
-        }
-    })
-}
-
-/// A start-up setting in microseconds, as nanoseconds.
-fn env_us(name: &str, default_ns: u64) -> u64 {
-    std::env::var(name).ok().and_then(|value| value.trim().parse::<u64>().ok()).map_or(default_ns, |us| us.saturating_mul(1000))
+    config::tunables().batching_backlog
 }
 
 /// How long a runnable transport task waits on its worker before an idle
@@ -1532,7 +1517,6 @@ const IO_STEAL_AFTER_NS: u64 = 10_000;
 /// share (write_only 6,863 TPS, 6,588-6,632 with every worker stealing
 /// early). `idle_for` is how long the asking worker has been idle.
 fn io_steal_after_ns(idle_for: u64) -> u64 {
-    static AFTER: OnceLock<u64> = OnceLock::new();
     let pinned = IO_STEAL_AFTER.load(Ordering::Relaxed);
     if pinned != 0 {
         return pinned;
@@ -1540,20 +1524,19 @@ fn io_steal_after_ns(idle_for: u64) -> u64 {
     if idle_for < idle_before_serving_ns() {
         return STEAL_AFTER_NS;
     }
-    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IO_STEAL_US", IO_STEAL_AFTER_NS))
+    config::tunables().io_steal_after_ns
 }
 
 /// How long a worker must have been idle before it serves another worker's
-/// transport (takes its ready tasks early, polls its sockets);
-/// `TIDB_GOROUTINE_IDLE_SERVE_US` sets it. One spin chunk, and so less than
-/// the spin ([`IDLE_SPIN_NS`]): a worker that parked before reaching it
-/// would serve nobody while awake.
+/// transport (takes its ready tasks early, polls its sockets):
+/// `TIDB_GOROUTINE_IDLE_SERVE_US` sets it for a measurement. One spin chunk, and so
+/// less than the spin ([`IDLE_SPIN_NS`]): a worker that parked before
+/// reaching it would serve nobody while awake.
 const IDLE_BEFORE_SERVING_NS: u64 = SPIN_CHUNK_NS;
 const _: () = assert!(IDLE_BEFORE_SERVING_NS < IDLE_SPIN_NS);
 
 fn idle_before_serving_ns() -> u64 {
-    static AFTER: OnceLock<u64> = OnceLock::new();
-    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_IDLE_SERVE_US", IDLE_BEFORE_SERVING_NS))
+    config::tunables().idle_before_serving_ns
 }
 
 /// [`io_steal_after_ns`] for tests that check what a worker does with its
@@ -1563,32 +1546,24 @@ fn idle_before_serving_ns() -> u64 {
 static IO_STEAL_AFTER: AtomicU64 = AtomicU64::new(0);
 
 /// How often a worker that is running goroutines polls its own sockets
-/// ([`RUN_SLICE_NS`] unless `TIDB_GOROUTINE_NET_SLICE_US` says otherwise).
+/// ([`RUN_SLICE_NS`]; `TIDB_GOROUTINE_NET_SLICE_US` for a measurement).
 fn net_slice_ns() -> u64 {
-    static SLICE: OnceLock<u64> = OnceLock::new();
-    *SLICE.get_or_init(|| env_us("TIDB_GOROUTINE_NET_SLICE_US", RUN_SLICE_NS))
+    config::tunables().net_slice_ns
 }
 
 /// Go `findRunnable`'s `netpoll(0)` by an idle P: an idle worker polls the
 /// sockets of a worker that is running a goroutine and has not polled for
 /// this long, so a reply does not wait for that worker's next turn (it
 /// polls itself every [`RUN_SLICE_NS`] at best, and sysmon after 10 ms).
-/// Zero turns it off; `TIDB_GOROUTINE_THIEF_POLL_US` sets it.
+/// Zero turns it off (`TIDB_GOROUTINE_THIEF_POLL_US` for a measurement).
 const THIEF_POLL_AFTER_NS: u64 = 20_000;
 
 fn thief_poll_after_ns() -> u64 {
-    static AFTER: OnceLock<u64> = OnceLock::new();
-    *AFTER.get_or_init(|| env_us("TIDB_GOROUTINE_THIEF_POLL_US", THIEF_POLL_AFTER_NS))
+    config::tunables().thief_poll_after_ns
 }
 
 fn idle_spin_ns() -> u64 {
-    static SPIN: OnceLock<u64> = OnceLock::new();
-    *SPIN.get_or_init(|| {
-        std::env::var("TIDB_GOROUTINE_IDLE_SPIN_US")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map_or(IDLE_SPIN_NS, |us| us.saturating_mul(1000))
-    })
+    config::tunables().idle_spin_ns
 }
 
 /// Go's `sched.nmspinning` limit: at most half the workers (and at least
@@ -2268,8 +2243,29 @@ impl LocalSched {
 /// skip an empty or still-local queue without contending on its lock.
 #[derive(Default)]
 struct IoQueue {
+    /// When the longest-waiting task was readied; zero when there is none.
     oldest: AtomicU64,
-    ready: parking_lot::Mutex<VecDeque<(u64, async_task::Runnable)>>,
+    /// Whether a [`Priority::High`] task is ready.
+    urgent: AtomicBool,
+    ready: parking_lot::Mutex<IoReady>,
+}
+
+/// A worker's ready transport tasks, each with when it was readied: the
+/// [`Priority::High`] ones (receivers) apart from the rest.
+#[derive(Default)]
+struct IoReady {
+    urgent: VecDeque<(u64, async_task::Runnable)>,
+    normal: VecDeque<(u64, async_task::Runnable)>,
+}
+
+impl IoReady {
+    fn oldest(&self) -> u64 {
+        match (self.urgent.front(), self.normal.front()) {
+            (Some(urgent), Some(normal)) => urgent.0.min(normal.0),
+            (Some(entry), None) | (None, Some(entry)) => entry.0,
+            (None, None) => 0,
+        }
+    }
 }
 
 impl IoQueue {
@@ -2284,16 +2280,22 @@ impl IoQueue {
         oldest != 0 && now.saturating_sub(oldest) >= after
     }
 
-    fn push(&self, task: async_task::Runnable) {
+    fn push(&self, task: async_task::Runnable, urgent: bool) {
         let mut ready = self.ready.lock();
         let now = nanotime();
-        ready.push_back((now, task));
-        if ready.len() == 1 {
+        if urgent {
+            ready.urgent.push_back((now, task));
+            self.urgent.store(true, Ordering::Release);
+        } else {
+            ready.normal.push_back((now, task));
+        }
+        if self.oldest.load(Ordering::Relaxed) == 0 {
             self.oldest.store(now, Ordering::Release);
         }
     }
 
-    /// The head, for its owner (`None`) or for a thief at `(now, after)`.
+    /// The next task, a [`Priority::High`] one first, for its owner
+    /// (`None`) or for a thief at `(now, after)`.
     fn take(&self, steal_at: Option<(u64, u64)>) -> Option<async_task::Runnable> {
         if self.is_empty() {
             return None;
@@ -2301,12 +2303,31 @@ impl IoQueue {
         let mut ready = self.ready.lock();
         // The owner may have taken the old head since the thief's scan.
         if let Some((now, after)) = steal_at {
-            if now.saturating_sub(ready.front()?.0) < after {
+            if now.saturating_sub(ready.oldest()) < after {
                 return None;
             }
         }
-        let (_, task) = ready.pop_front()?;
-        self.oldest.store(ready.front().map_or(0, |entry| entry.0), Ordering::Release);
+        let task = match ready.urgent.pop_front() {
+            Some((_, task)) => {
+                self.urgent.store(!ready.urgent.is_empty(), Ordering::Release);
+                task
+            }
+            None => ready.normal.pop_front()?.1,
+        };
+        self.oldest.store(ready.oldest(), Ordering::Release);
+        Some(task)
+    }
+
+    /// The next [`Priority::High`] task, for its owner: it runs ahead of the
+    /// worker's goroutines and is not held for batching.
+    fn take_urgent(&self) -> Option<async_task::Runnable> {
+        if !self.urgent.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut ready = self.ready.lock();
+        let (_, task) = ready.urgent.pop_front()?;
+        self.urgent.store(!ready.urgent.is_empty(), Ordering::Release);
+        self.oldest.store(ready.oldest(), Ordering::Release);
         Some(task)
     }
 }
@@ -2321,13 +2342,20 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
         let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
         Arc::clone(&pool.shared[index])
     });
+    let (future, urgent) = IoTask::new(future);
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {
-            home.io.push(runnable);
+            let urgent = urgent.load(Ordering::Relaxed);
+            home.io.push(runnable, urgent);
             // SAFETY: this worker's scheduler, read on its own thread.
             match unsafe { local_sched().as_ref() } {
-                Some(sched) if Arc::ptr_eq(&sched.shared, &home) => sched.transport_readied(),
+                // A receiver's wake starts no batching wait.
+                Some(sched) if Arc::ptr_eq(&sched.shared, &home) => {
+                    if !urgent {
+                        sched.transport_readied();
+                    }
+                }
                 _ => home.wake_worker(),
             }
         },
@@ -2349,17 +2377,21 @@ pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
         let index = pool.next_io.fetch_add(1, Ordering::Relaxed) % pool.shared.len();
         Arc::clone(&pool.shared[index])
     });
+    let (future, urgent) = IoTask::new(future);
     let (runnable, task) = async_task::Builder::new().propagate_panic(true).spawn(
         move |()| future,
         move |runnable| {
+            let urgent = urgent.load(Ordering::Relaxed);
             // SAFETY: this worker's scheduler, read on its own thread.
             match unsafe { local_sched().as_ref() } {
                 Some(sched) => {
-                    sched.shared.io.push(runnable);
-                    sched.transport_readied();
+                    sched.shared.io.push(runnable, urgent);
+                    if !urgent {
+                        sched.transport_readied();
+                    }
                 }
                 None => {
-                    home.io.push(runnable);
+                    home.io.push(runnable, urgent);
                     home.wake_worker();
                 }
             }
@@ -2367,6 +2399,40 @@ pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
     );
     task.detach();
     runnable.schedule();
+}
+
+/// A transport task with its class: whether it asked for
+/// [`Priority::High`] ([`set_priority`], from inside the task).
+struct IoTask<F> {
+    future: F,
+    urgent: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// The class flag of the transport task this thread is polling.
+    static IO_TASK_URGENT: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
+}
+
+impl<F> IoTask<F> {
+    fn new(future: F) -> (Self, Arc<AtomicBool>) {
+        let urgent = Arc::new(AtomicBool::new(false));
+        (Self { future, urgent: Arc::clone(&urgent) }, urgent)
+    }
+}
+
+impl<F: Future> Future for IoTask<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `future` is structurally pinned: it is never moved out of
+        // the pinned `IoTask`, and `urgent` is not pinned data.
+        let this = unsafe { self.get_unchecked_mut() };
+        let previous = IO_TASK_URGENT.replace(Arc::as_ptr(&this.urgent));
+        // SAFETY: as above.
+        let output = unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx);
+        IO_TASK_URGENT.set(previous);
+        output
+    }
 }
 
 impl Workers {
@@ -2429,7 +2495,13 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         // runnable before one of them readied the transport go first
         // ([`LocalSched::transport_readied`]).
         let first = sched.goroutines_first.get();
-        let mut runnable = if io_turn && first == 0 { shared.io.take(None) } else { None };
+        // A receiver first: what it reads is what the worker's goroutines
+        // (and other workers') wait for, and it is never part of a batching
+        // wait.
+        let mut runnable = shared
+            .io
+            .take_urgent()
+            .or_else(|| if io_turn && first == 0 { shared.io.take(None) } else { None });
         let g = if runnable.is_none() {
             sched.start_own_unstarted_in_order();
             sched.pick()
@@ -2684,11 +2756,28 @@ pub fn defer_remote_wakes() {
     }
 }
 
-/// Sets the running goroutine's class (from its next wake on); goroutines
-/// it starts with [`spawn_local`] inherit it. A no-op off a goroutine.
+/// Sets the class of what is running, from its next wake on.
+///
+/// A goroutine: its class among the goroutines of its worker; goroutines it
+/// starts with [`spawn_local`] inherit it.
+///
+/// A transport task ([`spawn_io`], [`spawn_io_shared`]): [`Priority::High`]
+/// says it reads what goroutines wait for (client-go's `batchRecvLoop`,
+/// PD's `tsoStream.recvLoop`, gRPC's HTTP/2 reader). It then runs ahead of
+/// its worker's goroutines and is never held back so that their requests
+/// can share a batch. The other classes take turns with the goroutines.
+///
+/// A no-op anywhere else.
 pub fn set_priority(priority: Priority) {
     let running = running();
     if running.is_null() {
+        let urgent = IO_TASK_URGENT.get();
+        if !urgent.is_null() {
+            // SAFETY: set for the duration of the task's poll, which this
+            // call is inside; the task owns the flag.
+            unsafe { &*urgent }
+                .store(priority == Priority::High && config::tunables().receivers_first, Ordering::Relaxed);
+        }
         return;
     }
     // SAFETY: the running goroutine's state and entry outlive this call.
@@ -3310,7 +3399,7 @@ mod tests {
         let enqueue = || {
             let (runnable, task) = async_task::spawn(async {}, |_| unreachable!());
             task.detach();
-            queue.push(runnable);
+            queue.push(runnable, false);
         };
 
         enqueue();
