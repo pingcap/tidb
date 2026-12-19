@@ -158,6 +158,13 @@ type DataSource struct {
 	// ftsResolveErr is recorded at the DataSource-local predicate-pushdown
 	// boundary and reported by the final FTS rejection rule.
 	ftsResolveErr error
+
+	// reducibleKeys and reducibleNullableKeys are the keys of the unique
+	// indexes without prefix columns, set by BuildKeyInfo. Only these stay
+	// keys when conditions fix some of their columns to constants, see
+	// ruleutil.AppendKeysWithoutConstCols.
+	reducibleKeys         []expression.KeyInfo
+	reducibleNullableKeys []expression.KeyInfo
 }
 
 // Init initializes DataSource.
@@ -323,6 +330,7 @@ func (ds *DataSource) HasTiFlash() bool {
 // BuildKeyInfo implements base.LogicalPlan.<4th> interface.
 func (ds *DataSource) BuildKeyInfo(selfSchema *expression.Schema, _ []*expression.Schema) {
 	selfSchema.PKOrUK = nil
+	ds.reducibleKeys, ds.reducibleNullableKeys = nil, nil
 	var latestIndexes map[int64]*model.IndexInfo
 	var changed bool
 	var err error
@@ -344,10 +352,19 @@ func (ds *DataSource) BuildKeyInfo(selfSchema *expression.Schema, _ []*expressio
 		} else if index.State != model.StatePublic {
 			continue
 		}
+		hasPrefixColumn := slices.ContainsFunc(index.Columns, func(c *model.IndexColumn) bool {
+			return c.Length != types.UnspecifiedLength
+		})
 		if uniqueKey, newKey := ruleutil.CheckIndexCanBeKey(index, ds.Columns, selfSchema); newKey != nil {
 			selfSchema.PKOrUK = append(selfSchema.PKOrUK, newKey)
+			if !hasPrefixColumn {
+				ds.reducibleKeys = append(ds.reducibleKeys, newKey)
+			}
 		} else if uniqueKey != nil {
 			selfSchema.NullableUK = append(selfSchema.NullableUK, uniqueKey)
+			if !hasPrefixColumn {
+				ds.reducibleNullableKeys = append(ds.reducibleNullableKeys, uniqueKey)
+			}
 		}
 	}
 	if ds.TableInfo.PKIsHandle {
@@ -358,6 +375,25 @@ func (ds *DataSource) BuildKeyInfo(selfSchema *expression.Schema, _ []*expressio
 			}
 		}
 	}
+	// The conditions pushed down to this DataSource apply to every row it
+	// returns, so the keys they reduce hold for its schema.
+	ds.AppendKeysWithoutConstCols(selfSchema, ds.AllConds)
+}
+
+// AppendKeysWithoutConstCols adds to schema the unique keys of the table
+// without the columns that conds fix to a constant. The caller must apply
+// conds to every row that is read through schema. BuildKeyInfo of this
+// DataSource must have run before.
+func (ds *DataSource) AppendKeysWithoutConstCols(schema *expression.Schema, conds []expression.Expression) {
+	schema.PKOrUK = ruleutil.AppendKeysWithoutConstCols(schema.PKOrUK, ds.reducibleKeys, conds)
+	schema.NullableUK = ruleutil.AppendKeysWithoutConstCols(schema.NullableUK, ds.reducibleNullableKeys, conds)
+}
+
+// KeysWithoutConstCols returns the keys that AppendKeysWithoutConstCols adds
+// for conds: the non-null unique keys of the table without the columns that
+// conds fix to a constant.
+func (ds *DataSource) KeysWithoutConstCols(conds []expression.Expression) []expression.KeyInfo {
+	return ruleutil.AppendKeysWithoutConstCols(nil, ds.reducibleKeys, conds)
 }
 
 // PushDownTopN inherits BaseLogicalPlan.LogicalPlan.<5th> interface.
