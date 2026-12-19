@@ -5079,6 +5079,13 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		return nil, err
 	}
 
+	if tn.TableSample != nil {
+		// A table sample reads table rows, so partial-index membership cannot satisfy its filters.
+		possiblePaths = slices.DeleteFunc(possiblePaths, func(path *util.AccessPath) bool {
+			return path.Index != nil && path.Index.HasCondition()
+		})
+	}
+
 	if tableInfo.IsView() {
 		if tn.TableSample != nil {
 			return nil, expression.ErrInvalidTableSample.GenWithStackByArgs("Unsupported TABLESAMPLE in views")
