@@ -471,27 +471,38 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             let result = {
                 let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
                 let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
-                if self.request.dispatch_context_matches(trace_id, trace_flags) {
-                    self.send_physical(Cow::Borrowed(&self.request), Some(&mut dispatched_target))
-                        .await
-                } else if self.request.tikv_context_mut().is_some() {
-                    // The attempt's context differs from the request's own
-                    // only in the fields `dispatch_context` sets: they are
-                    // set in place for this send and restored after it,
-                    // rather than the whole context copied.
-                    let attempt = DispatchContextAttempt::begin(self, trace_flags);
-                    attempt
-                        .dispatch
-                        .send_physical(
-                            Cow::Borrowed(&attempt.dispatch.request),
-                            Some(&mut dispatched_target),
-                        )
-                        .await
+                let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
+                if !own_context && self.request.tikv_context_mut().is_none() {
+                    self.send_copy(&mut dispatched_target).await
                 } else {
-                    let mut request = self.request.clone();
-                    let context = self.dispatch_context(&request);
-                    request.attach_context(context);
-                    self.send_physical(Cow::Owned(request), Some(&mut dispatched_target))
+                    // Where the attempt's context differs from the request's
+                    // own, it differs only in the fields `dispatch_context`
+                    // sets: they are set in place for this send and restored
+                    // after it, rather than the whole context copied.
+                    let attempt = if own_context {
+                        DispatchContextAttempt::own(self)
+                    } else {
+                        DispatchContextAttempt::begin(self, trace_flags)
+                    };
+                    // client-go's interceptor writes the penalty and the
+                    // priority into the request it sends; the attempt owns
+                    // its request, so they are written there and the
+                    // transport encodes it once, as it is. One admission
+                    // and one send here, not one for each case and not
+                    // behind a function of their own: each copy of them in
+                    // this boxed future is memory every KV request
+                    // allocates, and each level of polling is stack.
+                    let dispatch = &mut *attempt.dispatch;
+                    let mut admission = dispatch.admit(&dispatch.request);
+                    if admission.waits {
+                        Box::pin(dispatch.admit_wait(&dispatch.request, &mut admission)).await;
+                    }
+                    if let Some(patch) = admission.patch.take() {
+                        dispatch.request.apply_resource_control_patch(&patch);
+                        admission.applied = true;
+                    }
+                    dispatch
+                        .send_admitted(&dispatch.request, &mut admission, Some(&mut dispatched_target))
                         .await
                 }
             };
@@ -512,6 +523,27 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     }
 }
 
+/// What [`Dispatch::admit`] leaves for [`Dispatch::send_admitted`].
+struct Admission {
+    /// The process's controller, for a plan with none of its own.
+    global_rc: Option<Arc<ResourceGroupControllerHandle>>,
+    /// The request as its resource group is charged for it; `None` for a
+    /// request resource control does not charge.
+    charged: Option<crate::resource_control::RequestInfo>,
+    /// The interceptor's writes into the request, until they are made.
+    patch: Option<crate::store::ResourceControlPatch>,
+    /// They were made: the request is larger than the one charged.
+    applied: bool,
+    /// The controller could not grant the tokens at once: the caller waits
+    /// for them ([`Dispatch::admit_wait`]).
+    waits: bool,
+    result: Result<()>,
+    async_first_send: bool,
+    trace_kv_request: bool,
+    started_at: Instant,
+    stats: crate::stats::RequestStats,
+}
+
 /// Restores the logical context after each attempt, including cancellation.
 /// One send of a plan's own request under the attempt's dispatch context
 /// ([`Dispatch::dispatch_context`]): its trace id, trace control flags and
@@ -519,6 +551,9 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 /// request's own values come back when the attempt ends.
 struct DispatchContextAttempt<'a, Req: KvRequest> {
     dispatch: &'a mut Dispatch<Req>,
+    /// The request's own context is already the attempt's: nothing was
+    /// written, nothing comes back.
+    own: bool,
     /// The request had no context of its own.
     had_none: bool,
     trace_id: Option<Vec<u8>>,
@@ -527,6 +562,20 @@ struct DispatchContextAttempt<'a, Req: KvRequest> {
 }
 
 impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
+    /// The attempt on a request whose context already is the attempt's
+    /// ([`KvRequest::dispatch_context_matches`]): the same value, so one
+    /// send serves both cases, and it writes and restores nothing.
+    fn own(dispatch: &'a mut Dispatch<Req>) -> Self {
+        Self {
+            dispatch,
+            own: true,
+            had_none: false,
+            trace_id: None,
+            trace_control_flags: 0,
+            request_origin: 0,
+        }
+    }
+
     fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
         let trace_id = dispatch
             .trace_context
@@ -547,6 +596,7 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
         }
         Self {
             dispatch,
+            own: false,
             had_none,
             trace_id,
             trace_control_flags,
@@ -557,6 +607,9 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
 
 impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
     fn drop(&mut self) {
+        if self.own {
+            return;
+        }
         let Some(slot) = self.dispatch.request.tikv_context_mut() else {
             return;
         };
@@ -618,23 +671,61 @@ impl<Req: KvRequest> Dispatch<Req> {
         context
     }
 
+    /// One send of `request`: client-go's resource-control interceptor
+    /// ([`Self::admit`]), its writes into the request, then the transport
+    /// ([`Self::send_admitted`]). A caller that sends the plan's own request
+    /// runs the three itself, so the writes land in that request in place.
     async fn send_physical(
         &self,
-        request: Cow<'_, Req>,
-        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+        mut request: Cow<'_, Req>,
+        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
     ) -> Result<Req::Response> {
-        let global_rc;
+        let mut admission = self.admit(request.as_ref());
+        if admission.waits {
+            Box::pin(self.admit_wait(request.as_ref(), &mut admission)).await;
+        }
+        if let Some(patch) = admission.patch.take() {
+            request.to_mut().apply_resource_control_patch(&patch);
+            admission.applied = true;
+        }
+        self.send_admitted(request.as_ref(), &mut admission, dispatched_target).await
+    }
+
+    /// The send of a request with no context of its own: a copy that has
+    /// one. Boxed: the copy and its send are larger than the attempt's own
+    /// send, and would set the size of every attempt's future.
+    #[inline(never)]
+    fn send_copy<'a>(
+        &'a self,
+        dispatched_target: &'a mut Option<crate::store::StoreAddr>,
+    ) -> futures::future::BoxFuture<'a, Result<Req::Response>> {
+        let mut request = self.request.clone();
+        let context = self.dispatch_context(&request);
+        request.attach_context(context);
+        Box::pin(self.send_physical(Cow::Owned(request), Some(dispatched_target)))
+    }
+
+    /// client-go's resource-control interceptor before the send: the request
+    /// as its group is charged for it, and the tokens the controller grants
+    /// at once. The penalty and priority it answers with are for the caller
+    /// to write into the request (`req.ResourceControlContext.Penalty` and
+    /// `OverridePriority`, which Go writes into the request it sends).
+    // Not inlined, like `admitted` and `send_copy`: what they keep on the
+    // stack is theirs for the call, not the attempt's for the whole send.
+    #[inline(never)]
+    fn admit(&self, request: &Req) -> Admission {
+        let global_rc = match self.resource_control {
+            Some(_) => None,
+            None => crate::resource_control::global_controller(),
+        };
         let resource_control = match self.resource_control.as_ref() {
             Some(controller) => Some(controller),
-            None => {
-                global_rc = crate::resource_control::global_controller();
-                global_rc.as_deref()
-            }
+            None => global_rc.as_deref(),
         };
         let selected_resource_control = resource_control.and_then(|controller| {
             crate::resource_control::select(
                 controller,
-                request.as_ref(),
+                request,
                 self.resource_control_replica_number,
                 self.resource_control_access_location,
                 self.predicted_read_bytes,
@@ -663,44 +754,113 @@ impl<Req: KvRequest> Dispatch<Req> {
                 &self.trace_context,
                 crate::trace::Category::KvRequest,
                 "kv.request.send",
-                &request_trace_fields(self, request.as_ref()),
+                &request_trace_fields(self, request),
             );
         }
         let started_at = Instant::now();
         // The request's own counter and timer share the send's clock reads
         // (`started_at`, `rpc_duration`) rather than taking their own.
         let stats = crate::stats::tikv_stats_with_start(self.request.label(), started_at);
-        // client-go's resource-control interceptor writes the penalty and
-        // priority into the request it sends; the transport applies them to
-        // the one copy it makes, so the plan's request is not copied here.
-        let mut patch = None;
-        let admission_result = match &selected_resource_control {
-            Some(selected) => {
-                let wait_result = match selected
-                    .controller
-                    .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
-                {
-                    Some(res) => res,
-                    None => {
-                        selected
-                            .controller
-                            .on_request_wait(&selected.resource_group_name, selected.request)
-                            .await
-                    }
-                };
-                wait_result.map(|result| {
-                    if let Some(ru_details) = self.ru_details() {
-                        ru_details.update(&result.consumption, result.wait_duration);
-                    }
-                    patch = Some(crate::store::ResourceControlPatch {
-                        penalty: result.penalty,
-                        priority: result.priority,
-                    });
+        // The tokens the controller grants at once (a burstable group, or
+        // one within its fill rate); a group that must wait is left to
+        // `admit_wait`.
+        let granted = selected_resource_control.as_ref().map(|selected| {
+            selected
+                .controller
+                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+        });
+        let charged = selected_resource_control.map(|selected| selected.request);
+        let mut admission = Admission {
+            global_rc,
+            charged,
+            patch: None,
+            applied: false,
+            waits: false,
+            result: Ok(()),
+            async_first_send,
+            trace_kv_request,
+            started_at,
+            stats,
+        };
+        match granted {
+            Some(Some(wait_result)) => self.admitted(&mut admission, wait_result),
+            Some(None) => admission.waits = true,
+            None => {}
+        }
+        admission
+    }
+
+    /// The controller's answer to `OnRequestWait`: the request units it
+    /// consumed, and the penalty and priority to write into the request.
+    #[inline(never)]
+    fn admitted(
+        &self,
+        admission: &mut Admission,
+        wait_result: Result<crate::resource_control::RequestWaitResult>,
+    ) {
+        match wait_result {
+            Ok(result) => {
+                if let Some(ru_details) = self.ru_details() {
+                    ru_details.update(&result.consumption, result.wait_duration);
+                }
+                admission.patch = Some(crate::store::ResourceControlPatch {
+                    penalty: result.penalty,
+                    priority: result.priority,
+                });
+            }
+            Err(error) => admission.result = Err(error),
+        }
+    }
+
+    /// The wait for tokens the controller could not grant at once. Its
+    /// caller boxes it: a send that waits is not the common one, and the
+    /// wait's state would otherwise sit in every send's future.
+    async fn admit_wait(&self, request: &Req, admission: &mut Admission) {
+        let controller = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => admission.global_rc.as_deref(),
+        };
+        let (Some(controller), Some(name), Some(charged)) =
+            (controller, request.resource_group_name(), admission.charged)
+        else {
+            return;
+        };
+        let wait_result = controller.on_request_wait(name, charged).await;
+        self.admitted(admission, wait_result);
+    }
+
+    /// The send after [`Self::admit`]: `request` already carries the
+    /// interceptor's writes, so the transport encodes it as it is, with no
+    /// copy of it or of its context.
+    async fn send_admitted(
+        &self,
+        request: &Req,
+        admission: &mut Admission,
+        mut dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+    ) -> Result<Req::Response> {
+        let admission_result = std::mem::replace(&mut admission.result, Ok(()));
+        let (charged, applied) = (admission.charged, admission.applied);
+        let (async_first_send, trace_kv_request, started_at) =
+            (admission.async_first_send, admission.trace_kv_request, admission.started_at);
+        let stats = &admission.stats;
+        let request: Cow<'_, Req> = Cow::Borrowed(request);
+        let controller = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => admission.global_rc.as_deref(),
+        };
+        // The group's name is the request's own, read again here: the
+        // admission holds no borrow of the request, which its caller wrote to.
+        let selected_resource_control = match (charged, controller, request.resource_group_name()) {
+            (Some(charged), Some(controller), Some(name)) => {
+                Some(crate::resource_control::SelectedResourceControl {
+                    resource_group_name: Cow::Borrowed(name),
+                    controller: controller.as_ref(),
+                    request: charged,
                 })
             }
-            None => Ok(()),
+            _ => None,
         };
-        let patch = patch.as_ref();
+        let patch: Option<&crate::store::ResourceControlPatch> = None;
         let client = self
             .kv_client
             .as_ref()
@@ -849,12 +1009,11 @@ impl<Req: KvRequest> Dispatch<Req> {
             .as_ref()
             .map(|selected| selected.request.request_size);
         let request_size = if network_collector.observes_traffic() {
-            match patch {
-                Some(patch) => network_collector.on_request_with_size(
-                    request.as_ref(),
-                    Some(request.network_request_size_with_patch(patch)),
-                ),
-                None => network_collector.on_request_with_size(request.as_ref(), base_request_size),
+            if applied {
+                network_collector
+                    .on_request_with_size(request.as_ref(), Some(request.network_request_size()))
+            } else {
+                network_collector.on_request_with_size(request.as_ref(), base_request_size)
             }
         } else {
             None
@@ -8129,5 +8288,86 @@ mod test {
             b"orig",
             "original GetRequest context must be restored after execute_attempt"
         );
+    }
+
+    /// client-go's resource-control interceptor writes the penalty and the
+    /// priority into the request it sends (`req.ResourceControlContext`). An
+    /// attempt owns its request, so they are written there: the transport is
+    /// handed that request as it is, not a copy with them applied.
+    #[tokio::test]
+    async fn an_attempt_takes_the_resource_control_writes_in_its_own_request() {
+        struct Admitting;
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for Admitting {
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::ResourceControlRequestInfo,
+            ) -> crate::Result<crate::resource_control::RequestWaitResult> {
+                Ok(crate::resource_control::RequestWaitResult {
+                    consumption: Default::default(),
+                    penalty: Some(crate::proto::resource_manager::Consumption {
+                        r_r_u: 1.0,
+                        ..Default::default()
+                    }),
+                    wait_duration: Duration::ZERO,
+                    priority: 7,
+                })
+            }
+
+            fn on_response_wait(
+                &self,
+                _: &str,
+                _: crate::ResourceControlRequestInfo,
+                _: crate::ResourceControlResponseInfo,
+            ) -> crate::Result<crate::resource_control::ResponseWaitResult> {
+                Ok(crate::resource_control::ResponseWaitResult {
+                    consumption: Default::default(),
+                    wait_duration: Duration::ZERO,
+                })
+            }
+        }
+        // (key buffer, override priority, penalty read RU) of what was sent.
+        let sent = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&sent);
+        let client = MockKvClient::with_dispatch_hook(move |request: &dyn std::any::Any| {
+            let get = request.downcast_ref::<kvrpcpb::GetRequest>().unwrap();
+            let control = get.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
+            *seen.lock().unwrap() = Some((
+                get.key.as_ptr().addr(),
+                control.override_priority,
+                control.penalty.as_ref().map(|penalty| penalty.r_r_u),
+            ));
+            Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
+        });
+        let pd = Arc::new(MockPdClient::new(client.clone()));
+        let mut req = kvrpcpb::GetRequest {
+            key: b"the-attempts-own-key".to_vec(),
+            version: 1,
+            context: Some(kvrpcpb::Context {
+                region_id: 7,
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: "test-rg".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let key_ptr = req.key.as_ptr().addr();
+        req.set_api_version(kvrpcpb::ApiVersion::V1);
+        let mut plan = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+            .retry_multi_region(Backoff::no_backoff())
+            .plan();
+        plan.inner.kv_client = Some(Arc::new(client));
+        plan.inner.resource_control = Some(Arc::new(Admitting));
+        plan.inner.execute_attempt().await.unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            Some((key_ptr, 7, Some(1.0))),
+            "the attempt's own request, carrying the interceptor's writes"
+        );
+        let control = plan.inner.request.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
+        assert_eq!(control.override_priority, 7, "written into the request, as Go's interceptor does");
     }
 }

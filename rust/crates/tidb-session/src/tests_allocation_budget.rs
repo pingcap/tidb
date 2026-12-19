@@ -169,13 +169,13 @@ fn stack_chain_of_a_statement() {
 /// `statements_stay_within_their_stack_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's use.
 ///
-/// Measured 2026-12-19 on aarch64 macOS under the gate profile (49.9, 147.3,
-/// 147.3, 131.2, 131.2, 155.1, 129.5, 49.1 and 128.8 KB), with ~3% of room
-/// for the NextGen build (the four that did not fall keep their earlier
+/// Measured 2026-12-19 on aarch64 macOS under the gate profile (48.7, 136.9,
+/// 141.2, 122.1, 122.1, 153.4, 120.2, 47.9 and 119.7 KB), with ~3% of room
+/// for the NextGen build (the two that did not fall keep their earlier
 /// budgets). Frame layout is the compiler's for one target, so
 /// other targets only print.
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [51_500, 151_000, 151_000, 135_200, 135_200, 159_800, 133_400, 50_500, 132_700]
+    [50_200, 151_000, 151_000, 125_800, 125_800, 158_100, 124_000, 49_400, 123_300]
 } else {
     [usize::MAX; 9]
 };
@@ -205,11 +205,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((292, 36_600), (317, 43_400))),
-        ("select * from t where id = 3", budget((345, 53_800), (370, 60_600))),
+        ("select c1 from t where id = 3", budget((287, 35_300), (317, 43_400))),
+        ("select * from t where id = 3", budget((340, 52_500), (370, 60_600))),
         ("select c1 from t where c2 = 3", budget((1044, 244_500), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1667, 389_600), (1738, 398_800))),
-        ("select * from w where id = 1", budget((808, 209_000), (833, 215_800))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1669, 388_900), (1738, 398_800))),
+        ("select * from w where id = 1", budget((803, 207_800), (833, 215_800))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -226,12 +226,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             tidb_param::PreparedValue::SignedLongLong(3),
-            budget((185, 23_200), (208, 29_600)),
+            budget((180, 21_900), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((507, 92_200), (768, 171_600)),
+            budget((486, 87_800), (768, 171_600)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {

@@ -19,8 +19,6 @@ use super::batch::{
     BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
     BatchRequestStageMetrics,
 };
-#[cfg(test)]
-use super::BatchCommandRequest;
 use super::Request;
 use super::ResourceControlPatch;
 use crate::proto::debugpb::debug_client::DebugClient;
