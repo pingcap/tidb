@@ -1076,6 +1076,11 @@ pub(crate) fn update_generated_offsets(
     on_duplicate: bool,
 ) -> Vec<usize> {
     let columns = table.columns();
+    // Go's lists add generated columns only (`resolveGeneratedColumns`
+    // skips every column that is not): a table without one adds none.
+    if !columns.iter().any(|column| column.read().is_generated()) {
+        return Vec::new();
+    }
     let names: Vec<String> = assigned
         .iter()
         .filter_map(|offset| columns.get(*offset))
