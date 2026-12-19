@@ -2412,10 +2412,34 @@ index 69c7616..5df5c8e 100644
  const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
  const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 43efb82..a1349db 100644
+index 43efb82..9cbc654 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
-@@ -1823,8 +1823,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -187,12 +187,22 @@ impl CachedRegion {
+     }
+ 
+     /// Source `Region.setSyncFlags`.
++    /// Like the source, a flag already set is not written again.
+     fn set_sync_flags(&self, flags: u8) {
+-        self.sync_flags.fetch_or(flags, Ordering::AcqRel);
++        if self.sync_flags.load(Ordering::Acquire) & flags != flags {
++            self.sync_flags.fetch_or(flags, Ordering::AcqRel);
++        }
+     }
+ 
+     /// Source `Region.resetSyncFlags`: clears `flags`, returning those set.
++    ///
++    /// Like the source, it reads first and writes only when one of `flags`
++    /// is set: every cached lookup calls it, and an unconditional write made
++    /// each lookup take the region's line from every other thread.
+     fn take_sync_flags(&self, flags: u8) -> u8 {
++        if self.sync_flags.load(Ordering::Acquire) & flags == 0 {
++            return 0;
++        }
+         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
+     }
+ 
+@@ -1823,8 +1833,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  None
              }
          };
@@ -2442,7 +2466,7 @@ index 43efb82..a1349db 100644
          let mut default_backoffer;
          let backoffer = match backoffer {
              Some(backoffer) => backoffer,
-@@ -2107,7 +2123,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -2107,7 +2133,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  StoreResolveState::Unresolved => {}
              }
          }
@@ -2453,7 +2477,7 @@ index 43efb82..a1349db 100644
              .await?
              .ok_or_else(|| store_tombstone_error(id))
      }
-@@ -3576,12 +3594,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3576,12 +3604,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          ver_id: &RegionVerId,
          store_id: StoreId,
      ) -> Result<(Option<StoreLiveness>, bool)> {
@@ -2484,7 +2508,7 @@ index 43efb82..a1349db 100644
              match store.resolve_state() {
                  StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
                      Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
-@@ -3590,14 +3625,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3590,14 +3635,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
                  StoreResolveState::Unresolved => None,
              }
@@ -2500,7 +2524,7 @@ index 43efb82..a1349db 100644
      }
  
      /// What a route to `target_peer` records about its store, under one
-@@ -3610,35 +3638,41 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3610,35 +3648,41 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          target_peer: &metapb::Peer,
          self_zone_label: &str,
      ) -> Result<RouteTarget> {
@@ -2566,7 +2590,7 @@ index 43efb82..a1349db 100644
      /// [`Self::route_target`] for a store the caller already holds.
      pub(crate) fn route_target_of(
          &self,
-@@ -5318,6 +5352,81 @@ mod test {
+@@ -5318,6 +5362,81 @@ mod test {
          Ok(())
      }
  
