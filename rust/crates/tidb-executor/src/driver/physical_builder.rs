@@ -4238,6 +4238,8 @@ pub(crate) struct PointGetMemo {
     /// Go `PsStmt.PointGet.Executor`: the tree a clean execution returned,
     /// taken by the next one.
     executor: std::sync::Mutex<Option<Box<dyn Executor>>>,
+    /// The result's columns (Go `recordSet.Fields()`), which the plan fixes.
+    columns: std::sync::OnceLock<super::record_set::ResultColumns>,
 }
 
 impl PointGetMemo {
@@ -4262,7 +4264,12 @@ fn point_get_memo(
         }
     }
     let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
-    let kept = Arc::new(PointGetMemo { table: Arc::clone(table), output, executor: std::sync::Mutex::new(None) });
+    let kept = Arc::new(PointGetMemo {
+        table: Arc::clone(table),
+        output,
+        executor: std::sync::Mutex::new(None),
+        columns: std::sync::OnceLock::new(),
+    });
     memo.set(Arc::clone(&kept));
     Ok(kept)
 }
@@ -8122,7 +8129,7 @@ fn result_columns(
     select: &tidb_ast::SelectStmt,
     schema: &Schema,
     output_names: &[tidb_datatype::FieldName],
-) -> Vec<(String, FieldType)> {
+) -> super::record_set::ResultColumns {
     let expression_names = select
         .fields
         .fields()
@@ -8196,7 +8203,7 @@ fn forwarded_output_names_shared(plan: &PhysicalPlan) -> tidb_datatype::OutputNa
     }
 }
 
-fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> Vec<(String, FieldType)> {
+fn physical_result_columns(plan: &PhysicalPlan, schema: &Schema) -> super::record_set::ResultColumns {
     let names = forwarded_output_names(plan);
     schema
         .columns
@@ -8246,7 +8253,7 @@ pub(super) fn planned_result_columns(
         .iter()
         .map(|name| name.names.clone())
         .collect();
-    Ok((columns, names))
+    Ok((columns.to_vec(), names))
 }
 
 /// Go's common query execution seam: both SELECT and set-operation logical
@@ -8283,11 +8290,16 @@ pub(super) fn open_query(
     } else {
         (build(physical, catalog, ctx)?, None)
     };
-    let columns = match query {
+    let build_columns = || match query {
         tidb_ast::QueryStmt::Select(select) => {
             result_columns(select, root.schema(), physical.base().base.output_names())
         }
         tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
+    };
+    // A kept point get's plan answers with the same columns every time.
+    let columns = match &keep {
+        Some(memo) => std::sync::Arc::clone(memo.columns.get_or_init(build_columns)),
+        None => build_columns(),
     };
     // Go `recordSet.Fields()` reads the names captured before optimization.
     let output_names = forwarded_output_names_shared(physical);

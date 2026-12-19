@@ -18,11 +18,15 @@ use tidb_datatype::FieldType;
 use super::{DriverError, SelectMeta};
 use crate::{Executor, StatementMemory};
 
+/// A result's column names and types, shared: a kept point get's plan
+/// reuses them across executions, and a detached result shares them.
+pub type ResultColumns = std::sync::Arc<[(String, FieldType)]>;
+
 /// Go `recordSet`: an opened query executor whose results remain in chunks.
 /// The caller retains the statement and snapshot until `finish`.
 pub struct RecordSet {
     executor: Option<Box<dyn Executor>>,
-    columns: Vec<(String, FieldType)>,
+    columns: ResultColumns,
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
     output_names: tidb_datatype::OutputNames,
@@ -51,7 +55,7 @@ pub struct RecordSet {
 impl RecordSet {
     pub(super) fn open(
         mut executor: Box<dyn Executor>,
-        columns: Vec<(String, FieldType)>,
+        columns: ResultColumns,
         memory: StatementMemory,
     ) -> Result<Self, DriverError> {
         if let Err(error) = executor.open() {
@@ -242,7 +246,7 @@ impl RecordSet {
             }
         }
         self.finish()?;
-        Ok((std::mem::take(&mut self.columns), rows))
+        Ok((self.columns.to_vec(), rows))
     }
 }
 

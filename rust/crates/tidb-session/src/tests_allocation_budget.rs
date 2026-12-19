@@ -356,7 +356,7 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((152, 18_400), (208, 29_600)),
+            budget((148, 18_100), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",

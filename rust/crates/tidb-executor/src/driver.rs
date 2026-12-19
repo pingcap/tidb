@@ -78,7 +78,7 @@ pub fn query_visit_info(
     planner_bridge::query_visit_info(&planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
 }
 mod record_set;
-pub use record_set::RecordSet;
+pub use record_set::{RecordSet, ResultColumns};
 pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
