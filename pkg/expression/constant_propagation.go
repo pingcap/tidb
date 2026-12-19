@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/types"
@@ -41,11 +40,13 @@ var MaxPropagateColsCnt = 100
 type VaildConstantPropagationExpressionFuncType func(Expression) bool
 
 type basePropConstSolver struct {
-	colMapper map[int64]int             // colMapper maps column to its index
-	eqMapper  map[int]*Constant         // if eqMapper[i] != nil, it means col_i = eqMapper[i]
-	unionSet  *disjointset.SimpleIntSet // unionSet stores the relations like col_i = col_j
-	columns   []*Column                 // columns stores all columns appearing in the conditions
-	ctx       exprctx.ExprContext
+	colMapper map[int64]int // colMapper maps column to its index
+	// Original equality operands for contradiction checks. Substitution may
+	// require a different representation or be unsafe for the parent function.
+	eqMapper map[int]*Constant
+	unionSet *disjointset.SimpleIntSet // unionSet stores the relations like col_i = col_j
+	columns  []*Column                 // columns stores all columns appearing in the conditions
+	ctx      exprctx.ExprContext
 }
 
 func newBasePropConstSolver() basePropConstSolver {
@@ -79,21 +80,39 @@ func (s *basePropConstSolver) insertCols(cols map[int64]*Column) {
 	}
 }
 
-// tryToUpdateEQList tries to update the eqMapper. When the eqMapper has store this column with a different constant, like
-// a = 1 and a = 2, we set the second return value to false.
-func (s *basePropConstSolver) tryToUpdateEQList(col *Column, con *Constant) (bool, bool) {
+// recordEquality reports a contradiction. Compare the original operands, but
+// substitute the value as represented by the column in either kind of join.
+func (s *basePropConstSolver) recordEquality(col *Column, con *Constant, substitutions map[int]*Constant) (contradiction bool) {
 	if con.Value.IsNull() && ConstExprConsiderPlanCache(con, s.ctx.IsUseCache()) {
-		return false, true
+		return true
 	}
 	id := s.getColID(col)
-	oldCon, ok := s.eqMapper[id]
-	if ok {
-		evalCtx := s.ctx.GetEvalCtx()
-		res, err := oldCon.Value.Compare(evalCtx.TypeCtx(), &con.Value, collate.GetCollator(col.GetType(s.ctx.GetEvalCtx()).GetCollate()))
-		return false, res != 0 || err != nil
+	if old := s.eqMapper[id]; old != nil {
+		if !MaybeOverOptimized4PlanCache(s.ctx, old, con) {
+			ctx := s.ctx.GetEvalCtx()
+			cmp, err := old.Value.Compare(ctx.TypeCtx(), &con.Value, collate.GetCollator(col.RetType.GetCollate()))
+			return err == nil && cmp != 0
+		}
+		// Keep both predicates for execution. Prefer a literal for substitution.
+		if con.ConstLevel() != ConstStrict {
+			return false
+		}
 	}
 	s.eqMapper[id] = con
-	return true, false
+	if value := s.castForPropagation(col, con); value != nil {
+		substitutions[id] = value
+	}
+	return false
+}
+
+// isFalseConstant reports whether con is false or NULL and can safely rule
+// out a match even if the plan is reused with different parameter values.
+func (s *basePropConstSolver) isFalseConstant(con *Constant) (bool, error) {
+	if !ConstExprConsiderPlanCache(con, s.ctx.IsUseCache()) {
+		return false, nil
+	}
+	value, _, err := EvalBool(s.ctx.GetEvalCtx(), []Expression{con}, chunk.Row{})
+	return !value, err
 }
 
 // ValidCompareConstantPredicate checks if the predicate is an expression like
@@ -255,7 +274,7 @@ func replaceEqCondtionWithTrue(ctx BuildContext, src *Column, tgt *Column, cond 
 // It returns
 //
 //	bool: if a replacement happened
-//	bool: if 'cond' contains non-deterministic expression
+//	bool: if substitution is unsafe for the enclosing expression
 //	Expression: the replaced expression, or original 'cond' if the replacement didn't happen
 //
 // For example:
@@ -285,10 +304,8 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 		// String equality under binary and utf8mb4_0900_bin is byte-exact, so equal
 		// values have the same pattern-matching result. Numeric types can also have
 		// binary collation, but equal numbers need not have identical string forms.
-		collation := src.RetType.GetCollate()
-		if src.RetType.EvalType() != types.ETString || tgt.RetType.EvalType() != types.ETString ||
-			collation != tgt.RetType.GetCollate() ||
-			(collation != charset.CollationBin && collation != charset.CollationUTF8MB40900Bin) {
+		if !hasByteExactEquality(src.RetType) || !hasByteExactEquality(tgt.RetType) ||
+			src.RetType.GetCollate() != tgt.RetType.GetCollate() {
 			return false, true, cond
 		}
 	}
@@ -309,6 +326,9 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 	evalCtx := ctx.GetEvalCtx()
 	for idx, expr := range sf.GetArgs() {
 		if src.EqualColumn(expr) {
+			if !canPropagateColumn(sf, src, tgt.RetType) {
+				return false, true, cond
+			}
 			_, coll := cond.CharsetAndCollation()
 			if tgt.GetType(evalCtx).GetCollate() != coll {
 				continue
@@ -320,8 +340,8 @@ func tryToReplaceCond(ctx BuildContext, src *Column, tgt *Column, cond Expressio
 			}
 			args[idx] = tgt
 		} else {
-			subReplaced, isNonDeterministic, subExpr := tryToReplaceCond(ctx, src, tgt, expr, nullAware)
-			if isNonDeterministic {
+			subReplaced, unsafeToReplace, subExpr := tryToReplaceCond(ctx, src, tgt, expr, nullAware)
+			if unsafeToReplace {
 				return false, true, cond
 			} else if subReplaced {
 				replaced = true
@@ -371,7 +391,7 @@ func newPropConstSolver() PropagateConstantSolver {
 func (s *propConstSolver) PropagateConstant(ctx exprctx.ExprContext,
 	keepJoinKey bool, schema1, schema2 *Schema,
 	vaildExprFunc VaildConstantPropagationExpressionFuncType, conditions []Expression) []Expression {
-	s.ctx = ctx
+	s.ctx = exprctx.WithConstantPropagateCheck(ctx)
 	s.vaildExprFunc = vaildExprFunc
 	s.schema1 = schema1
 	s.schema2 = schema2
@@ -533,6 +553,42 @@ func (s *propConstSolver) setConds2ConstFalse() {
 	})
 }
 
+// castForPropagation restores the column type for expressions that observe
+// its representation, e.g. CONCAT on a DECIMAL(10,2) equal to 1.
+// A nil result means to keep the equality without substituting its value.
+func (s *basePropConstSolver) castForPropagation(col *Column, con *Constant) *Constant {
+	ctx := s.ctx.GetEvalCtx()
+	tp := col.GetType(ctx)
+	if tp.Equal(con.GetType(ctx)) {
+		return con
+	}
+	// Keep the comparison operand when equality does not imply identical bytes.
+	// For example, 'ß' = 'ss' under utf8mb4_unicode_ci, but casting 'ss' to
+	// VARCHAR(1) would turn the lookup key into 's'.
+	if tp.EvalType() == types.ETString && !hasByteExactEquality(tp) {
+		return con
+	}
+	before := ctx.WarningCount()
+	casted, ok := BuildCastFunction(s.ctx, con, tp.DeepCopy()).(*Constant)
+	warnings := ctx.TruncateWarnings(before)
+	if tp.GetType() == mysql.TypeNewDecimal {
+		// A rounded or clipped value cannot stand in for the original equality.
+		if !ok || len(warnings) != 0 {
+			return nil
+		}
+		if con.ConstLevel() == ConstStrict {
+			cmp, err := casted.Value.Compare(types.StrictContext, &con.Value, collate.GetBinaryCollator())
+			if err != nil || cmp != 0 {
+				return nil
+			}
+		}
+	}
+	if ok {
+		return casted
+	}
+	return con
+}
+
 // pickNewEQConds tries to pick new equal conds and puts them to retMapper.
 func (s *propConstSolver) pickNewEQConds(visited []bool) (retMapper map[int]*Constant) {
 	retMapper = make(map[int]*Constant)
@@ -540,24 +596,21 @@ func (s *propConstSolver) pickNewEQConds(visited []bool) (retMapper map[int]*Con
 		if visited[i] {
 			continue
 		}
-		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
-		// Then we check if this CNF item is a false constant. If so, we will set the whole condition to false.
-		var ok bool
-		if col == nil {
-			con, ok = cond.(*Constant)
-			if !ok {
-				continue
-			}
+		if con, ok := cond.(*Constant); ok {
 			visited[i] = true
-			value, _, err := EvalBool(s.ctx.GetEvalCtx(), []Expression{con}, chunk.Row{})
+			isFalse, err := s.isFalseConstant(con)
 			if err != nil {
 				terror.Log(err)
 				return nil
 			}
-			if !value {
+			if isFalse {
 				s.setConds2ConstFalse()
 				return nil
 			}
+			continue
+		}
+		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
+		if col == nil {
 			continue
 		}
 		// TODO: Enable hybrid types in ConstantPropagate.
@@ -565,24 +618,9 @@ func (s *propConstSolver) pickNewEQConds(visited []bool) (retMapper map[int]*Con
 			continue
 		}
 		visited[i] = true
-		updated, foreverFalse := s.tryToUpdateEQList(col, con)
-		if foreverFalse {
+		if s.recordEquality(col, con, retMapper) {
 			s.setConds2ConstFalse()
 			return nil
-		}
-		if updated {
-			colType := col.GetType(s.ctx.GetEvalCtx())
-			conType := con.GetType(s.ctx.GetEvalCtx())
-			castedCon := con
-			if !colType.Equal(conType) {
-				oriWarningCnt := s.ctx.GetEvalCtx().WarningCount()
-				newExpr := BuildCastFunction(s.ctx, con, colType.DeepCopy())
-				s.ctx.GetEvalCtx().TruncateWarnings(oriWarningCnt)
-				if newCon, ok := newExpr.(*Constant); ok {
-					castedCon = newCon
-				}
-			}
-			retMapper[s.getColID(col)] = castedCon
 		}
 	}
 	return
@@ -628,7 +666,7 @@ func PropagateConstantForJoin(ctx exprctx.ExprContext, keepJoinKey bool, schema1
 	defer func() {
 		solver.Clear()
 	}()
-	return solver.PropagateConstant(exprctx.WithConstantPropagateCheck(ctx), keepJoinKey, schema1, schema2, filter, conditions)
+	return solver.PropagateConstant(ctx, keepJoinKey, schema1, schema2, filter, conditions)
 }
 
 // PropagateConstant propagate constant values of deterministic predicates in a condition.
@@ -641,7 +679,7 @@ func PropagateConstant(ctx exprctx.ExprContext, filter VaildConstantPropagationE
 	defer func() {
 		solver.Clear()
 	}()
-	return solver.PropagateConstant(exprctx.WithConstantPropagateCheck(ctx), false, nil, nil, filter, conditions)
+	return solver.PropagateConstant(ctx, false, nil, nil, filter, conditions)
 }
 
 var propOuterJoinConstSolverPool = sync.Pool{
@@ -655,11 +693,8 @@ var propOuterJoinConstSolverPool = sync.Pool{
 	},
 }
 
-// propOuterJoinConstSolver is used to propagate constant values over outer join.
-// Outer join predicates need special care since we can only propagate constants from the inner side to
-// the outer side, otherwise nullability of the join result could be incorrectly affected.
-// For example: `select * from t1 left join t2 on t1.a=t2.a where t1.a=1`, we can't propagate t1.a=1 to t2.a=1,
-// since after this propagation, t2.a will never be null, which is incorrect for this outer join query.
+// propOuterJoinConstSolver uses equalities from WHERE and ON to rewrite ON.
+// A contradiction in ON rules out matches but must preserve the outer rows.
 type propOuterJoinConstSolver struct {
 	basePropConstSolver
 	joinConds   []Expression
@@ -777,24 +812,21 @@ func (s *propOuterJoinConstSolver) pickEQCondsOnOuterCol(retMapper map[int]*Cons
 		if visited[i+condsOffset] {
 			continue
 		}
-		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
-		// Then we check if this CNF item is a false constant. If so, we will set the whole condition to false.
-		var ok bool
-		if col == nil {
-			con, ok = cond.(*Constant)
-			if !ok {
-				continue
-			}
+		if con, ok := cond.(*Constant); ok {
 			visited[i+condsOffset] = true
-			value, _, err := EvalBool(s.ctx.GetEvalCtx(), []Expression{con}, chunk.Row{})
+			isFalse, err := s.isFalseConstant(con)
 			if err != nil {
 				terror.Log(err)
 				return nil
 			}
-			if !value {
+			if isFalse {
 				s.setConds2ConstFalse(filterConds)
 				return nil
 			}
+			continue
+		}
+		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
+		if col == nil {
 			continue
 		}
 		var valid bool
@@ -807,13 +839,9 @@ func (s *propOuterJoinConstSolver) pickEQCondsOnOuterCol(retMapper map[int]*Cons
 			continue
 		}
 		visited[i+condsOffset] = true
-		updated, foreverFalse := s.tryToUpdateEQList(col, con)
-		if foreverFalse {
+		if s.recordEquality(col, con, retMapper) {
 			s.setConds2ConstFalse(filterConds)
 			return nil
-		}
-		if updated {
-			retMapper[s.getColID(col)] = con
 		}
 	}
 	return retMapper
@@ -872,9 +900,11 @@ func (s *propOuterJoinConstSolver) colsFromOuterAndInner(col1, col2 *Column) (*C
 // which can be pushed down to children plan nodes, so we do not pick them.
 func (s *propOuterJoinConstSolver) validColEqualCond(cond Expression) (*Column, *Column) {
 	if fun, ok := cond.(*ScalarFunction); ok && fun.FuncName.L == ast.EQ {
-		lCol, lOk := fun.GetArgs()[0].(*Column)
-		rCol, rOk := fun.GetArgs()[1].(*Column)
-		if lOk && rOk && lCol.GetType(s.ctx.GetEvalCtx()).GetCollate() == rCol.GetType(s.ctx.GetEvalCtx()).GetCollate() {
+		lCol, rCol, ok := IsColOpCol(fun)
+		if ok && lCol.RetType.GetCollate() == rCol.RetType.GetCollate() {
+			if !JoinKeyCollationCompatible(fun, lCol) || !JoinKeyCollationCompatible(fun, rCol) {
+				return nil, nil
+			}
 			return s.colsFromOuterAndInner(lCol, rCol)
 		}
 	}
@@ -1051,7 +1081,7 @@ func PropConstForOuterJoin(ctx exprctx.ExprContext, joinConds, filterConds []Exp
 	solver.outerSchema = outerSchema
 	solver.innerSchema = innerSchema
 	solver.nullSensitive = nullSensitive
-	solver.ctx = ctx
+	solver.ctx = exprctx.WithConstantPropagateCheck(ctx)
 	solver.vaildExprFunc = vaildExprFunc
 	return solver.solve(keepJoinKey, joinConds, filterConds)
 }

@@ -333,6 +333,18 @@ func (c *roundFunctionClass) getFunction(ctx BuildContext, args []Expression) (b
 	return sig, nil
 }
 
+// decimalDigitsForPropagation preserves the runtime scale cap of ROUND and
+// TRUNCATE when a newly constant digits argument would change type inference.
+func decimalDigitsForPropagation(ctx BuildContext, scale int, c *Constant) *Constant {
+	if !canUseCurrentBinding(ctx, c, "constant propagation makes decimal scale depend on a parameter") {
+		return nil
+	}
+	if digits, isNull, err := c.EvalInt(ctx.GetEvalCtx(), chunk.Row{}); err == nil && !isNull && digits > int64(scale) {
+		return NewInt64Const(int64(scale))
+	}
+	return c
+}
+
 // calculateDecimal4RoundAndTruncate calculates tp.decimals of round/truncate func.
 func calculateDecimal4RoundAndTruncate(ctx BuildContext, args []Expression, retType types.EvalType) int {
 	if retType == types.ETInt || len(args) <= 1 {
