@@ -44,9 +44,10 @@ func EstimateFullJoinRowCount(sctx planctx.PlanContext,
 	}
 	count := leftProfile.RowCount * rightProfile.RowCount / max(leftKeyNDV, rightKeyNDV)
 	remainedKeys := len(leftJoinKeys) - max(leftColCnt, rightColCnt)
-	if remainedKeys > 0 {
+	if remainedKeys != 0 {
 		// A positive threshold also turns on the correction below, whatever the join type and
-		// whether or not the join is reordered.
+		// whether or not the join is reordered. The count can be negative: with no join keys
+		// each side still reports a matched length of one.
 		sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
 	}
 	if sctx.GetSessionVars().TiDBOptJoinReorderThreshold <= 0 {
