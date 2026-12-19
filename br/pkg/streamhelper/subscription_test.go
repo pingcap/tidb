@@ -5,6 +5,7 @@ package streamhelper_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,14 +19,14 @@ import (
 )
 
 func installSubscribeSupport(c *fakeCluster) {
-	for _, s := range c.stores {
+	for _, s := range c.storeList() {
 		s.SetSupportFlushSub(true)
 	}
 }
 
 func installSubscribeSupportForRandomN(c *fakeCluster, n int) {
 	i := 0
-	for _, s := range c.stores {
+	for _, s := range c.storeList() {
 		if i == n {
 			break
 		}
@@ -34,14 +35,44 @@ func installSubscribeSupportForRandomN(c *fakeCluster, n int) {
 	}
 }
 
-func waitPendingEvents(t *testing.T, sub *streamhelper.FlushSubscriber) {
-	last := len(sub.Events())
-	time.Sleep(100 * time.Microsecond)
-	require.Eventually(t, func() bool {
-		noProg := len(sub.Events()) == last
-		last = len(sub.Events())
-		return noProg
-	}, 3*time.Second, 100*time.Millisecond)
+func minimumCheckpoint(s *spans.ValuedFull) uint64 {
+	minimum := ^uint64(0)
+	s.Traverse(func(v spans.Valued) bool { minimum = min(minimum, v.Value); return true })
+	return minimum
+}
+
+// Consume while producers are running: a bounded batch queue applies
+// backpressure, so waiting for producers to finish before receiving would stall.
+func collectPendingEvents(t *testing.T, sub *streamhelper.FlushSubscriber) *spans.ValuedFull {
+	t.Helper()
+	s := spans.NewFullWith(spans.Full(), 1)
+	idle := time.NewTimer(100 * time.Millisecond)
+	defer idle.Stop()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case batch, ok := <-sub.Events():
+			if !ok {
+				return s
+			}
+			for _, event := range batch {
+				s.Merge(event)
+			}
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(100 * time.Millisecond)
+		case <-idle.C:
+			return s
+		case <-timeout.C:
+			t.Fatal("subscription did not drain")
+			return s
+		}
+	}
 }
 
 func TestSubBasic(t *testing.T) {
@@ -59,12 +90,8 @@ func TestSubBasic(t *testing.T) {
 	}
 	sub.HandleErrors(ctx)
 	req.NoError(sub.PendingErrors())
-	waitPendingEvents(t, sub)
+	s := collectPendingEvents(t, sub)
 	sub.Drop()
-	s := spans.Sorted(spans.NewFullWith(spans.Full(), 1))
-	for k := range sub.Events() {
-		s.Merge(k)
-	}
 	defer func() {
 		if t.Failed() {
 			fmt.Println(c)
@@ -72,7 +99,7 @@ func TestSubBasic(t *testing.T) {
 		}
 	}()
 
-	req.Equal(cp, s.MinValue(), "%d vs %d", cp, s.MinValue())
+	req.Equal(cp, minimumCheckpoint(s), "%d vs %d", cp, minimumCheckpoint(s))
 }
 
 func TestNormalError(t *testing.T) {
@@ -83,9 +110,9 @@ func TestNormalError(t *testing.T) {
 	installSubscribeSupport(c)
 
 	sub := streamhelper.NewSubscriber(c, c)
-	c.onGetClient = oneStoreFailure()
+	c.SetOnGetClient(oneStoreFailure())
 	req.NoError(sub.UpdateStoreTopology(ctx))
-	c.onGetClient = nil
+	c.SetOnGetClient(nil)
 	req.Error(sub.PendingErrors())
 	sub.HandleErrors(ctx)
 	req.NoError(sub.PendingErrors())
@@ -94,13 +121,9 @@ func TestNormalError(t *testing.T) {
 		cp = c.advanceCheckpoints()
 		c.flushAll()
 	}
-	waitPendingEvents(t, sub)
+	s := collectPendingEvents(t, sub)
 	sub.Drop()
-	s := spans.Sorted(spans.NewFullWith(spans.Full(), 1))
-	for k := range sub.Events() {
-		s.Merge(k)
-	}
-	req.Equal(cp, s.MinValue(), "%d vs %d", cp, s.MinValue())
+	req.Equal(cp, minimumCheckpoint(s), "%d vs %d", cp, minimumCheckpoint(s))
 }
 
 func TestHasFailureStores(t *testing.T) {
@@ -128,14 +151,14 @@ func TestStoreOffline(t *testing.T) {
 	c.splitAndScatter("0001", "0002", "0003", "0008", "0009")
 	installSubscribeSupport(c)
 
-	c.onGetClient = func(u uint64) error {
+	c.SetOnGetClient(func(u uint64) error {
 		return status.Error(codes.DataLoss, "upon an eclipsed night, some of data (not all data) have fled from the dataset")
-	}
+	})
 	sub := streamhelper.NewSubscriber(c, c)
 	req.NoError(sub.UpdateStoreTopology(ctx))
 	req.Error(sub.PendingErrors())
 
-	c.onGetClient = nil
+	c.SetOnGetClient(nil)
 	sub.HandleErrors(ctx)
 	req.NoError(sub.PendingErrors())
 }
@@ -157,8 +180,8 @@ func TestStoreRemoved(t *testing.T) {
 	}
 	sub.HandleErrors(ctx)
 	req.NoError(sub.PendingErrors())
-	for _, s := range c.stores {
-		c.removeStore(s.id)
+	for _, s := range c.storeList() {
+		c.removeStore(s.ID)
 		break
 	}
 	req.NoError(sub.UpdateStoreTopology(ctx))
@@ -169,12 +192,8 @@ func TestStoreRemoved(t *testing.T) {
 	sub.HandleErrors(ctx)
 	req.NoError(sub.PendingErrors())
 
-	waitPendingEvents(t, sub)
+	s := collectPendingEvents(t, sub)
 	sub.Drop()
-	s := spans.Sorted(spans.NewFullWith(spans.Full(), 1))
-	for k := range sub.Events() {
-		s.Merge(k)
-	}
 
 	defer func() {
 		if t.Failed() {
@@ -183,7 +202,7 @@ func TestStoreRemoved(t *testing.T) {
 		}
 	}()
 
-	req.Equal(cp, s.MinValue(), "cp = %d, s = %d", cp, s.MinValue())
+	req.Equal(cp, minimumCheckpoint(s), "cp = %d, s = %d", cp, minimumCheckpoint(s))
 }
 
 func TestSomeOfStoreUnsupported(t *testing.T) {
@@ -201,18 +220,15 @@ func TestSomeOfStoreUnsupported(t *testing.T) {
 		cp = c.advanceCheckpoints()
 		c.flushAll()
 	}
-	s := spans.Sorted(spans.NewFullWith(spans.Full(), 1))
+	s := collectPendingEvents(t, sub)
 	m := new(sync.Mutex)
-
-	waitPendingEvents(t, sub)
 	sub.Drop()
-	for k := range sub.Events() {
-		s.Merge(k)
-	}
 
 	rngs := make([]spans.Span, 0)
-	s.TraverseValuesLessThan(cp, func(v spans.Valued) bool {
-		rngs = append(rngs, v.Key)
+	s.Traverse(func(v spans.Valued) bool {
+		if v.Value < cp {
+			rngs = append(rngs, v.Key)
+		}
 		return true
 	})
 	coll := streamhelper.NewClusterCollector(ctx, c)
@@ -239,7 +255,7 @@ func TestSomeOfStoreUnsupported(t *testing.T) {
 	}
 	_, err := coll.Finish(ctx)
 	req.NoError(err)
-	req.Equal(cp, s.MinValue())
+	req.Equal(cp, minimumCheckpoint(s))
 }
 
 func TestEncounterError(t *testing.T) {
@@ -265,4 +281,78 @@ func TestEncounterError(t *testing.T) {
 	}, 3*time.Second, 100*time.Millisecond)
 	sub.HandleErrors(context.Background())
 	require.NoError(t, sub.PendingErrors())
+}
+
+func TestSubscriptionIdleTimeoutClearsCacheBeforeRetry(t *testing.T) {
+	req := require.New(t)
+	ctx := context.Background()
+	c := createFakeCluster(t, 1, true)
+	installSubscribeSupport(c)
+
+	clearedCache := make(chan uint64, 1)
+	c.SetOnClearCache(func(storeID uint64) error {
+		select {
+		case clearedCache <- storeID:
+		default:
+		}
+		return nil
+	})
+
+	sub := streamhelper.NewSubscriber(c, c, streamhelper.WithSubscriptionIdleTimeout(200*time.Millisecond))
+	defer sub.Drop()
+	req.NoError(sub.UpdateStoreTopology(ctx))
+	req.Eventually(func() bool {
+		err := sub.PendingErrors()
+		return err != nil && strings.Contains(err.Error(), "while receiving from")
+	}, 3*time.Second, 10*time.Millisecond)
+
+	sub.HandleErrors(ctx)
+	req.NoError(sub.PendingErrors())
+	req.Eventually(func() bool {
+		return len(clearedCache) > 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	cp := c.advanceCheckpoints()
+	c.flushAll()
+	s := spans.NewFullWith(spans.Full(), 1)
+	req.Eventually(func() bool {
+		for {
+			select {
+			case batch := <-sub.Events():
+				for _, event := range batch {
+					s.Merge(event)
+				}
+			default:
+				return minimumCheckpoint(s) == cp
+			}
+		}
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestSubscriptionIdleTimeoutWhileSendingEvents(t *testing.T) {
+	req := require.New(t)
+	ctx := context.Background()
+	// The output queue is bounded by batches, not regions. A single region
+	// avoids expensive fixture updates timing out an idle Recv before the
+	// sender has filled the queue.
+	c := createFakeCluster(t, 1, true)
+	installSubscribeSupport(c)
+
+	sub := streamhelper.NewSubscriber(c, c, streamhelper.WithSubscriptionIdleTimeout(200*time.Millisecond))
+	defer sub.Drop()
+	req.NoError(sub.UpdateStoreTopology(ctx))
+
+	// Fill the batch queue without consuming it, so a sender remains blocked
+	// until the idle watcher cancels the subscription.
+	for i := 0; i <= cap(sub.Events()); i++ {
+		c.flushAll()
+	}
+	req.Eventually(func() bool {
+		return len(sub.Events()) == cap(sub.Events())
+	}, 3*time.Second, 10*time.Millisecond)
+
+	req.Eventually(func() bool {
+		err := sub.PendingErrors()
+		return err != nil && strings.Contains(err.Error(), "has no activity")
+	}, 3*time.Second, 10*time.Millisecond)
 }

@@ -5,7 +5,9 @@ package streamhelper
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/br/pkg/logutil"
+	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/br/pkg/streamhelper/config"
 	"github.com/pingcap/tidb/br/pkg/streamhelper/spans"
 	"github.com/pingcap/tidb/br/pkg/utils"
@@ -31,6 +34,13 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
+
+const (
+	streamBackupGlobalCheckpointPrefix = "v1/global_checkpoint"
+	globalCheckpointFileName           = checkpointTypeGlobal + ".ts"
+)
+
+var createGlobalCheckpointStorage = storage.New
 
 // CheckpointAdvancer is the central node for advancing the checkpoint of log backup.
 // It's a part of "checkpoint v3".
@@ -57,15 +67,23 @@ import (
 type CheckpointAdvancer struct {
 	env Env
 
+	// Wait for the previous owner's cleanup before starting a new owner term.
+	ownerWG sync.WaitGroup
+
 	// The concurrency accessed task:
 	// both by the task listener and ticking.
-	task      *backuppb.StreamBackupTaskInfo
-	taskRange []kv.KeyRange
-	taskMu    sync.Mutex
+	task                          *backuppb.StreamBackupTaskInfo
+	taskRange                     []kv.KeyRange
+	checkpointStorage             storage.ExternalStorage
+	lastExternalStorageCheckpoint uint64
+	taskMu                        sync.Mutex
 
 	// the read-only config.
 	// once tick begin, this should not be changed for now.
 	cfg config.Config
+
+	resolveLockInterval atomic.Int64
+	tryAdvanceThreshold atomic.Int64
 
 	// the cached last checkpoint.
 	// if no progress, this cache can help us don't to send useless requests.
@@ -74,12 +92,26 @@ type CheckpointAdvancer struct {
 	inResolvingLock  atomic.Bool
 	isPaused         atomic.Bool
 
-	checkpoints   *spans.ValueSortedFull
+	checkpoints   *spans.ValuedFull
 	checkpointsMu sync.Mutex
 
 	subscriber   *FlushSubscriber
 	subscriberMu sync.Mutex
 }
+
+const (
+	// If ScanLock still meets a newer in-memory lock, retry with a lower
+	// maxVersion. Keep the retry bounded so an active workload cannot make the
+	// advancer scan locks repeatedly in one tick.
+	resolveLockMaxVersionMaxRetry = 2
+
+	// On ScanLock locked errors, lower maxVersion inside
+	// [checkpoint+resolveLockRetryLowerBoundLag, initial maxVersion].
+	resolveLockRetryLowerBoundLag = 10 * time.Second
+
+	logBackupConfigRefreshInterval = time.Minute
+	logBackupConfigFetchTimeout    = 10 * time.Second
+)
 
 // HasTask returns whether the advancer has been bound to a task.
 func (c *CheckpointAdvancer) HasTask() bool {
@@ -106,6 +138,9 @@ type checkpoint struct {
 
 	// It's better to use PD timestamp in future, for now
 	// use local time to decide the time to resolve lock is ok.
+	// It is refreshed when this checkpoint is created and after a successful
+	// resolve-lock round for the same checkpoint, so ScanLock is throttled by
+	// the configured flush interval.
 	resolveLockTime time.Time
 }
 
@@ -126,6 +161,9 @@ func NewCheckpointWithSpan(s spans.Valued) *checkpoint {
 }
 
 func (c *checkpoint) safeTS() uint64 {
+	if c.TS == 0 {
+		return 0
+	}
 	return c.TS - 1
 }
 
@@ -134,14 +172,12 @@ func (c *checkpoint) equal(o *checkpoint) bool {
 		bytes.Equal(c.EndKey, o.EndKey) && c.TS == o.TS
 }
 
-// if a checkpoint stay in a time too long(3 min)
-// we should try to resolve lock for the range
-// to keep the RPO in 5 min.
-func (c *checkpoint) needResolveLocks() bool {
+// if a checkpoint stays unchanged for too long, try to resolve locks for the range.
+func (c *checkpoint) needResolveLocks(interval time.Duration) bool {
 	failpoint.Inject("NeedResolveLocks", func(val failpoint.Value) {
 		failpoint.Return(val.(bool))
 	})
-	return time.Since(c.resolveLockTime) > 3*time.Minute
+	return time.Since(c.resolveLockTime) > interval
 }
 
 // NewCheckpointAdvancer creates a checkpoint advancer with the env.
@@ -167,6 +203,27 @@ func (c *CheckpointAdvancer) UpdateConfigWith(f func(*config.Config)) {
 	c.UpdateConfig(cfg)
 }
 
+func (c *CheckpointAdvancer) getResolveLockInterval() time.Duration {
+	if interval := time.Duration(c.resolveLockInterval.Load()); interval > 0 {
+		return interval
+	}
+	return c.Config().GetResolveLockInterval()
+}
+
+func (c *CheckpointAdvancer) getDefaultStartPollThreshold() time.Duration {
+	if threshold := time.Duration(c.tryAdvanceThreshold.Load()); threshold > 0 {
+		return threshold
+	}
+	return c.Config().GetDefaultStartPollThreshold()
+}
+
+func (c *CheckpointAdvancer) getSubscriberErrorStartPollThreshold() time.Duration {
+	if threshold := time.Duration(c.tryAdvanceThreshold.Load()); threshold > 0 {
+		return threshold * 9 / 20
+	}
+	return c.Config().GetSubscriberErrorStartPollThreshold()
+}
+
 // UpdateLastCheckpoint modify the checkpoint in ticking.
 func (c *CheckpointAdvancer) UpdateLastCheckpoint(p *checkpoint) {
 	c.lastCheckpointMu.Lock()
@@ -184,6 +241,61 @@ func (c *CheckpointAdvancer) GetInResolvingLock() bool {
 	return c.inResolvingLock.Load()
 }
 
+func (c *CheckpointAdvancer) spawnLogBackupConfigUpdater(ctx context.Context) {
+	go c.runLogBackupConfigUpdater(ctx)
+}
+
+func (c *CheckpointAdvancer) runLogBackupConfigUpdater(ctx context.Context) {
+	c.refreshLogBackupFlushInterval(ctx)
+	ticker := time.NewTicker(logBackupConfigRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.refreshLogBackupFlushInterval(ctx)
+		}
+	}
+}
+
+func (c *CheckpointAdvancer) refreshLogBackupFlushInterval(ctx context.Context) {
+	timeout := c.Config().TickTimeout()
+	if timeout < logBackupConfigFetchTimeout {
+		timeout = logBackupConfigFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	flushInterval, err := c.env.GetLogBackupFlushInterval(fetchCtx)
+	if err != nil {
+		log.Warn("failed to refresh TiKV log-backup.max-flush-interval; keep previous advancer intervals",
+			zap.Duration("current-resolve-lock-interval", c.getResolveLockInterval()),
+			zap.Duration("current-try-advance-threshold", c.getDefaultStartPollThreshold()),
+			logutil.ShortError(err))
+		return
+	}
+	if flushInterval <= 0 {
+		log.Warn("ignore invalid TiKV log-backup.max-flush-interval; keep previous advancer intervals",
+			zap.Duration("flush-interval", flushInterval),
+			zap.Duration("current-resolve-lock-interval", c.getResolveLockInterval()),
+			zap.Duration("current-try-advance-threshold", c.getDefaultStartPollThreshold()))
+		return
+	}
+	previous := c.getResolveLockInterval()
+	previousTryAdvanceThreshold := c.getDefaultStartPollThreshold()
+	c.resolveLockInterval.Store(int64(flushInterval))
+	// Let subscriptions deliver the next flush before falling back to polling.
+	tryAdvanceThreshold := flushInterval * 2
+	c.tryAdvanceThreshold.Store(int64(tryAdvanceThreshold))
+	if previous != flushInterval || previousTryAdvanceThreshold != tryAdvanceThreshold {
+		log.Info("refreshed TiKV log-backup.max-flush-interval for advancer intervals",
+			zap.Duration("previous-resolve-lock-interval", previous),
+			zap.Duration("resolve-lock-interval", flushInterval),
+			zap.Duration("previous-try-advance-threshold", previousTryAdvanceThreshold),
+			zap.Duration("try-advance-threshold", tryAdvanceThreshold))
+	}
+}
+
 // GetCheckpointInRange scans the regions in the range,
 // collect them to the collector.
 func (c *CheckpointAdvancer) GetCheckpointInRange(ctx context.Context, start, end []byte,
@@ -199,7 +311,9 @@ func (c *CheckpointAdvancer) GetCheckpointInRange(ctx context.Context, start, en
 		for _, r := range rs {
 			err := collector.CollectRegion(r)
 			if err != nil {
-				log.Warn("meet error during getting checkpoint", logutil.ShortError(err))
+				if ctx.Err() == nil {
+					log.Warn("meet error during getting checkpoint", logutil.ShortError(err))
+				}
 				return err
 			}
 		}
@@ -224,7 +338,13 @@ func (c *CheckpointAdvancer) tryAdvance(ctx context.Context, length int,
 	defer c.recordTimeCost("try advance", zap.Int("len", length))()
 	defer utils.PanicToErr(&err)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ranges := spans.Collapse(length, getRange)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	workers := util.NewWorkerPool(uint(config.DefaultMaxConcurrencyAdvance)*4, "sub ranges")
 	eg, cx := errgroup.WithContext(ctx)
 	collector := NewClusterCollector(ctx, c.env)
@@ -235,6 +355,9 @@ func (c *CheckpointAdvancer) tryAdvance(ctx context.Context, length int,
 	})
 	clampedRanges := utils.IntersectAll(ranges, utils.CloneSlice(c.taskRange))
 	for _, r := range clampedRanges {
+		if cx.Err() != nil {
+			break
+		}
 		workers.ApplyOnErrorGroup(eg, func() (e error) {
 			defer c.recordTimeCost("get regions in range")()
 			defer utils.PanicToErr(&e)
@@ -246,6 +369,9 @@ func (c *CheckpointAdvancer) tryAdvance(ctx context.Context, length int,
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err = collector.Finish(ctx)
 	if err != nil {
 		return err
@@ -254,15 +380,27 @@ func (c *CheckpointAdvancer) tryAdvance(ctx context.Context, length int,
 }
 
 func tsoBefore(n time.Duration) uint64 {
-	now := time.Now()
-	return oracle.ComposeTS(now.UnixMilli()-n.Milliseconds(), 0)
+	return tsoBeforeFrom(time.Now(), n)
+}
+
+func tsoBeforeFrom(now time.Time, n time.Duration) uint64 {
+	return oracle.GoTimeToTS(now.Add(-n))
+}
+
+func tsoBeforeFromTS(ts uint64, n time.Duration) uint64 {
+	physical := oracle.ExtractPhysical(ts)
+	beforePhysical := physical - n.Milliseconds()
+	if beforePhysical <= 0 {
+		return 0
+	}
+	return oracle.ComposeTS(beforePhysical, 0)
 }
 
 func tsoAfter(ts uint64, n time.Duration) uint64 {
 	return oracle.GoTimeToTS(oracle.GetTimeFromTS(ts).Add(n))
 }
 
-func (c *CheckpointAdvancer) WithCheckpoints(f func(*spans.ValueSortedFull)) {
+func (c *CheckpointAdvancer) WithCheckpoints(f func(*spans.ValuedFull)) {
 	c.checkpointsMu.Lock()
 	defer c.checkpointsMu.Unlock()
 
@@ -270,7 +408,7 @@ func (c *CheckpointAdvancer) WithCheckpoints(f func(*spans.ValueSortedFull)) {
 }
 
 // only used for test
-func (c *CheckpointAdvancer) NewCheckpoints(cps *spans.ValueSortedFull) {
+func (c *CheckpointAdvancer) NewCheckpoints(cps *spans.ValuedFull) {
 	c.checkpoints = cps
 }
 
@@ -292,18 +430,53 @@ func (c *CheckpointAdvancer) fetchRegionHint(ctx context.Context, startKey []byt
 		prs, logutil.StringifyRangeOf(r.GetStartKey(), r.GetEndKey()))
 }
 
+// checkpointSelection belongs to a single tick. It combines minimum and polling
+// selection in the same traversal; it is not an index or a cross-tick cache.
+type checkpointSelection struct {
+	threshold uint64
+	minimum   spans.Valued
+	targets   []spans.Valued
+	valid     bool
+}
+
+// scan must run under checkpointsMu. Only selected ranges and the final
+// minimum are copied; borrowed record pointers never leave the locked scan.
+func (s *checkpointSelection) scan(tree *spans.ValuedFull, resolveThreshold uint64) []spans.Valued {
+	s.minimum, s.targets, s.valid = spans.Valued{}, nil, false
+	var minimum *spans.Valued
+	var resolveTargets []spans.Valued
+	tree.TraverseRef(func(v *spans.Valued) bool {
+		if minimum == nil || v.Value < minimum.Value {
+			minimum = v
+		}
+		if v.Value < s.threshold {
+			s.targets = append(s.targets, *v)
+		}
+		// Poll a new range for its first checkpoint before scanning it for locks.
+		if v.Value != 0 && v.Value < resolveThreshold {
+			resolveTargets = append(resolveTargets, *v)
+		}
+		return true
+	})
+	if minimum != nil {
+		s.minimum, s.valid = *minimum, true
+	}
+	return resolveTargets
+}
+
 func (c *CheckpointAdvancer) CalculateGlobalCheckpointLight(ctx context.Context,
 	threshold time.Duration) (spans.Valued, error) {
-	var targets []spans.Valued
-	var minValue spans.Valued
-	thresholdTso := tsoBefore(threshold)
-	c.WithCheckpoints(func(vsf *spans.ValueSortedFull) {
-		vsf.TraverseValuesLessThan(thresholdTso, func(v spans.Valued) bool {
-			targets = append(targets, v)
-			return true
+	return c.calculateGlobalCheckpointLight(ctx, &checkpointSelection{threshold: tsoBefore(threshold)})
+}
+
+func (c *CheckpointAdvancer) calculateGlobalCheckpointLight(ctx context.Context,
+	selection *checkpointSelection) (spans.Valued, error) {
+	if !selection.valid {
+		c.WithCheckpoints(func(vsf *spans.ValuedFull) {
+			selection.scan(vsf, 0)
 		})
-		minValue = vsf.Min()
-	})
+	}
+	minValue, targets, thresholdTso := selection.minimum, selection.targets, selection.threshold
 	sctx, cancel := context.WithTimeout(ctx, time.Second)
 	// Always fetch the hint and update the metrics.
 	hint := c.fetchRegionHint(sctx, minValue.Key.StartKey)
@@ -408,7 +581,7 @@ func (c *CheckpointAdvancer) StartTaskListener(ctx context.Context) {
 	}()
 }
 
-func (c *CheckpointAdvancer) setCheckpoints(cps *spans.ValueSortedFull) {
+func (c *CheckpointAdvancer) setCheckpoints(cps *spans.ValuedFull) {
 	c.checkpointsMu.Lock()
 	c.checkpoints = cps
 	c.checkpointsMu.Unlock()
@@ -420,9 +593,10 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 	switch e.Type {
 	case EventAdd:
 		utils.LogBackupTaskCountInc()
+		c.closeGlobalCheckpointStorage()
 		c.task = e.Info
 		c.taskRange = spans.Collapse(len(e.Ranges), func(i int) kv.KeyRange { return e.Ranges[i] })
-		c.setCheckpoints(spans.Sorted(spans.NewFullWith(e.Ranges, 0)))
+		c.setCheckpoints(spans.NewFullWith(e.Ranges, 0))
 		globalCheckpointTs, err := c.env.GetGlobalCheckpointForTask(ctx, e.Name)
 		if err != nil {
 			// ignore the error, just log it
@@ -433,7 +607,7 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 		}
 		log.Info("get global checkpoint", zap.Uint64("checkpoint", globalCheckpointTs))
 		c.lastCheckpoint = newCheckpointWithTS(globalCheckpointTs)
-		p, err := c.env.BlockGCUntil(ctx, globalCheckpointTs-1)
+		p, err := c.env.BlockGCUntil(ctx, c.lastCheckpoint.safeTS())
 		if err != nil {
 			log.Warn("failed to upload service GC safepoint, skipping.", logutil.ShortError(err))
 		}
@@ -441,6 +615,7 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 			zap.Stringer("ranges", logutil.StringifyKeys(c.taskRange)), zap.Uint64("current-checkpoint", p))
 	case EventDel:
 		utils.LogBackupTaskCountDec()
+		c.closeGlobalCheckpointStorage()
 		c.task = nil
 		c.isPaused.Store(false)
 		c.taskRange = nil
@@ -457,6 +632,7 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 			log.Warn("failed to remove service GC safepoint", logutil.ShortError(err))
 		}
 		metrics.LastCheckpoint.DeleteLabelValues(e.Name)
+		metrics.ExternalStorageCheckpoint.DeleteLabelValues(e.Name)
 	case EventPause:
 		if c.task.GetName() == e.Name {
 			c.isPaused.Store(true)
@@ -484,7 +660,6 @@ func (c *CheckpointAdvancer) setCheckpoint(s spans.Valued) bool {
 		return false
 	}
 	c.UpdateLastCheckpoint(cp)
-	metrics.LastCheckpoint.WithLabelValues(c.task.GetName()).Set(float64(c.lastCheckpoint.TS))
 	return true
 }
 
@@ -510,13 +685,18 @@ func (c *CheckpointAdvancer) advanceCheckpointBy(ctx context.Context,
 func (c *CheckpointAdvancer) stopSubscriber() {
 	c.subscriberMu.Lock()
 	defer c.subscriberMu.Unlock()
-	c.subscriber.Drop()
-	c.subscriber = nil
+	if c.subscriber != nil {
+		c.subscriber.Drop()
+		c.subscriber = nil
+	}
 }
 
 func (c *CheckpointAdvancer) SpawnSubscriptionHandler(ctx context.Context) {
 	c.subscriberMu.Lock()
 	defer c.subscriberMu.Unlock()
+	if c.subscriber != nil {
+		c.subscriber.Drop()
+	}
 	c.subscriber = NewSubscriber(c.env, c.env, WithMasterContext(ctx))
 	es := c.subscriber.Events()
 	log.Info("Subscription handler spawned.", zap.String("category", "log backup subscription manager"))
@@ -527,22 +707,25 @@ func (c *CheckpointAdvancer) SpawnSubscriptionHandler(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case event, ok := <-es:
+			case batch, ok := <-es:
 				if !ok {
 					return
 				}
-				failpoint.Inject("subscription-handler-loop", func() {})
-				c.WithCheckpoints(func(vsf *spans.ValueSortedFull) {
-					if vsf == nil {
-						log.Warn("Span tree not found, perhaps stale event of removed tasks.",
-							zap.String("category", "log backup subscription manager"))
+				// Keep one checkpoint lock per event so ticks can run between updates.
+				for _, event := range batch {
+					if ctx.Err() != nil {
 						return
 					}
-					log.Debug("Accepting region flush event.",
-						zap.Stringer("range", logutil.StringifyRange(event.Key)),
-						zap.Uint64("checkpoint", event.Value))
-					vsf.Merge(event)
-				})
+					failpoint.Inject("subscription-handler-loop", func() {})
+					c.WithCheckpoints(func(vsf *spans.ValuedFull) {
+						if vsf == nil {
+							log.Warn("Span tree not found, perhaps stale event of removed tasks.",
+								zap.String("category", "log backup subscription manager"))
+							return
+						}
+						vsf.Merge(event)
+					})
+				}
 			}
 		}
 	}()
@@ -590,13 +773,91 @@ func (c *CheckpointAdvancer) isCheckpointLagged(ctx context.Context) (bool, erro
 	return false, nil
 }
 
+func (c *CheckpointAdvancer) closeGlobalCheckpointStorage() {
+	if c.checkpointStorage != nil {
+		c.checkpointStorage.Close()
+		c.checkpointStorage = nil
+	}
+	c.lastExternalStorageCheckpoint = 0
+}
+
+func (c *CheckpointAdvancer) getGlobalCheckpointStorage(ctx context.Context) (storage.ExternalStorage, error) {
+	if c.task == nil || c.task.GetStorage() == nil {
+		return nil, nil
+	}
+	if c.checkpointStorage != nil {
+		return c.checkpointStorage, nil
+	}
+
+	storage, err := createGlobalCheckpointStorage(ctx, c.task.GetStorage(), nil)
+	if err != nil {
+		return nil, errors.Annotate(err, "failed to create external storage for global checkpoint")
+	}
+	c.checkpointStorage = storage
+	return storage, nil
+}
+
+func (c *CheckpointAdvancer) writeGlobalCheckpointToStorage(ctx context.Context, checkpoint uint64) error {
+	storage, err := c.getGlobalCheckpointStorage(ctx)
+	if err != nil {
+		return err
+	}
+	if storage == nil {
+		return nil
+	}
+	data := make([]byte, 8)
+	binary.LittleEndian.PutUint64(data, checkpoint)
+	fileName := path.Join(streamBackupGlobalCheckpointPrefix, globalCheckpointFileName)
+	if err := storage.WriteFile(ctx, fileName, data); err != nil {
+		return errors.Annotate(err, "failed to write global checkpoint to external storage")
+	}
+	c.lastExternalStorageCheckpoint = checkpoint
+	metrics.ExternalStorageCheckpoint.WithLabelValues(c.task.Name).Set(float64(checkpoint))
+	log.Info("uploaded global checkpoint to external storage",
+		zap.String("category", "log backup advancer"),
+		zap.Uint64("checkpoint", checkpoint),
+		zap.String("file", fileName))
+	return nil
+}
+
+func (c *CheckpointAdvancer) tryWriteGlobalCheckpointToStorage(ctx context.Context) {
+	if c.task == nil || c.task.GetStorage() == nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, c.Config().TickTimeout())
+	defer cancel()
+	globalCheckpoint, err := c.env.GetGlobalCheckpointForTask(writeCtx, c.task.Name)
+	if err != nil {
+		log.Warn("failed to get uploaded global checkpoint, skip uploading to external storage",
+			zap.String("category", "log backup advancer"), logutil.ShortError(err))
+		return
+	}
+	if globalCheckpoint <= c.lastExternalStorageCheckpoint {
+		return
+	}
+	if err := c.writeGlobalCheckpointToStorage(writeCtx, globalCheckpoint); err != nil {
+		log.Warn("failed to upload global checkpoint to external storage, skip it",
+			zap.String("category", "log backup advancer"), logutil.ShortError(err))
+	}
+}
+
 func (c *CheckpointAdvancer) importantTick(ctx context.Context) error {
 	c.checkpointsMu.Lock()
-	c.setCheckpoint(c.checkpoints.Min())
+	var minimum *spans.Valued
+	c.checkpoints.TraverseRef(func(v *spans.Valued) bool {
+		if minimum == nil || v.Value < minimum.Value {
+			minimum = v
+		}
+		return true
+	})
+	if minimum != nil {
+		c.setCheckpoint(*minimum)
+	}
 	c.checkpointsMu.Unlock()
 	if err := c.env.UploadV3GlobalCheckpointForTask(ctx, c.task.Name, c.lastCheckpoint.TS); err != nil {
 		return errors.Annotate(err, "failed to upload global checkpoint")
 	}
+	defer func() { c.tryWriteGlobalCheckpointToStorage(ctx) }()
 	isLagged, err := c.isCheckpointLagged(ctx)
 	if err != nil {
 		// ignore the error, just log it
@@ -627,38 +888,103 @@ func (c *CheckpointAdvancer) importantTick(ctx context.Context) error {
 }
 
 func (c *CheckpointAdvancer) optionalTick(cx context.Context) error {
-	// lastCheckpoint is not increased too long enough.
-	// assume the cluster has expired locks for whatever reasons.
-	var targets []spans.Valued
-	if c.lastCheckpoint != nil && c.lastCheckpoint.needResolveLocks() && c.inResolvingLock.CompareAndSwap(false, true) {
-		c.WithCheckpoints(func(vsf *spans.ValueSortedFull) {
-			// when get locks here. assume these locks are not belong to same txn,
-			// but these locks' start ts are close to 1 minute. try resolve these locks at one time
-			vsf.TraverseValuesLessThan(tsoAfter(c.lastCheckpoint.TS, time.Minute), func(v spans.Valued) bool {
-				targets = append(targets, v)
-				return true
-			})
-		})
-		if len(targets) != 0 {
-			log.Info("Advancer starts to resolve locks", zap.Int("targets", len(targets)))
-			// use new context here to avoid timeout
-			ctx := context.Background()
-			c.asyncResolveLocksForRanges(ctx, targets)
-		} else {
-			// don't forget set state back
-			c.inResolvingLock.Store(false)
-		}
-	}
-	threshold := c.Config().GetDefaultStartPollThreshold()
+	selection := checkpointSelection{threshold: tsoBefore(c.getDefaultStartPollThreshold())}
+	c.tryResolveLocksForCheckpoint(cx, &selection)
+
 	if err := c.subscribeTick(cx); err != nil {
 		log.Warn("Subscriber meet error, would polling the checkpoint.", zap.String("category", "log backup advancer"),
 			logutil.ShortError(err))
-		threshold = c.Config().GetSubscriberErrorStartPollThreshold()
+		// A shorter polling threshold needs a new selection. The resolver's
+		// earlier snapshot did not collect these additional ranges.
+		selection = checkpointSelection{threshold: tsoBefore(c.getSubscriberErrorStartPollThreshold())}
 	}
 
 	return c.advanceCheckpointBy(cx, func(cx context.Context) (spans.Valued, error) {
-		return c.CalculateGlobalCheckpointLight(cx, threshold)
+		return c.calculateGlobalCheckpointLight(cx, &selection)
 	})
+}
+
+func (c *CheckpointAdvancer) tryResolveLocksForCheckpoint(ctx context.Context, selection *checkpointSelection) {
+	// lastCheckpoint is not increased for long enough.
+	// assume the cluster has expired locks for whatever reasons.
+	resolveLockInterval := c.getResolveLockInterval()
+	checkpointToResolve := c.checkpointToResolve(resolveLockInterval)
+	if checkpointToResolve == nil ||
+		!c.inResolvingLock.CompareAndSwap(false, true) {
+		return
+	}
+	currentTS, err := c.env.FetchCurrentTS(ctx)
+	if err != nil {
+		log.Warn("failed to fetch current timestamp for resolving locks",
+			zap.Duration("resolve-lock-interval", resolveLockInterval),
+			logutil.ShortError(err))
+		c.inResolvingLock.Store(false)
+		return
+	}
+	maxVersion := resolveLockTargetUpperBound(checkpointToResolve.TS, resolveLockInterval, currentTS)
+	if maxVersion <= checkpointToResolve.TS {
+		log.Info("skip resolving locks because maxVersion is not greater than checkpoint",
+			zap.Uint64("checkpoint", checkpointToResolve.TS),
+			zap.Uint64("current-ts", currentTS),
+			zap.Duration("resolve-lock-interval", resolveLockInterval),
+			zap.Uint64("max-version", maxVersion))
+		c.inResolvingLock.Store(false)
+		return
+	}
+	retryLowerBound, retryLowerBoundValid := resolveLockRetryLowerBound(checkpointToResolve.TS, maxVersion)
+	targets := c.resolveLockTargetsForCheckpoint(checkpointToResolve, maxVersion, selection)
+	if len(targets) != 0 {
+		// use new context here to avoid timeout
+		ctx := logutil.ContextWithField(context.Background(),
+			zap.String("category", "advancer"),
+			logutil.Key("StartKey", checkpointToResolve.StartKey),
+			logutil.Key("EndKey", checkpointToResolve.EndKey),
+			zap.Uint64("checkpoint", checkpointToResolve.TS),
+			zap.Uint64("current-ts", currentTS),
+			zap.Duration("resolve-lock-interval", resolveLockInterval),
+			zap.Uint64("max-version", maxVersion),
+			zap.Uint64("retry-lower-bound", retryLowerBound),
+			zap.Bool("retry-lower-bound-valid", retryLowerBoundValid),
+			zap.Int("targets", len(targets)),
+		)
+		logutil.CL(ctx).Info("Advancer starts to resolve locks")
+		c.asyncResolveLocksForRanges(ctx, targets, checkpointToResolve,
+			maxVersion, retryLowerBound, retryLowerBoundValid)
+	} else {
+		// don't forget set state back
+		c.inResolvingLock.Store(false)
+	}
+}
+
+func (c *CheckpointAdvancer) checkpointToResolve(resolveLockInterval time.Duration) *checkpoint {
+	c.lastCheckpointMu.Lock()
+	defer c.lastCheckpointMu.Unlock()
+	if c.lastCheckpoint == nil || !c.lastCheckpoint.needResolveLocks(resolveLockInterval) {
+		return nil
+	}
+	return c.lastCheckpoint
+}
+
+func (c *CheckpointAdvancer) resolveLockTargetsForCheckpoint(
+	checkpointToResolve *checkpoint,
+	upperBound uint64,
+	selection *checkpointSelection,
+) []spans.Valued {
+	if selection == nil {
+		selection = &checkpointSelection{}
+	}
+	var targets []spans.Valued
+	c.WithCheckpoints(func(vsf *spans.ValuedFull) {
+		if vsf == nil {
+			return
+		}
+		targets = selection.scan(vsf, upperBound)
+	})
+	// A lagging range may still need its locks resolved to catch up to the persisted checkpoint.
+	if !selection.valid || selection.minimum.Value > checkpointToResolve.TS {
+		return nil
+	}
+	return targets
 }
 
 func (c *CheckpointAdvancer) tick(ctx context.Context) error {
@@ -688,22 +1014,87 @@ func (c *CheckpointAdvancer) tick(ctx context.Context) error {
 	return errs
 }
 
-func (c *CheckpointAdvancer) asyncResolveLocksForRanges(ctx context.Context, targets []spans.Valued) {
+func resolveLockTargetUpperBound(checkpointTS uint64, resolveLockInterval time.Duration, currentTS uint64) uint64 {
+	if resolveLockInterval <= 0 {
+		return tsoAfter(checkpointTS, resolveLockRetryLowerBoundLag)
+	}
+	return tsoBeforeFromTS(currentTS, 2*resolveLockInterval)
+}
+
+func resolveLockRetryLowerBound(checkpointTS uint64, maxVersion uint64) (uint64, bool) {
+	lowerBound := tsoAfter(checkpointTS, resolveLockRetryLowerBoundLag)
+	return lowerBound, lowerBound > checkpointTS && lowerBound < maxVersion
+}
+
+func isScanLockLockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errMsg := err.Error()
+	return strings.Contains(errMsg, "unexpected scanlock error") &&
+		strings.Contains(errMsg, "locked")
+}
+
+func lowerResolveLockMaxVersion(maxVersion uint64, lowerBound uint64) (uint64, bool) {
+	if maxVersion <= lowerBound || maxVersion-lowerBound <= 1 {
+		return 0, false
+	}
+	// Lower inside the retry window instead of subtracting a fixed duration, so
+	// a large lag can move away from newer memory locks quickly.
+	return lowerBound + (maxVersion-lowerBound)/2, true
+}
+
+func resolveLocksForRangeWithMaxVersionRetry(
+	ctx context.Context,
+	resolver tikv.RegionLockResolver,
+	maxVersion uint64,
+	retryLowerBound uint64,
+	retryLowerBoundValid bool,
+	startKey []byte,
+	endKey []byte,
+) (rangetask.TaskStat, error) {
+	currentMaxVersion := maxVersion
+	for retry := 0; ; retry++ {
+		stat, err := tikv.ResolveLocksForRange(
+			ctx, resolver, currentMaxVersion, startKey, endKey, tikv.NewGcResolveLockMaxBackoffer, tikv.GCScanLockLimit)
+		if err == nil || !isScanLockLockedError(err) || retry >= resolveLockMaxVersionMaxRetry {
+			return stat, err
+		}
+		if !retryLowerBoundValid {
+			return stat, err
+		}
+		nextMaxVersion, ok := lowerResolveLockMaxVersion(currentMaxVersion, retryLowerBound)
+		if !ok {
+			return stat, err
+		}
+		logutil.CL(ctx).Warn("retry resolving locks with lower maxVersion due to ScanLock locked error",
+			zap.Uint64("current-max-version", currentMaxVersion),
+			zap.Uint64("next-max-version", nextMaxVersion),
+			logutil.ShortError(err))
+		currentMaxVersion = nextMaxVersion
+	}
+}
+
+func (c *CheckpointAdvancer) asyncResolveLocksForRanges(
+	ctx context.Context,
+	targets []spans.Valued,
+	checkpointToResolve *checkpoint,
+	maxVersion uint64,
+	retryLowerBound uint64,
+	retryLowerBoundValid bool,
+) {
 	// run in another goroutine
 	// do not block main tick here
 	go func() {
 		failpoint.Inject("AsyncResolveLocks", func() {})
-		maxTs := uint64(0)
-		for _, t := range targets {
-			maxTs = max(maxTs, t.Value)
-		}
 		handler := func(ctx context.Context, r tikvstore.KeyRange) (rangetask.TaskStat, error) {
 			// we will scan all locks and try to resolve them by check txn status.
-			return tikv.ResolveLocksForRange(
-				ctx, c.env, maxTs+1, r.StartKey, r.EndKey, tikv.NewGcResolveLockMaxBackoffer, tikv.GCScanLockLimit)
+			return resolveLocksForRangeWithMaxVersionRetry(
+				ctx, c.env, maxVersion, retryLowerBound, retryLowerBoundValid, r.StartKey, r.EndKey)
 		}
 		workerPool := util.NewWorkerPool(uint(config.DefaultMaxConcurrencyAdvance), "advancer resolve locks")
 		var wg sync.WaitGroup
+		var meetError atomic.Bool
 		for _, r := range targets {
 			targetRange := r
 			wg.Add(1)
@@ -718,23 +1109,27 @@ func (c *CheckpointAdvancer) asyncResolveLocksForRanges(ctx context.Context, tar
 				err := runner.RunOnRange(ctx, targetRange.Key.StartKey, targetRange.Key.EndKey)
 				if err != nil {
 					// wait for next tick
-					log.Warn("resolve locks failed, wait for next tick", zap.String("category", "advancer"),
-						zap.String("uuid", "log backup advancer"),
-						zap.Error(err))
+					meetError.Store(true)
+					logutil.CL(ctx).Warn("resolve locks failed, wait for next tick", zap.Error(err))
 				}
 			})
 		}
 		wg.Wait()
-		log.Info("finish resolve locks for checkpoint", zap.String("category", "advancer"),
-			zap.String("uuid", "log backup advancer"),
-			logutil.Key("StartKey", c.lastCheckpoint.StartKey),
-			logutil.Key("EndKey", c.lastCheckpoint.EndKey),
-			zap.Int("targets", len(targets)))
-		c.lastCheckpointMu.Lock()
-		c.lastCheckpoint.resolveLockTime = time.Now()
-		c.lastCheckpointMu.Unlock()
+		logutil.CL(ctx).Info("finish resolve locks for checkpoint")
+		c.updateResolveLockTimeAfterResolving(checkpointToResolve, meetError.Load())
 		c.inResolvingLock.Store(false)
 	}()
+}
+
+func (c *CheckpointAdvancer) updateResolveLockTimeAfterResolving(checkpointToResolve *checkpoint, meetError bool) {
+	if meetError {
+		return
+	}
+	c.lastCheckpointMu.Lock()
+	defer c.lastCheckpointMu.Unlock()
+	if c.lastCheckpoint != nil && c.lastCheckpoint.equal(checkpointToResolve) {
+		c.lastCheckpoint.resolveLockTime = time.Now()
+	}
 }
 
 func (c *CheckpointAdvancer) TEST_registerCallbackForSubscriptions(f func()) int {
