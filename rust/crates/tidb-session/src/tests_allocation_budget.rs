@@ -338,7 +338,7 @@ fn statements_stay_within_their_allocation_budgets() {
         ("select c1 from t where id = 3", budget((281, 35_200), (317, 43_400))),
         ("select * from t where id = 3", budget((332, 51_400), (370, 60_600))),
         ("select c1 from t where c2 = 3", budget((1026, 244_400), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1650, 388_800), (1738, 398_800))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1647, 388_800), (1738, 398_800))),
         ("select * from w where id = 1", budget((795, 199_500), (833, 215_800))),
     ];
     let mut report = String::new();
@@ -361,7 +361,7 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((458, 86_600), (768, 171_600)),
+            budget((453, 86_600), (768, 171_600)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {

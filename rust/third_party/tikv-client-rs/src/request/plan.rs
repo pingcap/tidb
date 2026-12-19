@@ -1304,12 +1304,13 @@ where
 /// Retry state used by multi-region plans. The legacy [`Backoff`] remains the
 /// public default; source-owned paths such as RawKV can opt into the
 /// cumulative `RetryBackoffer` state instead.
-#[async_trait]
 pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
     /// Wait for a source retry class. `Ok(false)` means the legacy retry
     /// strategy is exhausted and the caller should return its triggering
     /// error unchanged.
-    async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool>;
+    // Native async methods (not `async_trait`): a call is not a boxed
+    // future, and every request calls several of them.
+    fn backoff(&mut self, config: RetryConfig, reason: String) -> impl std::future::Future<Output = Result<bool>> + Send;
 
     /// Create a child retry state for a concurrently dispatched request. The
     /// cancellation handle is shared by descendant children. RawKV uses a
@@ -1336,7 +1337,9 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
     }
 
     /// Publish the completed operation's selected retry history.
-    async fn record_stats(&self) {}
+    fn record_stats(&self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
 
     /// Multi-region source owners regroup their remaining keys after
     /// `RegionRequestSender` returns a terminal region error. A one-region
@@ -1360,8 +1363,8 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
 
     /// client-go `Backoffer.CheckKilled`: the query's kill signal and its
     /// `KillSignalHandler`. Legacy strategies carry neither.
-    async fn check_killed(&self) -> Result<()> {
-        Ok(())
+    fn check_killed(&self) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Shared snapshot retry owner, when region and lock retries charge one
@@ -1372,12 +1375,11 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
 
     /// client-go `bo.GetCtx()`'s span slot, for states backed by a
     /// client-go Backoffer.
-    async fn client_span_slot(&self) -> Option<crate::trace::BoSpanSlot> {
-        None
+    fn client_span_slot(&self) -> impl std::future::Future<Output = Option<crate::trace::BoSpanSlot>> + Send {
+        async { None }
     }
 }
 
-#[async_trait]
 impl RegionRetryState for Backoff {
     async fn backoff(&mut self, _config: RetryConfig, _reason: String) -> Result<bool> {
         match self.next_delay_duration() {
@@ -1463,7 +1465,6 @@ impl SnapshotRegionBackoff {
     }
 }
 
-#[async_trait]
 impl RegionRetryState for SnapshotRegionBackoff {
     async fn check_killed(&self) -> Result<()> {
         self.backoff.lock().await.check_killed().map_err(Error::from)
@@ -1686,7 +1687,6 @@ impl SnapshotLockBackoff {
     }
 }
 
-#[async_trait]
 impl RegionRetryState for RetryBackoffer {
     async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
         RetryBackoffer::backoff(self, config, reason)
@@ -1751,7 +1751,6 @@ impl SenderBackoffer {
     }
 }
 
-#[async_trait]
 impl RegionRetryState for SenderBackoffer {
     async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
         let mut owner = self.owner.lock().await;
@@ -7144,7 +7143,6 @@ mod test {
         merges: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl RegionRetryState for RecordingRetryState {
         async fn backoff(&mut self, _config: RetryConfig, _reason: String) -> Result<bool> {
             Ok(true)
@@ -7175,7 +7173,6 @@ mod test {
         backoff_completed: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl RegionRetryState for CancellationProbeRetryState {
         async fn backoff(&mut self, _config: RetryConfig, _reason: String) -> Result<bool> {
             tokio::select! {
