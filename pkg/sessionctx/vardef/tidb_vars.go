@@ -516,6 +516,12 @@ const (
 	// TiDBEnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
 	TiDBEnableAdaptiveLimitScan = "tidb_enable_adaptive_limit_scan"
 
+	// TiDBEnableAdaptivePlan lets an operator whose cost depends on an uncertain estimate
+	// carry a second way to produce its result and move to it at run time: an index join
+	// or an ordered index lookup starts a helper scan and can use its result instead of
+	// the per-row lookups, or fall back to a filter-first plan.
+	TiDBEnableAdaptivePlan = "tidb_enable_adaptive_plan"
+
 	// TiDBIndexSerialScanConcurrency is used for controlling the concurrency of index scan operation
 	// when we need to keep the data output order the same as the order of index data.
 	// Deprecated: Use tidb_executor_concurrency for sequential scans and tidb_analyze_distsql_scan_concurrency for ANALYZE.
@@ -1565,6 +1571,7 @@ const (
 	DefIndexLookupConcurrency           = ConcurrencyUnset
 	DefIndexLookupJoinConcurrency       = ConcurrencyUnset
 	DefTiDBEnableAdaptiveLimitScan      = false
+	DefTiDBEnableAdaptivePlan           = false
 	DefTiDBAnalyzeSampledNDVThreshold   = 0
 	DefIndexSerialScanConcurrency       = 1
 	DefIndexJoinBatchSize               = 25000
