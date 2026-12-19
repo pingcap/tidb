@@ -1381,19 +1381,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         digits.parse::<usize>().unwrap_or(usize::MAX),
                         digits.to_string(),
                     )),
-                    Expr::ParamMarker {
-                        value: Some(value), ..
-                    } => match value.downcast_ref::<tidb_datatype::Datum>() {
-                        Some(tidb_datatype::Datum::Int(value)) if *value >= 0 => Some((
-                            usize::try_from(*value).unwrap_or(usize::MAX),
-                            "?".to_owned(),
-                        )),
-                        Some(tidb_datatype::Datum::UInt(value)) => Some((
-                            usize::try_from(*value).unwrap_or(usize::MAX),
-                            "?".to_owned(),
-                        )),
-                        _ => None,
-                    },
+                    Expr::ParamMarker { state, .. } => state.read(|state| {
+                        match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
+                            Some(tidb_datatype::Datum::Int(value)) if *value >= 0 => Some((
+                                usize::try_from(*value).unwrap_or(usize::MAX),
+                                "?".to_owned(),
+                            )),
+                            Some(tidb_datatype::Datum::UInt(value)) => Some((
+                                usize::try_from(*value).unwrap_or(usize::MAX),
+                                "?".to_owned(),
+                            )),
+                            _ => None,
+                        }
+                    }),
                     _ => None,
                 };
                 let resolved = match position {

@@ -1043,8 +1043,7 @@ mod limit_bound_tests {
         let marker = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: true,
-            value: Some(tidb_ast::ParamValue::new(Datum::Int(7))),
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(7))),
             projection_offset: 0,
         };
         assert_eq!(eval_limit_bound(&marker).unwrap(), 7);
@@ -1055,16 +1054,14 @@ mod limit_bound_tests {
         let unbound = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: false,
-            value: None,
+            state: tidb_ast::ParamSlot::default(),
             projection_offset: 0,
         };
         assert!(eval_limit_bound(&unbound).is_err());
         let negative = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: true,
-            value: Some(tidb_ast::ParamValue::new(Datum::Int(-1))),
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(-1))),
             projection_offset: 0,
         };
         assert!(eval_limit_bound(&negative).is_err());

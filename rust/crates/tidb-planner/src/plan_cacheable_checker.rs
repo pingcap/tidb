@@ -1323,8 +1323,7 @@ impl Walk<'_> {
         *expr = Expr::ParamMarker {
             offset: 0,
             order: self.params.len() - 1,
-            in_execute: false,
-            value: None,
+            state: tidb_ast::ParamSlot::default(),
             projection_offset: 0,
         };
         Ok(())

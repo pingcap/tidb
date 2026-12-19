@@ -3588,3 +3588,33 @@ fn cached_statements_bind_each_executions_values_in_marker_order() {
     let error = session.execute_prepared_stmt(&select, &[V(1)]).unwrap_err().to_mysql_error();
     assert_eq!(error.code, 8112, "{error:?}");
 }
+
+/// Go sets a cached statement's markers through `PlanCacheStmt.Params`,
+/// without walking the statement. Once a cached SELECT and a cached UPDATE
+/// have run, their executions bind with no marker walk, and each still
+/// reads its own values.
+#[test]
+fn cached_executions_bind_without_walking_the_statement() {
+    use tidb_param::PreparedValue::SignedLongLong as V;
+    let mut session = Session::new();
+    session.run("CREATE TABLE bind_walk (id INT PRIMARY KEY, c INT)").unwrap();
+    session.run("INSERT INTO bind_walk VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    let select = session.prepare_stmt("SELECT c FROM bind_walk WHERE id = ?").unwrap();
+    let update = session.prepare_stmt("UPDATE bind_walk SET c = c + ? WHERE id = ?").unwrap();
+    let selected = |session: &mut Session, id: i64| match session.execute_prepared_stmt(&select, &[V(id)]).unwrap() {
+        tidb_executor::StmtOutput::Rows { rows, .. } => {
+            rows.iter().map(|row| crate::tests_support::cell_text(&row[0])).collect::<Vec<_>>()
+        }
+        other => panic!("expected rows, got {other:?}"),
+    };
+    for id in 1..=3 {
+        selected(&mut session, id);
+        session.execute_prepared_stmt(&update, &[V(0), V(id)]).unwrap();
+    }
+    let walks = tidb_planner::plan_cache::marker_walks();
+    for id in 1..=3 {
+        session.execute_prepared_stmt(&update, &[V(id * 100), V(id)]).unwrap();
+        assert_eq!(selected(&mut session, id), vec![(id * 10 + id * 100).to_string()]);
+    }
+    assert_eq!(tidb_planner::plan_cache::marker_walks(), walks, "a cached execution walked its statement");
+}

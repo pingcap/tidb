@@ -6013,19 +6013,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             Expr::Int(digits) => digits
                 .parse()
                 .map_err(|_| PlanError::internal("Incorrect arguments to LIMIT")),
-            // Go `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-            Expr::ParamMarker {
-                in_execute: false, ..
-            } => Ok(0),
-            Expr::ParamMarker {
-                in_execute: true,
-                value: Some(value),
-                ..
-            } => match value.downcast_ref::<Datum>() {
-                Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-                Some(Datum::UInt(value)) => Ok(*value),
-                _ => Err(PlanError::internal("Incorrect arguments to LIMIT")),
-            },
+            Expr::ParamMarker { state, .. } => state.read(|state| {
+                // Go `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
+                if !state.in_execute {
+                    return Ok(0);
+                }
+                match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
+                    Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
+                    Some(Datum::UInt(value)) => Ok(*value),
+                    _ => Err(PlanError::internal("Incorrect arguments to LIMIT")),
+                }
+            }),
             _ => Err(PlanError::internal("Incorrect arguments to LIMIT")),
         }
     }

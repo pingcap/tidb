@@ -228,6 +228,113 @@ impl std::fmt::Debug for ParamValue {
     }
 }
 
+/// A marker's execute-time state, which Go `SetParameterValuesIntoSCtx` sets
+/// together on the `ParamMarkerExpr`: `InExecute` and the embedded
+/// `ValueExpr`'s datum.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParamState {
+    /// Whether an execute-time value has been installed.
+    pub in_execute: bool,
+    /// The current execution's value. Go keeps this on the marker's
+    /// embedded `ValueExpr`; retaining it lets physical planning build a
+    /// `Constant` that still remembers which parameter it came from.
+    pub value: Option<ParamValue>,
+}
+
+/// A marker's [`ParamState`] as a marker table holds it, to set the marker
+/// without walking its tree (Go `PlanCacheStmt.Params` holds pointers to the
+/// markers themselves).
+pub type ParamCell = std::sync::Arc<tidb_goruntime::sync::Mutex<ParamState>>;
+
+/// Where a marker keeps its [`ParamState`].
+///
+/// A parsed marker keeps it in its node. A tree that every execution binds
+/// again shares each marker's state with its marker table
+/// ([`Self::share`]), which then sets it with no walk. A clone takes the
+/// state's current value into a node of its own: a copy never shares a
+/// cell with the tree it was copied from, so two copies bound by two
+/// executions (or two sessions) each keep their own values.
+pub enum ParamSlot {
+    /// The state, in the node.
+    Owned(ParamState),
+    /// The state, shared with the marker table of the tree.
+    Shared(ParamCell),
+}
+
+impl ParamSlot {
+    /// A marker holding an execute-time value.
+    #[must_use]
+    pub fn bound(value: ParamValue) -> Self {
+        Self::Owned(ParamState {
+            in_execute: true,
+            value: Some(value),
+        })
+    }
+
+    /// Reads the state.
+    pub fn read<R>(&self, read: impl FnOnce(&ParamState) -> R) -> R {
+        match self {
+            Self::Owned(state) => read(state),
+            Self::Shared(cell) => read(&cell.lock().expect("parameter cell lock is never poisoned")),
+        }
+    }
+
+    /// Whether an execute-time value has been installed.
+    #[must_use]
+    pub fn in_execute(&self) -> bool {
+        self.read(|state| state.in_execute)
+    }
+
+    /// Changes the state.
+    pub fn write<R>(&mut self, write: impl FnOnce(&mut ParamState) -> R) -> R {
+        match self {
+            Self::Owned(state) => write(state),
+            Self::Shared(cell) => write(&mut cell.lock().expect("parameter cell lock is never poisoned")),
+        }
+    }
+
+    /// The state's cell, shared with this node from now on.
+    pub fn share(&mut self) -> ParamCell {
+        if let Self::Owned(state) = self {
+            *self = Self::Shared(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(std::mem::take(state))));
+        }
+        match self {
+            Self::Shared(cell) => std::sync::Arc::clone(cell),
+            Self::Owned(_) => unreachable!("an owned state was just shared"),
+        }
+    }
+}
+
+impl Default for ParamSlot {
+    fn default() -> Self {
+        Self::Owned(ParamState::default())
+    }
+}
+
+/// A copy owns its state (see [`ParamSlot`]).
+impl Clone for ParamSlot {
+    fn clone(&self) -> Self {
+        Self::Owned(self.read(ParamState::clone))
+    }
+}
+
+impl PartialEq for ParamSlot {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Self::Shared(left), Self::Shared(right)) = (self, other) {
+            if std::sync::Arc::ptr_eq(left, right) {
+                return true;
+            }
+        }
+        self.read(|left| other.read(|right| left == right))
+    }
+}
+
+impl std::fmt::Debug for ParamSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.read(|state| state.fmt(f))
+    }
+}
+
 /// See [`Expr::Value`]: the datum (as a [`ParamValue`], which the AST does
 /// not interpret) and its restored SQL text, Go `ValueExpr.Restore`.
 #[derive(Debug, Clone, PartialEq)]
@@ -258,12 +365,8 @@ pub enum Expr {
         offset: usize,
         /// Zero-based, statement-local marker order.
         order: usize,
-        /// Whether an execute-time value has been installed.
-        in_execute: bool,
-        /// The current execution's value. Go keeps this on the marker's
-        /// embedded `ValueExpr`; retaining it lets physical planning build a
-        /// `Constant` that still remembers which parameter it came from.
-        value: Option<ParamValue>,
+        /// Whether an execute-time value has been installed, and which.
+        state: ParamSlot,
         /// Projection offset used by positional-expression lowering.
         /// The Go driver's embedded zero-value `ValueExpr` initializes this to 0.
         projection_offset: isize,
@@ -1302,11 +1405,10 @@ impl crate::Visitable for Expr {
             Self::ParamMarker {
                 offset,
                 order,
-                in_execute,
-                value,
+                state,
                 projection_offset,
             } => {
-                let _ = (offset, order, in_execute, value, projection_offset);
+                let _ = (offset, order, state, projection_offset);
             }
             Self::Int(field_0) => {
                 let _ = field_0;
@@ -1793,11 +1895,10 @@ impl crate::Visitable for Expr {
             Self::ParamMarker {
                 offset,
                 order,
-                in_execute,
-                value,
+                state,
                 projection_offset,
             } => {
-                let _ = (offset, order, in_execute, value, projection_offset);
+                let _ = (offset, order, state, projection_offset);
             }
             Self::Int(field_0) => {
                 let _ = field_0;

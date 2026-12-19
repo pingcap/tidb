@@ -1651,18 +1651,20 @@ fn point_equal_pairs_visiting(
             // every other shape must resolve to a constant exactly as
             // [`get_name_value_pairs`] demands — anything needing evaluation
             // against a row is not a point-get key.
-            let (value, marker) = if let Expr::ParamMarker {
-                order,
-                in_execute,
-                value,
-                ..
-            } = unparenthesized(value_expr)
-            {
-                let value = value.as_ref().and_then(|value| value.downcast_ref::<Datum>());
-                let datum = match (params.get(*order), in_execute, value) {
-                    (Some(datum), _, _) => datum.clone(),
-                    (None, true, Some(datum)) => datum.clone(),
-                    _ => return false,
+            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = unparenthesized(value_expr) {
+                let datum = match params.get(*order) {
+                    Some(datum) => datum.clone(),
+                    None => match state.read(|state| {
+                        state
+                            .value
+                            .as_ref()
+                            .and_then(|value| value.downcast_ref::<Datum>())
+                            .filter(|_| state.in_execute)
+                            .cloned()
+                    }) {
+                        Some(datum) => datum,
+                        None => return false,
+                    },
                 };
                 (datum, Some(*order))
             } else {
@@ -2082,15 +2084,15 @@ pub fn eval_limit_bound(expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         tidb_ast::Expr::Int(text) => text
             .parse::<u64>()
             .map_err(|_| DriverError::unsupported("LIMIT bound must be a non-negative integer")),
-        tidb_ast::Expr::ParamMarker {
-            value: Some(value), ..
-        } => match value.downcast_ref::<Datum>() {
-            Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-            Some(Datum::UInt(value)) => Ok(*value),
-            _ => Err(DriverError::unsupported(
-                "LIMIT bound must be an integer literal",
-            )),
-        },
+        tidb_ast::Expr::ParamMarker { state, .. } => state.read(|state| {
+            match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
+                Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
+                Some(Datum::UInt(value)) => Ok(*value),
+                _ => Err(DriverError::unsupported(
+                    "LIMIT bound must be an integer literal",
+                )),
+            }
+        }),
         _ => Err(DriverError::unsupported(
             "LIMIT bound must be an integer literal",
         )),

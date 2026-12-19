@@ -1164,8 +1164,8 @@ impl Session {
                 if let crate::ReturnedStatement::Returned(tree) =
                     std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off)
                 {
-                    if let Some(kept) = &kept {
-                        kept.put_back(tree);
+                    if let Some((kept, params)) = kept {
+                        kept.put_back(tree, params);
                     }
                 }
                 let output = output?;
@@ -1214,19 +1214,23 @@ impl Session {
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
         parameters: &[tidb_datatype::Datum],
-    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn, Option<std::sync::Arc<CachedDmlPreprocess>>)> {
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn, Option<KeptDmlTree>)> {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
-                let mut walked = kept.tree();
-                if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
+                let (mut walked, params) = kept.tree();
+                let bound = match &params {
+                    Some(params) => params.bind(parameters),
+                    None => tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters),
+                };
+                if bound.is_ok() {
                     let scan = tidb_planner::preprocess::PreprocessorReturn {
                         table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
                         has_as_of: kept.has_as_of,
                         ignore_calc_found_rows: kept.ignore_calc_found_rows,
                         ..Default::default()
                     };
-                    return Some((walked, scan, kept.recyclable.then_some(kept)));
+                    return Some((walked, scan, kept.recyclable.then_some((kept, params))));
                 }
                 return None;
             }
@@ -1254,7 +1258,7 @@ impl Session {
                     spare: std::sync::Mutex::new(None),
                 });
                 slot.set(std::sync::Arc::clone(&entry));
-                kept = entry.recyclable.then_some(entry);
+                kept = entry.recyclable.then_some((entry, None));
             }
         }
         Some((walked, scan, kept))
@@ -3655,9 +3659,15 @@ struct CachedDmlPreprocess {
     recyclable: bool,
     /// The tree the last execution handed back, rebound by the next one
     /// instead of a copy of [`Self::walked`] (Go rebinds its one
-    /// `PlanCacheStmt.PreparedAst` in place).
-    spare: std::sync::Mutex<Option<Stmt>>,
+    /// `PlanCacheStmt.PreparedAst` in place), with its markers (Go
+    /// `PlanCacheStmt.Params`), which the rebind sets without a walk.
+    spare: std::sync::Mutex<Option<(Stmt, tidb_planner::plan_cache::PlanCacheParams)>>,
 }
+
+/// A cached DML execution's tree goes back to its entry
+/// ([`CachedDmlPreprocess::put_back`]) with its markers, when the bind
+/// collected them.
+type KeptDmlTree = (std::sync::Arc<CachedDmlPreprocess>, Option<tidb_planner::plan_cache::PlanCacheParams>);
 
 #[cfg(test)]
 thread_local! {
@@ -3670,21 +3680,30 @@ thread_local! {
 
 impl CachedDmlPreprocess {
     /// The tree an execution rebinds: the spare one, or a copy of the walked
-    /// one.
-    fn tree(&self) -> Stmt {
+    /// one; with its markers when the tree is kept for the next execution
+    /// (a copy bound once is bound by a walk).
+    fn tree(&self) -> (Stmt, Option<tidb_planner::plan_cache::PlanCacheParams>) {
         let recyclable = self.recyclable;
         #[cfg(test)]
         let recyclable = recyclable && REBIND_DML_TREES.with(std::cell::Cell::get);
         let spare = recyclable.then(|| self.spare.try_lock().ok()?.take()).flatten();
         #[cfg(test)]
         REBOUND_DML_TREES.with(|count| count.set(count.get() + u64::from(spare.is_some())));
-        spare.unwrap_or_else(|| self.walked.clone())
+        match spare {
+            Some((tree, params)) => (tree, Some(params)),
+            None => {
+                let mut tree = self.walked.clone();
+                let params = recyclable.then(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
+                (tree, params)
+            }
+        }
     }
 
-    /// Keeps an execution's tree for the next one.
-    fn put_back(&self, tree: Stmt) {
+    /// Keeps an execution's tree, and its markers, for the next one.
+    fn put_back(&self, mut tree: Stmt, params: Option<tidb_planner::plan_cache::PlanCacheParams>) {
         if let Ok(mut spare) = self.spare.try_lock() {
-            *spare = Some(tree);
+            let params = params.unwrap_or_else(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
+            *spare = Some((tree, params));
         }
     }
 }
