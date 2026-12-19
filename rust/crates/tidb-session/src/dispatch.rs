@@ -1321,11 +1321,9 @@ impl Session {
                     names.to_mut().push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
                 }
             }
-            self.record_mdl_named_tables(&names)?;
-            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
-            if !stmt.is_read_only(true) {
-                self.record_mdl_implicit_mlogs(&names)?;
-            }
+            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write
+            // also pins each written table's implicit MLog.
+            self.record_mdl_named_tables(&names, !stmt.is_read_only(true))?;
         }
         Ok(())
     }
@@ -1391,14 +1389,19 @@ impl Session {
             crate::MdlStatementLocks::Off
         };
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
-            return self.record_mdl_named_tables(names);
+            return self.record_mdl_named_tables(names, false);
         }
         Ok(false)
     }
 
     /// The preprocessor's half: each name the statement writes, as its own
     /// stored object.
-    fn record_mdl_named_tables(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+    ///
+    /// With `implicit_mlogs` (a statement that writes), each locked table's
+    /// implicit MLog is pinned after the named tables, as Go's
+    /// `tryLockMDLAndUpdateSchemaIfNecessary` does with the table it just
+    /// resolved (see [`Self::implicit_mlog_of`]).
+    fn record_mdl_named_tables(&mut self, names: &[(String, String)], implicit_mlogs: bool) -> Result<bool, DriverError> {
         let Some(sink) = self.mdl_related_tables.clone() else {
             return Ok(false);
         };
@@ -1420,6 +1423,7 @@ impl Session {
             }
         };
         let mut updated = false;
+        let mut mlogs = Vec::new();
         let mode = self.mdl_statement_locks;
         for (db, table) in names {
             let db = if db.is_empty() { &current_db } else { db };
@@ -1461,10 +1465,19 @@ impl Session {
                             .registry()
                             .transaction_related_table(process.id(), table_id);
                     }
+                    if let (true, Some(latest)) = (implicit_mlogs, &latest_info_schema) {
+                        if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {
+                            mlogs.push((db.to_owned(), mlog_name));
+                        }
+                    }
                 }
                 Some(None) => {}
                 None => sink.record_unresolved(),
             }
+        }
+        drop(catalog);
+        if !mlogs.is_empty() {
+            self.record_mdl_named_tables(&mlogs, false)?;
         }
         Ok(updated)
     }
@@ -1475,61 +1488,51 @@ impl Session {
     /// the schema protected by MDL until the transaction ends." A public
     /// base table's log, the transaction schema's or else the latest one's,
     /// goes through the same lock and schema update as a named table.
-    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
-        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
-            return Ok(());
+    ///
+    /// The base table is the one the lock just resolved (Go's `tbl`, which
+    /// the session catalog now holds: the transaction's table, or the latest
+    /// one swapped in at its first use), not a second lookup by name.
+    fn implicit_mlog_of(
+        catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+        latest: &dyn crate::LatestInfoSchema,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<String>, DriverError> {
+        let Some(tidb_infoschema::TableEntry::Kv(base)) = catalog.get_in(db, table) else {
+            return Ok(None);
         };
-        if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
-            return Ok(());
-        }
-        let latest = latest.latest();
-        let current_db = self.current_database().to_owned();
-        let mut mlogs = Vec::new();
-        {
-            let Ok(mut catalog) = self.lock_catalog() else {
-                return Ok(());
-            };
-            for (db, table) in names {
-                let db = if db.is_empty() { &current_db } else { db };
-                let Some((_, info)) = latest.table_info_by_name(db, table) else {
-                    continue;
-                };
-                let (mlog_id, base_name, base_id) = {
-                    let info = info.read();
-                    if info.state != tidb_model::SchemaState::PUBLIC {
-                        continue;
-                    }
-                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
-                    (mlog_id, info.name.original().to_owned(), info.id)
-                };
-                if mlog_id == 0 {
-                    continue;
-                }
-                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
-                let mlog_name = match catalog.table_by_id(mlog_id) {
-                    Some((_, mlog)) => name_of(mlog),
-                    None => {
-                        // "The base table may have been upgraded to include a
-                        // MLog that was created after this transaction's
-                        // original InfoSchema."
-                        let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
-                            return Err(DriverError::unsupported(format!(
-                                "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
-                            )));
-                        };
-                        let mlog_name = name_of(mlog);
-                        if let Some(entry) =
-                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
-                        {
-                            catalog.update_table_info(mlog_db, &mlog_name, entry);
-                        }
-                        mlog_name
-                    }
-                };
-                mlogs.push((db.to_owned(), mlog_name));
+        let meta = base.meta();
+        let (base_name, base_id, mlog_id) = {
+            let info = meta.read();
+            let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            if info.state != tidb_model::SchemaState::PUBLIC || mlog_id == 0 {
+                return Ok(None);
             }
-        }
-        self.record_mdl_named_tables(&mlogs).map(drop)
+            (info.name.original().to_owned(), info.id, mlog_id)
+        };
+        let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+        let mlog_name = match catalog.table_by_id(mlog_id) {
+            Some((_, mlog)) => name_of(mlog),
+            None => {
+                // "The base table may have been upgraded to include a
+                // MLog that was created after this transaction's
+                // original InfoSchema."
+                let latest = latest.latest();
+                let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
+                    return Err(DriverError::unsupported(format!(
+                        "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
+                    )));
+                };
+                let mlog_name = name_of(mlog);
+                if let Some(entry) =
+                    latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
+                {
+                    catalog.update_table_info(mlog_db, &mlog_name, entry);
+                }
+                mlog_name
+            }
+        };
+        Ok(Some(mlog_name))
     }
 
     /// Runs a statement whose table refs carry `AS OF TIMESTAMP`, against
