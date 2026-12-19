@@ -24,8 +24,7 @@ import (
 )
 
 // MPP accounting uses the per-operator formulas in calculateStatementRUPlanChildFirst.
-// These formulas produce work units, not CPU time: RU is their weighted sum using
-// currentStatementRUWeights, just as for root and TiKV operators.
+// The configured TiFlash formula converts these work units to RU.
 //
 // Each plan ID's received task/stream summaries are summed before applying a
 // formula. Input rows come from direct children; output rows come from the
@@ -92,7 +91,7 @@ func collectStatementRUMPPScanBytes(tree plannercore.FlatPlanTree, index int, st
 // only their send side, including the root sender to TiDB, to avoid double counting.
 // NetBytes = InnerZoneSendBytes + InterZoneSendBytes; broadcast replication is
 // already reflected in these reported bytes. CrossAZNetBytes retains the inter-zone
-// subset for observation, but currentStatementRUWeights supplies no cross-AZ premium.
+// subset so the TiFlash formula can price it separately.
 func collectStatementRUMPPNetwork(planID int, stats *execdetails.RuntimeStatsColl, calculator *statementRUCalculator) bool {
 	if stats == nil {
 		return true
