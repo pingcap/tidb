@@ -316,3 +316,37 @@ EXPLAIN SELECT
      ) AS 'PROFIT'
 FROM  (select tr.a as DATE from tr) T0
 GROUP BY T0.DATE WITH ROLLUP;
+
+# GROUP BY ROLLUP (...) is MySQL 9.x syntax for GROUP BY ... WITH ROLLUP, see #68088.
+DROP TABLE IF EXISTS t_rollup;
+CREATE TABLE t_rollup(product VARCHAR(32), country_id INT NOT NULL, year INT, profit INT);
+INSERT INTO t_rollup VALUES ('Computer', 2, 2000, 1200), ('TV', 1, 1999, 150), ('Calculator', 1, 1999, 50), ('Computer', 1, 1999, 1500), ('TV', 2, 2000, 100), ('Calculator', 2, 2000, 75);
+--sorted_result
+SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product, country_id);
+--sorted_result
+SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY product, country_id WITH ROLLUP;
+--sorted_result
+SELECT year+1, SUM(profit) FROM t_rollup GROUP BY ROLLUP (year+1);
+--sorted_result
+SELECT year, country_id, GROUPING(year), GROUPING(country_id), SUM(profit) FROM t_rollup GROUP BY ROLLUP (year, country_id);
+--sorted_result
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (1) HAVING GROUPING(product) = 1;
+-- error 1064
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product) WITH ROLLUP;
+-- error 1064
+SELECT product, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product DESC);
+-- error 1064
+SELECT product, SUM(profit) FROM t_rollup GROUP BY country_id, ROLLUP (product);
+-- error 1064
+SELECT SUM(profit) FROM t_rollup GROUP BY ROLLUP ();
+EXPLAIN FORMAT='brief' SELECT product, country_id, SUM(profit) FROM t_rollup GROUP BY ROLLUP (product, country_id);
+# A view keeps the ROLLUP form it was written in.
+DROP VIEW IF EXISTS v_rollup_std, v_rollup_old;
+CREATE VIEW v_rollup_std AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY ROLLUP (product, country_id);
+CREATE VIEW v_rollup_old AS SELECT product, country_id, SUM(profit) AS p FROM t_rollup GROUP BY product, country_id WITH ROLLUP;
+SHOW CREATE VIEW v_rollup_std;
+SHOW CREATE VIEW v_rollup_old;
+--sorted_result
+SELECT * FROM v_rollup_std;
+DROP VIEW v_rollup_std, v_rollup_old;
+DROP TABLE t_rollup;

@@ -7824,6 +7824,22 @@ GroupByClause:
 	{
 		$$ = &ast.GroupByClause{Items: $3.([]*ast.ByItem), Rollup: $4.(bool)}
 	}
+|	"GROUP" "BY" "ROLLUP" '(' ExpressionList ')'
+	{
+		// MySQL 9.x standard syntax, equivalent to `GROUP BY ... WITH ROLLUP`.
+		// Like MySQL, the list takes no ASC/DESC and must be the whole GROUP BY.
+		exprs := $5.([]ast.ExprNode)
+		items := make([]*ast.ByItem, 0, len(exprs))
+		for _, expr := range exprs {
+			if valueExpr, ok := expr.(ast.ValueExpr); ok {
+				if position, isPosition := valueExpr.GetValue().(int64); isPosition {
+					expr = &ast.PositionExpr{N: int(position)}
+				}
+			}
+			items = append(items, &ast.ByItem{Expr: expr, NullOrder: true})
+		}
+		$$ = &ast.GroupByClause{Items: items, Rollup: true, RollupStandardSyntax: true}
+	}
 
 HavingClause:
 	{
