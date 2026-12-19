@@ -607,7 +607,7 @@ func TestSessionGetterFuncs(t *testing.T) {
 
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
 	require.NoError(t, err)
-	require.Equal(t, vars.LastTxnInfo, val)
+	require.Equal(t, vars.GetLastTxnInfo(), val)
 
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastQueryInfo)
 	require.NoError(t, err)
