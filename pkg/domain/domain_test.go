@@ -22,6 +22,7 @@ import (
 	"net"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ngaut/pools"
@@ -39,12 +40,15 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	stmtsummaryv2 "github.com/pingcap/tidb/pkg/util/stmtsummary/v2"
@@ -52,6 +56,8 @@ import (
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/client/v3/concurrency"
 	"go.etcd.io/etcd/tests/v3/integration"
 )
 
@@ -704,5 +710,103 @@ func TestIsAnalyzeTableSQL(t *testing.T) {
 
 	for _, tt := range tests {
 		require.True(t, isAnalyzeTableSQL(tt.sql))
+	}
+}
+
+// The keeper only needs a leased ID and the outcome of each etcd operation.
+type keeperTestKV struct {
+	clientv3.KV
+	putErr error
+}
+
+func (kv *keeperTestKV) Put(context.Context, string, string, ...clientv3.OpOption) (*clientv3.PutResponse, error) {
+	return nil, kv.putErr
+}
+
+func (kv *keeperTestKV) Txn(context.Context) clientv3.Txn { return keeperTestTxn{err: kv.putErr} }
+
+type keeperTestTxn struct {
+	clientv3.Txn
+	err error
+}
+
+func (t keeperTestTxn) If(...clientv3.Cmp) clientv3.Txn  { return t }
+func (t keeperTestTxn) Then(...clientv3.Op) clientv3.Txn { return t }
+func (t keeperTestTxn) Commit() (*clientv3.TxnResponse, error) {
+	if t.err != nil {
+		return nil, t.err
+	}
+	return &clientv3.TxnResponse{Succeeded: true}, nil
+}
+
+type keeperTestManager struct {
+	sessmgr.Manager
+	kills int
+}
+
+func (m *keeperTestManager) KillAllConnections() { m.kills++ }
+
+func TestServerIDKeeperGracePeriod(t *testing.T) {
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(c *config.Config) { c.Enable32BitsConnectionID = false })
+	for _, success := range []string{"acquire", "refresh", "reacquire"} {
+		for _, late := range []time.Duration{0, time.Nanosecond} {
+			t.Run(fmt.Sprintf("%s/late=%s", success, late), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := context.Background()
+					kv := &keeperTestKV{}
+					manager := &keeperTestManager{}
+					dom := &Domain{
+						etcdClient:      &clientv3.Client{KV: kv},
+						serverIDSession: &concurrency.Session{},
+						info:            &infosync.InfoSyncer{},
+						wg:              &util.WaitGroupEnhancedWrapper{},
+					}
+					dom.info.SetSessionManager(manager)
+
+					// Run one complete failed refresh, then stop the keeper without closing
+					// the domain. The next invocation starts a fresh keeper on the same lease.
+					cycle := serverIDTimeToKeepAlive + refreshServerIDRetryCnt*etcd.KeyOpRetryInterval
+					runFailedCycle := func() {
+						kv.putErr = context.Canceled
+						dom.exit = make(chan struct{})
+						dom.wg.Add(1)
+						go dom.serverIDKeeper()
+						synctest.Wait()
+						time.Sleep(cycle)
+						synctest.Wait()
+						close(dom.exit)
+						dom.wg.Wait()
+					}
+
+					require.NoError(t, dom.acquireServerID(ctx))
+					lastSuccess := time.Now()
+					runFailedCycle()
+					require.False(t, dom.IsLostConnectionToPD(), "first failed refresh after acquisition")
+					require.Zero(t, manager.kills)
+
+					kv.putErr = nil
+					switch success {
+					case "refresh":
+						require.NoError(t, dom.refreshServerIDTTL(ctx))
+						lastSuccess = time.Now()
+					case "reacquire":
+						require.NoError(t, dom.acquireServerID(ctx))
+						lastSuccess = time.Now()
+					}
+
+					// Align the end of the restarted keeper's first refresh with the
+					// original deadline (or one nanosecond after it), not its start time.
+					time.Sleep(time.Until(lastSuccess.Add(lostConnectionToPDTimeout + late - cycle)))
+					runFailedCycle()
+					require.Equal(t, late > 0, dom.IsLostConnectionToPD())
+					if late == 0 {
+						require.Zero(t, manager.kills)
+					} else {
+						require.Equal(t, 1, manager.kills)
+					}
+				})
+			})
+		}
 	}
 }
