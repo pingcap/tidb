@@ -219,151 +219,63 @@ func (e *mppTaskGenerator) generateMPPTasks(s *PhysicalExchangeSender) ([]*Fragm
 		frag.Sink.SetTargetTasks([]*kv.MPPTask{tidbTask})
 		frag.IsRoot = true
 	}
-	// CteSinkNum/CteSourceNum tell TiFlash CTEManager how many local CTESink/CTESource executors
-	// for the same storage id should participate. After UNION ALL is untwisted and the plan is split
-	// into fragments, one CTE id can appear in multiple plan nodes, so global counts are unsafe.
-	if err := e.fillLocalCTECounts(e.frags); err != nil {
-		return nil, errors.Trace(err)
-	}
 	return e.frags, nil
 }
 
-// cteSinkInMPPTasks records one CTESink plan node and the self tasks of the fragment containing it.
-// The plan node is where CteSinkNum/CteSourceNum must be written, and the tasks provide the TiFlash
-// addresses where this node's sink executors are instantiated.
-type cteSinkInMPPTasks struct {
-	sink  *PhysicalCTESink
-	tasks []*kv.MPPTask
+// CTELocalCount is the number of executors sharing one CTE on a TiFlash worker.
+type CTELocalCount struct {
+	SinkNum, SourceNum uint32
 }
 
-// cteSourceInMPPTasks records one CTESource plan node and the self tasks of the fragment containing it.
-// The plan node is where CteSinkNum/CteSourceNum must be written, and the tasks provide the TiFlash
-// addresses where this node's source executors are instantiated.
-type cteSourceInMPPTasks struct {
-	source *PhysicalCTESource
-	tasks  []*kv.MPPTask
-}
+// CTECountsByAddress indexes local counts by TiFlash address and TiPB CTE storage ID.
+type CTECountsByAddress map[string]map[uint32]CTELocalCount
 
-// cteInMPPTasks groups all split CTESink/CTESource plan nodes for one CTE id.
-// The group is global, but each entry still needs its own task set: a UNION ALL producer can have
-// two CTESink fragments for the same CTE id, one on tiflash0 and one on tiflash1. A CTESource
-// running on both addresses must see one local sink per address, not two global sinks.
-type cteInMPPTasks struct {
-	sinks   []cteSinkInMPPTasks
-	sources []cteSourceInMPPTasks
-}
-
-func getCTEInMPPTasks(cteMap map[int]*cteInMPPTasks, cteID int) *cteInMPPTasks {
-	group := cteMap[cteID]
-	if group == nil {
-		group = &cteInMPPTasks{
-			sinks:   make([]cteSinkInMPPTasks, 0, 1),
-			sources: make([]cteSourceInMPPTasks, 0, 1),
-		}
-		cteMap[cteID] = group
+// CollectCTECounts counts executor instances after UNION ALL has been split and
+// tasks placed. A fragment may span workers with different local counts, so
+// these counts must be applied to each task when its request is serialized.
+func CollectCTECounts(frags []*Fragment) CTECountsByAddress {
+	counts := make(CTECountsByAddress)
+	for _, f := range frags {
+		counts.collect(f.Sink, f.Sink.GetSelfTasks())
 	}
-	return group
+	return counts
 }
 
-func (e *mppTaskGenerator) traverseFragForCTE(p base.PhysicalPlan, tasks []*kv.MPPTask, cteMap map[int]*cteInMPPTasks) {
+func (counts CTECountsByAddress) collect(p base.PhysicalPlan, tasks []*kv.MPPTask) {
 	switch x := p.(type) {
 	case *PhysicalCTESink:
-		group := getCTEInMPPTasks(cteMap, x.IDForStorage)
-		group.sinks = append(group.sinks, cteSinkInMPPTasks{sink: x, tasks: tasks})
+		counts.add(tasks, uint32(x.IDForStorage), true)
 	case *PhysicalCTESource:
-		group := getCTEInMPPTasks(cteMap, x.IDForStorage)
-		group.sources = append(group.sources, cteSourceInMPPTasks{source: x, tasks: tasks})
+		counts.add(tasks, uint32(x.IDForStorage), false)
 		return
 	case *PhysicalExchangeReceiver, *PhysicalTableScan:
-		// Don't recurse into lower fragments (ExchangeReceiver) or physical storage leaves (TableScan).
+		// The children of an exchange receiver belong to separate fragments.
 		return
 	}
 	for _, child := range p.Children() {
-		e.traverseFragForCTE(child, tasks, cteMap)
+		counts.collect(child, tasks)
 	}
 }
 
-func addCTELocalCount(tasks []*kv.MPPTask, counts map[string]uint32) {
-	for _, task := range tasks {
-		if task == nil || task.Meta == nil {
-			continue
-		}
-		counts[task.Meta.GetAddress()]++
-	}
-}
-
-func getUniformCTELocalCount(cteID int, tasks []*kv.MPPTask, counts map[string]uint32, countName string) (uint32, error) {
-	var count uint32
-	initialized := false
+func (counts CTECountsByAddress) add(tasks []*kv.MPPTask, cteID uint32, sink bool) {
 	for _, task := range tasks {
 		if task == nil || task.Meta == nil {
 			continue
 		}
 		addr := task.Meta.GetAddress()
-		localCount := counts[addr]
-		if !initialized {
-			count = localCount
-			initialized = true
-			continue
+		local := counts[addr]
+		if local == nil {
+			local = make(map[uint32]CTELocalCount)
+			counts[addr] = local
 		}
-		// One plan node carries one CteSinkNum/CteSourceNum value. If its tasks would need different
-		// per-address values, the split fragment layout cannot be represented by the current TiPB fields.
-		if count != localCount {
-			return 0, errors.Errorf("MPP shared CTE %d has different local %s counts in one fragment", cteID, countName)
+		count := local[cteID]
+		if sink {
+			count.SinkNum++
+		} else {
+			count.SourceNum++
 		}
+		local[cteID] = count
 	}
-	return count, nil
-}
-
-func (e *mppTaskGenerator) fillLocalCTECounts(frags []*Fragment) error {
-	// Build a global index of split CTE plan nodes, then write each node's task-local counts.
-	//
-	// Why this is needed:
-	// - A shared CTE can be referenced from multiple fragments.
-	// - UNION ALL is handled by "untwist" which copies plans above UNION ALL. That can duplicate
-	//   CTESink/CTESource nodes in the final fragment forest.
-	// - TiFlash CTEManager is local to one TiFlash address, so the expected sink/source numbers must
-	//   match the executor instances on that address, not the global plan-node count.
-	cteMap := make(map[int]*cteInMPPTasks)
-	for _, f := range frags {
-		e.traverseFragForCTE(f.Sink, f.Sink.GetSelfTasks(), cteMap)
-	}
-
-	for cteID, group := range cteMap {
-		sinkCounts := make(map[string]uint32)
-		sourceCounts := make(map[string]uint32)
-		for _, sink := range group.sinks {
-			addCTELocalCount(sink.tasks, sinkCounts)
-		}
-		for _, source := range group.sources {
-			addCTELocalCount(source.tasks, sourceCounts)
-		}
-		for _, sink := range group.sinks {
-			sinkNum, err := getUniformCTELocalCount(cteID, sink.tasks, sinkCounts, "sink")
-			if err != nil {
-				return err
-			}
-			sourceNum, err := getUniformCTELocalCount(cteID, sink.tasks, sourceCounts, "source")
-			if err != nil {
-				return err
-			}
-			sink.sink.CteSinkNum = sinkNum
-			sink.sink.CteSourceNum = sourceNum
-		}
-		for _, source := range group.sources {
-			sinkNum, err := getUniformCTELocalCount(cteID, source.tasks, sinkCounts, "sink")
-			if err != nil {
-				return err
-			}
-			sourceNum, err := getUniformCTELocalCount(cteID, source.tasks, sourceCounts, "source")
-			if err != nil {
-				return err
-			}
-			source.source.CteSinkNum = sinkNum
-			source.source.CteSourceNum = sourceNum
-		}
-	}
-	return nil
 }
 
 // For fragments without a TableScan, construct tasks based on the children's tasks.
