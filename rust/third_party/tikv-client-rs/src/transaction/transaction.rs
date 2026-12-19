@@ -11513,7 +11513,9 @@ impl<PdC: PdClient> Committer<PdC> {
         self
     }
 
-    async fn commit_secondary(self, commit_version: Timestamp) -> Result<()> {
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the detached copy) beside the future below, which holds it again.
+    fn commit_secondary(self, commit_version: Timestamp) -> impl Future<Output = Result<()>> + Send {
         // client-go uses store.Ctx() for secondary commits, including async commit.
         let committer = self.detached();
         let cancellation = committer.lock_resolver_context.background_cancellation();
@@ -11524,7 +11526,6 @@ impl<PdC: PdClient> Committer<PdC> {
                 result = committer.commit_secondary_in_background(commit_version) => result,
             }
         })
-        .await
     }
 
     async fn commit_secondary_in_background(mut self, commit_version: Timestamp) -> Result<()> {
