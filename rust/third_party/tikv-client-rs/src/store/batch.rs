@@ -1125,10 +1125,16 @@ pub(crate) struct EncodedBatchCommandsRequest {
     pub(crate) client_send_time_ns: u64,
 }
 
+/// Frames decoded back into the generated message (the tests count them).
+#[cfg(test)]
+pub(crate) static DECODED_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl EncodedBatchCommandsRequest {
     /// The generated message these bytes encode (tonic's typed stream).
     pub(crate) fn decode_typed(&self) -> tikvpb::BatchCommandsRequest {
         use prost::Message as _;
+        #[cfg(test)]
+        DECODED_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tikvpb::BatchCommandsRequest::decode(self.encode_to_vec().as_slice())
             .expect("an encoded batch frame decodes")
     }
@@ -2081,13 +2087,13 @@ impl BatchCommandsStream {
         }
         let (outbound, inbound) = mpsc::channel(queue_capacity);
         let requests = futures::stream::unfold(inbound, |mut inbound| async move {
-            inbound.recv().await.map(|request: EncodedBatchCommandsRequest| (request.decode_typed(), inbound))
+            inbound.recv().await.map(|request: EncodedBatchCommandsRequest| (request, inbound))
         });
         let client = client.clone();
         let forwarded_host = forwarded_host.to_owned();
         let responses = async move {
             client
-                .open_batch_commands_on(connection_index, &forwarded_host, requests)
+                .open_encoded_batch_commands_on(connection_index, &forwarded_host, requests)
                 .await
                 .map(|responses| (None, BatchResponses::Tonic(responses)))
         }

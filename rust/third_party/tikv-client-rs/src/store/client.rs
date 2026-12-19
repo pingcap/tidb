@@ -240,11 +240,14 @@ impl TikvConnect {
             debug_clients.push(debug_client);
             channels.push(channel);
         }
-        Ok(
-            KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
-                .with_channels(channels)
-                .with_open_tracing(self.open_tracing_enable),
-        )
+        let mut client = KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
+            .with_channels(channels)
+            .with_open_tracing(self.open_tracing_enable);
+        client.stream_settings = Some(StreamSettings {
+            max_decoding_message_size: self.grpc_max_decoding_message_size,
+            send_gzip: self.send_gzip_requests,
+        });
+        Ok(client)
     }
 
     /// client-go `NewRPCClient` with the options `config` carries: timeouts,
@@ -1552,6 +1555,13 @@ pub trait ClientEventListener: Send + Sync {
 
 /// This client handles requests for a single TiKV node. It converts the data
 /// types and abstractions of the client program into the grpc data types.
+/// What [`KvRpcClient::stream_settings`] keeps.
+#[derive(Clone, Copy, Debug)]
+struct StreamSettings {
+    max_decoding_message_size: usize,
+    send_gzip: bool,
+}
+
 #[derive(Clone)]
 pub struct KvRpcClient {
     read_connector: Option<Arc<TikvConnect>>,
@@ -1559,6 +1569,10 @@ pub struct KvRpcClient {
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
     channels: Option<Arc<[Channel]>>,
+    /// The message limit and compression its generated clients were built
+    /// with, which a BatchCommands stream opened on a channel takes too;
+    /// absent for a pool built from clients alone.
+    stream_settings: Option<StreamSettings>,
     debug_clients: Option<Arc<[DebugClient<Channel>]>>,
     connection_states: Arc<[AtomicU8]>,
     next_client: Arc<AtomicUsize>,
@@ -1701,6 +1715,7 @@ impl KvRpcClient {
             read_connector: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
+            stream_settings: None,
             debug_clients,
             connection_states,
             next_client: Arc::new(AtomicUsize::new(0)),
@@ -1935,6 +1950,74 @@ impl KvRpcClient {
             .await
             .map(|response| response.into_inner())
             .map_err(crate::Error::from);
+        self.set_connection_state(
+            connection_index,
+            if result.is_ok() {
+                GrpcConnectionState::Ready
+            } else {
+                GrpcConnectionState::TransientFailure
+            },
+        );
+        result
+    }
+
+    /// [`Self::open_batch_commands_on`] for frames the batch loop has already
+    /// encoded ([`super::batch::EncodedBatchCommandsRequest`], whose bytes are
+    /// the generated message's): tonic writes them as they are, through a
+    /// codec over the encoded type, so a frame is encoded once, at submit. On
+    /// a pool built from clients alone (a test's) each frame is decoded into
+    /// the generated message for the generated client.
+    pub(crate) async fn open_encoded_batch_commands_on<S>(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        requests: S,
+    ) -> Result<tonic::codec::Streaming<crate::proto::tikvpb::BatchCommandsResponse>>
+    where
+        S: Stream<Item = super::batch::EncodedBatchCommandsRequest> + Send + 'static,
+    {
+        let channel = self.channels.as_ref().and_then(|channels| channels.get(connection_index).cloned());
+        let (Some(channel), Some(settings)) = (channel, self.stream_settings) else {
+            return self
+                .open_batch_commands_on(connection_index, forwarded_host, futures::StreamExt::map(requests, |request| request.decode_typed()))
+                .await;
+        };
+        assert!(
+            connection_index < self.rpc_clients.len(),
+            "batch connection index must belong to this pool"
+        );
+        self.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+        let result = async {
+            // The settings `TikvConnect` gives the generated client of this
+            // connection.
+            let mut grpc = tonic::client::Grpc::new(channel)
+                .max_decoding_message_size(settings.max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            if settings.send_gzip {
+                grpc = grpc.send_compressed(CompressionEncoding::Gzip);
+            }
+            let mut request = Self::batch_commands_request(requests, forwarded_host, connection_index)?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), self.open_tracing_enable);
+            request
+                .extensions_mut()
+                .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
+            grpc.ready()
+                .await
+                .map_err(|error| {
+                    let error: tonic::codegen::StdError = error.into();
+                    tonic::Status::unknown(format!("Service was not ready: {error}"))
+                })?;
+            let codec = tonic_prost::ProstCodec::<
+                super::batch::EncodedBatchCommandsRequest,
+                crate::proto::tikvpb::BatchCommandsResponse,
+            >::default();
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
+            grpc.streaming(request, path, codec)
+                .await
+                .map(|response| response.into_inner())
+                .map_err(crate::Error::from)
+        }
+        .await;
         self.set_connection_state(
             connection_index,
             if result.is_ok() {

@@ -673,6 +673,13 @@ mod tests {
             });
         });
         assert_eq!(DIALS.load(Ordering::Relaxed), 1, "eight first requests, one dial");
+        // The batch loop encodes each frame once, at submit: the stream
+        // writes those bytes, it does not decode them back for tonic.
+        assert_eq!(
+            crate::store::batch::DECODED_FRAMES.load(Ordering::Relaxed),
+            0,
+            "a pooled connection's frames are written as encoded"
+        );
         assert_eq!(homed().load().len(), 1);
         client.close();
         shared.block_on(server.stop()).unwrap();
