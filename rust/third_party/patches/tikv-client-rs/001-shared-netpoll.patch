@@ -721,9 +721,18 @@ index 0000000..5c50299
 +    }
 +}
 diff --git a/src/go/timer.rs b/src/go/timer.rs
-index 9d090ee..e3af4ed 100644
+index 9d090ee..3002d4b 100644
 --- a/src/go/timer.rs
 +++ b/src/go/timer.rs
+@@ -134,7 +134,7 @@ impl Timers {
+ 
+ impl Timers {
+     fn forget_stopped(&self, count: usize) {
+-        let _ = self.stopped.fetch_update(
++        let _ = self.stopped.try_update(
+             std::sync::atomic::Ordering::Relaxed,
+             std::sync::atomic::Ordering::Relaxed,
+             |stopped| Some(stopped.saturating_sub(count)),
 @@ -152,6 +152,13 @@ fn armed_len() -> usize {
  /// output, or `None` once `deadline` passes first. The timer is stopped as
  /// the result arrives.
@@ -1012,7 +1021,7 @@ index 7337551..bb8dd21 100644
  #[doc(hidden)]
  pub struct ReplicaSelectorState {
 diff --git a/src/metrics.rs b/src/metrics.rs
-index c6fe9ca..ba48e15 100644
+index 8cf322b..109b73e 100644
 --- a/src/metrics.rs
 +++ b/src/metrics.rs
 @@ -536,19 +536,49 @@ impl SummaryObserver {
@@ -2580,7 +2589,7 @@ index d224ce0..905ebfd 100644
  
              async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
 diff --git a/src/request/plan.rs b/src/request/plan.rs
-index 9ae3eee..f64cadf 100644
+index 82da706..b63b2c7 100644
 --- a/src/request/plan.rs
 +++ b/src/request/plan.rs
 @@ -45,7 +45,6 @@ use crate::retry::{
