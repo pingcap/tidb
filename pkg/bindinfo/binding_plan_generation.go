@@ -15,7 +15,6 @@
 package bindinfo
 
 import (
-	"container/list"
 	"fmt"
 	"maps"
 	"sort"
@@ -320,7 +319,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	// init BFS structures
 	visitedStates := make(map[string]struct{})  // map[encodedState]struct{}, all visited states
 	visitedPlans := make(map[string]*genedPlan) // map[planDigest]plan, all visited plans
-	stateList := list.New()                     // states in queue to explore
+	var stateList stateQueue                    // states in queue to explore, most promising tier first
 
 	// init the start state and push it into the BFS list
 	// start state: no specified leading hint + default values of all variables and fix-controls
@@ -329,32 +328,41 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 		return nil, err
 	}
 	visitedStates[startState.Encode()] = struct{}{}
-	stateList.PushBack(startState)
+	stateList.push(startState)
 
 	// Fix controls that plan generation does not tune keep the values the session came with.
 	baseFixControl := sctx.GetSessionVars().OptimizerFixControl
 	maxPlans, maxExploreState := 30, 10000
-	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState && stateList.Len() > 0 {
-		currState := stateList.Remove(stateList.Front()).(*state)
+	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState {
+		currState := stateList.pop()
+		if currState == nil {
+			break
+		}
 		plan, err := genPlanUnderState(sctx, stmt, currState, baseFixControl)
 		if err != nil {
 			return nil, err
 		}
+		_, planSeen := visitedPlans[plan.planDigest]
+		// Cost adjustments only re-rank alternatives. Starting them from a state whose plan is
+		// already known mostly repeats the search made from the state that found that plan, so
+		// only the first state to reach a plan gets cost-tier children.
+		skipCostChildren := planSeen && currState.tier() < tierCost
 		visitedPlans[plan.planDigest] = plan
 
-		// in each step, adjust one variable or fix or join-order
+		// In each step, adjust one variable or fix or hint. The queue orders the new states by
+		// tier (see exploreTier), not by the order they are generated in here.
 		for _, qbName := range possibleNoDecorrelateQBs {
 			newState := newStateWithNoDecorrelateQB(currState, qbName)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for _, leading2 := range possibleLeading2 {
 			newState := newStateWithLeading2(currState, leading2)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for tableIdx := range indexHintOptions {
@@ -362,12 +370,15 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 				newState := newStateWithIndexHint(currState, tableIdx, indexHint)
 				if _, ok := visitedStates[newState.Encode()]; !ok {
 					visitedStates[newState.Encode()] = struct{}{}
-					stateList.PushBack(newState)
+					stateList.push(newState)
 				}
 			}
 		}
 		for i := range vars {
 			varName, varVal := vars[i], currState.varValues[i]
+			if skipCostChildren && exploreVars[varName].tier == tierCost {
+				continue
+			}
 			newVarVal, err := adjustVar(varName, varVal)
 			if err != nil {
 				return nil, err
@@ -375,11 +386,14 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 			newState := newStateWithNewVar(currState, varName, newVarVal)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for i := range fixes {
 			fixID, fixVal := fixes[i], currState.fixValues[i]
+			if skipCostChildren && explorableFixes[fixID].tier == tierCost {
+				continue
+			}
 			newFixVal, err := adjustFix(fixID, fixVal)
 			if err != nil {
 				return nil, err
@@ -387,7 +401,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 			newState := newStateWithNewFix(currState, fixID, newFixVal)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 	}
@@ -502,6 +516,75 @@ type exploreVar struct {
 	get    func(vars *variable.SessionVars) any    // reads the session's current value
 	set    func(vars *variable.SessionVars, v any) // applies a value to the session
 	adjust func(v any) any                         // next value to try from v
+	tier   exploreTier                             // how early plan generation explores it
+}
+
+// exploreTier orders plan generation. A state belongs to the latest tier among the things it
+// changes from the start state, and every state of a tier is explored before any state of the
+// next one. The plan and state budgets are therefore spent on the changes that open up the
+// most different plans first:
+//
+//  1. rewrites: switches and hints that make the optimizer build a different logical plan, such
+//     as decorrelating a subquery or not. No cost adjustment can reach these plans.
+//  2. other ON/OFF switches.
+//  3. join order.
+//  4. access paths: an index hint forces a path that cost adjustments may never reach.
+//  5. cost factors, ratios and thresholds, which only re-rank the alternatives the tiers above
+//     have already opened up.
+type exploreTier int
+
+const (
+	tierRewrite exploreTier = iota
+	tierSwitch
+	tierJoinOrder
+	tierAccessPath
+	tierCost
+	numExploreTiers
+)
+
+// stateQueue is the queue of states to explore: first in, first out within a tier, and a tier
+// is drained before the next one is touched.
+type stateQueue [numExploreTiers][]*state
+
+func (q *stateQueue) push(s *state) {
+	tier := s.tier()
+	q[tier] = append(q[tier], s)
+}
+
+// pop returns the next state to explore, or nil when the queue is empty.
+func (q *stateQueue) pop() *state {
+	for tier := range q {
+		if len(q[tier]) > 0 {
+			s := q[tier][0]
+			q[tier] = q[tier][1:]
+			return s
+		}
+	}
+	return nil
+}
+
+// tier returns the latest tier among the things the state changes from the start state.
+func (s *state) tier() exploreTier {
+	tier := tierRewrite
+	if s.leading2[0] != nil && s.leading2[1] != nil {
+		tier = max(tier, tierJoinOrder)
+	}
+	for _, hint := range s.indexHints {
+		if hint != nil {
+			tier = max(tier, tierAccessPath)
+		}
+	}
+	for i, name := range s.varNames {
+		if ev, ok := exploreVars[name]; ok && s.varValues[i] != ev.def {
+			tier = max(tier, ev.tier)
+		}
+	}
+	for i, fixID := range s.fixIDs {
+		if fix, ok := explorableFixes[fixID]; ok && s.fixValues[i] != fix.def {
+			tier = max(tier, fix.tier)
+		}
+	}
+	return tier
 }
 
 // exploreVars lists the optimizer variables that plan generation knows how to tune.
@@ -537,10 +620,11 @@ var exploreVars = map[string]exploreVar{
 		get:    func(vars *variable.SessionVars) any { return vars.GetAllowPreferRangeScan() },
 		set:    func(vars *variable.SessionVars, v any) { vars.SetAllowPreferRangeScan(v.(bool)) },
 		adjust: flipSwitch,
+		tier:   tierSwitch,
 	},
-	vardef.TiDBOptEnableNoDecorrelateInSelect:   switchVar(vardef.DefOptEnableNoDecorrelateInSelect, func(v *variable.SessionVars) *bool { return &v.EnableNoDecorrelateInSelect }),
-	vardef.TiDBOptEnableSemiJoinRewrite:         switchVar(vardef.DefOptEnableSemiJoinRewrite, func(v *variable.SessionVars) *bool { return &v.EnableSemiJoinRewrite }),
-	vardef.TiDBOptEnableAlternativeLogicalPlans: switchVar(vardef.DefOptEnableAlternativeLogicalPlans, func(v *variable.SessionVars) *bool { return &v.EnableAlternativeLogicalPlans }),
+	vardef.TiDBOptEnableNoDecorrelateInSelect:   rewriteVar(vardef.DefOptEnableNoDecorrelateInSelect, func(v *variable.SessionVars) *bool { return &v.EnableNoDecorrelateInSelect }),
+	vardef.TiDBOptEnableSemiJoinRewrite:         rewriteVar(vardef.DefOptEnableSemiJoinRewrite, func(v *variable.SessionVars) *bool { return &v.EnableSemiJoinRewrite }),
+	vardef.TiDBOptEnableAlternativeLogicalPlans: rewriteVar(vardef.DefOptEnableAlternativeLogicalPlans, func(v *variable.SessionVars) *bool { return &v.EnableAlternativeLogicalPlans }),
 
 	// tidb_opt_always_keep_join_key is recorded as relevant but deliberately not explored: it
 	// changes which join conditions the plan keeps, and the hints of a generated binding cannot
@@ -563,6 +647,7 @@ func costFactorVar(def float64, field func(*variable.SessionVars) *float64) expl
 			}
 			return v * 5
 		},
+		tier: tierCost,
 	}
 }
 
@@ -581,6 +666,7 @@ func ratioVar(def float64, field func(*variable.SessionVars) *float64) exploreVa
 			}
 			return v + 0.1
 		},
+		tier: tierCost,
 	}
 }
 
@@ -591,17 +677,31 @@ func switchVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
 		get:    func(vars *variable.SessionVars) any { return *field(vars) },
 		set:    func(vars *variable.SessionVars, v any) { *field(vars) = v.(bool) },
 		adjust: flipSwitch,
+		tier:   tierSwitch,
 	}
+}
+
+// rewriteVar is a switch that makes the optimizer build a different logical plan.
+func rewriteVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
+	ev := switchVar(def, field)
+	ev.tier = tierRewrite
+	return ev
 }
 
 func flipSwitch(v any) any { return !v.(bool) }
 
 // explorableFixes lists the fix-controls that plan generation knows how to tune, with their
 // values in the start state.
-var explorableFixes = map[uint64]string{
-	fixcontrol.Fix44855: "OFF",
-	fixcontrol.Fix45132: "1000",
-	fixcontrol.Fix52869: "OFF",
+var explorableFixes = map[uint64]exploreFix{
+	fixcontrol.Fix44855: {def: "OFF", tier: tierSwitch},
+	fixcontrol.Fix45132: {def: "1000", tier: tierCost},
+	fixcontrol.Fix52869: {def: "OFF", tier: tierSwitch},
+}
+
+// exploreFix describes how plan generation explores one fix-control.
+type exploreFix struct {
+	def  string      // value in the start state
+	tier exploreTier // how early plan generation explores it
 }
 
 // restoreExploredSettings saves everything plan generation may change on the session and returns
@@ -686,11 +786,11 @@ func getStartState(vars []string, fixes []uint64, indexHintCount int) (*state, e
 	}
 
 	for _, fixID := range fixes {
-		fixVal, ok := explorableFixes[fixID]
+		fix, ok := explorableFixes[fixID]
 		if !ok {
 			return nil, fmt.Errorf("unsupported fix-control %d in plan generation", fixID)
 		}
-		s.fixValues = append(s.fixValues, fixVal)
+		s.fixValues = append(s.fixValues, fix.def)
 	}
 	return s, nil
 }
