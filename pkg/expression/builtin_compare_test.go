@@ -270,6 +270,14 @@ func TestIntervalFunc(t *testing.T) {
 		{types.MakeDatums(1, nil, nil, nil, 2), 3, false},
 		{types.MakeDatums(uint64(9223372036854775808), nil, nil, nil, 4), 4, false},
 
+		// Decimal arguments must be compared as decimals, not reals:
+		// converting to float64 would make these pairs equal. See #74948.
+		{types.MakeDatums(types.NewDecFromStringForTest("9223372036854775807"), types.NewDecFromStringForTest("9223372036854775808")), 0, false},
+		{types.MakeDatums(types.NewDecFromStringForTest("9223372036854775808"), types.NewDecFromStringForTest("9223372036854775807")), 1, false},
+		{types.MakeDatums(types.NewDecFromStringForTest("9223372036854775807"), types.NewDecFromStringForTest("9223372036854775807"), types.NewDecFromStringForTest("9223372036854775808")), 1, false},
+		{types.MakeDatums(9223372036854775807, types.NewDecFromStringForTest("9223372036854775808")), 0, false},
+		{types.MakeDatums(types.NewDecFromStringForTest("1.000000000000000001"), types.NewDecFromStringForTest("1.000000000000000002")), 0, false},
+
 		// tests for appropriate precision loss
 		{types.MakeDatums(9007199254740992, "9007199254740993"), 1, false},
 		{types.MakeDatums("9007199254740992", 9007199254740993), 1, false},

@@ -17,6 +17,7 @@
 package expression
 
 import (
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
@@ -40,6 +41,8 @@ func (b *builtinFieldIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, res
 
 	arg0 := buf0.Int64s()
 
+	isUint1 := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag())
+
 	result.ResizeInt64(n, false)
 	i64s := result.Int64s()
 	for i := 0; i < n; i++ {
@@ -52,12 +55,16 @@ func (b *builtinFieldIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, res
 
 		arg1 := buf1.Int64s()
 
+		isUint2 := mysql.HasUnsignedFlag(b.args[i].GetType(ctx).GetFlag())
+
 		for j := 0; j < n; j++ {
 			if i64s[j] > 0 || buf0.IsNull(j) || buf1.IsNull(j) {
 				continue
 			}
 
-			if arg0[j] == arg1[j] {
+			// A signed and an unsigned integer with the same bit pattern
+			// are only equal when the value is non-negative.
+			if arg0[j] == arg1[j] && (isUint1 == isUint2 || arg0[j] >= 0) {
 
 				i64s[j] = int64(i)
 			}
