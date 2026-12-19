@@ -2426,6 +2426,7 @@ impl Session {
             // A session no connection drives (an internal one) never
             // releases: what the previous statement left goes now.
             self.statement_handles.deferred_drops.clear();
+            self.statement_handles.deferred_plans.clear();
             self.statement_handles.deferred_drops.push(evicted);
             self.statement_handles.deferred_drops.push(previous);
         }
@@ -2436,6 +2437,7 @@ impl Session {
     /// for the next command.
     pub fn release_deferred_drops(&mut self) {
         self.statement_handles.deferred_drops.clear();
+        self.statement_handles.deferred_plans.clear();
         tidb_goruntime::deferred_drop::drain();
     }
 
@@ -4544,6 +4546,9 @@ pub(crate) struct StatementHandles {
     /// collector frees them off the request path, and freeing them here as
     /// the next statement starts cost ~3 us of its latency.
     deferred_drops: Vec<tidb_stmtctx::process_plan::ProcessPlanInfo>,
+    /// A finished statement's own plan and runtime statistics, released with
+    /// [`Self::deferred_drops`].
+    deferred_plans: Vec<tidb_stmtctx::StoredPlan>,
     /// The statement contexts' callbacks over session-lifetime cells, built
     /// on a statement's first use and dropped when the session replaces an
     /// input: Go's statement reaches the same cells through the session, so
@@ -4593,6 +4598,7 @@ impl Default for StatementHandles {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
             deferred_drops: Vec::new(),
+            deferred_plans: Vec::new(),
             builtin_function_usage_inc: std::sync::OnceLock::new(),
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),

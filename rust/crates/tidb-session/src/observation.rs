@@ -877,19 +877,15 @@ impl Session {
         // in place only once no renderer shares it); the plan and runtime
         // statistics, possibly the last references to a tree, are freed
         // once the response is written.
-        let finished = {
+        let (plan, runtime_stats) = {
             let mut cell = self
                 .process_plan_info
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.plan_source = None;
-            tidb_stmtctx::process_plan::ProcessPlanInfo {
-                stmt_plan: cell.stmt_plan.take(),
-                stmt_runtime_stats_coll: cell.stmt_runtime_stats_coll.take(),
-                ..Default::default()
-            }
+            (cell.stmt_plan.take(), cell.stmt_runtime_stats_coll.take())
         };
-        self.statement_handles.deferred_drops.push(finished);
+        self.statement_handles.deferred_plans.extend(plan.into_iter().chain(runtime_stats));
     }
 
     fn publish_statement_observation_inner(
