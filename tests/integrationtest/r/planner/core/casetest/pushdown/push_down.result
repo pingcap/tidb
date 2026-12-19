@@ -285,7 +285,8 @@ EXPLAIN FORMAT='BRIEF' SELECT group_key, ANY_VALUE(val) as val FROM final_test_v
 id	estRows	task	access object	operator info
 Sort	1.60	root		planner__core__casetest__pushdown__push_down.final_test_v2.group_key
 └─Projection	1.60	root		planner__core__casetest__pushdown__push_down.final_test_v2.group_key, any_value(planner__core__casetest__pushdown__push_down.final_test_v2.val)->Column#5
-  └─HashAgg	1.60	root		group by:planner__core__casetest__pushdown__push_down.final_test_v2.group_key, funcs:firstrow(planner__core__casetest__pushdown__push_down.final_test_v2.val)->planner__core__casetest__pushdown__push_down.final_test_v2.val, funcs:firstrow(planner__core__casetest__pushdown__push_down.final_test_v2.group_key)->planner__core__casetest__pushdown__push_down.final_test_v2.group_key
-    └─Selection	3.20	root		eq(any_value(planner__core__casetest__pushdown__push_down.final_test_v2.val), 100)
-      └─TableReader	4.00	root		data:TableFullScan
-        └─TableFullScan	4.00	cop[tikv]	table:final_test_v2	keep order:false
+  └─Selection	1.60	root		eq(any_value(planner__core__casetest__pushdown__push_down.final_test_v2.val), 100)
+    └─HashAgg	2.00	root		group by:planner__core__casetest__pushdown__push_down.final_test_v2.group_key, funcs:firstrow(Column#7)->planner__core__casetest__pushdown__push_down.final_test_v2.val, funcs:firstrow(planner__core__casetest__pushdown__push_down.final_test_v2.group_key)->planner__core__casetest__pushdown__push_down.final_test_v2.group_key
+      └─TableReader	2.00	root		data:HashAgg
+        └─HashAgg	2.00	cop[tikv]		group by:planner__core__casetest__pushdown__push_down.final_test_v2.group_key, funcs:firstrow(planner__core__casetest__pushdown__push_down.final_test_v2.val)->Column#7
+          └─TableFullScan	4.00	cop[tikv]	table:final_test_v2	keep order:false
