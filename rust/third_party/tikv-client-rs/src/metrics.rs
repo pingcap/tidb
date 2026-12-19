@@ -16,7 +16,7 @@ use prometheus::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 mod shortcuts;
 pub use shortcuts::{ShortcutKind, ShortcutSpec, CLIENT_GO_SHORTCUT_SPECS};
@@ -1330,8 +1330,10 @@ static GLOBAL_CLIENT_GO_METRICS_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 lazy_static::lazy_static! {
-    static ref GLOBAL_CLIENT_GO_METRICS: RwLock<Arc<ClientGoMetrics>> =
-        RwLock::new(Arc::new(ClientGoMetrics::default()));
+    /// Loaded by every request's metric updates: a load writes only the
+    /// loading thread's slot, not a lock or count every core shares.
+    static ref GLOBAL_CLIENT_GO_METRICS: arc_swap::ArcSwap<ClientGoMetrics> =
+        arc_swap::ArcSwap::from_pointee(ClientGoMetrics::default());
 }
 
 pub(crate) fn global_metrics_generation() -> u64 {
@@ -1339,11 +1341,8 @@ pub(crate) fn global_metrics_generation() -> u64 {
 }
 
 /// Returns the process-wide metrics initialization used by client operations.
-pub fn global_metrics() -> Arc<ClientGoMetrics> {
-    GLOBAL_CLIENT_GO_METRICS
-        .read()
-        .expect("global client-go metrics lock poisoned")
-        .clone()
+pub fn global_metrics() -> arc_swap::Guard<Arc<ClientGoMetrics>> {
+    GLOBAL_CLIENT_GO_METRICS.load()
 }
 
 /// Reinitializes process-wide metrics with a namespace and subsystem.
@@ -1361,10 +1360,7 @@ pub fn init_metrics_with_const_labels(
     const_labels: HashMap<String, String>,
 ) -> prometheus::Result<()> {
     let metrics = Arc::new(ClientGoMetrics::new(namespace, subsystem, const_labels)?);
-    let mut guard = GLOBAL_CLIENT_GO_METRICS
-        .write()
-        .expect("global client-go metrics lock poisoned");
-    *guard = metrics;
+    GLOBAL_CLIENT_GO_METRICS.store(metrics);
     GLOBAL_CLIENT_GO_METRICS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }

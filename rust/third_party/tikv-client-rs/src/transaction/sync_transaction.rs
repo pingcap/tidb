@@ -68,8 +68,7 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     where
         F: std::future::Future<Output = Result<T>> + 'a,
     {
-        let runtime = self.runtime.clone();
-        safe_block_on(&runtime, operation(&mut self.inner))
+        safe_block_on(&self.runtime, operation(&mut self.inner))
     }
 
     /// Set the priority for subsequent read and write requests.
