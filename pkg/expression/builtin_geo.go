@@ -23,7 +23,9 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/geosrs"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/set"
 )
 
@@ -117,6 +119,29 @@ func setLongStringResultType(bf baseBuiltinFunc, binary bool) {
 	if binary {
 		types.SetBinChsClnFlag(bf.tp)
 	}
+}
+
+// evalBare reads a GEOMETRY value as stored, and other bytes as a geometry column takes them.
+func evalBare(ctx EvalContext, fn string, arg Expression, row chunk.Row) ([]byte, bool, error) {
+	val, isNull, err := arg.EvalString(ctx, row)
+	if isNull || err != nil {
+		return nil, isNull, err
+	}
+	b := hack.Slice(val)
+	stored := IsGeometry(ctx, arg)
+	var bare []byte
+	if stored {
+		// Callers read the root header.
+		if bare, err = geocodec.StoredToBare(b); err == nil {
+			_, _, err = geocodec.Header(bare)
+		}
+	} else {
+		bare, _, _, err = geocodec.ParseColumnValue(b)
+	}
+	if err != nil {
+		return nil, false, errGeometryBytes(fn, b, stored)
+	}
+	return bare, false, nil
 }
 
 // errGeometryBytes is 1416 for a stored value, 3055 for a bare value of 13+ bytes with a root

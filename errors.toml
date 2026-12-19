@@ -2241,6 +2241,26 @@ error = '''
 %.64s value is a geometry of unexpected type %.64s in %.64s.
 '''
 
+["expression:3558"]
+error = '''
+Invalid option key '%.192s' in function %.192s.
+'''
+
+["expression:3559"]
+error = '''
+Invalid value '%.192s' for option '%.192s' in function '%.192s'.
+'''
+
+["expression:3560"]
+error = '''
+The string '%.192s' is not a valid key %s value pair in function %.192s.
+'''
+
+["expression:3564"]
+error = '''
+Duplicate option key '%.192s' in function '%.192s'.
+'''
+
 ["expression:3616"]
 error = '''
 Longitude %f is out of range in function %.192s. It must be within (%f, %f].

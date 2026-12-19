@@ -3946,3 +3946,15 @@ func (b *builtinStGeomFromEWKBSig) CloneWithArgs(args []Expression) builtinFunc 
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinStGeomFromWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStAsBinarySig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsBinarySig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}

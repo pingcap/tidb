@@ -9,7 +9,7 @@ go_test(
         "point_test.go",
     ],
     flaky = True,
-    shard_count = 13,
+    shard_count = 17,
     deps = [
         "//pkg/config",
         "//pkg/errno",
@@ -19,6 +19,7 @@ go_test(
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
         "//pkg/types",
+        "//pkg/util/geocodec",
         "@com_github_pingcap_errors//:errors",
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_client_go_v2//tikv",
