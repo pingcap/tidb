@@ -615,13 +615,17 @@ func (b *builtinGetFormatSig) vecEvalString(ctx EvalContext, input *chunk.Chunk,
 		}
 		format := buf0.GetString(i)
 		location := buf1.GetString(i)
-		res := b.getFormat(format, location)
+		res, isNull := b.getFormat(format, location)
+		if isNull {
+			result.AppendNull()
+			continue
+		}
 		result.AppendString(res)
 	}
 	return nil
 }
 
-func (b *builtinGetFormatSig) getFormat(format, location string) string {
+func (b *builtinGetFormatSig) getFormat(format, location string) (string, bool) {
 	// for Issue 59420, location should be case insensitive
 	location = strings.ToUpper(location)
 
@@ -667,7 +671,8 @@ func (b *builtinGetFormatSig) getFormat(format, location string) string {
 			res = "%H%i%s"
 		}
 	}
-	return res
+	// All supported formats are nonempty. Unknown locations return SQL NULL.
+	return res, res == ""
 }
 
 func (b *builtinLastDaySig) vectorized() bool {
