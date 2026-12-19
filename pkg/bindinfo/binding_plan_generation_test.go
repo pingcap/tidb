@@ -106,13 +106,12 @@ func TestStartState(t *testing.T) {
 		vardef.TiDBOptPreferRangeScan,
 		vardef.TiDBOptEnableNoDecorrelateInSelect,
 		vardef.TiDBOptEnableSemiJoinRewrite,
-		vardef.TiDBOptCartesianJoinOrderThreshold,
 	}
 	fixes := []uint64{fixcontrol.Fix44855, fixcontrol.Fix45132, fixcontrol.Fix52869}
 
 	state, err := getStartState(vars, fixes, 0)
 	require.NoError(t, err)
-	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,0.0000,OFF,1000,OFF")
+	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,OFF,1000,OFF")
 }
 
 func TestExploreVarsRegistry(t *testing.T) {
@@ -154,7 +153,7 @@ func TestExploreVarsRegistry(t *testing.T) {
 
 	// Variables and fix-controls that are recorded but cannot be tuned are dropped.
 	explorable, fixes := explorableVarsAndFixes(
-		[]string{vardef.TiDBOptEnableSkipScan, vardef.TiDBOptHashJoinCostFactor, vardef.TiDBOptAggPushDown},
+		[]string{vardef.TiDBOptEnableSkipScan, vardef.TiDBOptHashJoinCostFactor, vardef.TiDBOptAggPushDown, vardef.TiDBOptCartesianJoinOrderThreshold},
 		[]uint64{fixcontrol.Fix45822, fixcontrol.Fix44855})
 	require.Equal(t, []string{vardef.TiDBOptHashJoinCostFactor}, explorable)
 	require.Equal(t, []uint64{fixcontrol.Fix44855}, fixes)

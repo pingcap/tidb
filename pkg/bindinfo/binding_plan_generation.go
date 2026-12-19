@@ -538,13 +538,8 @@ var exploreVars = map[string]exploreVar{
 	// changes which join conditions the plan keeps, and the hints of a generated binding cannot
 	// reproduce that.
 
-	// Kept at its default: plan generation has no adjustment step for it yet.
-	vardef.TiDBOptCartesianJoinOrderThreshold: {
-		def:    vardef.DefOptCartesianJoinOrderThreshold,
-		get:    func(vars *variable.SessionVars) any { return vars.CartesianJoinOrderThreshold },
-		set:    func(vars *variable.SessionVars, v any) { vars.CartesianJoinOrderThreshold = v.(float64) },
-		adjust: func(v any) any { return v },
-	},
+	// tidb_opt_cartesian_join_order_threshold is not listed: plan generation has no adjustment
+	// step for it, so it is left at the session's value like any other untunable variable.
 }
 
 // costFactorVar is a cost factor: each step adds a penalty of 5 times its current value.
