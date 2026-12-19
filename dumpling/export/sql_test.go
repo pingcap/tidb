@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	dbconfig "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/util/promutil"
 	"github.com/stretchr/testify/require"
 )
@@ -1771,24 +1772,62 @@ func TestCheckIfSeqExists(t *testing.T) {
 }
 
 func TestGetCharsetAndDefaultCollation(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, db.Close())
-	}()
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	for _, sourceCharset := range []string{"utf8", "utf8mb3", "UTF8MB3"} {
+		t.Run(sourceCharset, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
 
-	mock.ExpectQuery("SHOW CHARACTER SET").
-		WillReturnRows(sqlmock.NewRows([]string{"Charset", "Description", "Default collation", "Maxlen"}).
-			AddRow("utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", 4).
-			AddRow("latin1", "cp1252 West European", "latin1_swedish_ci", 1))
+			collation := strings.ToLower(sourceCharset) + "_general_ci"
+			mock.ExpectQuery("SHOW CHARACTER SET").
+				WillReturnRows(sqlmock.NewRows([]string{"Charset", "Description", "Default collation", "Maxlen"}).
+					AddRow("utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", 4).
+					AddRow("latin1", "cp1252 West European", "latin1_swedish_ci", 1).
+					AddRow(sourceCharset, "UTF-8 Unicode", collation, 3))
 
-	charsetAndDefaultCollation, err := GetCharsetAndDefaultCollation(ctx, conn)
-	require.NoError(t, err)
-	require.Equal(t, "utf8mb4_0900_ai_ci", charsetAndDefaultCollation["utf8mb4"])
-	require.Equal(t, "latin1_swedish_ci", charsetAndDefaultCollation["latin1"])
+			collations, err := GetCharsetAndDefaultCollation(ctx, conn)
+			require.NoError(t, err)
+			require.Equal(t, "utf8mb4_0900_ai_ci", collations["utf8mb4"])
+			require.Equal(t, "latin1_swedish_ci", collations["latin1"])
+			require.Equal(t, collation, collations[strings.ToLower(sourceCharset)])
+			require.Equal(t, collation, collations["utf8"])
+			require.NoError(t, mock.ExpectationsWereMet())
+
+			// Exercise the parsed DDL lookup, not only the charset map: the parser
+			// canonicalizes utf8mb3 to utf8 for databases, tables and columns.
+			tctx := tcontext.Background().WithLogger(appLogger)
+			p := parser.New()
+			databaseSQL := "CREATE DATABASE `test` CHARACTER SET=" + sourceCharset
+			got, err := adjustDatabaseCollation(tctx, StrictCollationCompatible, p, databaseSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, "CREATE DATABASE `test` CHARACTER SET = utf8 COLLATE = "+collation, got)
+			got, err = adjustDatabaseCollation(tctx, LooseCollationCompatible, p, databaseSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, databaseSQL, got)
+
+			tableSQL := "CREATE TABLE `t` (`c` varchar(20)) CHARSET=" + sourceCharset
+			got, err = adjustTableCollation(tctx, StrictCollationCompatible, p, tableSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, "CREATE TABLE `t` (`c` VARCHAR(20)) DEFAULT CHARACTER SET = UTF8 DEFAULT COLLATE = "+strings.ToUpper(collation), got)
+			got, err = adjustTableCollation(tctx, LooseCollationCompatible, p, tableSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, tableSQL, got)
+
+			columnSQL := "CREATE TABLE `t` (`c` varchar(20) CHARACTER SET " + sourceCharset + ", `explicit` varchar(20) CHARACTER SET " + sourceCharset + " COLLATE utf8_bin) CHARSET=latin1 COLLATE=latin1_bin"
+			got, err = adjustTableCollation(tctx, StrictCollationCompatible, p, columnSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, "CREATE TABLE `t` (`c` VARCHAR(20) CHARACTER SET UTF8 COLLATE "+collation+",`explicit` VARCHAR(20) CHARACTER SET UTF8 COLLATE utf8_bin) DEFAULT CHARACTER SET = LATIN1 DEFAULT COLLATE = LATIN1_BIN", got)
+
+			explicitSQL := databaseSQL + " COLLATE utf8_bin"
+			got, err = adjustDatabaseCollation(tctx, StrictCollationCompatible, p, explicitSQL, collations)
+			require.NoError(t, err)
+			require.Equal(t, explicitSQL, got)
+		})
+	}
 }
 
 func TestGetSpecifiedColumnValueAndClose(t *testing.T) {
