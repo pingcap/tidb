@@ -160,7 +160,7 @@
               "│ ├─IndexRangeScan_33(Build) 99.90 cop[tikv] table:t1, index:b(b, a) range:[1 -inf,1 +inf], keep order:false, stats:pseudo",
               "│ └─TableRowIDScan_34(Probe) 99.90 cop[tikv] table:t1 keep order:false, stats:pseudo",
               "└─IndexLookUp_39(Probe) 124.88 root  ",
-              "  ├─Selection_38(Build) 124.88 cop[tikv]  1, eq(test.t2.b, 1), not(isnull(test.t2.a))",
+              "  ├─Selection_38(Build) 124.88 cop[tikv]  1, eq(test.t2.b, 1)",
               "  │ └─IndexRangeScan_36 12500.00 cop[tikv] table:t2, index:b(b, a) range: decided by [eq(test.t2.b, test.t1.b) eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
               "  └─TableRowIDScan_37(Probe) 124.88 cop[tikv] table:t2 keep order:false, stats:pseudo"
             ],
@@ -181,7 +181,7 @@
               "│ ├─IndexRangeScan_33(Build) 99.90 cop[tikv] table:t1, index:b(b, a) range:[2 -inf,2 +inf], keep order:false, stats:pseudo",
               "│ └─TableRowIDScan_34(Probe) 99.90 cop[tikv] table:t1 keep order:false, stats:pseudo",
               "└─IndexLookUp_39(Probe) 124.88 root  ",
-              "  ├─Selection_38(Build) 124.88 cop[tikv]  1, eq(test.t2.b, 2), not(isnull(test.t2.a))",
+              "  ├─Selection_38(Build) 124.88 cop[tikv]  1, eq(test.t2.b, 2)",
               "  │ └─IndexRangeScan_36 12500.00 cop[tikv] table:t2, index:b(b, a) range: decided by [eq(test.t2.b, test.t1.b) eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
               "  └─TableRowIDScan_37(Probe) 124.88 cop[tikv] table:t2 keep order:false, stats:pseudo"
             ],
@@ -199,13 +199,12 @@
               }
             ],
             "Plan": [
-              "IndexHashJoin_18 124.88 root  inner join, inner:IndexLookUp_39, outer key:test.t1.a, test.t1.b, inner key:test.t2.a, test.t2.b, equal cond:eq(test.t1.a, test.t2.a), eq(test.t1.b, test.t2.b)",
+              "IndexHashJoin_18 124.88 root  inner join, inner:IndexLookUp_38, outer key:test.t1.a, test.t1.b, inner key:test.t2.a, test.t2.b, equal cond:eq(test.t1.a, test.t2.a), eq(test.t1.b, test.t2.b)",
               "├─IndexLookUp_35(Build) 99.90 root  ",
               "│ ├─IndexRangeScan_33(Build) 99.90 cop[tikv] table:t1, index:b(b, a) range:[0 -inf,0 +inf], keep order:false, stats:pseudo",
               "│ └─TableRowIDScan_34(Probe) 99.90 cop[tikv] table:t1 keep order:false, stats:pseudo",
-              "└─IndexLookUp_39(Probe) 124.88 root  ",
-              "  ├─Selection_38(Build) 124.88 cop[tikv]  eq(test.t2.b, 0), not(isnull(test.t2.a))",
-              "  │ └─IndexRangeScan_36 12500.00 cop[tikv] table:t2, index:b(b, a) range: decided by [eq(test.t2.b, test.t1.b) eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
+              "└─IndexLookUp_38(Probe) 124.88 root  ",
+              "  ├─IndexRangeScan_36(Build) 124.88 cop[tikv] table:t2, index:b(b, a) range: decided by [eq(test.t2.b, test.t1.b) eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
               "  └─TableRowIDScan_37(Probe) 124.88 cop[tikv] table:t2 keep order:false, stats:pseudo"
             ],
             "LastPlanUseCache": "0",
