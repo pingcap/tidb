@@ -251,9 +251,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         // miss's own build, and its `CheckTableMode` over the prepared
         // statement's tables (which also keeps `TryFastPlan` off a table not
         // in Normal mode). A catalog that cannot be read fails the build.
-        ctx.with_plan_privilege_check_any(Some(tidb_executor::table_privilege::plan_privilege_check_any(
-            self.plan_privilege_check(),
-        )))
+        ctx.with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
         .with_protected_table_mode(self.protected_table_mode(statement).unwrap_or_default())
     }
 

@@ -1014,10 +1014,9 @@ impl Session {
         });
         let access_checks = self.privilege_extras.access_checks.clone();
         let auth_plugin = self.privilege_extras.auth_plugin.clone();
-        let phases = self
-            .statement_observation
-            .as_ref()
-            .map(|observation| Arc::clone(&observation.phases));
+        // The running statement's observation, read when the check runs: the
+        // check itself is kept across statements ([`Self::plan_privilege_check_any`]).
+        let statement_phases = Arc::clone(&self.privilege_extras.statement_phases);
         let local_temporary_tables: Vec<(String, String)> = self
             .local_temporary_tables
             .iter()
@@ -1025,6 +1024,10 @@ impl Session {
             .collect();
         Arc::new(
             move |requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]| {
+                let phases = statement_phases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 if let Some(phases) = &phases {
                     crate::observation::observe_statement_tables_in(
                         phases,
@@ -1085,12 +1088,67 @@ impl Session {
         stmt: &Stmt,
     ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
         Ok(ctx
-            .with_plan_privilege_check_any(Some(
-                tidb_executor::table_privilege::plan_privilege_check_any(
-                    self.plan_privilege_check(),
-                ),
-            ))
+            .with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
             .with_protected_table_mode(self.protected_table_mode(stmt)?))
+    }
+
+    /// [`Self::plan_privilege_check`] as the statement context stores it,
+    /// kept across statements while every input it captured is unchanged
+    /// (the identity, the registry handle, the active roles, the bypass flag,
+    /// the local temporary tables, and the [`PrivilegeExtras`] fields, whose
+    /// setters drop it), as [`Self::statement_privilege_checks`] is: Go's
+    /// planner reaches the session's one privilege manager. Each statement
+    /// publishes its own observation for the check to file its tables with.
+    pub(crate) fn plan_privilege_check_any(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        *self
+            .privilege_extras
+            .statement_phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+            .statement_observation
+            .as_ref()
+            .map(|observation| Arc::clone(&observation.phases));
+        let identity = self.vars.current_user.as_deref();
+        let roles = self.active_roles();
+        let mut cached = self
+            .privilege_extras
+            .plan_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            cached.identity.as_deref() == identity
+                && cached.bypassed == self.privilege_bypassed
+                && cached.roles == roles
+                && match (&cached.registry, &self.privileges) {
+                    (Some(kept), Some(current)) => kept.same_tables(current),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && cached.local_temporary_tables.len() == self.local_temporary_tables.len()
+                && cached
+                    .local_temporary_tables
+                    .iter()
+                    .zip(self.local_temporary_tables.iter())
+                    .all(|((kept_database, kept_table), (database, table, _))| {
+                        kept_database == database && kept_table == table
+                    })
+        }) {
+            return Arc::clone(&cached.check);
+        }
+        let check = tidb_executor::table_privilege::plan_privilege_check_any(self.plan_privilege_check());
+        *cached = Some(CachedPlanPrivilegeCheck {
+            identity: identity.map(str::to_owned),
+            registry: self.privileges.clone(),
+            roles: roles.to_vec(),
+            bypassed: self.privilege_bypassed,
+            local_temporary_tables: self
+                .local_temporary_tables
+                .iter()
+                .map(|(database, table, _)| (database.clone(), table.clone()))
+                .collect(),
+            check: Arc::clone(&check),
+        });
+        check
     }
 
     /// Go `core.CheckTableMode(node)` (`pkg/planner/core/optimizer.go:304`)
@@ -1959,18 +2017,39 @@ pub(crate) struct PrivilegeExtras {
     /// (`WithInternalSchemaReadOnlyBypass`).
     pub(crate) schema_read_only_bypass: Vec<String>,
     checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+    /// The plan privilege check last built ([`Session::plan_privilege_check_any`]).
+    plan_check: tidb_goruntime::sync::Mutex<Option<CachedPlanPrivilegeCheck>>,
+    /// The running statement's observation, which the kept plan privilege
+    /// check files the tables it checked with.
+    statement_phases: Arc<
+        tidb_goruntime::sync::Mutex<
+            Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
+        >,
+    >,
 }
 
 impl PrivilegeExtras {
     pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
         self.access_checks = checks;
         *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
         self.auth_plugin = plugin;
         *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
+}
+
+/// The plan privilege check and the session inputs it captured.
+struct CachedPlanPrivilegeCheck {
+    identity: Option<String>,
+    registry: Option<tidb_privilege::PrivilegeRegistry>,
+    roles: Vec<tidb_privilege::Account>,
+    bypassed: bool,
+    local_temporary_tables: Vec<(String, String)>,
+    check: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The statement privilege checks and the session inputs they captured.
