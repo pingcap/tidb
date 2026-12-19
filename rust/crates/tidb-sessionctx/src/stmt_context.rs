@@ -10382,16 +10382,19 @@ fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'s
 
 /// The empty shared string, reused rather than allocated per statement.
 fn empty_arc_str() -> Arc<str> {
-    static EMPTY: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
-    Arc::clone(&EMPTY)
+    tidb_hack::shared::empty_str()
 }
 
 /// The `default` resource group's name, shared rather than allocated per
 /// statement.
 #[must_use]
 pub fn default_resource_group_name() -> Arc<str> {
-    static DEFAULT: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("default"));
-    Arc::clone(&DEFAULT)
+    // Per thread: a process-wide value's count would be written by every
+    // core, once per statement.
+    thread_local! {
+        static DEFAULT: Arc<str> = Arc::from("default");
+    }
+    DEFAULT.try_with(Arc::clone).unwrap_or_else(|_| Arc::from("default"))
 }
 
 impl StmtVars {
@@ -10406,7 +10409,15 @@ impl StmtVars {
 /// The variable values a context built outside a session starts with
 /// (the session installs its own; see [`StmtVars`]), shared.
 fn statement_default_vars() -> Arc<StmtVars> {
-    static DEFAULT: std::sync::LazyLock<Arc<StmtVars>> = std::sync::LazyLock::new(|| {
+    // Per thread: every statement's reset takes it, and a process-wide
+    // value's count would be written by every core.
+    thread_local! {
+        static DEFAULT: Arc<StmtVars> = build_statement_default_vars();
+    }
+    DEFAULT.try_with(Arc::clone).unwrap_or_else(|_| build_statement_default_vars())
+}
+
+fn build_statement_default_vars() -> Arc<StmtVars> {
         Arc::new(StmtVars {
             sysdate_is_now: false,
             coprocessor_read_policy: Default::default(),
@@ -10511,6 +10522,4 @@ fn statement_default_vars() -> Arc<StmtVars> {
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })
-    });
-    Arc::clone(&DEFAULT)
 }
