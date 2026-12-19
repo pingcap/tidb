@@ -3224,13 +3224,8 @@ impl Session {
         // Go `IsAutoCommitTxn`.
         let auto_commit_txn = self.is_autocommit() && !self.in_transaction();
         self.stmt_txn_plan_advisor = (self.historical_read_ts().is_none() && !self.txn_is_stale_read())
-            .then(|| provider.plan_advisor(self.retrying, self.rc_write_check_ts(), auto_commit_txn))
+            .then(|| provider.plan_advisor(self.retrying, self.vars.rc_write_check_ts(), auto_commit_txn))
             .flatten();
-    }
-
-    /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
-    pub(crate) fn rc_write_check_ts(&self) -> bool {
-        self.vars.rc_write_check_ts()
     }
 
     /// The running statement's next execution is a retry of it (Go

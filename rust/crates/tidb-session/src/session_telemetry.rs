@@ -106,14 +106,10 @@ impl Session {
         StatementTelemetry {
             info: std::sync::Arc::clone(&self.telemetry_info),
             internal: self.vars.restricted_sql,
-            store_batch_size: self.store_batch_size(),
+            store_batch_size: self.vars.store_batch_size(),
         }
     }
 
-    /// Go `SessionVars.StoreBatchSize`.
-    fn store_batch_size(&self) -> i64 {
-        self.vars.store_batch_size()
-    }
 
     /// Go `ExecStmt`'s fair-locking accounting of a finished statement:
     /// `FinishExecuteStmt`'s statement counters, and -- for a statement that

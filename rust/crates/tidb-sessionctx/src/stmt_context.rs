@@ -7571,7 +7571,7 @@ impl StmtContext {
         self.vars.dist_sql_scan_concurrency
     }
 
-    /// Go `SessionVars.StoreBatchSize`.
+    /// The statement's copy of the session's `tidb_store_batch_size`.
     #[must_use]
     pub fn store_batch_size(&self) -> u64 {
         self.vars.store_batch_size

@@ -1781,7 +1781,7 @@ impl Session {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted").is_some() {
             return mode;
         }
-        if !read_only || self.stmt_rc_check_ts() || self.rc_write_check_ts() {
+        if !read_only || self.stmt_rc_check_ts() || self.vars.rc_write_check_ts() {
             return tidb_kv::ReplicaReadType::Leader;
         }
         if self.stmt_hints.has_replica_read_hint {
