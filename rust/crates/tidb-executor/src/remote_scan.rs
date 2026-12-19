@@ -23,6 +23,11 @@ use std::sync::Arc;
 
 use tidb_distsql::remote_scan::*;
 
+/// Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
+pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
+    tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session.enable_paging
+}
+
 /// The coprocessor seam of one statement, taken from its context.
 #[must_use]
 pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatementContext {
@@ -76,8 +81,7 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
         lookup_table_topn: None,
         tiflash_fine_grained_shuffle_batch_size: tiflash_fine_grained_shuffle_batch_size(ctx),
         deferred_open: false,
-        // Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
-        paging: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session.enable_paging,
+        paging: statement_paging(ctx),
         paging_size_bytes: crate::table_reader::paging_size_bytes(ctx),
         cop_projection_exprs: None,
         need_partition_handle: false,

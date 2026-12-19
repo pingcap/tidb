@@ -503,7 +503,17 @@ impl TableReaderExecutor {
             .table_plan
             .as_deref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
-        let mut reader = Self::over_plan(meta, ctx, is, table_plan, v.store_type, v.read_req_type == ReadReqType::BatchCop)?;
+        let net_data_size = ReaderPlanMemo::of(v).net_data_size(table_plan, crate::builder_utils::enable_chunk_rpc(ctx));
+        let mut reader = Self::over_plan_sized(
+            meta,
+            ctx,
+            is,
+            table_plan,
+            v.store_type,
+            v.read_req_type == ReadReqType::BatchCop,
+            None,
+            Some(net_data_size),
+        )?;
         let table = reader.table_info()?;
         // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
         let is_partition = reader.physical_table_id != table.id;
@@ -585,6 +595,22 @@ impl TableReaderExecutor {
         batch_cop: bool,
         client: Option<Arc<dyn tidb_kv::Client>>,
     ) -> Result<Self, ExecError> {
+        Self::over_plan_sized(meta, ctx, is, table_plan, store_type, batch_cop, client, None)
+    }
+
+    /// [`Self::over_plan_with_client`] with the plan's network-size estimate
+    /// already known (a cached plan's, [`ReaderPlanMemo`]).
+    #[allow(clippy::too_many_arguments)]
+    fn over_plan_sized(
+        meta: ExecutorMeta,
+        ctx: &crate::StmtContext,
+        is: &tidb_infoschema::SessionExtendedInfoSchema,
+        table_plan: &PhysicalPlan,
+        store_type: tidb_kv::store_type::StoreType,
+        batch_cop: bool,
+        client: Option<Arc<dyn tidb_kv::Client>>,
+        net_data_size: Option<f64>,
+    ) -> Result<Self, ExecError> {
         let mut table_scans = Vec::new();
         crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
         let [ts] = table_scans[..] else {
@@ -625,10 +651,9 @@ impl TableReaderExecutor {
             meta,
             ctx: ctx.clone(),
             store_type,
-            net_data_size: table_plan.cop_net_data_size(
-                false,
-                crate::builder_utils::enable_chunk_rpc(ctx),
-            ),
+            net_data_size: net_data_size.unwrap_or_else(|| {
+                table_plan.cop_net_data_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
+            }),
             client,
             tidb_store: None,
             table_plan: table_plan.clone(),
@@ -652,7 +677,7 @@ impl TableReaderExecutor {
             results: Vec::new(),
             cur: 0,
             kv_ranges: None,
-            paging: crate::remote_scan::pushdown_statement_context(ctx).paging,
+            paging: crate::remote_scan::statement_paging(ctx),
             mem_tracker: None,
             dag_size: 0,
             // Go: a temporary table's reader is a dummy; its rows are the
@@ -1210,5 +1235,50 @@ impl Executor for TableReaderExecutor {
 
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
+    }
+}
+
+/// What a table reader derives from its plan alone, kept in the plan's
+/// memo: Go `GetNetDataSize` (the scan's row count times its average row
+/// size from the plan's statistics), per `tidb_enable_chunk_rpc` value.
+#[derive(Default)]
+struct ReaderPlanMemo {
+    net_data_size: [std::sync::OnceLock<f64>; 2],
+}
+
+impl ReaderPlanMemo {
+    fn of(v: &PhysicalTableReader) -> Arc<Self> {
+        if let Some(memo) = v.exec_memo.get::<Self>() {
+            return memo;
+        }
+        let memo = Arc::new(Self::default());
+        v.exec_memo.set(Arc::clone(&memo));
+        memo
+    }
+
+    fn net_data_size(&self, table_plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
+        *self.net_data_size[usize::from(enable_chunk_rpc)]
+            .get_or_init(|| table_plan.cop_net_data_size(false, enable_chunk_rpc))
+    }
+}
+
+#[cfg(test)]
+mod reader_plan_memo_tests {
+    use super::ReaderPlanMemo;
+    use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader, PhysicalTableScan, PlanBox};
+
+    /// One memo per plan, shared by its copies, answering what the plan
+    /// itself computes for each chunk-RPC setting.
+    #[test]
+    fn a_reader_plan_computes_its_net_size_once_per_setting() {
+        let scan = PhysicalPlan::TableScan(PlanBox::new(PhysicalTableScan::default()));
+        let reader = PhysicalTableReader { table_plan: Some(Box::new(scan.clone())), ..Default::default() };
+        let memo = ReaderPlanMemo::of(&reader);
+        assert!(std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&reader.clone())));
+        for chunk_rpc in [false, true] {
+            assert_eq!(memo.net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
+        }
+        let fresh = PhysicalTableReader { table_plan: Some(Box::new(scan)), ..Default::default() };
+        assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
     }
 }

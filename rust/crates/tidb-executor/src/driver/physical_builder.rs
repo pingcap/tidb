@@ -9472,6 +9472,7 @@ use super::*;
             read_req_type: tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Cop,
             plan_part_info: None,
             table_scan_and_partition_infos: Vec::new(),
+            exec_memo: Default::default(),
         }));
 
         let session = crate::SessionMemory::new(-1, crate::OomAction::Cancel, 7);

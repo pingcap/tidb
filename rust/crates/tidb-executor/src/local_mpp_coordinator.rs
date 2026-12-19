@@ -665,7 +665,7 @@ impl LocalMppCoordinator {
             reports: Arc::new(CoordinatorReports::default()),
             dispatch_all: None,
             node_cnt: 0,
-            memory: crate::remote_scan::pushdown_statement_context(ctx).memory,
+            memory: ctx.statement_memory(),
             start_ts,
             mpp_query_id,
             gather_id,

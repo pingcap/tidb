@@ -459,6 +459,7 @@ impl MppTask {
             read_req_type: ReadReqType::Mpp,
             plan_part_info,
             table_scan_and_partition_infos,
+            exec_memo: Default::default(),
         }));
 
         let mut root = RootTask::default();
@@ -1214,6 +1215,7 @@ impl CopTask {
             read_req_type,
             plan_part_info: self.phys_plan_part_info.clone(),
             table_scan_and_partition_infos: Vec::new(),
+            exec_memo: Default::default(),
         }));
         let reader = if self.need_extra_proj && !agg_pushed_down {
             let mut projection =

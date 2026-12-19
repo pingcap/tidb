@@ -369,7 +369,7 @@ fn statements_stay_within_their_allocation_budgets() {
             // kept may share the tree, or the rebuild copies it.
             "select c1 from t where id between ? and ?",
             &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((678, 180_000), (731, 200_000)),
+            budget((673, 179_700), (726, 200_000)),
         ),
     ];
     for (sql, values, (budget, byte_budget)) in prepared_cases {
