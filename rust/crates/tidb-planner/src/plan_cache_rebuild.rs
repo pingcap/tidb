@@ -595,15 +595,16 @@ fn rebuild_table_scan(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     let plan_id = scan.base.base.id();
+    // Read through Go's shared pointer: the rebuild only reads the table's
+    // metadata, which every execute would otherwise copy whole.
     let table = scan
         .table
-        .as_ref()
+        .clone()
         .ok_or(PlanCacheRebuildError::InvalidMetadata {
             plan_id,
             detail: "table scan has no table",
-        })?
-        .read()
-        .clone();
+        })?;
+    let table = table.read();
     bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base

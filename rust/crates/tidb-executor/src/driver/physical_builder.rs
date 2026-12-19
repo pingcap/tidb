@@ -1047,7 +1047,7 @@ pub(crate) fn correlated_table_range_rebuilder(
     if !scan.have_cor_col() {
         return None;
     }
-    let table = scan.table.as_ref()?.read().clone();
+    let table = scan.table.as_ref()?.read();
     let access_condition = scan.access_condition.clone();
     let handle = if table.is_common_handle {
         let pk_idx = tidb_table::tables::scan_from_infos::find_primary_index(&table)?;
