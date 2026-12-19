@@ -5221,42 +5221,47 @@ impl<PdC: PdClient> Transaction<PdC> {
                 None
             }
         };
-        let committer = Committer::new(
-            primary_key,
-            mutations,
-            self.timestamp.clone(),
-            self.rpc.clone(),
-            self.options.clone(),
-            self.commit_settings.clone(),
-            self.keyspace,
-            self.keyspace_name.clone(),
-            self.rpc_interceptor.clone(),
-            self.resource_group_name.clone(),
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            self.lock_resolver_context.clone(),
-            self.pipelined_state.clone(),
-            write_size,
-            buffer_size,
-            self.start_instant,
-        )
-        .with_commit_mutation_flags(
-            mutation_flags,
-            has_any_constraint_check,
-            extra_presume_key_not_exists_keys,
-        )
-        .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
-        .with_stashed_assertion(stashed_assertion)
-        .with_auto_heartbeat_starter(auto_heartbeat_starter);
-        let committer = if self.is_pipelined() {
-            committer.with_pipelined_commit_detail()
-        } else {
-            committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
-        };
-        let detail = Arc::clone(&committer.detail);
-        let res = committer
-            .commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
-            .await;
+        // The committer is moved into its commit future; built in a block,
+        // its own slot is not kept beside that future (client-go's
+        // committer is one heap object every step reads).
+        let detail;
+        let res = {
+            let committer = Committer::new(
+                primary_key,
+                mutations,
+                self.timestamp.clone(),
+                self.rpc.clone(),
+                self.options.clone(),
+                self.commit_settings.clone(),
+                self.keyspace,
+                self.keyspace_name.clone(),
+                self.rpc_interceptor.clone(),
+                self.resource_group_name.clone(),
+                self.resource_control.clone(),
+                self.ru_details.clone(),
+                self.lock_resolver_context.clone(),
+                self.pipelined_state.clone(),
+                write_size,
+                buffer_size,
+                self.start_instant,
+            )
+            .with_commit_mutation_flags(
+                mutation_flags,
+                has_any_constraint_check,
+                extra_presume_key_not_exists_keys,
+            )
+            .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
+            .with_stashed_assertion(stashed_assertion)
+            .with_auto_heartbeat_starter(auto_heartbeat_starter);
+            let committer = if self.is_pipelined() {
+                committer.with_pipelined_commit_detail()
+            } else {
+                committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
+            };
+            detail = Arc::clone(&committer.detail);
+            committer.commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
+        }
+        .await;
         // client-go `KVTxn.Commit`'s deferred publication into
         // `CommitDetailCtxKey`: a retried commit only counts the retry.
         if let Some(slot) = commit_details {
@@ -8585,112 +8590,119 @@ impl<PdC: PdClient> Committer<PdC> {
         });
     }
 
-    async fn commit(self) -> Result<Option<Timestamp>> {
-        self.commit_with_value_discard(|| {}).await
+    fn commit(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send {
+        self.commit_with_value_discard(|| {})
     }
 
-    async fn commit_with_value_discard<F>(mut self, discard_values: F) -> Result<Option<Timestamp>>
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the local the argument moves into); the block captures it once.
+    fn commit_with_value_discard<F>(
+        mut self,
+        discard_values: F,
+    ) -> impl Future<Output = Result<Option<Timestamp>>> + Send
     where
         F: FnOnce() + Send,
     {
-        let mut discard_values = Some(discard_values);
-        let result = self.execute_commit(&mut discard_values).await;
+        async move {
+            let mut discard_values = Some(discard_values);
+            let result = self.execute_commit(&mut discard_values).await;
 
-        if result.is_err() && !self.committed && !self.undetermined {
-            if self.txn_file_chunks.is_empty() {
-                // A failed 1PC prewrite is atomic and leaves no 2PC locks for
-                // optimistic transactions. Pessimistic transactions may still
-                // own their earlier pessimistic locks, which must be released
-                // with PessimisticRollback. Once 1PC has fallen back, its flag
-                // is false and ordinary BatchRollback cleanup applies.
-                let cleanup_prewritten = if self.options.try_one_pc {
-                    matches!(self.options.kind, TransactionKind::Pessimistic(_)).then_some(false)
-                } else {
-                    Some(true)
-                };
-                if let Some(cleanup_prewritten) = cleanup_prewritten {
-                    let mut cleanup = self.clone();
-                    if !cleanup_prewritten && self.options.try_one_pc {
-                        // client-go rolls back every mutation after a failed
-                        // pessimistic 1PC attempt because the response cannot
-                        // identify which pre-existing locks were involved.
-                        cleanup.pessimistic_lock_keys = cleanup
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect();
+            if result.is_err() && !self.committed && !self.undetermined {
+                if self.txn_file_chunks.is_empty() {
+                    // A failed 1PC prewrite is atomic and leaves no 2PC locks for
+                    // optimistic transactions. Pessimistic transactions may still
+                    // own their earlier pessimistic locks, which must be released
+                    // with PessimisticRollback. Once 1PC has fallen back, its flag
+                    // is false and ordinary BatchRollback cleanup applies.
+                    let cleanup_prewritten = if self.options.try_one_pc {
+                        matches!(self.options.kind, TransactionKind::Pessimistic(_)).then_some(false)
+                    } else {
+                        Some(true)
+                    };
+                    if let Some(cleanup_prewritten) = cleanup_prewritten {
+                        let mut cleanup = self.clone();
+                        if !cleanup_prewritten && self.options.try_one_pc {
+                            // client-go rolls back every mutation after a failed
+                            // pessimistic 1PC attempt because the response cannot
+                            // identify which pre-existing locks were involved.
+                            cleanup.pessimistic_lock_keys = cleanup
+                                .mutations
+                                .iter()
+                                .map(|mutation| mutation.key.clone())
+                                .collect();
+                        }
+                        cleanup.cleanup_without_wait(cleanup_prewritten);
                     }
-                    cleanup.cleanup_without_wait(cleanup_prewritten);
-                }
-            } else {
-                let chunks = self.txn_file_chunks.clone();
-                let cancellation = self.lock_resolver_context.background_cancellation();
-                // Boxed: the txn-file path is cold, and inline its future is
-                // most of every commit's future.
-                if let Err(error) = Box::pin(crate::async_util::with_background_rpc_context(
-                    cancellation,
-                    self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
-                ))
-                .await
-                {
-                    log::error!(error:% = error; "txn file: rollback on error failed");
+                } else {
+                    let chunks = self.txn_file_chunks.clone();
+                    let cancellation = self.lock_resolver_context.background_cancellation();
+                    // Boxed: the txn-file path is cold, and inline its future is
+                    // most of every commit's future.
+                    if let Err(error) = Box::pin(crate::async_util::with_background_rpc_context(
+                        cancellation,
+                        self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
+                    ))
+                    .await
+                    {
+                        log::error!(error:% = error; "txn file: rollback on error failed");
+                    }
                 }
             }
-        }
 
-        let protocol = if self.options.try_one_pc {
-            crate::metrics::TxnCommitProtocol::OnePc
-        } else if self.options.async_commit {
-            crate::metrics::TxnCommitProtocol::AsyncCommit
-        } else {
-            crate::metrics::TxnCommitProtocol::TwoPc
-        };
-        let metric_succeeded = match protocol {
-            crate::metrics::TxnCommitProtocol::OnePc
-            | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
-            crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
-        };
-        crate::metrics::record_txn_commit(protocol, metric_succeeded);
-
-        if let Some(binlog) = &self.settings.binlog {
-            if self.binlog_skipped {
-                binlog.skip();
-            } else {
-                let commit_timestamp = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|timestamp| timestamp.as_ref())
-                    .map_or(0, |timestamp| timestamp.version() as i64);
-                binlog
-                    .commit(crate::async_util::Cancellation::default(), commit_timestamp)
-                    .await;
-            }
-        }
-
-        if let Some(callback) = &self.settings.commit_callback {
-            let commit_mode = if self.options.try_one_pc {
-                "1pc"
+            let protocol = if self.options.try_one_pc {
+                crate::metrics::TxnCommitProtocol::OnePc
             } else if self.options.async_commit {
-                "async_commit"
+                crate::metrics::TxnCommitProtocol::AsyncCommit
             } else {
-                "2pc"
+                crate::metrics::TxnCommitProtocol::TwoPc
             };
-            let error = result.as_ref().err().map(ToString::to_string);
-            let info = TxnInfo {
-                txn_scope: self.settings.scope.clone(),
-                start_ts: self.start_version.version(),
-                commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
-                txn_commit_mode: commit_mode.to_owned(),
-                async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
-                one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
-                err_msg: error.clone().unwrap_or_default(),
-                pipelined: self.settings.pipelined.enable,
-                flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+            let metric_succeeded = match protocol {
+                crate::metrics::TxnCommitProtocol::OnePc
+                | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
+                crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
             };
-            callback(info.marshal(), error);
-        }
+            crate::metrics::record_txn_commit(protocol, metric_succeeded);
 
-        result
+            if let Some(binlog) = &self.settings.binlog {
+                if self.binlog_skipped {
+                    binlog.skip();
+                } else {
+                    let commit_timestamp = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|timestamp| timestamp.as_ref())
+                        .map_or(0, |timestamp| timestamp.version() as i64);
+                    binlog
+                        .commit(crate::async_util::Cancellation::default(), commit_timestamp)
+                        .await;
+                }
+            }
+
+            if let Some(callback) = &self.settings.commit_callback {
+                let commit_mode = if self.options.try_one_pc {
+                    "1pc"
+                } else if self.options.async_commit {
+                    "async_commit"
+                } else {
+                    "2pc"
+                };
+                let error = result.as_ref().err().map(ToString::to_string);
+                let info = TxnInfo {
+                    txn_scope: self.settings.scope.clone(),
+                    start_ts: self.start_version.version(),
+                    commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
+                    txn_commit_mode: commit_mode.to_owned(),
+                    async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
+                    one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
+                    err_msg: error.clone().unwrap_or_default(),
+                    pipelined: self.settings.pipelined.enable,
+                    flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+                };
+                callback(info.marshal(), error);
+            }
+
+            result
+        }
     }
 
     async fn execute_commit<F>(
@@ -11528,130 +11540,137 @@ impl<PdC: PdClient> Committer<PdC> {
         })
     }
 
-    async fn commit_secondary_in_background(mut self, commit_version: Timestamp) -> Result<()> {
-        // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
-        if self.settings.session_id > 0 && !self.options.async_commit {
-            if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
-                match value.as_string() {
-                    Some("skip") => return Ok(()),
-                    None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
-                    _ => {},
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the local the argument moves into); the block captures it once.
+    fn commit_secondary_in_background(
+        mut self,
+        commit_version: Timestamp,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
+            if self.settings.session_id > 0 && !self.options.async_commit {
+                if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
+                    match value.as_string() {
+                        Some("skip") => return Ok(()),
+                        None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
+                        _ => {},
+                    }
                 }
             }
-        }
 
-        let start_version = self.start_version.clone();
-        let mutations_len = self.mutations.len();
-        let primary_batch = std::mem::take(&mut self.primary_commit_batch);
-        let primary_only = mutations_len <= primary_batch.len().max(1);
-        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-        let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
-        #[cfg(not(feature = "integration-tests"))]
-        let mutations = self.mutations.into_iter();
+            let start_version = self.start_version.clone();
+            let mutations_len = self.mutations.len();
+            let primary_batch = std::mem::take(&mut self.primary_commit_batch);
+            let primary_only = mutations_len <= primary_batch.len().max(1);
+            let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
+            let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
+            #[cfg(not(feature = "integration-tests"))]
+            let mutations = self.mutations.into_iter();
 
-        #[cfg(feature = "integration-tests")]
-        let mutations = self.mutations.into_iter().take({
-            // Truncate mutation to a new length as `percent/100`.
-            // Return error when truncate to zero.
-            let fp = || -> Result<usize> {
-                #[allow(unused_mut)]
-                let mut new_len = mutations_len;
-                fail_point!("before-commit-secondary", |percent| {
-                    let percent = percent.unwrap().parse::<usize>().unwrap();
-                    new_len = mutations_len * percent / 100;
-                    if new_len == 0 {
-                        Err(Error::StringError(
-                            "failpoint: before-commit-secondary return error".to_owned(),
-                        ))
-                    } else {
-                        Ok(new_len)
-                    }
-                });
-                Ok(new_len)
+            #[cfg(feature = "integration-tests")]
+            let mutations = self.mutations.into_iter().take({
+                // Truncate mutation to a new length as `percent/100`.
+                // Return error when truncate to zero.
+                let fp = || -> Result<usize> {
+                    #[allow(unused_mut)]
+                    let mut new_len = mutations_len;
+                    fail_point!("before-commit-secondary", |percent| {
+                        let percent = percent.unwrap().parse::<usize>().unwrap();
+                        new_len = mutations_len * percent / 100;
+                        if new_len == 0 {
+                            Err(Error::StringError(
+                                "failpoint: before-commit-secondary return error".to_owned(),
+                            ))
+                        } else {
+                            Ok(new_len)
+                        }
+                    });
+                    Ok(new_len)
+                };
+                fp()?
+            });
+
+            let mut req = if self.options.async_commit {
+                let keys = mutations.map(|m| m.key.into());
+                new_commit_request(keys, start_version.clone(), commit_version)
+            } else if primary_only {
+                return Ok(());
+            } else {
+                let keys = mutations
+                    .map(|m| Key::from(m.key))
+                    // client-go commits the batches after the primary's; the
+                    // primary batch is in key order (`primary_commit_batch`).
+                    .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
+                new_commit_request(keys, start_version.clone(), commit_version)
             };
-            fp()?
-        });
-
-        let mut req = if self.options.async_commit {
-            let keys = mutations.map(|m| m.key.into());
-            new_commit_request(keys, start_version.clone(), commit_version)
-        } else if primary_only {
-            return Ok(());
-        } else {
-            let keys = mutations
-                .map(|m| Key::from(m.key))
-                // client-go commits the batches after the primary's; the
-                // primary batch is in key order (`primary_commit_batch`).
-                .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
-            new_commit_request(keys, start_version.clone(), commit_version)
-        };
-        req.primary_key = primary_key.clone().into();
-        req.use_async_commit = self.options.async_commit;
-        req.commit_role = if req
-            .keys
-            .iter()
-            .any(|key| key == <&[u8]>::from(&primary_key))
-        {
-            kvrpcpb::CommitRole::Primary
-        } else {
-            kvrpcpb::CommitRole::Secondary
-        } as i32;
-        self.settings
-            .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let lock_resolver_context = self.lock_resolver_context;
-        let mut plan = plan_with_keyspace_name(
-            self.rpc,
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor,
-            self.resource_group_name.as_deref(),
-            self.resource_control,
-            self.ru_details,
-            ReplicaReadConfig::default(),
-            req,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
-                |request| request.keys.clone(),
-                move |request| {
-                    apply_transaction_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context(
-                start_version,
-                self.options.retry_options.lock_backoff,
+            req.primary_key = primary_key.clone().into();
+            req.use_async_commit = self.options.async_commit;
+            req.commit_role = if req
+                .keys
+                .iter()
+                .any(|key| key == <&[u8]>::from(&primary_key))
+            {
+                kvrpcpb::CommitRole::Primary
+            } else {
+                kvrpcpb::CommitRole::Secondary
+            } as i32;
+            self.settings
+                .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
+            let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+            let resource_group_tagger = self.settings.resource_group_tagger.clone();
+            let lock_resolver_context = self.lock_resolver_context;
+            let mut plan = plan_with_keyspace_name(
+                self.rpc,
                 self.keyspace,
-                lock_resolver_context,
+                self.keyspace_name.as_deref(),
+                self.rpc_interceptor,
+                self.resource_group_name.as_deref(),
+                self.resource_control,
+                self.ru_details,
+                ReplicaReadConfig::default(),
+                req,
             );
-        if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff,
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await?;
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff)
+            if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+                plan = plan.decorate_shard_request(
+                    |request| request.keys.clone(),
+                    move |request| {
+                        apply_transaction_resource_group_tagger(
+                            request,
+                            has_static_resource_group_tag,
+                            resource_group_tagger.as_ref(),
+                        );
+                    },
+                );
+            }
+            let plan = plan
+                .priority(self.options.priority)
+                .resolve_lock_with_context(
+                    start_version,
+                    self.options.retry_options.lock_backoff,
+                    self.keyspace,
+                    lock_resolver_context,
+                );
+            if let Some(owner) = source_retry_owner {
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff,
+                        owner,
+                    )
                     .extract_error()
                     .plan()
-                    .execute_once(),
-            )
-            .await?;
+                    .execute_once()
+                    .await?;
+            } else {
+                Box::pin(
+                    plan.retry_multi_region(self.options.retry_options.region_backoff)
+                        .extract_error()
+                        .plan()
+                        .execute_once(),
+                )
+                .await?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     async fn execute_cleanup_request(
