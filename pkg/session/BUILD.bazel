@@ -156,7 +156,7 @@ go_test(
     embed = [":session"],
     flaky = True,
     race = "off",
-    shard_count = 51,
+    shard_count = 50,
     deps = [
         "//pkg/autoid_service",
         "//pkg/bindinfo",

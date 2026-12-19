@@ -1,3 +1,4 @@
+set @@tidb_default_string_match_selectivity = 0.8;
 # TestOuterJoinPropConst
 set tidb_cost_model_version=2;
 drop table if exists t1, t2;
