@@ -1311,8 +1311,9 @@ impl Session {
         };
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
-            // target like any table name the statement writes.
-            let mut names = names.to_vec();
+            // target like any table name the statement writes. Every other
+            // statement records the names as given, without a copy.
+            let mut names = std::borrow::Cow::Borrowed(names);
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
                     let (db, table) = match purge.table.as_slice() {
@@ -1320,7 +1321,7 @@ impl Session {
                         [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
-                    names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    names.to_mut().push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
                 }
             }
             self.record_mdl_named_tables(&names)?;
