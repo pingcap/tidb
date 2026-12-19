@@ -527,6 +527,31 @@ func TestUser(t *testing.T) {
 
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'india'").Check(testkit.Rows())
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'us'").Check(testkit.Rows())
+
+	// CURRENT_USER() is the authenticated account, including its wildcard host.
+	tk.MustExec("create user 'rename_actor'@'%'")
+	actor := testkit.NewTestKit(t, store)
+	require.NoError(t, actor.Session().Auth(&auth.UserIdentity{Username: "rename_actor", Hostname: "localhost"}, nil, nil, nil))
+	actor.MustQuery("select current_user()").Check(testkit.Rows("rename_actor@%"))
+	actor.MustGetErrCode("rename user current_user() to 'renamed_actor'@'%'", mysql.ErrSpecificAccessDenied)
+	tk.MustExec("grant create user on *.* to 'rename_actor'@'%'")
+	actor.MustGetErrCode("rename user 'rename_actor'@'%' to current_user()", mysql.ErrCannotUser)
+	actor.MustExec("rename user current_user() to 'renamed_actor'@'%'")
+	tk.MustQuery("select user, host from mysql.user where user in ('rename_actor', 'renamed_actor')").
+		Check(testkit.Rows("renamed_actor %"))
+
+	// An anonymous account still has a matched host.
+	tk.MustExec("create user ''@'%'")
+	tk.MustExec("grant create user on *.* to ''@'%'")
+	anonymous := testkit.NewTestKit(t, store)
+	identity := &auth.UserIdentity{Hostname: "localhost"}
+	require.NoError(t, anonymous.Session().Auth(identity, nil, nil, nil))
+	require.Empty(t, identity.AuthUsername)
+	require.Equal(t, "%", identity.AuthHostname)
+	anonymous.MustGetErrCode("rename user ''@'%' to current_user()", mysql.ErrCannotUser)
+	anonymous.MustExec("rename user current_user() to 'renamed_anon'@'%'")
+	tk.MustQuery("select user, host from mysql.user where user in ('', 'renamed_anon')").
+		Check(testkit.Rows("renamed_anon %"))
 }
 
 func TestAlterUserPreservesRequire(t *testing.T) {
