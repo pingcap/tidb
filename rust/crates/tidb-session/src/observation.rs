@@ -865,14 +865,31 @@ impl Session {
     ) {
         self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
         // Go `LazyInfo` renders the plan's encodings only while the
-        // statement finishes (the summary and the slow log, just
-        // published): the process row's source, which holds the statement's
-        // context, goes with them, rather than keeping that context (and its
-        // cached slot) for two more statements.
-        self.process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .plan_source = None;
+        // statement finishes (the summary, the slow log and the statement's
+        // RU, just published), and the `ExecStmt` holding the plan goes with
+        // it: what remains is the process row's plan (`SetProcessInfo`'s,
+        // none for a binary EXECUTE). The statement's own references go now,
+        // freed once the response is written, so they neither keep the
+        // statement's context (and its cached slot) for two more statements
+        // nor share a cached plan the next execution rebuilds in place (Go
+        // `RebuildPlan4CachedPlan`), which would copy it.
+        // The source goes now (the next statement resets its pooled context
+        // in place only once no renderer shares it); the plan and runtime
+        // statistics, possibly the last references to a tree, are freed
+        // once the response is written.
+        let finished = {
+            let mut cell = self
+                .process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.plan_source = None;
+            tidb_stmtctx::process_plan::ProcessPlanInfo {
+                stmt_plan: cell.stmt_plan.take(),
+                stmt_runtime_stats_coll: cell.stmt_runtime_stats_coll.take(),
+                ..Default::default()
+            }
+        };
+        self.statement_handles.deferred_drops.push(finished);
     }
 
     fn publish_statement_observation_inner(

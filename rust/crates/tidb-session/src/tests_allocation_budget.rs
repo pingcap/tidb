@@ -352,23 +352,30 @@ fn statements_stay_within_their_allocation_budgets() {
         check(count, bytes, budget, byte_budget, sql);
     }
     // The binary protocol's cached executions (sysbench's shapes).
-    let prepared_cases: [(&str, tidb_param::PreparedValue, (u64, u64)); 2] = [
+    let prepared_cases: [(&str, &[tidb_param::PreparedValue], (u64, u64)); 3] = [
         (
             "select c1 from t where id = ?",
-            tidb_param::PreparedValue::SignedLongLong(3),
-            budget((169, 20_700), (208, 29_600)),
+            &[tidb_param::PreparedValue::SignedLongLong(3)],
+            budget((160, 19_400), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
-            tidb_param::PreparedValue::SignedLongLong(4),
+            &[tidb_param::PreparedValue::SignedLongLong(4)],
             budget((451, 86_600), (768, 171_600)),
         ),
+        (
+            // A re-executed range read rebuilds its cached plan in place (Go
+            // `RebuildPlan4CachedPlan`): nothing the finished execution
+            // kept may share the tree, or the rebuild copies it.
+            "select c1 from t where id between ? and ?",
+            &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
+            budget((688, 180_400), (740, 200_000)),
+        ),
     ];
-    for (sql, value, (budget, byte_budget)) in prepared_cases {
+    for (sql, values, (budget, byte_budget)) in prepared_cases {
         let prepared = session.prepare_stmt(sql).unwrap();
-        let values = [value];
         let run = |session: &mut Session| {
-            session.execute_prepared_stmt(&prepared, &values).unwrap();
+            session.execute_prepared_stmt(&prepared, values).unwrap();
         };
         for _ in 0..3 {
             run(&mut session);
@@ -411,10 +418,15 @@ fn allocation_sites_of_a_statement() {
         session.run(setup).unwrap();
     }
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
-    // its `?` bound to 3.
+    // its `?`s bound to `TRACE_PARAMS` (comma-separated integers, default 3).
     let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
+    let params: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
     let run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &[tidb_param::PreparedValue::SignedLongLong(3)]).unwrap()),
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params).unwrap()),
         None => drop(session.run(&sql).unwrap()),
     };
     const RUNS: usize = 10;
