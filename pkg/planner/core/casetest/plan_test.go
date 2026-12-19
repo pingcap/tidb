@@ -515,6 +515,29 @@ func TestOuterJoinElimination(t *testing.T) {
 			"IndexReader root  index:IndexRangeScan",
 			"└─IndexRangeScan cop[tikv] table:t1, index:idx_a(a) range:[1,1], keep order:false, stats:pseudo",
 		))
+
+		// issue #74082: a duplicate agnostic aggregation must not eliminate an outer join
+		// below a LIMIT or a window function, because the join's duplicate rows decide
+		// which rows survive the LIMIT and what the window function returns.
+		tk.MustExec("create table t1_dup (id int primary key, b int)")
+		tk.MustExec("create table t2_dup (id int primary key, b int, key(b))")
+		tk.MustExec("insert into t1_dup values (4, 4), (9, 4)")
+		tk.MustExec("insert into t2_dup values (1, 4), (2, 4)")
+		sql = "select sum(distinct x.id) from (select t1.id from t1_dup t1 left join t2_dup t2 on t1.b = t2.b order by t1.id limit 2) x"
+		tk.MustQuery(sql).Check(testkit.Rows("4"))
+		tk.MustHavePlan(sql, "Join")
+		// `t1.id + 1` keeps the projection between the window and the join.
+		sql = "select sum(distinct x.rn) from (select y.k, row_number() over (order by y.k) as rn from (select t1.id + 1 as k from t1_dup t1 left join t2_dup t2 on t1.b = t2.b) y) x"
+		tk.MustQuery(sql).Check(testkit.Rows("10"))
+		tk.MustHavePlan(sql, "Join")
+		sql = "select sum(distinct x.k) from (select y.k, row_number() over (order by y.k) as rn from (select t1.id + 1 as k from t1_dup t1 left join t2_dup t2 on t1.b = t2.b) y) x where x.rn <= 2"
+		tk.MustQuery(sql).Check(testkit.Rows("5"))
+		tk.MustHavePlan(sql, "Join")
+		// the scalar subquery must still see the duplicate rows and fail.
+		sql = "select max(t3.id) from t1_dup t3 where t3.b = (select t1.b from t1_dup t1 left join t2_dup t2 on t1.b = t2.b where t1.id = t3.id)"
+		require.ErrorContains(t, tk.QueryToErr(sql), "Subquery returns more than 1 row")
+		// without a LIMIT the join can still be eliminated.
+		tk.MustNotHavePlan("select sum(distinct x.id) from (select t1.id from t1_dup t1 left join t2_dup t2 on t1.b = t2.b order by t1.id) x", "Join")
 	})
 }
 
