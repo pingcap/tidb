@@ -5236,7 +5236,7 @@ fn build_partial_index_worker(
         physical_ids: if partitioned { physical_ids.to_vec() } else { Vec::new() },
         desc: scan.desc,
         keep_order: scan.keep_order,
-        start_ts: crate::statement_store(ctx).start_ts(),
+        start_ts: crate::statement_store_ref(ctx).start_ts(),
         net_data_size: partial.cop_net_data_size(true, crate::builder_utils::enable_chunk_rpc(ctx)),
         plan_id: i64::from(partial.id()),
         initial_batch_size: crate::access_path::calculate_lookup_batch_size_with_cap(
@@ -5526,7 +5526,7 @@ fn build_index_merge_reader(
             client,
             table_plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan).into_iter().cloned().collect(),
             columns: ts.columns.clone(),
-            start_ts: crate::statement_store(ctx).start_ts(),
+            start_ts: crate::statement_store_ref(ctx).start_ts(),
             avg_row_size: table_plan.cop_avg_row_size(
                 false,
                 crate::builder_utils::enable_chunk_rpc(ctx),
@@ -7661,7 +7661,7 @@ fn union_scan_source(
     let Some(handle_offsets) = handle_offsets else {
         return Ok(None);
     };
-    if handle_offsets.is_empty() || crate::statement_store(ctx).snapshot_reader().is_none() {
+    if handle_offsets.is_empty() || crate::statement_store_ref(ctx).snapshot_reader().is_none() {
         return Ok(None);
     }
     // The buffered entries of every physical table the reader can reach,

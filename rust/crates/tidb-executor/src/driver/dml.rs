@@ -2164,7 +2164,7 @@ struct CollectInsertSnapshotStats<'a> {
 
 impl<'a> CollectInsertSnapshotStats<'a> {
     fn install(ctx: &'a crate::StmtContext, stats: &InsertRuntimeStat) -> Self {
-        crate::statement_store(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+        crate::statement_store_ref(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
             runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
             ..ctx.snapshot_read_options(0.0)
         });
@@ -2174,7 +2174,7 @@ impl<'a> CollectInsertSnapshotStats<'a> {
 
 impl Drop for CollectInsertSnapshotStats<'_> {
     fn drop(&mut self) {
-        crate::statement_store(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+        crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
     }
 }
 
@@ -2309,7 +2309,7 @@ impl<'a> CollectUpdateStats<'a> {
     /// snapshot RPCs into the update's stats.
     pub(crate) fn before_write(&self) {
         if let Some(stats) = self.stats {
-            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+            crate::statement_store_ref(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
                 runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
                 ..self.ctx.snapshot_read_options(0.0)
             });
@@ -2321,7 +2321,7 @@ impl Drop for CollectUpdateStats<'_> {
     fn drop(&mut self) {
         if self.stats.is_some() {
             self.ctx.set_allocator_runtime_stats(None);
-            crate::statement_store(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+            crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
         }
     }
 }

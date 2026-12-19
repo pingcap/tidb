@@ -251,6 +251,15 @@ pub fn statement_store(ctx: &StmtContext) -> Box<dyn tidb_kv::storage::TableStor
         .expect("a statement runs over its session's transaction store")
 }
 
+/// [`statement_store`] borrowed, for a caller that only calls its `&self`
+/// methods: the store is the session's (Go's `txn` pointer), not a copy of
+/// its handle boxed for every call.
+#[must_use]
+pub fn statement_store_ref(ctx: &StmtContext) -> &dyn tidb_kv::storage::TableStorage {
+    ctx.txn_store_ref()
+        .expect("a statement runs over its session's transaction store")
+}
+
 /// Go `txn.MayFlush()` after a write executor's batch: the statement's
 /// pipelined transaction flushes its MemDB when its thresholds say so.
 ///
