@@ -1463,6 +1463,35 @@ fn test_refresh_current_summary() {
 }
 
 /// Go `TestSummaryHistory`.
+/// Go `stmtSummaryByDigest.add` trims the history on every statement, also
+/// one that lands in the current interval: a smaller history size takes
+/// effect at the next statement, not at the next interval. The second
+/// statement in one interval adds to the current element (one lock).
+#[test]
+fn a_statement_in_the_current_interval_trims_the_history() {
+    let ss_map = StmtSummaryByDigestMap::new();
+    let now = unix_now();
+    ss_map.set_refresh_interval(10);
+    ss_map.set_history_size(10);
+    let info = generate_any_exec_info();
+    let mut key = StmtDigestKey::new();
+    key.init(&info.schema_name, &info.digest, "", &info.plan_digest, &info.resource_group_name, "");
+    for i in 0..4_i64 {
+        ss_map.set_begin_time_for_cur_interval(now + (i + 1) * 10);
+        ss_map.add_statement(&info);
+    }
+    let value = ss_map.summary_map_get(&key).expect("summary must exist");
+    assert_eq!(value.lock().unwrap().history.len(), 4);
+
+    ss_map.set_history_size(2);
+    ss_map.add_statement(&info);
+    let summary = value.lock().unwrap();
+    assert_eq!(summary.history.len(), 2, "trimmed by a statement in the current interval");
+    let last = summary.history.back().unwrap().lock().unwrap();
+    assert_eq!(last.begin_time, now + 40);
+    assert_eq!(last.stats.exec_count, 2, "the current element took the statement");
+}
+
 #[test]
 fn test_summary_history() {
     let ss_map = StmtSummaryByDigestMap::new();
