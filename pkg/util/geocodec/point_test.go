@@ -111,8 +111,14 @@ func TestSetPointXY(t *testing.T) {
 		_, err = SetPointXY(bare, xy[0], xy[1])
 		require.ErrorIs(t, err, ErrInvalid)
 	}
-	_, err = SetPointXY(mustHex(t, "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"), 1, 2)
-	require.ErrorIs(t, err, ErrInvalid)
+	for _, b := range []string{
+		"0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F", // LINESTRING
+		"000000000101000000000000000000F87F000000000000F87F",                                         // POINT EMPTY
+		"000000000101000080000000000000F87F000000000000F87F000000000000F87F",                         // POINT Z EMPTY
+	} {
+		_, err = SetPointXY(mustHex(t, b), 1, 2)
+		require.ErrorIs(t, err, ErrInvalid, b)
+	}
 }
 
 func TestHasZM(t *testing.T) {

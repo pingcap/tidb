@@ -114,9 +114,9 @@ func WithSRID(bare []byte, srid uint32) []byte {
 }
 
 // SetPointXY writes a point from a bare one with X and Y replaced, keeping its SRID, Z and M.
-// NaN and infinities are ErrInvalid.
+// POINT EMPTY, NaN and infinities are ErrInvalid.
 func SetPointXY(bare []byte, x, y float64) ([]byte, error) {
-	if _, typ, err := Header(bare); err != nil || typ != TypePoint || len(bare) < pointSize {
+	if _, typ, err := Header(bare); err != nil || typ != TypePoint || len(bare) < pointSize || !finite(bare[pointSize-16:]) {
 		return nil, ErrInvalid
 	}
 	stored := BareToStored(bare)

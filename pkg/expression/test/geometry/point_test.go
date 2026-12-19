@@ -153,6 +153,7 @@ func TestGeometrySRID(t *testing.T) {
 	longitude := sqlError{code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"}
 	latitude := sqlError{code: errno.ErrGeometryParamLatitudeOutOfRange, state: "22S03"}
 	srid := sqlError{code: errno.ErrDataOutOfRange, state: "22003"}
+	noSRS := sqlError{code: errno.ErrSRSNotFound, state: "SR001"}
 	invalid := sqlError{code: errno.ErrGISInvalidData, state: "22023"}
 	paramCount := sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"}
 	for sql, want := range map[string]sqlError{
@@ -174,10 +175,15 @@ func TestGeometrySRID(t *testing.T) {
 		"SELECT ST_SRID(Point(1, 2), 18446744073709551615)":    srid,
 		"SELECT ST_SRID(Point(1, 2), -9223372036854775808)":    srid,
 		"SELECT ST_SRID('abc', -1)":                            srid,
+		"SELECT ST_SRID(Point(1, 2), 4294967295)":              noSRS,
+		"SELECT ST_SRID('abc', 99999)":                         noSRS,
 		"SELECT ST_SRID('abc', 4326)":                          invalid,
 		"SELECT ST_SRID(1, 4326)":                              invalid,
 		"SELECT ST_SRID()":                                     paramCount,
 		"SELECT ST_SRID(Point(1, 2), 4326, 1)":                 paramCount,
+		// TiDB only: MySQL 9.7.2's catalog has 3857 and 4269, and range-checks 4269.
+		"SELECT ST_SRID(Point(1, 2), 3857)":   noSRS,
+		"SELECT ST_SRID(Point(1, 200), 4269)": noSRS,
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
@@ -185,11 +191,6 @@ func TestGeometrySRID(t *testing.T) {
 	tk.MustQuery("SELECT HEX(ST_SRID(" + bareLon200 + ", 0)), HEX(ST_SRID(" + bare12345 + ", 0))").Check(
 		testkit.Rows(pointHex(0, 200, 1) + " " + pointHex(0, -200, 1)))
 
-	// TiDB only: any SRID is accepted and not range-checked. MySQL 9.7.2 raises 3548 outside its
-	// catalog and range-checks a geographic SRID such as 4269.
-	tk.MustQuery(`SELECT ST_SRID(ST_SRID(Point(1, 2), 3857)), HEX(ST_AsEWKB(ST_SRID(Point(1, 200), 4269))), ST_SRID(ST_SRID(Point(1, 2), 4294967295)),
-		HEX(ST_SRID(ST_SRID(Point(1, 2), 12345), 4326))`).Check(testkit.Rows(
-		"3857 0101000020AD100000000000000000F03F0000000000006940 4294967295 " + pointHex(4326, 1, 2)))
 	// TiDB only: the setter keeps Z and M, and the getter reads them.
 	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_SRID(ST_GeomFromEWKB(0x0101000080000000000000F03F00000000000000400000000000000840), 4326))),
 		ST_SRID(ST_GeomFromEWKB(0x01010000A0E6100000000000000000F03F00000000000000400000000000000840))`).Check(testkit.Rows(
@@ -268,11 +269,11 @@ func TestGeometryPointCoordinates(t *testing.T) {
 		// TiDB only: reading a coordinate needs the SRS's axis order, so an SRID outside the
 		// catalog is 3548. MySQL 9.7.2 gives 1 for ST_X on 3857, 3726 for ST_Latitude on 3857,
 		// and 2 on 4269.
-		"SELECT ST_X(" + bare3857 + ")":                                                      noSRS,
-		"SELECT ST_Latitude(ST_SRID(Point(1, 2), 3857))":                                     noSRS,
-		"SELECT ST_Latitude(ST_SRID(Point(1, 2), 4269))":                                     noSRS,
-		"SELECT ST_X(ST_GeomFromEWKB(0x0101000020110F0000000000000000F03F0000000000000040))": noSRS,
-		"SELECT ST_X(CAST(ST_SRID(Point(1, 2), 12345) AS BINARY))":                           noSRS,
+		"SELECT ST_X(" + bare3857 + ")": noSRS,
+		"SELECT ST_Latitude(ST_GeomFromEWKB(0x0101000020110F0000000000000000F03F0000000000000040))":          noSRS,
+		"SELECT ST_Latitude(ST_GeomFromEWKB(0x0101000020AD100000000000000000F03F0000000000000040))":          noSRS,
+		"SELECT ST_X(ST_GeomFromEWKB(0x0101000020110F0000000000000000F03F0000000000000040))":                 noSRS,
+		"SELECT ST_X(CAST(ST_GeomFromEWKB(0x010100002039300000000000000000F03F0000000000000040) AS BINARY))": noSRS,
 		// TiDB only: POINT EMPTY, which PostGIS reads as NULL.
 		"SELECT ST_Y(ST_GeomFromEWKB(0x0101000000000000000000F87F000000000000F87F))": invalid,
 	} {
@@ -336,9 +337,9 @@ func TestGeometryPointSetters(t *testing.T) {
 		"SELECT ST_X(0xE6100000010200, 100)":                   invalid,
 		"SELECT ST_X(Point(1, 2), 3, 4)":                       {code: errno.ErrWrongParamcountToNativeFct, state: "42000"},
 		// TiDB only, as for the getters: MySQL sets the coordinate on SRID 3857.
-		"SELECT ST_X(ST_SRID(Point(1, 2), 3857), 9)":               noSRS,
-		"SELECT ST_X(ST_GeomFromEWKB(" + ewkbPointZEmpty + "), 9)": invalid,
-		"SELECT ST_X(ST_SRID(ST_MakePoint(1, 2, 3), 4326), 100)":   latitude,
+		"SELECT ST_X(ST_GeomFromEWKB(0x0101000020110F0000000000000000F03F0000000000000040), 9)": noSRS,
+		"SELECT ST_X(ST_GeomFromEWKB(" + ewkbPointZEmpty + "), 9)":                              invalid,
+		"SELECT ST_X(ST_SRID(ST_MakePoint(1, 2, 3), 4326), 100)":                                latitude,
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
@@ -416,7 +417,7 @@ func TestGeometryPointZM(t *testing.T) {
 		ST_M(ST_MakePoint(1, 2, 3, 4)), ST_Z(Point(1, 2)) IS NULL, ST_M(Point(1, 2)) IS NULL, ST_Z(ST_GeomFromEWKB(` + ewkbPointM + `)) IS NULL,
 		ST_M(ST_GeomFromEWKB(` + ewkbPointM + `)), ST_Z(NULL) IS NULL, ST_M(NULL) IS NULL`).Check(testkit.Rows("3 1 3 4 1 1 1 4 1 1"))
 	// Z and M follow X and Y in any axis order, so any SRID is read.
-	tk.MustQuery(`SELECT ST_Z(ST_SRID(ST_MakePoint(1, 2, 3), 4326)), ST_M(ST_SetSRID(ST_MakePoint(1, 2, 3, 4), 3857)), ST_Z(` + bareZ4326 + `),
+	tk.MustQuery(`SELECT ST_Z(ST_SRID(ST_MakePoint(1, 2, 3), 4326)), ST_M(ST_GeomFromEWKB(0x01010000E0110F0000000000000000F03F000000000000004000000000000008400000000000001040)), ST_Z(` + bareZ4326 + `),
 		ST_Z(CAST(ST_MakePoint(1, 2, -0.5) AS BINARY))`).Check(testkit.Rows("3 4 3 -0.5"))
 
 	invalid := sqlError{code: errno.ErrGISInvalidData, state: "22023"}
@@ -458,9 +459,9 @@ func TestGeometryMakePoint(t *testing.T) {
 		"01010000E000000000000000000000F03F000000000000004000000000000008400000000000001040",
 		"0101000020E6100000000000000000F03F0000000000000040",
 		"01010000A0E6100000000000000000F03F00000000000000400000000000000840"}, " ")))
-	tk.MustQuery(`SELECT HEX(ST_MakePoint(1, 2)), HEX(ST_Point(1, 2)), HEX(ST_Point(1, 2, 4326)), HEX(ST_Point('1', 2, '0')), ST_SRID(ST_Point(1, 2, 3857)),
-		HEX(ST_SetSRID(Point(1, 2), 4326)), HEX(ST_SetSRID(` + bare4326 + `, 0)), ST_SRID(ST_SetSRID(Point(1, 200), 12345))`).Check(testkit.Rows(strings.Join([]string{
-		pointHex(0, 1, 2), pointHex(0, 1, 2), pointHex(4326, 1, 2), pointHex(0, 1, 2), "3857", pointHex(4326, 1, 2), pointHex(0, 1, 2), "12345"}, " ")))
+	tk.MustQuery(`SELECT HEX(ST_MakePoint(1, 2)), HEX(ST_Point(1, 2)), HEX(ST_Point(1, 2, 4326)), HEX(ST_Point('1', 2, '0')),
+		HEX(ST_SetSRID(Point(1, 2), 4326)), HEX(ST_SetSRID(` + bare4326 + `, 0))`).Check(testkit.Rows(strings.Join([]string{
+		pointHex(0, 1, 2), pointHex(0, 1, 2), pointHex(4326, 1, 2), pointHex(0, 1, 2), pointHex(4326, 1, 2), pointHex(0, 1, 2)}, " ")))
 	for _, e := range []string{
 		"ST_MakePoint(NULL, 1)", "ST_MakePoint(1, 2, NULL)", "ST_MakePoint(1, 2, 3, NULL)", "ST_Point(1, NULL)", "ST_Point(1, 2, NULL)",
 		"ST_Point(NULL, 2, -1)", "ST_SetSRID(NULL, 4326)", "ST_SetSRID(Point(1, 2), NULL)",
@@ -474,6 +475,7 @@ func TestGeometryMakePoint(t *testing.T) {
 	latitude := sqlError{code: errno.ErrGeometryParamLatitudeOutOfRange, state: "22S03"}
 	longitude := sqlError{code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"}
 	srid := sqlError{code: errno.ErrDataOutOfRange, state: "22003"}
+	noSRS := sqlError{code: errno.ErrSRSNotFound, state: "SR001"}
 	wrongArgs := sqlError{code: errno.ErrWrongArguments, state: "HY000"}
 	paramCount := sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"}
 	for sql, want := range map[string]sqlError{
@@ -493,6 +495,10 @@ func TestGeometryMakePoint(t *testing.T) {
 		"SELECT ST_Point(1, 2, 3, 4)":             paramCount,
 		"SELECT ST_SetSRID(Point(1, 2))":          paramCount,
 		"SELECT ST_SetSRID(Point(1, 2), 4326, 1)": paramCount,
+		// TiDB only: PostGIS 3.6.1 accepts any SRID.
+		"SELECT ST_Point(1, 2, 3857)":             noSRS,
+		"SELECT ST_SetSRID(Point(1, 200), 12345)": noSRS,
+		"SELECT ST_SetSRID('abc', 99999)":         noSRS,
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
