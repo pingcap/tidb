@@ -2869,8 +2869,13 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		if tbl.Meta().Revision != tableInfo.Revision && !sctx.GetSessionVars().IsPessimisticReadConsistency() {
 			var copyTableInfo *model.TableInfo
 
+			// Even with the same name and ID, an index can become public after
+			// the transaction's read snapshot, which may not see the backfill entries.
 			infoIndices := make(map[string]int64, len(tableInfo.Indices))
 			for _, idx := range tableInfo.Indices {
+				if idx.State != model.StatePublic {
+					continue
+				}
 				infoIndices[idx.Name.L] = idx.ID
 			}
 
@@ -2884,9 +2889,7 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 						copyTableInfo = tbl.Meta().Clone()
 					}
 					copyTableInfo.Indices[i].State = model.StateWriteReorganization
-					dbInfo, _ := latestIS.SchemaByName(dbName)
-					allocs := autoid.NewAllocatorsFromTblInfo(latestIS.GetAutoIDRequirement(), dbInfo.ID, copyTableInfo)
-					tbl, err = table.TableFromMeta(allocs, copyTableInfo)
+					tbl, err = infoschema.NewTableFromMeta(latestIS, dbInfoLatest.ID, copyTableInfo)
 					if err != nil {
 						return nil, err
 					}

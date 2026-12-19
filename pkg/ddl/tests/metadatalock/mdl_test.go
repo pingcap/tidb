@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
@@ -299,6 +300,32 @@ func TestMDLAddForeignKey(t *testing.T) {
 	require.Less(t, ts1, ts2)
 }
 
+func TestMDLForeignKeyCascadeAfterIndexBackfill(t *testing.T) {
+	tk, tkDDL := newPessimisticRRMDLTestKits(t)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("create table parent (id int primary key)")
+	tk.MustExec(`create table child (
+		id int primary key,
+		pid int not null,
+		extra int not null,
+		key idx_old(pid),
+		constraint fk_child_pid foreign key (pid) references parent(id) on delete cascade
+	)`)
+	tk.MustExec("insert into parent values (1)")
+	tk.MustExec("insert into child values (10, 1, 7)")
+
+	requireStarted := beginOnWriteReorg(t, tk, "child")
+	tkDDL.MustExec("alter table child add index idx_new(pid, extra)")
+	requireStarted()
+	tkDDL.MustExec("alter table child drop index idx_old")
+
+	tk.MustExec("delete from parent where id = 1")
+	tk.MustExec("commit")
+	tk.MustQuery("select id from parent").Check(testkit.Rows())
+	tk.MustQuery("select id from child").Check(testkit.Rows())
+}
+
 func TestMDLRRUpdateSchema(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	sv := server.CreateMockServer(t, store)
@@ -344,6 +371,60 @@ func TestMDLRRUpdateSchema(t *testing.T) {
 	tk.MustQuery("select * from t").Check(testkit.Rows("1 <nil>"))
 	tk.MustExec("commit")
 	tk.MustQuery("select * from t").Check(testkit.Rows("1 <nil>"))
+
+	// Start the transaction after the reorg schema is visible but before backfill writes any index entries.
+	tk.MustExec("create table t_backfill (id int primary key, k int not null, v int not null)")
+	tk.MustExec("insert into t_backfill values (1, 1, 100)")
+	requireStarted := beginOnWriteReorg(t, tk, "t_backfill")
+	tkDDL.MustExec("alter table test.t_backfill add index idx_k(k)")
+	requireStarted()
+
+	tk.MustQuery("select v from t_backfill where k = 1").Check(testkit.Rows("100"))
+	tk.MustGetErrCode("select v from t_backfill use index(idx_k) where k = 1", mysql.ErrKeyDoesNotExist)
+	tk.MustExec("commit")
+	tk.MustQuery("select v from t_backfill use index(idx_k) where k = 1").Check(testkit.Rows("100"))
+}
+
+func newPessimisticRRMDLTestKits(t *testing.T) (*testkit.TestKit, *testkit.TestKit) {
+	t.Helper()
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	sv := server.CreateMockServer(t, store)
+	sv.SetDomain(dom)
+	dom.InfoSyncer().SetSessionManager(sv)
+	t.Cleanup(func() { sv.Close() })
+
+	conn1 := server.CreateMockConn(t, sv)
+	tk := testkit.NewTestKitWithSession(t, store, conn1.Context().Session)
+	conn2 := server.CreateMockConn(t, sv)
+	tkDDL := testkit.NewTestKitWithSession(t, store, conn2.Context().Session)
+	tk.MustExec("use test")
+	tkDDL.MustExec("use test")
+	tk.MustExec("set @@transaction_isolation='REPEATABLE-READ'")
+	tk.MustExec("set @@tidb_txn_mode='pessimistic'")
+	tk.MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
+	return tk, tkDDL
+}
+
+func beginOnWriteReorg(t *testing.T, tk *testkit.TestKit, tableName string) func() {
+	t.Helper()
+	var once sync.Once
+	started := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type == model.ActionAddIndex && job.TableName == tableName && job.SchemaState == model.StateWriteReorganization {
+			once.Do(func() {
+				started <- tk.ExecToErr("begin pessimistic")
+			})
+		}
+	})
+	return func() {
+		t.Helper()
+		select {
+		case err := <-started:
+			require.NoError(t, err)
+		default:
+			t.Fatalf("transaction did not start after the first StateWriteReorganization schema sync and before index backfill for %s", tableName)
+		}
+	}
 }
 
 func TestMDLRCUpdateSchema(t *testing.T) {
@@ -680,6 +761,35 @@ func TestMDLCacheTable(t *testing.T) {
 
 	wg.Wait()
 	require.Less(t, ts1, ts2)
+}
+
+func TestMDLCacheTableCommitAfterIndexBackfill(t *testing.T) {
+	tk, tkDDL := newPessimisticRRMDLTestKits(t)
+	tk.MustExec("create table t_cache (a int primary key, b int)")
+	tk.MustExec("insert into t_cache values (1, 1)")
+
+	requireStarted := beginOnWriteReorg(t, tk, "t_cache")
+	tkDDL.MustExec("alter table t_cache add index idx_b(b)")
+	requireStarted()
+	tkDDL.MustExec("alter table t_cache cache")
+
+	// The transaction first touches t_cache after both DDL statements.
+	tk.MustExec("insert into t_cache values (2, 2)")
+	cachedTables := tk.Session().GetSessionVars().TxnCtx.CachedTables
+	require.Len(t, cachedTables, 1)
+	for _, cached := range cachedTables {
+		leaseHandle, ok := cached.(interface {
+			TakeStateRemoteHandleNoWait() tables.StateRemote
+			PutStateRemoteHandle(tables.StateRemote)
+		})
+		require.Truef(t, ok, "cached table %T does not expose its lease handle", cached)
+		// A missing handle would block COMMIT, so check it before attempting to commit.
+		lease := leaseHandle.TakeStateRemoteHandleNoWait()
+		require.NotNil(t, lease, "MDL-rebuilt cached table has no lease handle")
+		leaseHandle.PutStateRemoteHandle(lease)
+	}
+	tk.MustExec("commit")
+	tkDDL.MustQuery("select b from t_cache where a = 2").Check(testkit.Rows("2"))
 }
 
 func TestMDLStaleRead(t *testing.T) {
