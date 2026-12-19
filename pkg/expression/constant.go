@@ -354,6 +354,26 @@ func (c *Constant) Eval(ctx EvalContext, row chunk.Row) (types.Datum, error) {
 	return c.Value, nil
 }
 
+// exprHasUnsignedFlag returns whether expr's type has mysql.UnsignedFlag without
+// allocating a temporary *types.FieldType when expr is a ParamMarker Constant.
+func exprHasUnsignedFlag(ctx EvalContext, expr Expression) bool {
+	if c, ok := expr.(*Constant); ok && c.ParamMarker != nil {
+		dt, err := c.ParamMarker.GetUserVar(ctx)
+		if err == nil {
+			switch dt.Kind() {
+			case types.KindInt64, types.KindFloat32, types.KindFloat64,
+				types.KindString, types.KindBytes, types.KindMysqlDecimal,
+				types.KindMysqlTime, types.KindMysqlDuration, types.KindNull,
+				types.KindMysqlEnum, types.KindMysqlSet:
+				return false
+			case types.KindUint64, types.KindBinaryLiteral, types.KindMysqlBit:
+				return true
+			}
+		}
+	}
+	return mysql.HasUnsignedFlag(expr.GetType(ctx).GetFlag())
+}
+
 // EvalInt returns int representation of Constant.
 func (c *Constant) EvalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) {
 	dt, lazy, err := c.getLazyDatum(ctx, row)
@@ -363,12 +383,31 @@ func (c *Constant) EvalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) 
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		switch dt.Kind() {
+		case types.KindInt64, types.KindUint64:
+			return dt.GetInt64(), false, nil
+		case types.KindBinaryLiteral:
+			val, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
+			return int64(val), err != nil, err
+		case types.KindString, types.KindMysqlEnum, types.KindMysqlSet:
+			res, err := dt.ToInt64(typeCtx(ctx))
+			return res, false, err
+		case types.KindMysqlBit:
+			uintVal, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
+			return int64(uintVal), false, err
+		}
+		return dt.GetInt64(), false, nil
+	}
+	if c.RetType.GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
 	} else if dt.Kind() == types.KindBinaryLiteral {
 		val, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
 		return int64(val), err != nil, err
-	} else if c.GetType(ctx).Hybrid() || dt.Kind() == types.KindString {
+	} else if c.RetType.Hybrid() || dt.Kind() == types.KindString {
 		res, err := dt.ToInt64(typeCtx(ctx))
 		return res, false, err
 	} else if dt.Kind() == types.KindMysqlBit {
@@ -387,10 +426,23 @@ func (c *Constant) EvalReal(ctx EvalContext, row chunk.Row) (float64, bool, erro
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		switch dt.Kind() {
+		case types.KindFloat64, types.KindFloat32:
+			return dt.GetFloat64(), false, nil
+		case types.KindBinaryLiteral, types.KindString, types.KindMysqlBit, types.KindMysqlEnum, types.KindMysqlSet:
+			res, err := dt.ToFloat64(typeCtx(ctx))
+			return res, false, err
+		}
+		return dt.GetFloat64(), false, nil
+	}
+	if c.RetType.GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
 	}
-	if c.GetType(ctx).Hybrid() || dt.Kind() == types.KindBinaryLiteral || dt.Kind() == types.KindString {
+	if c.RetType.Hybrid() || dt.Kind() == types.KindBinaryLiteral || dt.Kind() == types.KindString {
 		res, err := dt.ToFloat64(typeCtx(ctx))
 		return res, false, err
 	}
@@ -406,7 +458,7 @@ func (c *Constant) EvalString(ctx EvalContext, row chunk.Row) (string, bool, err
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.RetType.GetType() == mysql.TypeNull) {
 		return "", true, nil
 	}
 	res, err := dt.ToString()
