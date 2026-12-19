@@ -7495,8 +7495,10 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	setDDLJobQuery(ctx, job)
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
+	// RefreshMeta must publish restored metadata even for a read-only database.
 	job.CheckSchemaReadOnly = job.Type != model.ActionModifySchemaReadOnly &&
 		job.Type != model.ActionCreateSchema && job.Type != model.ActionUpdateTiFlashReplicaStatus &&
+		job.Type != model.ActionRefreshMeta &&
 		job.Type != model.ActionUnlockTable &&
 		!privilege.HasExplicitReplicaWriterAdmin(ctx)
 	if job.CheckSchemaReadOnly {
