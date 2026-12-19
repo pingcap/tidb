@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -184,10 +185,25 @@ func (decoder *DatumMapDecoder) decodeColDatum(col *ColInfo, colData []byte) (ty
 	return d, nil
 }
 
+// ChunkDecoderMeta caches immutable column and handle metadata for ChunkDecoder reuse.
+type ChunkDecoderMeta struct {
+	Columns      []ColInfo
+	HandleColIDs []int64
+	SchemaPtr    unsafe.Pointer
+	TblInfoPtr   unsafe.Pointer
+}
+
 // ChunkDecoder decodes the row to chunk.Chunk.
 type ChunkDecoder struct {
 	decoder
-	defDatum func(i int, chk *chunk.Chunk) error
+	defDatum        func(i int, chk *chunk.Chunk) error
+	defDatumArg     any
+	defDatumWithArg func(arg any, i int, chk *chunk.Chunk) error
+}
+
+// Columns returns the configured decoder columns.
+func (decoder *ChunkDecoder) Columns() []ColInfo {
+	return decoder.columns
 }
 
 // NewChunkDecoder creates a NewChunkDecoder.
@@ -200,6 +216,17 @@ func NewChunkDecoder(columns []ColInfo, handleColIDs []int64, defDatum func(i in
 		},
 		defDatum: defDatum,
 	}
+}
+
+// InitChunkDecoderWithArg initializes an existing ChunkDecoder in-place using cached metadata
+// and a stateless callback + argument pair to avoid per-execution allocations.
+func InitChunkDecoderWithArg(d *ChunkDecoder, meta *ChunkDecoderMeta, arg any, defFn func(arg any, i int, chk *chunk.Chunk) error, loc *time.Location) {
+	d.columns = meta.Columns
+	d.handleColIDs = meta.HandleColIDs
+	d.loc = loc
+	d.defDatum = nil
+	d.defDatumArg = arg
+	d.defDatumWithArg = defFn
 }
 
 // DecodeToChunk decodes a row to chunk.
@@ -248,6 +275,14 @@ func (decoder *ChunkDecoder) DecodeToChunk(rowData []byte, commitTS uint64, hand
 
 		if isNil {
 			chk.AppendNull(colIdx)
+			continue
+		}
+
+		if decoder.defDatumWithArg != nil {
+			err := decoder.defDatumWithArg(decoder.defDatumArg, colIdx, chk)
+			if err != nil {
+				return err
+			}
 			continue
 		}
 

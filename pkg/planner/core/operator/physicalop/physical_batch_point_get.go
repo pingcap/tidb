@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/pingcap/errors"
@@ -46,9 +47,17 @@ import (
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/redact"
+	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
 )
+
+// PointGetCachedMeta holds lazily-initialized, immutable execution metadata
+// shared safely across clones (including Instance Plan Cache) via atomics.
+type PointGetCachedMeta struct {
+	RowDecoderMeta atomic.Pointer[rowcodec.ChunkDecoderMeta]
+	IndexFullName  atomic.Pointer[string]
+}
 
 // PointGetPlan is a fast plan for simple point get.
 // When we detect that the statement has a unique equal access condition, this plan is used.
@@ -83,6 +92,7 @@ type PointGetPlan struct {
 	outputNames      []*types.FieldName `plan-cache-clone:"shallow"`
 	LockWaitTime     int64
 	Columns          []*model.ColumnInfo `plan-cache-clone:"shallow"`
+	CachedMeta       *PointGetCachedMeta `plan-cache-clone:"shallow"`
 
 	// MaskingExprs stores the masking expressions for columns that have masking policies.
 	// If not nil, each element corresponds to a column in the schema.
@@ -105,6 +115,9 @@ func (p PointGetPlan) Init(ctx base.PlanContext, stats *property.StatsInfo, offs
 	p.Plan = baseimpl.NewBasePlan(ctx, plancodec.TypePointGet, offset)
 	p.SetStats(stats)
 	p.Columns = ExpandVirtualColumn(p.Columns, p.schema, p.TblInfo.Columns)
+	if p.CachedMeta == nil {
+		p.CachedMeta = &PointGetCachedMeta{}
+	}
 	return &p
 }
 

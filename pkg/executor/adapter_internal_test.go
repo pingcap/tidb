@@ -27,14 +27,18 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	topsqlmock "github.com/pingcap/tidb/pkg/util/topsql/collector/mock"
@@ -132,6 +136,8 @@ func newExecStmtWithStmtStatsForTest(goCtx context.Context, t *testing.T) (*Exec
 }
 
 func newFinishedRecordSetForTest() *recordSet {
+	ftPK := types.NewFieldType(mysql.TypeLonglong)
+	ftPK.AddFlag(mysql.PriKeyFlag)
 	ft := types.NewFieldType(mysql.TypeLonglong)
 	return &recordSet{
 		schema: expression.NewSchema(&expression.Column{RetType: ft}),
@@ -523,3 +529,66 @@ func (m *mockResourceGroupProvider) Get(ctx context.Context, key []byte, opts ..
 }
 
 var _ rmclient.ResourceGroupProvider = (*mockResourceGroupProvider)(nil)
+
+func TestPointGetExecutorReopenAfterClose(t *testing.T) {
+	ftPK := types.NewFieldType(mysql.TypeLonglong)
+	ftPK.AddFlag(mysql.PriKeyFlag)
+	ft := types.NewFieldType(mysql.TypeLonglong)
+	tblInfo := &model.TableInfo{
+		ID:         100,
+		Name:       ast.NewCIStr("t2"),
+		PKIsHandle: true,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *ftPK, State: model.StatePublic},
+			{ID: 2, Name: ast.NewCIStr("b"), Offset: 1, FieldType: *ft, State: model.StatePublic},
+		},
+	}
+	schema := expression.NewSchema(
+		&expression.Column{ID: 1, Index: 0, RetType: ftPK},
+		&expression.Column{ID: 2, Index: 1, RetType: ft},
+	)
+	plan := &physicalop.PointGetPlan{
+		TblInfo:    tblInfo,
+		Columns:    tblInfo.Columns,
+		CachedMeta: &physicalop.PointGetCachedMeta{},
+	}
+	plan.SetSchema(schema)
+
+	sctx := mock.NewContext()
+	e := &PointGetExecutor{
+		BaseExecutor: exec.NewBaseExecutor(sctx, schema, 0),
+	}
+	e.Init(plan)
+	require.NotNil(t, e.rowDecoder)
+	require.True(t, e.pooledRowDecoder)
+	require.NotNil(t, plan.CachedMeta.RowDecoderMeta.Load())
+
+	// Encode a row with column ID 2 -> 42.
+	var enc rowcodec.Encoder
+	rowBytes, err := enc.Encode(time.UTC, []int64{2}, []types.Datum{types.NewIntDatum(42)}, nil, nil)
+	require.NoError(t, err)
+
+	chk := chunk.NewChunkWithCapacity([]*types.FieldType{ftPK, ft}, 2)
+	require.NoError(t, e.rowDecoder.DecodeToChunk(rowBytes, 0, kv.IntHandle(7), chk))
+	require.Equal(t, 1, chk.NumRows())
+	require.Equal(t, int64(7), chk.GetRow(0).GetInt64(0))
+	require.Equal(t, int64(42), chk.GetRow(0).GetInt64(1))
+
+	// Close returns the pooled decoder and clears e.rowDecoder; repeated Close is safe.
+	require.NoError(t, e.Close())
+	require.Nil(t, e.rowDecoder)
+	require.False(t, e.pooledRowDecoder)
+	require.NoError(t, e.Close())
+
+	// Reopen re-acquires a pooled decoder via ensureRowDecoder and decodes cleanly.
+	require.NoError(t, e.Open(context.Background()))
+	require.NotNil(t, e.rowDecoder)
+	require.True(t, e.pooledRowDecoder)
+	chk.Reset()
+	require.NoError(t, e.rowDecoder.DecodeToChunk(rowBytes, 0, kv.IntHandle(9), chk))
+	require.Equal(t, 1, chk.NumRows())
+	require.Equal(t, int64(9), chk.GetRow(0).GetInt64(0))
+	require.Equal(t, int64(42), chk.GetRow(0).GetInt64(1))
+	require.NoError(t, e.Close())
+	require.Nil(t, e.rowDecoder)
+}
