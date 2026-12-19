@@ -1500,6 +1500,13 @@ func (e *InsertValues) batchCheckAndInsert(
 		if r.ignored {
 			continue
 		}
+		if replace {
+			// Check the constraints before removing the conflicting rows, otherwise
+			// a row violating them would be dropped after its conflicts are deleted.
+			if err := table.CheckRowConstraintWithDatum(e.Ctx().GetExprCtx(), r.t.WritableConstraint(), r.row, r.t.Meta()); err != nil {
+				return err
+			}
+		}
 		if r.handleKey != nil {
 			_, err := txn.Get(ctx, r.handleKey.newKey)
 			if err == nil {
@@ -1572,19 +1579,17 @@ func (e *InsertValues) batchCheckAndInsert(
 		// If row was checked with no duplicate keys,
 		// it should be added to values map for the further row check.
 		// There may be duplicate keys inside the insert statement.
-		e.Ctx().GetSessionVars().StmtCtx.AddCopiedRows(1)
 		// all the rows have been checked, so it is safe to use DupKeyCheckSkip
 		err = addRecord(ctx, rows[i], table.DupKeyCheckSkip)
 		if err != nil {
 			// throw warning when violate check constraint
 			if table.ErrCheckConstraintViolated.Equal(err) {
-				if !sc.InLoadDataStmt {
-					sc.AppendWarning(err)
-				}
+				sc.AppendWarning(err)
 				continue
 			}
 			return err
 		}
+		e.Ctx().GetSessionVars().StmtCtx.AddCopiedRows(1)
 	}
 	if e.stats != nil {
 		e.stats.CheckInsertTime += time.Since(start)
