@@ -28,11 +28,11 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	meta "github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
-	statstypes "github.com/pingcap/tidb/pkg/statistics/handle/types"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -237,12 +237,16 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 			types.NewIntDatum(nextRefreshSec1),
 			types.NewIntDatum(101),
 			types.NewIntDatum(123456789),
+			types.NewStringDatum(mvRefreshAlertLevelWarning),
+			types.NewTimeDatum(types.NewTime(types.FromGoTime(mvsUnixMilli(oracle.ExtractPhysical(123456789))), mysql.TypeDatetime, types.MaxFsp)),
 		}).ToRow(),
 		// Valid row.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewIntDatum(nextRefreshSec2),
 			types.NewIntDatum(102),
 			types.NewIntDatum(223456789),
+			types.NewDatum(nil),
+			types.NewDatum(nil),
 		}).ToRow(),
 		// Invalid row with non-positive ID should be ignored.
 		chunk.MutRowFromDatums([]types.Datum{
@@ -271,6 +275,8 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, expect101.UnixMilli(), m101.orderTs)
 	require.Equal(t, uint64(123456789), m101.lastSuccessReadTSO)
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(123456789)), m101.lastSuccessTime)
+	require.Equal(t, mvRefreshAlertLevelWarning, m101.persistedAlertLevel)
+	require.True(t, m101.persistedAlertSnapshotMatches)
 
 	m102 := got[int64(102)]
 	require.NotNil(t, m102)
@@ -279,6 +285,8 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, expect102.UnixMilli(), m102.orderTs)
 	require.Equal(t, uint64(223456789), m102.lastSuccessReadTSO)
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(223456789)), m102.lastSuccessTime)
+	require.Empty(t, m102.persistedAlertLevel)
+	require.False(t, m102.persistedAlertSnapshotMatches)
 }
 
 func TestServerHelperRefreshMVDeletedWhenMetaNotFound(t *testing.T) {
@@ -1667,7 +1675,7 @@ func TestServerHelperAnalyzeMVLogTemporarilyUpdatesStatsSessionVars(t *testing.T
 		},
 	}
 	helper := &serviceHelper{
-		statsHandleGetter: func() statstypes.StatsHandle {
+		statsHandleGetter: func() StatsHandle {
 			return statsHandle
 		},
 		sysProcTracker: &recordingSysProcTracker{},
@@ -1699,7 +1707,7 @@ func newMLogAnalyzeHelperForTest(t *testing.T) (*serviceHelper, *recordingSessio
 			201: {HistColl: *statistics.NewHistCollWithColsAndIdxs(0, statistics.AutoAnalyzeMinCnt+1, 0, nil, nil)},
 		},
 	}
-	return newServiceHelper(func() statstypes.StatsHandle { return statsHandle }, &recordingSysProcTracker{}), se
+	return newServiceHelper(func() StatsHandle { return statsHandle }, &recordingSysProcTracker{}), se
 }
 
 const testSQLAutoAnalyzeParameters = "select variable_name, variable_value from mysql.global_variables where variable_name in (%?, %?, %?)"

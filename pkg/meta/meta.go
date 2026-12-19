@@ -591,7 +591,7 @@ func (m *Mutator) checkPolicyNotExists(policyKey []byte) error {
 func (m *Mutator) checkMaskingPolicyExists(policyID int64, policyKey []byte) error {
 	v, err := m.txn.HGet(mMaskingPolicies, policyKey)
 	if err == nil && v == nil {
-		err = errors.WithMessage(ErrMaskingPolicyNotExists, fmt.Sprintf("masking policy id : %d doesn't exist", policyID))
+		err = ErrMaskingPolicyNotExists.GenWithStack("masking policy id : %d doesn't exist", policyID)
 	}
 	return errors.Trace(err)
 }
@@ -599,7 +599,7 @@ func (m *Mutator) checkMaskingPolicyExists(policyID int64, policyKey []byte) err
 func (m *Mutator) checkMaskingPolicyNotExists(policyID int64, policyKey []byte) error {
 	v, err := m.txn.HGet(mMaskingPolicies, policyKey)
 	if err == nil && v != nil {
-		err = errors.WithMessage(ErrMaskingPolicyExists, fmt.Sprintf("masking policy id : %d already exists", policyID))
+		err = ErrMaskingPolicyExists.GenWithStack("masking policy id : %d already exists", policyID)
 	}
 	return errors.Trace(err)
 }
@@ -621,7 +621,11 @@ func (m *Mutator) checkResourceGroupExists(groupKey []byte) error {
 }
 
 func (m *Mutator) checkDBExists(dbKey []byte) error {
-	v, err := m.txn.HGet(mDBs, dbKey)
+	return m.checkDBExistsWithContext(context.TODO(), dbKey)
+}
+
+func (m *Mutator) checkDBExistsWithContext(ctx context.Context, dbKey []byte) error {
+	v, err := m.txn.HGetWithContext(ctx, mDBs, dbKey)
 	if err == nil && v == nil {
 		err = ErrDBNotExists.GenWithStack("database doesn't exist")
 	}
@@ -895,12 +899,14 @@ func (m *Mutator) getTableVersion(key []byte) (int, error) {
 
 // CreateMySQLDatabaseIfNotExists creates mysql schema and return its DB ID.
 func (m *Mutator) CreateMySQLDatabaseIfNotExists() (int64, error) {
-	if kerneltype.IsNextGen() {
-		return metadef.SystemDatabaseID, m.CreateSysDatabaseByIDIfNotExists(mysql.SystemDB, metadef.SystemDatabaseID)
-	}
+	// A keyspace bootstrapped by Classic retains its mysql database ID after
+	// switching to a NextGen binary.
 	id, err := m.GetSystemDBID()
 	if id != 0 || err != nil {
 		return id, err
+	}
+	if kerneltype.IsNextGen() {
+		return metadef.SystemDatabaseID, m.CreateSysDatabaseByIDIfNotExists(mysql.SystemDB, metadef.SystemDatabaseID)
 	}
 
 	id, err = m.GenGlobalID()
@@ -946,19 +952,7 @@ func (m *Mutator) GetSystemDBID() (int64, error) {
 		if db != nil && db.Name.L == mysql.SystemDB {
 			return db.ID, nil
 		}
-		// Existing Starter tier cluster are bootstrapped with legacy ID.
-		// Since MySQL database is created early, we bound the check to the first
-		// ten database IDs.
-		for id := int64(1); id <= 10; id++ {
-			db, err := m.GetDatabase(id)
-			if err != nil {
-				return 0, err
-			}
-			if db != nil && db.Name.L == mysql.SystemDB {
-				return db.ID, nil
-			}
-		}
-		return 0, nil
+		return GetLegacySystemDBID(m)
 	}
 
 	dbs, err := m.ListDatabases()
@@ -967,6 +961,23 @@ func (m *Mutator) GetSystemDBID() (int64, error) {
 	}
 	for _, db := range dbs {
 		if db.Name.L == mysql.SystemDB {
+			return db.ID, nil
+		}
+	}
+	return 0, nil
+}
+
+// GetLegacySystemDBID finds the mysql database created by Classic bootstrap,
+// ignoring the reserved NextGen ID. It returns (0, nil) if none exists.
+func GetLegacySystemDBID(m Reader) (int64, error) {
+	// Classic creates mysql early, so checking the first ten database IDs also
+	// covers partial bootstrap without loading every database in the keyspace.
+	for id := int64(1); id <= 10; id++ {
+		db, err := m.GetDatabase(id)
+		if err != nil {
+			return 0, err
+		}
+		if db != nil && db.Name.L == mysql.SystemDB {
 			return db.ID, nil
 		}
 	}
@@ -1666,7 +1677,7 @@ func (m *Mutator) GetMaskingPolicy(policyID int64) (*model.MaskingPolicyInfo, er
 		return nil, errors.Trace(err)
 	}
 	if value == nil {
-		return nil, errors.WithMessage(ErrMaskingPolicyNotExists, fmt.Sprintf("masking policy id : %d doesn't exist", policyID))
+		return nil, ErrMaskingPolicyNotExists.GenWithStack("masking policy id : %d doesn't exist", policyID)
 	}
 
 	value, err = detachMagicByte(value)
@@ -1793,7 +1804,7 @@ func (m *Mutator) GetTables(ctx context.Context, dbID int64, tableIDs []int64) (
 		return nil, nil
 	}
 	dbKey := m.dbKey(dbID)
-	if err := m.checkDBExists(dbKey); err != nil {
+	if err := m.checkDBExistsWithContext(ctx, dbKey); err != nil {
 		return nil, errors.Trace(err)
 	}
 	fields := make([][]byte, len(tableIDs))
@@ -1982,12 +1993,17 @@ func (m *Mutator) GetLastHistoryDDLJobsIterator() (LastJobIterator, error) {
 }
 
 // GetLastHistoryDDLJobsIteratorWithFilter returns a iterator for getting latest history ddl jobs.
-// This iterator will also filter jobs using given schemaNames and tableNames
+// It filters schema/table names and uses a positive minJobID as an inclusive KV scan lower bound.
 func (m *Mutator) GetLastHistoryDDLJobsIteratorWithFilter(
 	schemaNames set.StringSet,
 	tableNames set.StringSet,
+	minJobID int64,
 ) (LastJobIterator, error) {
-	iter, err := structure.NewHashReverseIter(m.txn, mDDLJobHistoryKey)
+	var lowerBound []byte
+	if minJobID > 0 {
+		lowerBound = m.jobIDKey(minJobID)
+	}
+	iter, err := structure.NewHashReverseIterWithLowerBound(m.txn, mDDLJobHistoryKey, lowerBound)
 	if err != nil {
 		return nil, err
 	}

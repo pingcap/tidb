@@ -21,6 +21,16 @@ socket = "/tmp/tidb-{Port}.sock"
 # Schema lease duration, very dangerous to change only if you know what you do.
 lease = "45s"
 
+# Prevent this TiDB's GC worker from advancing transaction and GC safepoints.
+# Startup-only; restart TiDB after changing this option.
+# When true, overrides tidb_gc_enable; SQL can still read and change that variable.
+# For a cluster-wide freeze, configure and restart every TiDB instance that can
+# advance safepoints, including instances added later, and wait for all previously
+# issued GC requests to finish.
+# This does not roll back existing safepoints or stop physical GC and range
+# cleanup allowed by them.
+disable-gc = false
+
 # When create table, split a separated region for it. It is recommended to
 # turn off this option if there will be a large number of tables created.
 split-table = true
@@ -139,6 +149,14 @@ autoscaler-cluster-id = ""
 
 # use-autoscaler indicates whether use AutoScaler or PD for tiflash_compute nodes, only meaningful when disaggregated-tiflash is true.
 use-autoscaler = false
+
+# Route non-FTS queries to columnar TiFlash nodes discovered through PD.
+# Only meaningful in disaggregated-tiflash mode.
+use-columnar = false
+
+# Also route FTS queries to columnar nodes when use-columnar is enabled.
+# Only meaningful in disaggregated-tiflash mode with use-autoscaler enabled.
+use-columnar-fts = false
 
 # in-mem-slow-query-topn-num indicates the number of TopN slow queries stored in memory.
 in-mem-slow-query-topn-num = 30

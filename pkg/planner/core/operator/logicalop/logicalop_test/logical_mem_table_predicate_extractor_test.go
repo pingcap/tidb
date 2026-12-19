@@ -81,6 +81,41 @@ func getLogicalMemTableWithRemained(t *testing.T, dom *domain.Domain, se session
 	panic("unreachable")
 }
 
+func TestInfoSchemaDDLJobIDExtractor(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	se, err := session.CreateSession4Test(store)
+	require.NoError(t, err)
+	defer se.Close()
+	p := parser.New()
+	for _, ca := range []struct {
+		condition string
+		minJobID  int64
+	}{
+		{"job_id >= 42", 42},
+		{"job_id >= 42 and job_id >= 100", 100},
+		{"job_id >= 9223372036854775807", 9223372036854775807},
+		{"job_id >= -1", 0},
+		{"job_id > 42", 0},
+		{"job_id <= 42", 0},
+		{"abs(job_id) >= 42", 0},
+		{"job_id >= 42 or table_name = 't'", 0},
+		{"table_name = 't'", 0},
+	} {
+		memTable, ok, remained := getLogicalMemTableWithRemained(t, dom, se, p,
+			"select * from information_schema.ddl_jobs where "+ca.condition)
+		require.True(t, ok, ca.condition)
+		extractor := memTable.Extractor.(*plannercore.InfoSchemaDDLExtractor)
+		require.Equal(t, ca.minJobID, extractor.MinJobID, ca.condition)
+		require.NotEmpty(t, remained, ca.condition)
+		if ca.minJobID > 0 {
+			require.Contains(t, extractor.ExplainInfo(nil), fmt.Sprintf("min_job_id:%d", ca.minJobID))
+		}
+		// Re-extraction must not retain a bound from a previous predicate set.
+		extractor.Extract(se.GetPlanCtx(), memTable.Schema(), memTable.OutputNames(), nil)
+		require.Zero(t, extractor.MinJobID)
+	}
+}
+
 func TestClusterConfigTableExtractor(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
@@ -1746,6 +1781,13 @@ func TestTikvRegionPeersExtractor(t *testing.T) {
 		skipRequest         bool
 	}{
 		// Test `region_id`, `store_id` columns.
+		{sql: "select * from information_schema.tikv_region_peers where region_id=-1", skipRequest: true},
+		{sql: "select * from information_schema.tikv_region_peers where store_id=-1", skipRequest: true},
+		{sql: "select * from information_schema.tikv_region_peers where region_id=0", skipRequest: true},
+		{sql: "select * from information_schema.tikv_region_peers where store_id=0", skipRequest: true},
+		{sql: "select * from information_schema.tikv_region_peers where region_id in (-1, 0)", skipRequest: true},
+		{sql: "select * from information_schema.tikv_region_peers where region_id in (-1, 0, 100)", regionIDs: []uint64{100}},
+		{sql: "select * from information_schema.tikv_region_peers where store_id in (-1, 0, 200)", storeIDs: []uint64{200}},
 		{
 			sql:       "select * from information_schema.tikv_region_peers where region_id=100",
 			regionIDs: []uint64{100},
@@ -1892,31 +1934,38 @@ func TestColumns(t *testing.T) {
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where lower(column_name)=lower('T');`,
 			columnName: set.NewStringSet("t"),
+			remained:   "[eq(lower(Column#4), t)]",
 		},
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where column_name=lower('T');`,
 			columnName: set.NewStringSet("t"),
+			remained:   "[eq(Column#4, t)]",
 		},
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where column_name='T';`,
 			columnName: set.NewStringSet("t"),
+			remained:   "[eq(Column#4, T)]",
 		},
 		{
 			sql:         `select * from INFORMATION_SCHEMA.COLUMNS where table_schema='TEST';`,
 			tableSchema: set.NewStringSet("test"),
+			remained:    "[eq(Column#2, TEST)]",
 		},
 		{
 			sql:       `select * from INFORMATION_SCHEMA.COLUMNS where table_name='TEST';`,
 			tableName: set.NewStringSet("test"),
+			remained:  "[eq(Column#3, TEST)]",
 		},
 		{
 			sql:        "select * from information_schema.COLUMNS where table_name in ('TEST','t') and column_name in ('A','b')",
 			columnName: set.NewStringSet("a", "b"),
 			tableName:  set.NewStringSet("test", "t"),
+			remained:   "[in(Column#3, TEST, t) in(Column#4, A, b)]",
 		},
 		{
 			sql:       `select * from information_schema.COLUMNS where table_name='a' and table_name in ('a', 'B');`,
 			tableName: set.NewStringSet("a"),
+			remained:  "[eq(Column#3, a)]",
 		},
 		{
 			sql:         `select * from information_schema.COLUMNS where table_name='a' and table_name='B';`,

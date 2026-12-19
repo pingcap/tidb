@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/types"
 	utilhint "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/mviewutil"
 )
@@ -2466,7 +2467,8 @@ func buildCompleteDiffOpExpr(recomputedMarkerExpr, currentMarkerExpr ast.ExprNod
 // buildCompleteDiffPayloadEqExpr compares non-group-key payload columns between recomputed and current sides.
 // Group-key columns are excluded because they are already used by the full outer join condition.
 // Nullable columns use NULL-safe equality; NOT NULL columns use normal equality to keep the
-// generated expression simpler.
+// generated expression simpler. String payloads compare HEX values to detect changed bytes
+// while keeping the filter compatible with TiFlash.
 func buildCompleteDiffPayloadEqExpr(
 	mv *model.TableInfo,
 	groupKeySet map[int]struct{},
@@ -2489,7 +2491,12 @@ func buildCompleteDiffPayloadEqExpr(
 		if mysql.HasNotNullFlag(col.GetFlag()) {
 			op = opcode.EQ
 		}
-		eq := binary(op, qualColExpr(recomputedAlias, colName), qualColExpr(currentAlias, colName))
+		var left, right ast.ExprNode = qualColExpr(recomputedAlias, colName), qualColExpr(currentAlias, colName)
+		if col.FieldType.EvalType() == types.ETString {
+			left = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.Hex), Args: []ast.ExprNode{left}}
+			right = &ast.FuncCallExpr{FnName: ast.NewCIStr(ast.Hex), Args: []ast.ExprNode{right}}
+		}
+		eq := binary(op, left, right)
 		expr = andExpr(expr, eq)
 	}
 	return expr

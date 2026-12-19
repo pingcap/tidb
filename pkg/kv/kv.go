@@ -704,6 +704,8 @@ type Request struct {
 	SchemaVar int64
 	// BatchCop indicates whether send batch coprocessor request to tiflash.
 	BatchCop bool
+	// RequiresFTS selects TiFlash workers that can execute full-text index scans.
+	RequiresFTS bool
 	// TaskID is an unique ID for an execution of a statement
 	TaskID uint64
 	// TiDBServerID is the specified TiDB serverID to execute request. `0` means all TiDB instances.
@@ -763,7 +765,8 @@ type Request struct {
 	MaxKeysRead uint64
 	// MaxKeysReadCounter, when non-nil, is the shared atomic accumulator used by
 	// copIterator to enforce a statement-wide max_keys_read budget across
-	// multiple coprocessor iterators belonging to the same statement.
+	// multiple coprocessor iterators belonging to the same statement. It also
+	// feeds tidb_keys_examined.
 	MaxKeysReadCounter *atomic.Uint64
 
 	RunawayChecker resourcegroup.RunawayChecker

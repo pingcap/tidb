@@ -118,7 +118,7 @@ func (p *PhysicalExpand) MemoryUsage() (sum int64) {
 func (p *PhysicalExpand) explainInfoV2() string {
 	sb := strings.Builder{}
 	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-	enableRedactLog := p.SCtx().GetSessionVars().EnableRedactLog
+	enableRedactLog := p.SCtx().GetSessionVars().PlanRedactLog()
 	for i, oneL := range p.LevelExprs {
 		if i == 0 {
 			sb.WriteString("level-projection:")
@@ -253,6 +253,35 @@ func (p *PhysicalExpand) Attach2Task(tasks ...base.Task) base.Task {
 	return utilfuncp.Attach2Task4PhysicalExpand(p, tasks...)
 }
 
+// Attach2MPPTask keeps hash partitioning only when every level passes through every hash key.
+func (p *PhysicalExpand) Attach2MPPTask(t *MppTask) {
+	p.SetChildren(t.Plan())
+	t.SetPlan(p)
+	if t.partTp != property.HashType {
+		return
+	}
+	for _, key := range t.HashCols {
+		if !p.preservesHashKey(key.Col) {
+			t.partTp, t.HashCols = property.AnyType, nil
+			return
+		}
+	}
+}
+
+func (p *PhysicalExpand) preservesHashKey(key *expression.Column) bool {
+	idx := p.Schema().ColumnIndex(key)
+	// The legacy grouping-sets Expand has no explicit per-level projections.
+	if idx < 0 || len(p.LevelExprs) == 0 {
+		return false
+	}
+	for _, level := range p.LevelExprs {
+		if !key.EqualColumn(level[idx]) {
+			return false
+		}
+	}
+	return true
+}
+
 // ExhaustPhysicalPlans4LogicalExpand generates PhysicalExpand plan from LogicalExpand.
 func ExhaustPhysicalPlans4LogicalExpand(p *logicalop.LogicalExpand, prop *property.PhysicalProperty) ([]base.PhysicalPlan, bool, error) {
 	// under the mpp task type, if the sort item is not empty, refuse it, cause expanded data doesn't support any sort items.
@@ -268,8 +297,7 @@ func ExhaustPhysicalPlans4LogicalExpand(p *logicalop.LogicalExpand, prop *proper
 		return nil, true, nil
 	}
 	// now Expand mode can only be executed on TiFlash node.
-	// Upper layer shouldn't expect any mpp partition from an Expand operator.
-	// todo: data output from Expand operator should keep the origin data mpp partition.
+	// Request an unconstrained child partition. Attach2MPPTask checks which actual keys survive Expand.
 	if prop.TaskTp == property.MppTaskType && prop.MPPPartitionTp != property.AnyType {
 		return nil, true, nil
 	}
