@@ -216,7 +216,9 @@ func ScaleNDV(vars *variable.SessionVars, originalNDV, originalRows, selectedRow
 	skewRatio := vardef.DefOptRiskScaleNDVSkewRatio
 	if vars != nil { // for safety
 		skewRatio = vars.RiskScaleNDVSkewRatio
-		if selectedRows < originalRows { // otherwise the NDV is not scaled at all
+		// The two estimates differ whenever the row count changes, in either direction:
+		// MV index scans scale it up.
+		if selectedRows != originalRows {
 			vars.RecordRelevantOptVar(vardef.TiDBOptRiskScaleNDVSkewRatio)
 		}
 	}

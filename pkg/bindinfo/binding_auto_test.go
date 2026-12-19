@@ -447,6 +447,22 @@ func TestExplainFormatVars(t *testing.T) {
 	require.Equal(t, []any{"OFF", "OFF"}, got["variable:"+vardef.TiDBOptSkewDistinctAgg])
 	got = explainVars("select b, count(a) from t1 group by b")
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+	// The rewrite rejects these aggregates, so the switch cannot change their plans.
+	got = explainVars("select b, group_concat(distinct a) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+	got = explainVars("select b, count(distinct a), sum(distinct c) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+
+	// While fix control 44262 is unset, tidb_skip_missing_partition_stats supplies its value.
+	tk.MustExec(`create table tp (a int, b int) partition by hash(a) partitions 4`)
+	got = explainVars("select * from tp where a = 1")
+	require.Equal(t, []any{"ON", "ON"}, got["fix_control:44262"])
+	require.Contains(t, got, "variable:"+vardef.TiDBSkipMissingPartitionStats)
+	tk.MustExec("set tidb_opt_fix_control = '44262:OFF'")
+	got = explainVars("select * from tp where a = 1")
+	require.Equal(t, []any{"OFF", "ON"}, got["fix_control:44262"])
+	require.NotContains(t, got, "variable:"+vardef.TiDBSkipMissingPartitionStats)
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
 
 	// The join reorder threshold also adjusts the estimate of a join with several join keys,
 	// including outer joins, which are not reordered by it.
