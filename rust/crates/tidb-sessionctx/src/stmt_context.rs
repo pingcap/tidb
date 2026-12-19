@@ -1086,6 +1086,7 @@ struct ReusableStmtCells {
     cop_warnings: WarningCollector,
     paging_size_bytes: Arc<OnceLock<u64>>,
     cop_lite_worker: Arc<AtomicBool>,
+    keys_read: KeysReadBudget,
 }
 
 impl ReusableStmtCells {
@@ -1133,6 +1134,7 @@ impl ReusableStmtCells {
             cop_warnings: WarningCollector::new(),
             cop_lite_worker: Arc::default(),
             paging_size_bytes: Arc::default(),
+            keys_read: KeysReadBudget::default(),
         }
     }
 }
@@ -3143,6 +3145,16 @@ impl StmtContextData {
             cop_warnings: self.cop_warnings.reuse_or_new(),
             cop_lite_worker: reuse_atomic_bool(&mut self.cop_lite_worker),
             paging_size_bytes: reuse_arc(&mut self.paging_size_bytes, |cell| *cell = OnceLock::new()),
+            // The statement installs its own budget (`with_keys_read`); until
+            // then the previous statement's counter stands in, unlimited,
+            // instead of a new one allocated only to be replaced.
+            keys_read: {
+                let counter = self.keys_read.counter();
+                if Arc::strong_count(&counter) == 2 {
+                    counter.store(0, Ordering::Relaxed);
+                }
+                KeysReadBudget::new(counter, 0)
+            },
         }
     }
 
@@ -4998,7 +5010,7 @@ impl StmtContext {
             fts_function_is_used: cells.fts_function_is_used,
             kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
-            keys_read: KeysReadBudget::default(),
+            keys_read: cells.keys_read,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
             disabled_logical_rules: empty_string_set(),
             dynamic_prune_disabled: cells.dynamic_prune_disabled,
@@ -7621,7 +7633,12 @@ impl StmtContext {
         mut self,
         statement_priority: tidb_ast::StatementPriority,
     ) -> Self {
-        self.statement_priority = Arc::new(std::sync::atomic::AtomicU8::new(priority_code(statement_priority)));
+        let code = priority_code(statement_priority);
+        // The pooled cell, set in place unless another context shares it.
+        match Arc::get_mut(&mut self.statement_priority) {
+            Some(cell) => *cell.get_mut() = code,
+            None => self.statement_priority = Arc::new(std::sync::atomic::AtomicU8::new(code)),
+        }
         self
     }
 
