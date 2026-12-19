@@ -870,6 +870,10 @@ const (
 	ErrRoleNotGranted                                        = 3530
 	ErrSRSNotFound                                           = 3548
 	ErrAccessSysDBRejected                                   = 3552
+	ErrInvalidOptionKey                                      = 3558
+	ErrInvalidOptionValue                                    = 3559
+	ErrInvalidOptionKeyValuePair                             = 3560
+	ErrDuplicateOptionKey                                    = 3564
 	ErrLockAcquireFailAndNoWaitSet                           = 3572
 	ErrCTERecursiveRequiresUnion                             = 3573
 	ErrCTERecursiveRequiresNonRecursiveFirst                 = 3574

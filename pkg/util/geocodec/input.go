@@ -17,6 +17,7 @@ package geocodec
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 )
 
 const byteOrderBig byte = 0
@@ -24,8 +25,36 @@ const byteOrderBig byte = 0
 // convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
 // ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := inputConverter{cursor: cursor{buf: in}, sridIn: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
-	c.out[0] = Version1
+	c := converter{sridIn: ewkb}
+	return c.toStored(in)
+}
+
+// converter converts WKB or EWKB to the stored format, or a bare value to a client's WKB.
+type converter struct {
+	cursor
+	// sridIn takes an SRID in the root header, as EWKB has it.
+	sridIn bool
+	// noEmpty refuses every empty geometry except GEOMETRYCOLLECTION EMPTY, MySQL's only one.
+	noEmpty bool
+	// isoOut writes Z and M as ISO type codes instead of EWKB flags.
+	isoOut bool
+	swapXY bool
+	// check sees each position after swapXY. Its first error is kept for the caller, so that
+	// a malformed value is ErrInvalid wherever the error is.
+	check    func(x, y float64) error
+	checkErr error
+	out      []byte
+}
+
+func (c *converter) toStored(in []byte) ([]byte, error) {
+	out := make([]byte, 1+sridSize, 1+sridSize+len(in))
+	out[0] = Version1
+	return c.convert(out, in)
+}
+
+// convert appends in, converted, to out.
+func (c *converter) convert(out, in []byte) ([]byte, error) {
+	c.cursor, c.out = cursor{buf: in}, out
 	if err := c.geometry(1); err != nil {
 		return nil, err
 	}
@@ -35,14 +64,7 @@ func convertInput(in []byte, ewkb bool) ([]byte, error) {
 	return c.out, nil
 }
 
-type inputConverter struct {
-	cursor
-	// sridIn takes an SRID in the root header, as EWKB has it.
-	sridIn bool
-	out    []byte
-}
-
-func (c *inputConverter) uint32(big bool) (uint32, error) {
+func (c *converter) uint32(big bool) (uint32, error) {
 	b, err := c.next(4)
 	if err != nil {
 		return 0, err
@@ -54,7 +76,7 @@ func (c *inputConverter) uint32(big bool) (uint32, error) {
 }
 
 // count copies a count of elements of minSize bytes or more, which must fit in the input.
-func (c *inputConverter) count(big bool, minSize int) (int, error) {
+func (c *converter) count(big bool, minSize int) (int, error) {
 	n, err := c.uint32(big)
 	if err != nil {
 		return 0, err
@@ -66,7 +88,7 @@ func (c *inputConverter) count(big bool, minSize int) (int, error) {
 	return int(n), nil
 }
 
-func (c *inputConverter) floats(big bool, n int) error {
+func (c *converter) floats(big bool, n int) error {
 	b, err := c.next(8 * n)
 	if err != nil {
 		return err
@@ -91,7 +113,7 @@ func splitInputType(word uint32) (typ GeomType, d dims, hasSRID, ok bool) {
 }
 
 // Same walk as validator.geometry, plus conversion; separate to keep column writes fast.
-func (c *inputConverter) geometry(depth int) error {
+func (c *converter) geometry(depth int) error {
 	if depth > MaxDepth {
 		return ErrTooDeep
 	}
@@ -119,12 +141,26 @@ func (c *inputConverter) geometry(depth int) error {
 		}
 		binary.LittleEndian.PutUint32(c.out[1:], srid)
 	}
+	outWord := uint32(typ) | d.flags()
+	if c.isoOut {
+		// ISO adds 1000 for Z, 2000 for M and 3000 for both, as dims counts.
+		outWord = uint32(typ) + 1000*uint32(d)
+	}
 	c.out = append(c.out, byteOrderLittle)
-	c.out = binary.LittleEndian.AppendUint32(c.out, uint32(typ)|d.flags())
+	c.out = binary.LittleEndian.AppendUint32(c.out, outWord)
 	size := d.size()
 	switch typ {
 	case TypePoint:
-		return c.floats(big, size/8)
+		start := len(c.out)
+		if err := c.floats(big, size/8); err != nil {
+			return err
+		}
+		if finite(c.out[start:]) {
+			c.positions(start, size)
+		} else if c.noEmpty {
+			return ErrInvalid
+		}
+		return nil
 	case TypeLineString:
 		_, err := c.sequence(big, size)
 		return err
@@ -132,6 +168,9 @@ func (c *inputConverter) geometry(depth int) error {
 		n, err := c.count(big, 4)
 		if err != nil {
 			return err
+		}
+		if n == 0 && c.noEmpty {
+			return ErrInvalid
 		}
 		for range n {
 			start, err := c.sequence(big, size)
@@ -148,6 +187,9 @@ func (c *inputConverter) geometry(depth int) error {
 	if err != nil {
 		return err
 	}
+	if n == 0 && c.noEmpty && typ != TypeGeometryCollection {
+		return ErrInvalid
+	}
 	for range n {
 		if err := c.geometry(depth + 1); err != nil {
 			return err
@@ -157,13 +199,37 @@ func (c *inputConverter) geometry(depth int) error {
 }
 
 // sequence copies a count of positions and returns where they start in the output.
-func (c *inputConverter) sequence(big bool, size int) (int, error) {
+func (c *converter) sequence(big bool, size int) (int, error) {
 	n, err := c.count(big, size)
 	if err != nil {
 		return 0, err
 	}
+	if n == 0 && c.noEmpty {
+		return 0, ErrInvalid
+	}
 	start := len(c.out)
-	return start, c.floats(big, n*size/8)
+	if err := c.floats(big, n*size/8); err != nil {
+		return 0, err
+	}
+	c.positions(start, size)
+	return start, nil
+}
+
+// positions swaps and checks the positions written from start.
+func (c *converter) positions(start, size int) {
+	if !c.swapXY && c.check == nil {
+		return
+	}
+	for p := c.out[start:]; len(p) > 0; p = p[size:] {
+		if c.swapXY {
+			x := binary.LittleEndian.Uint64(p)
+			copy(p[:8], p[8:16])
+			binary.LittleEndian.PutUint64(p[8:], x)
+		}
+		if c.check != nil && c.checkErr == nil {
+			c.checkErr = c.check(math.Float64frombits(binary.LittleEndian.Uint64(p)), math.Float64frombits(binary.LittleEndian.Uint64(p[8:])))
+		}
+	}
 }
 
 func (d dims) flags() uint32 {
