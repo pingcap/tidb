@@ -3916,8 +3916,11 @@ where
         // client-go sends the request it was given and copies nothing unless
         // the response reports a lock. Boxed: lock resolution is the cold
         // path, and inline its future is most of every request's plan future.
-        Box::pin(self.resolve_locks_and_resend(self.clone(), result, locks, request_lock_hints))
-            .await
+        let this = self;
+        crate::async_util::box_built(move || {
+            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
+        })
+        .await
     }
 
     fn execute_attempt(&mut self) -> futures::future::BoxFuture<'_, Result<Self::Result>> {
@@ -3938,8 +3941,11 @@ where
             if locks.is_empty() {
                 return Ok(result);
             }
-            Box::pin(self.resolve_locks_and_resend(self.clone(), result, locks, request_lock_hints))
-                .await
+            let this: &Self = self;
+            crate::async_util::box_built(move || {
+                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
+            })
+            .await
         })
     }
 
@@ -3965,8 +3971,11 @@ where
             if locks.is_empty() {
                 return Ok(result);
             }
-            Box::pin(self.resolve_locks_and_resend(self.clone(), result, locks, request_lock_hints))
-                .await
+            let this: &Self = self;
+            crate::async_util::box_built(move || {
+                this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
+            })
+            .await
         })
     }
 

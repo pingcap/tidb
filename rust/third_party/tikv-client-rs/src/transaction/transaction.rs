@@ -4970,7 +4970,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                     "trying to commit transaction when aggressive locking is pending".to_owned(),
                 ));
             }
-            self.cancel_aggressive_locking().await?;
+            // Cold (aggressive locking is normally done before a commit):
+            // built off this frame.
+            crate::async_util::box_built(|| self.cancel_aggressive_locking()).await?;
         }
 
         // client-go `KVTxn.Commit`: mockCommitError fails the commit once,
@@ -5224,38 +5226,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         // committer is one heap object every step reads).
         let detail;
         let res = {
-            let committer = Committer::new(
+            let committer = self.new_committer(
                 primary_key,
                 mutations,
-                self.timestamp.clone(),
-                self.rpc.clone(),
-                self.options.clone(),
-                self.commit_settings.clone(),
-                self.keyspace,
-                self.keyspace_name.clone(),
-                self.rpc_interceptor.clone(),
-                self.resource_group_name.clone(),
-                self.resource_control.clone(),
-                self.ru_details.clone(),
-                self.lock_resolver_context.clone(),
-                self.pipelined_state.clone(),
-                write_size,
-                buffer_size,
-                self.start_instant,
-            )
-            .with_commit_mutation_flags(
                 mutation_flags,
                 has_any_constraint_check,
                 extra_presume_key_not_exists_keys,
-            )
-            .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
-            .with_stashed_assertion(stashed_assertion)
-            .with_auto_heartbeat_starter(auto_heartbeat_starter);
-            let committer = if self.is_pipelined() {
-                committer.with_pipelined_commit_detail()
-            } else {
-                committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
-            };
+                stashed_assertion,
+                auto_heartbeat_starter,
+                write_size,
+                buffer_size,
+                write_keys,
+                local_latch_time,
+            );
             detail = Arc::clone(&committer.detail);
             committer.commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
         }
@@ -5286,6 +5269,60 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.set_status(TransactionStatus::Committed);
         }
         res
+    }
+
+    /// client-go `newTwoPhaseCommitter` + `initKeysAndMutations`' result, in
+    /// a frame of its own: each builder step moves the 1.4 KB committer by
+    /// value, and inline those moves were nine slots of `commit_txn`'s poll
+    /// frame, on the stack under the whole commit.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn new_committer(
+        &self,
+        primary_key: Option<Key>,
+        mutations: Vec<kvrpcpb::Mutation>,
+        mutation_flags: Vec<u8>,
+        has_any_constraint_check: bool,
+        extra_presume_key_not_exists_keys: BTreeSet<Vec<u8>>,
+        stashed_assertion: Option<kvrpcpb::AssertionFailed>,
+        auto_heartbeat_starter: Option<AutoHeartbeatStarter>,
+        write_size: u64,
+        buffer_size: u64,
+        write_keys: usize,
+        local_latch_time: Duration,
+    ) -> Committer<PdC> {
+        let committer = Committer::new(
+            primary_key,
+            mutations,
+            self.timestamp.clone(),
+            self.rpc.clone(),
+            self.options.clone(),
+            self.commit_settings.clone(),
+            self.keyspace,
+            self.keyspace_name.clone(),
+            self.rpc_interceptor.clone(),
+            self.resource_group_name.clone(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            self.lock_resolver_context.clone(),
+            self.pipelined_state.clone(),
+            write_size,
+            buffer_size,
+            self.start_instant,
+        )
+        .with_commit_mutation_flags(
+            mutation_flags,
+            has_any_constraint_check,
+            extra_presume_key_not_exists_keys,
+        )
+        .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
+        .with_stashed_assertion(stashed_assertion)
+        .with_auto_heartbeat_starter(auto_heartbeat_starter);
+        if self.is_pipelined() {
+            committer.with_pipelined_commit_detail()
+        } else {
+            committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
+        }
     }
 
     fn spawn_pessimistic_initialization_rollback(&self, mutations: Vec<kvrpcpb::Mutation>) {
@@ -8636,10 +8673,12 @@ impl<PdC: PdClient> Committer<PdC> {
                     let cancellation = self.lock_resolver_context.background_cancellation();
                     // Boxed: the txn-file path is cold, and inline its future is
                     // most of every commit's future.
-                    if let Err(error) = Box::pin(crate::async_util::with_background_rpc_context(
-                        cancellation,
-                        self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
-                    ))
+                    if let Err(error) = crate::async_util::box_built(|| {
+                        crate::async_util::with_background_rpc_context(
+                            cancellation,
+                            self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
+                        )
+                    })
                     .await
                     {
                         log::error!(error:% = error; "txn file: rollback on error failed");
@@ -8725,25 +8764,27 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.settings.pipelined.enable {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
-            return Box::pin(self.execute_pipelined_commit()).await;
+            return crate::async_util::box_built(|| self.execute_pipelined_commit()).await;
         }
         if self.should_use_txn_file() {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
             // Boxed for the same reason as the txn-file rollback above.
-            return Box::pin(self.execute_txn_file(discard_values)).await;
+            return crate::async_util::box_built(|| self.execute_txn_file(discard_values)).await;
         }
         let stashed_assertion_error: Option<Error> =
             if let Some(assertion) = self.stashed_assertion.clone() {
                 self.options.async_commit = false;
                 self.options.try_one_pc = false;
                 Some(
-                    Box::pin(self.check_schema_on_assertion_failure(
-                        crate::error::AssertionFailedError {
-                            assertion_failed: assertion,
-                        }
-                        .into(),
-                    ))
+                    crate::async_util::box_built(|| {
+                        self.check_schema_on_assertion_failure(
+                            crate::error::AssertionFailedError {
+                                assertion_failed: assertion,
+                            }
+                            .into(),
+                        )
+                    })
                     .await,
                 )
             } else {
@@ -8786,7 +8827,7 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.mutations.len()
             >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
         {
-            Box::pin(self.pre_split_large_transaction_regions()).await;
+            crate::async_util::box_built(|| self.pre_split_large_transaction_regions()).await;
         }
         let prewrite_started = Instant::now();
         let (prewrite_result, binlog_result) = if let Some(binlog) = self.settings.binlog.clone() {
@@ -8819,7 +8860,9 @@ impl<PdC: PdClient> Committer<PdC> {
         let min_commit_ts = match prewrite_result {
             Ok(min_commit_ts) => min_commit_ts,
             Err(error) => {
-                return Err(Box::pin(self.check_schema_on_assertion_failure(error)).await);
+                return Err(
+                    crate::async_util::box_built(|| self.check_schema_on_assertion_failure(error)).await,
+                );
             }
         };
 
@@ -10989,72 +11032,9 @@ impl<PdC: PdClient> Committer<PdC> {
             }
             None => rpc_interceptor,
         };
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let mut plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            rpc_interceptor,
-            self.resource_group_name.as_deref(),
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
-                |request| {
-                    request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect()
-                },
-                move |request| {
-                    apply_transaction_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context_and_pessimistic_region(
-                self.start_version.clone(),
-                self.options.retry_options.lock_backoff.clone(),
-                self.keyspace,
-                self.lock_resolver_context.clone(),
-                None,
-            )
-            .prewrite_lock_conflict(
-                self.start_version.version(),
-                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
-                matches!(self.options.kind, TransactionKind::Optimistic),
-            );
-        let response_result = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .merge(CollectError)
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .merge(CollectError)
-                    .extract_error()
-                    .plan()
-                    .execute_once(),
-            )
-            .await
-        };
+        let response_result = self
+            .prewrite_send(request, rpc_interceptor, source_retry_owner)
+            .await;
         let response = match response_result {
             Ok(response) => response,
             Err(error) => {
@@ -11112,6 +11092,85 @@ impl<PdC: PdClient> Committer<PdC> {
             .options
             .async_commit
             .then(|| Timestamp::from_version(self.min_commit_ts.get())))
+    }
+
+    /// The prewrite's request plan and its first execution, built in a
+    /// frame of their own: each plan-builder step moved the whole plan by
+    /// value, and inline those moves were some twenty 1.4-1.9 KB slots of
+    /// the prewrite's poll frame, on the stack under every send it awaits.
+    #[inline(never)]
+    fn prewrite_send(
+        &self,
+        request: kvrpcpb::PrewriteRequest,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> impl Future<Output = Result<Vec<kvrpcpb::PrewriteResponse>>> + Send {
+        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+        let resource_group_tagger = self.settings.resource_group_tagger.clone();
+        let mut plan = plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            rpc_interceptor,
+            self.resource_group_name.as_deref(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            request,
+        );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context_and_pessimistic_region(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+                None,
+            )
+            .prewrite_lock_conflict(
+                self.start_version.version(),
+                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
+                matches!(self.options.kind, TransactionKind::Optimistic),
+            );
+        if let Some(owner) = source_retry_owner {
+            futures::future::Either::Left(
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            )
+        } else {
+            futures::future::Either::Right(Box::pin(
+                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            ))
+        }
     }
 
     async fn prepare_primary_commit_timestamp(&self) -> Result<Timestamp> {
@@ -11248,6 +11307,29 @@ impl<PdC: PdClient> Committer<PdC> {
         if let Some(existing) = self.rpc_interceptor.clone() {
             rpc_interceptor.link(Arc::new(existing));
         }
+        let result = self
+            .commit_primary_send(req, rpc_interceptor, source_retry_owner)
+            .await;
+        self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
+        if let Err(error) = &result {
+            if has_undetermined_region_error(error) {
+                self.undetermined = true;
+            }
+        }
+        result?;
+
+        Ok(commit_version)
+    }
+
+    /// The primary commit's request plan and its first execution, built in
+    /// a frame of their own (see [`Self::prewrite_send`]).
+    #[inline(never)]
+    fn commit_primary_send(
+        &self,
+        req: kvrpcpb::CommitRequest,
+        rpc_interceptor: RpcInterceptorChain,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> impl Future<Output = Result<Vec<Result<kvrpcpb::CommitResponse>>>> + Send {
         let plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
@@ -11266,34 +11348,25 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.lock_resolver_context.clone(),
         );
-        let result = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+        if let Some(owner) = source_retry_owner {
+            futures::future::Either::Left(
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
                     .extract_error()
                     .plan()
                     .execute_once(),
             )
-            .await
-        };
-        self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
-        if let Err(error) = &result {
-            if has_undetermined_region_error(error) {
-                self.undetermined = true;
-            }
+        } else {
+            futures::future::Either::Right(Box::pin(
+                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            ))
         }
-        result?;
-
-        Ok(commit_version)
     }
 
     /// client-go `appendBatchMutationsBySize` over the primary key's region

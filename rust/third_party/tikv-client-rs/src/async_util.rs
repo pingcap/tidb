@@ -29,6 +29,22 @@ pub(crate) fn with_rpc_cancellation<T>(
     RPC_CANCELLATION.scope(cancellation, future)
 }
 
+/// `Box::pin(make())`, with the future built in this function's own frame.
+///
+/// Written inline, `Box::pin(self.cold_path(..))` first builds the (often
+/// multi-KB) future as a temporary of the caller's frame and then moves it
+/// to the heap; that temporary stays a slot of the caller's poll frame, on
+/// the stack under everything the caller awaits, even when the cold path
+/// never runs. Built here, it is on the stack only while it is boxed.
+#[inline(never)]
+pub(crate) fn box_built<F, M>(make: M) -> std::pin::Pin<Box<F>>
+where
+    F: std::future::Future,
+    M: FnOnce() -> F,
+{
+    Box::pin(make())
+}
+
 /// The operation-owned cancellation scope of the current background RPC.
 /// Injected transports use this instead of inheriting a foreground statement.
 pub fn background_rpc_cancellation() -> Option<Cancellation> {
