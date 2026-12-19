@@ -4554,6 +4554,9 @@ pub(crate) struct StatementHandles {
     /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
     /// taken there or cleared.
     pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    /// A cached DML plan's statement tree, which the funnel hands back for
+    /// the plan's next execution to rebind ([`ReturnedStatement`]).
+    pub(crate) returned_statement: ReturnedStatement,
     /// The metadata-lock recorder of the last statement that locks, with its
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
@@ -4589,6 +4592,7 @@ impl Default for StatementHandles {
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
+            returned_statement: ReturnedStatement::Off,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
     }
@@ -4617,6 +4621,18 @@ impl StatementHandles {
     }
 }
 
+
+/// The statement tree of a cached DML execution, which Go keeps on its
+/// `PlanCacheStmt` and rebinds for every execution: the execution asks for
+/// it back ([`Self::Wanted`]), and the funnel, which reads the tree without
+/// changing it, hands it back ([`Self::Returned`]) where it finishes the
+/// statement. A path that does not finish there drops it, and the next
+/// execution copies the kept tree instead.
+pub(crate) enum ReturnedStatement {
+    Off,
+    Wanted,
+    Returned(tidb_ast::Stmt),
+}
 
 /// A statement's preprocessing done before the compile funnel, which takes
 /// it instead of walking the statement.

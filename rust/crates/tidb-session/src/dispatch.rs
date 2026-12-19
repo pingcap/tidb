@@ -1159,12 +1159,19 @@ impl Session {
                 // Without SEM the funnel's steps before its walk change
                 // nothing, so it compiles the staged statement itself rather
                 // than a copy it would replace.
+                let mut kept = None;
                 let compiled = match staged {
-                    Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
+                    Some((walked, scan, recycle)) if !tidb_sem_v2::is_enabled() => {
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
+                        // The funnel compiles this tree itself and can hand
+                        // it back.
+                        if recycle.is_some() {
+                            self.statement_handles.returned_statement = crate::ReturnedStatement::Wanted;
+                            kept = recycle;
+                        }
                         walked
                     }
-                    Some((walked, scan)) => {
+                    Some((walked, scan, _)) => {
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
                         statement.clone()
                     }
@@ -1178,6 +1185,13 @@ impl Session {
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.staged_preprocess = None;
+                if let crate::ReturnedStatement::Returned(tree) =
+                    std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off)
+                {
+                    if let Some(kept) = &kept {
+                        kept.put_back(tree);
+                    }
+                }
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1224,21 +1238,19 @@ impl Session {
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
         parameters: &[tidb_datatype::Datum],
-    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn, Option<std::sync::Arc<CachedDmlPreprocess>>)> {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
-                let mut walked = kept.walked.clone();
+                let mut walked = kept.tree();
                 if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
-                    return Some((
-                        walked,
-                        tidb_planner::preprocess::PreprocessorReturn {
-                            table_names: kept.table_names.clone(),
-                            has_as_of: kept.has_as_of,
-                            ignore_calc_found_rows: kept.ignore_calc_found_rows,
-                            ..Default::default()
-                        },
-                    ));
+                    let scan = tidb_planner::preprocess::PreprocessorReturn {
+                        table_names: kept.table_names.clone(),
+                        has_as_of: kept.has_as_of,
+                        ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                        ..Default::default()
+                    };
+                    return Some((walked, scan, kept.recyclable.then_some(kept)));
                 }
                 return None;
             }
@@ -1251,20 +1263,25 @@ impl Session {
             // The funnel walks it again and reports the error.
             return None;
         };
+        let mut kept = None;
         if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
             let mut rebound = walked.clone();
             if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut rebound, parameters).is_ok() {
-                slot.set(std::sync::Arc::new(CachedDmlPreprocess {
+                let entry = std::sync::Arc::new(CachedDmlPreprocess {
                     generation,
                     current_db: self.vars.current_db.clone(),
                     walked: walked.clone(),
                     table_names: scan.table_names.clone(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
-                }));
+                    recyclable: !crate::variables::binds_system_variables(&mut rebound),
+                    spare: std::sync::Mutex::new(None),
+                });
+                slot.set(std::sync::Arc::clone(&entry));
+                kept = entry.recyclable.then_some(entry);
             }
         }
-        Some((walked, scan))
+        Some((walked, scan, kept))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -2431,6 +2448,13 @@ impl Session {
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
+        // A cached DML execution's tree, which reaches the DML arm below
+        // unchanged and goes back to its plan from there.
+        let recycle = dml_plan.is_some()
+            && matches!(
+                std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off),
+                crate::ReturnedStatement::Wanted
+            );
         self.set_statement_arbitration_key(sql);
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
@@ -2992,6 +3016,9 @@ impl Session {
                 variant_name(&**session)
             ))),
         };
+        if recycle {
+            self.statement_handles.returned_statement = crate::ReturnedStatement::Returned(stmt);
+        }
         output.map(PendingExecution::Complete)
     }
 }
@@ -3592,4 +3619,42 @@ struct CachedDmlPreprocess {
     table_names: Vec<(String, String)>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
+    /// Whether the funnel leaves the walked tree as it is handed it, so an
+    /// execution's bound tree can serve the next execution: it rewrites only
+    /// `@@var` reads ([`crate::variables::binds_system_variables`]).
+    recyclable: bool,
+    /// The tree the last execution handed back, rebound by the next one
+    /// instead of a copy of [`Self::walked`] (Go rebinds its one
+    /// `PlanCacheStmt.PreparedAst` in place).
+    spare: std::sync::Mutex<Option<Stmt>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The cached DML executions on this thread that rebound the previous
+    /// execution's tree ([`CachedDmlPreprocess::tree`]).
+    pub(crate) static REBOUND_DML_TREES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Off: every execution copies the kept tree, as before recycling.
+    pub(crate) static REBIND_DML_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+impl CachedDmlPreprocess {
+    /// The tree an execution rebinds: the spare one, or a copy of the walked
+    /// one.
+    fn tree(&self) -> Stmt {
+        let recyclable = self.recyclable;
+        #[cfg(test)]
+        let recyclable = recyclable && REBIND_DML_TREES.with(std::cell::Cell::get);
+        let spare = recyclable.then(|| self.spare.try_lock().ok()?.take()).flatten();
+        #[cfg(test)]
+        REBOUND_DML_TREES.with(|count| count.set(count.get() + u64::from(spare.is_some())));
+        spare.unwrap_or_else(|| self.walked.clone())
+    }
+
+    /// Keeps an execution's tree for the next one.
+    fn put_back(&self, tree: Stmt) {
+        if let Ok(mut spare) = self.spare.try_lock() {
+            *spare = Some(tree);
+        }
+    }
 }
