@@ -86,38 +86,58 @@ struct Running {
 
 /// One runtime a goroutine entered.
 struct Entered {
-    handle: tokio::runtime::Handle,
+    handle: &'static tokio::runtime::Handle,
     id: tokio::runtime::Id,
+}
+
+/// `handle`'s runtime's handle, kept for the process (one per runtime): the
+/// goroutine and thread records of the runtimes they are in borrow it, where
+/// a clone per wait counted the runtime's handle, which every worker shares.
+fn static_handle(handle: &tokio::runtime::Handle) -> &'static tokio::runtime::Handle {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<(tokio::runtime::Id, &'static tokio::runtime::Handle)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    static KEPT: std::sync::Mutex<Vec<(tokio::runtime::Id, &'static tokio::runtime::Handle)>> =
+        std::sync::Mutex::new(Vec::new());
+    let id = handle.id();
+    let seen = SEEN.try_with(|seen| seen.borrow().iter().find(|(seen, _)| *seen == id).map(|(_, kept)| *kept));
+    if let Ok(Some(kept)) = seen {
+        return kept;
+    }
+    let kept = {
+        let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kept.iter().find(|(kept, _)| *kept == id) {
+            Some((_, handle)) => *handle,
+            None => {
+                let leaked: &'static tokio::runtime::Handle = Box::leak(Box::new(handle.clone()));
+                kept.push((id, leaked));
+                leaked
+            }
+        }
+    };
+    let _ = SEEN.try_with(|seen| seen.borrow_mut().push((id, kept)));
+    kept
 }
 
 /// One runtime the thread is in on a goroutine's behalf.
 struct ThreadEntered {
-    // Borrows `handle` (boxed, so it never moves); declared first, so it is
-    // dropped first.
+    /// Borrows the runtime's kept handle ([`static_handle`]).
     _guard: tokio::runtime::EnterGuard<'static>,
-    handle: Box<Option<tokio::runtime::Handle>>,
     id: tokio::runtime::Id,
 }
 
 /// The runtimes a worker thread is in for its goroutines, innermost last.
 /// Tokio's guards nest, so they leave innermost first, at thread exit too.
 ///
-/// A goroutine switch leaves and re-enters runtimes, so the box a left
-/// entry's handle lived in is kept, emptied, for the next entry.
 #[derive(Default)]
 struct ThreadEnteredStack {
     entered: Vec<ThreadEntered>,
-    spare: Option<Box<Option<tokio::runtime::Handle>>>,
 }
 
 impl ThreadEnteredStack {
     fn leave_innermost(&mut self) {
-        let Some(ThreadEntered { _guard, mut handle, .. }) = self.entered.pop() else {
-            return;
-        };
-        drop(_guard);
-        *handle = None;
-        self.spare = Some(handle);
+        drop(self.entered.pop());
     }
 }
 
@@ -169,15 +189,10 @@ fn reconcile_entered_slow(wanted: &[Entered]) {
             thread.leave_innermost();
         }
         for runtime in &wanted[common..] {
-            let mut handle = thread.spare.take().unwrap_or_default();
-            let borrowed: *const tokio::runtime::Handle = handle.insert(runtime.handle.clone());
-            // SAFETY: the guard borrows the boxed handle, which outlives it:
-            // the guard is declared first, so it is dropped first, and
-            // `leave_innermost` drops it before emptying the box.
-            let guard = unsafe { (*borrowed).enter() };
+            let guard = runtime.handle.enter();
             #[cfg(test)]
             RUNTIME_ENTERS.fetch_add(1, Ordering::Relaxed);
-            thread.entered.push(ThreadEntered { _guard: guard, handle, id: runtime.id });
+            thread.entered.push(ThreadEntered { _guard: guard, id: runtime.id });
         }
         THREAD_ENTERED_LEN.set(thread.entered.len());
         THREAD_ENTERED_FIRST_ID.set(thread.entered.first().map(|e| e.id));
@@ -897,7 +912,7 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
     }
     // SAFETY: a goroutine is running on this thread.
     let entered = unsafe { &(*running).entered };
-    entered.borrow_mut().push(Entered { handle: handle.clone(), id });
+    entered.borrow_mut().push(Entered { handle: static_handle(handle), id });
     reconcile_entered(&entered.borrow());
     let _leave = Leave(running);
     block_on_at(site, future)
@@ -4610,5 +4625,23 @@ mod tests {
         drop(ping);
         echo.join().unwrap();
         eprintln!("{ROUNDS} round trips in {:?}", started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod static_handle_tests {
+    /// One kept handle per runtime, the same from every thread, and a
+    /// different one for another runtime.
+    #[test]
+    fn a_runtime_keeps_one_handle_for_every_thread() {
+        let first = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let second = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let kept = super::static_handle(first.handle());
+        assert!(std::ptr::eq(kept, super::static_handle(first.handle())));
+        assert_eq!(kept.id(), first.handle().id());
+        let handle = first.handle().clone();
+        let from_other_thread = std::thread::spawn(move || super::static_handle(&handle) as *const _ as usize).join().unwrap();
+        assert_eq!(from_other_thread, kept as *const _ as usize);
+        assert!(!std::ptr::eq(kept, super::static_handle(second.handle())));
     }
 }
