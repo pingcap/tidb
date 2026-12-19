@@ -480,7 +480,6 @@ func TestFastPointGetClone(t *testing.T) {
 		"PlanCostInit": {},
 		"PlanCost":     {},
 		"PlanCostVer2": {},
-		"accessCols":   {},
 	}
 
 	fieldSetBySetter := map[string]string{
@@ -488,6 +487,7 @@ func TestFastPointGetClone(t *testing.T) {
 		"schema":      "SetSchema(",
 		"outputNames": "SetOutputNames(",
 		"ctx":         "SetCtx(",
+		"accessCols":  "SetAccessCols(",
 	}
 
 	pointPlan := reflect.TypeOf(physicalop.PointGetPlan{})
@@ -511,6 +511,32 @@ func TestFastPointGetClone(t *testing.T) {
 			t.Fatal(errMsg)
 		}
 	}
+
+	t.Run("AccessColsNoSharedBackingOverwrite", func(t *testing.T) {
+		ctx := coretestsdk.MockContext()
+		defer ctx.Close()
+
+		origCol := &expression.Column{ID: 1, UniqueID: 1}
+		virtCol := &expression.Column{ID: 2, UniqueID: 2, VirtualExpr: expression.NewOne()}
+
+		src1 := &physicalop.PointGetPlan{}
+		src1.SetAccessCols([]*expression.Column{origCol})
+
+		src2 := &physicalop.PointGetPlan{}
+		src2.SetAccessCols([]*expression.Column{virtCol})
+
+		dst := &physicalop.PointGetPlan{}
+		core.FastClonePointGetForPlanCache(ctx, src1, dst)
+		require.Len(t, dst.AccessCols(), 1)
+		require.Same(t, origCol, dst.AccessCols()[0])
+
+		core.FastClonePointGetForPlanCache(ctx, src2, dst)
+		require.Len(t, src1.AccessCols(), 1)
+		require.Same(t, origCol, src1.AccessCols()[0])
+		require.Len(t, dst.AccessCols(), 1)
+		require.Equal(t, int64(2), dst.AccessCols()[0].ID)
+		require.NotSame(t, virtCol, dst.AccessCols()[0])
+	})
 }
 
 func readPlanCloneUtils() ([]byte, error) {

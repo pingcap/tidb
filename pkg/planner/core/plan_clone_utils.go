@@ -41,7 +41,15 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	dst.TblInfo = src.TblInfo
 	dst.IndexInfo = src.IndexInfo
 	dst.PartitionIdx = nil // partition prune will be triggered during execution phase
-	dst.Handle = nil       // handle will be set during rebuild phase
+	if src.AccessConditions == nil && src.HandleConstant == nil && src.Handle != nil {
+		if src.Handle.IsInt() {
+			dst.Handle = src.Handle
+		} else {
+			dst.Handle = src.Handle.Copy()
+		}
+	} else {
+		dst.Handle = nil // handle will be set during rebuild phase
+	}
 	if src.HandleConstant == nil {
 		dst.HandleConstant = nil
 	} else {
@@ -58,21 +66,41 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	} else {
 		dst.IndexValues = dst.IndexValues[:len(src.IndexValues)]
 	}
+	if src.AccessConditions == nil {
+		for i := range src.IndexValues {
+			if i >= len(src.IndexConstants) || src.IndexConstants[i] == nil {
+				src.IndexValues[i].Copy(&dst.IndexValues[i])
+			} else {
+				dst.IndexValues[i] = types.Datum{}
+			}
+		}
+	}
 	dst.IndexConstants = utilfuncp.CloneConstantsForPlanCache(src.IndexConstants, dst.IndexConstants)
 	dst.ColsFieldType = src.ColsFieldType
-	dst.IdxCols = utilfuncp.CloneColumnsForPlanCache(src.IdxCols, dst.IdxCols)
-	dst.IdxColLens = src.IdxColLens
-	dst.AccessConditions = utilfuncp.CloneExpressionsForPlanCache(src.AccessConditions, dst.AccessConditions)
+	dst.IdxCols = utilfuncp.CloneColumnsForPlanCache(src.IdxCols, nil)
+	if len(src.IdxColLens) == 0 {
+		dst.IdxColLens = nil
+	} else {
+		if cap(dst.IdxColLens) < len(src.IdxColLens) {
+			dst.IdxColLens = make([]int, len(src.IdxColLens))
+		} else {
+			dst.IdxColLens = dst.IdxColLens[:len(src.IdxColLens)]
+		}
+		copy(dst.IdxColLens, src.IdxColLens)
+	}
+	dst.AccessConditions = utilfuncp.CloneExpressionsForPlanCache(src.AccessConditions, nil)
 	dst.UnsignedHandle = src.UnsignedHandle
 	dst.IsTableDual = src.IsTableDual
 	dst.Lock = src.Lock
 	dst.SetOutputNames(src.OutputNames())
 	dst.LockWaitTime = src.LockWaitTime
 	dst.Columns = src.Columns
+	dst.CachedMeta = src.CachedMeta
 	dst.MaskingExprs = src.MaskingExprs
+	dst.SetAccessCols(utilfuncp.CloneColumnsForPlanCache(src.AccessCols(), nil))
 
 	// remaining fields are unnecessary to clone:
-	// cost, planCostInit, planCost, planCostVer2, accessCols
+	// cost, planCostInit, planCost, planCostVer2
 	return dst
 }
 

@@ -34,6 +34,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
+	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -46,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv"
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 )
 
@@ -76,15 +79,20 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 		}()
 	}
 
-	b.sctx.GetSessionVars().StmtCtx.IsTiKV.Store(true)
+	sessVars := b.sctx.GetSessionVars()
+	sessVars.StmtCtx.IsTiKV.Store(true)
+	replicaRead := sessVars.GetReplicaRead()
 
 	e := &PointGetExecutor{
-		BaseExecutor:       exec.NewBaseExecutor(b.sctx, p.Schema(), p.ID()),
-		indexUsageReporter: b.buildIndexUsageReporter(p, false),
-		txnScope:           b.txnScope,
-		readReplicaScope:   b.readReplicaScope,
-		isStaleness:        b.isStaleness,
-		partitionNames:     p.PartitionNames,
+		BaseExecutor:           exec.NewBaseExecutor(b.sctx, p.Schema(), p.ID()),
+		indexUsageReporter:     b.buildIndexUsageReporter(p, false),
+		txnScope:               b.txnScope,
+		readReplicaScope:       b.readReplicaScope,
+		isStaleness:            b.isStaleness,
+		partitionNames:         p.PartitionNames,
+		snapReplicaRead:        replicaRead,
+		snapLoadBasedThreshold: sessVars.LoadBasedReplicaReadThreshold,
+		hasMatchStoreLabels:    replicaRead.IsClosestRead() && b.readReplicaScope != kv.GlobalTxnScope,
 	}
 
 	e.snapshot, err = b.getSnapshot()
@@ -153,6 +161,11 @@ type PointGetExecutor struct {
 	MaskingExprs []expression.Expression
 
 	stats *runtimeStatsWithSnapshot
+
+	snapReplicaRead        kv.ReplicaReadType
+	snapLoadBasedThreshold time.Duration
+	hasMatchStoreLabels    bool
+	hasReplicaReadAdjuster bool
 }
 
 // GetPhysID returns the physical id used, either the table's id or a partition's ID
@@ -190,14 +203,39 @@ func matchPartitionNames(pid int64, partitionNames []ast.CIStr, pi *model.Partit
 }
 
 // Recreated based on Init, change baseExecutor fields also
-func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) {
+func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.Context) error {
 	// It's necessary to at least reset the `runtimeStats` of the `BaseExecutor`.
 	// As the `StmtCtx` may have changed, a new index usage reporter should also be created.
+	sessVars := ctx.GetSessionVars()
+	sessVars.StmtCtx.IsTiKV.Store(true)
+	txnManager := sessiontxn.GetTxnManager(ctx)
 	e.BaseExecutor = exec.NewBaseExecutor(ctx, p.Schema(), p.ID())
+	e.SetInitCap(1)
+	e.SetMaxChunkSize(1)
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
+	e.txnScope = txnManager.GetTxnScope()
+	e.readReplicaScope = txnManager.GetReadReplicaScope()
+	e.isStaleness = staleread.IsStmtStaleness(ctx)
+	e.partitionNames = p.PartitionNames
+
+	if e.snapshot != nil {
+		// Obtain a fresh MaxUint64 snapshot on reuse so resolvedLocks/committedLocks hints,
+		// runtime stats, and RPC/temp-table interceptors from prior statements never leak.
+		snap, err := txnManager.GetSnapshotWithStmtReadTS()
+		if err != nil {
+			return err
+		}
+		replicaRead := sessVars.GetReplicaRead()
+		e.snapshot = snap
+		e.snapReplicaRead = replicaRead
+		e.snapLoadBasedThreshold = sessVars.LoadBasedReplicaReadThreshold
+		e.hasMatchStoreLabels = replicaRead.IsClosestRead() && e.readReplicaScope != kv.GlobalTxnScope
+		e.hasReplicaReadAdjuster = false
+		InitSnapshotWithSessCtx(e.snapshot, ctx, &e.readReplicaScope)
+	}
 
 	e.Init(p)
-	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
+	return nil
 }
 
 // Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor field
@@ -209,6 +247,8 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.handle = p.Handle
 	e.idxInfo = p.IndexInfo
 	e.idxVals = p.IndexValues
+	e.idxKey = nil
+	e.handleVal = nil
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
@@ -222,11 +262,34 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
 	e.MaskingExprs = p.MaskingExprs
-	e.buildVirtualColumnInfo()
+	var vmeta *physicalop.PointGetVirtualColMeta
+	if p.CachedMeta != nil {
+		vmeta = p.CachedMeta.VirtualColMeta.Load()
+	}
+	if vmeta != nil && vmeta.Schema == e.Schema() && vmeta.ColsLen == len(e.columns) {
+		e.virtualColumnIndex = vmeta.Index
+		e.virtualColumnRetFieldTypes = vmeta.RetFieldTypes
+	} else {
+		e.buildVirtualColumnInfo()
+		if p.CachedMeta != nil {
+			p.CachedMeta.VirtualColMeta.Store(&physicalop.PointGetVirtualColMeta{
+				Schema:        e.Schema(),
+				ColsLen:       len(e.columns),
+				Index:         e.virtualColumnIndex,
+				RetFieldTypes: e.virtualColumnRetFieldTypes,
+			})
+		}
+	}
 
 	sessVars := e.Ctx().GetSessionVars()
 	if sessVars.IsReplicaReadClosestAdaptive() {
-		e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), p.GetAvgRowSize()))
+		if e.snapshot != nil {
+			e.snapshot.SetOption(kv.ReplicaReadAdjuster, newReplicaReadAdjuster(e.Ctx(), p.GetAvgRowSize()))
+			e.hasReplicaReadAdjuster = true
+		}
+	} else if e.hasReplicaReadAdjuster && e.snapshot != nil {
+		e.snapshot.SetOption(kv.ReplicaReadAdjuster, (txnkv.ReplicaReadAdjuster)(nil))
+		e.hasReplicaReadAdjuster = false
 	}
 	failpoint.Inject("assertPointReplicaOption", func(val failpoint.Value) {
 		assertScope := val.(string)
@@ -240,8 +303,13 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 		e.stats = &runtimeStatsWithSnapshot{
 			SnapshotRuntimeStats: snapshotStats,
 		}
-		e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		if e.snapshot != nil {
+			e.snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)
+		}
 	} else {
+		if e.stats != nil && e.snapshot != nil {
+			e.snapshot.SetOption(kv.CollectRuntimeStats, nil)
+		}
 		e.stats = nil
 	}
 
@@ -259,6 +327,8 @@ func (e *PointGetExecutor) buildVirtualColumnInfo() {
 		for i, idx := range e.virtualColumnIndex {
 			e.virtualColumnRetFieldTypes[i] = e.Schema().Columns[idx].RetType
 		}
+	} else {
+		e.virtualColumnRetFieldTypes = nil
 	}
 }
 
