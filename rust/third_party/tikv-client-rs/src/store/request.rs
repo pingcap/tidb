@@ -57,6 +57,23 @@ pub fn get_default_request_origin() -> kvrpcpb::RequestOrigin {
         .unwrap_or(kvrpcpb::RequestOrigin::Unknown)
 }
 
+/// `request`'s TiKV context edited where it is (made when absent), then its
+/// default request origin filled, as [`Request::attach_context`] does: the
+/// context is not cloned out of the request to be written back. `false`: the
+/// request takes no context.
+pub(crate) fn edit_request_context<R: Request + ?Sized>(
+    request: &mut R,
+    edit: impl FnOnce(&mut kvrpcpb::Context),
+) -> bool {
+    let Some(slot) = request.tikv_context_mut() else {
+        return false;
+    };
+    let context = slot.get_or_insert_with(Default::default);
+    edit(context);
+    fill_default_request_origin(context);
+    true
+}
+
 pub(super) fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
     if context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
         context.request_origin = get_default_request_origin() as i32;

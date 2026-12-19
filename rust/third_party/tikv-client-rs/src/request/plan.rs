@@ -451,8 +451,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
         if let Some(prepare) = &self.request_preparer {
             prepare(&mut request)?;
         }
-        let context = self.dispatch_context(&request);
-        request.attach_context(context);
+        self.apply_dispatch_context(&mut request);
         self.send_physical(Cow::Owned(request), None).await
     }
 
@@ -662,13 +661,15 @@ impl<Req: KvRequest> Dispatch<Req> {
             .transpose()
     }
 
-    fn dispatch_context(&self, request: &Req) -> kvrpcpb::Context {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        if let Some(trace_id) = self.trace_context.trace_id().filter(|id| !id.is_empty()) {
-            context.trace_id = trace_id.to_vec();
-        }
-        context.trace_control_flags = crate::trace::trace_control_flags(&self.trace_context).0;
-        context
+    /// The dispatch's trace fields, written into the request's context where
+    /// it is.
+    fn apply_dispatch_context(&self, request: &mut Req) {
+        crate::store::edit_request_context(request, |context| {
+            if let Some(trace_id) = self.trace_context.trace_id().filter(|id| !id.is_empty()) {
+                context.trace_id = trace_id.to_vec();
+            }
+            context.trace_control_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+        });
     }
 
     /// One send of `request`: client-go's resource-control interceptor
@@ -700,8 +701,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         dispatched_target: &'a mut Option<crate::store::StoreAddr>,
     ) -> futures::future::BoxFuture<'a, Result<Req::Response>> {
         let mut request = self.request.clone();
-        let context = self.dispatch_context(&request);
-        request.attach_context(context);
+        self.apply_dispatch_context(&mut request);
         Box::pin(self.send_physical(Cow::Owned(request), Some(dispatched_target)))
     }
 

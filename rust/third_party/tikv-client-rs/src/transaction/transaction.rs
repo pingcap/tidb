@@ -828,9 +828,9 @@ impl CommitSettings {
     }
 
     fn apply_request_context<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        self.decorate_request_context(&mut context, timeout);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            self.decorate_request_context(context, timeout);
+        }));
     }
 
     fn apply_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
@@ -843,14 +843,14 @@ impl CommitSettings {
     }
 
     fn apply_cleanup_request_context<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        if let Some(tag) = &self.resource_group_tag {
-            context.resource_group_tag.clone_from(tag);
-        }
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            if let Some(tag) = &self.resource_group_tag {
+                context.resource_group_tag.clone_from(tag);
+            }
+        }));
     }
 
     fn apply_cleanup_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
@@ -863,11 +863,11 @@ impl CommitSettings {
     }
 
     fn apply_pessimistic_lock_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_pessimistic_rollback_request<R: StoreRequest>(
@@ -875,28 +875,28 @@ impl CommitSettings {
         request: &mut R,
         timeout: Duration,
     ) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_heartbeat_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_pipelined_resolve_request<R: StoreRequest>(&self, request: &mut R) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.disk_full_opt = self.disk_full_option as i32;
-        context.txn_source = self.transaction_source;
-        context.request_source = "external_pdml".to_owned();
-        if let Some(tag) = &self.resource_group_tag {
-            context.resource_group_tag.clone_from(tag);
-        }
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.disk_full_opt = self.disk_full_option as i32;
+            context.txn_source = self.transaction_source;
+            context.request_source = "external_pdml".to_owned();
+            if let Some(tag) = &self.resource_group_tag {
+                context.resource_group_tag.clone_from(tag);
+            }
+        }));
     }
 
     fn apply_broadcast_request(
