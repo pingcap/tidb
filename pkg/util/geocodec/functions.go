@@ -49,18 +49,24 @@ func ToEWKB(bare []byte) ([]byte, error) {
 // GEOMETRYCOLLECTION EMPTY. check sees each position after swapXY; its first error is
 // returned only for an otherwise valid value, as is.
 func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) error) ([]byte, error) {
-	c := converter{noEmpty: true, swapXY: swapXY, check: check}
+	c := converter{noEmpty: true, xyVisitor: xyVisitor{swapXY: swapXY, check: check}}
 	stored, err := c.toStored(wkb)
 	if err != nil {
 		return nil, err
 	}
+	return finishInput(stored, srid, c.checkErr)
+}
+
+// finishInput sets stored's SRID and applies ParseColumnValue's rules; checkErr comes only
+// after them.
+func finishInput(stored []byte, srid uint32, checkErr error) ([]byte, error) {
 	binary.LittleEndian.PutUint32(stored[1:], srid)
 	bare, _, _, err := ParseColumnValue(stored[1:])
 	if err != nil {
 		return nil, err
 	}
-	if c.checkErr != nil {
-		return nil, c.checkErr
+	if checkErr != nil {
+		return nil, checkErr
 	}
 	return append(stored[:1], bare...), nil
 }
@@ -69,6 +75,6 @@ func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) erro
 // SRID, Z and M as ISO type codes, X and Y swapped if swapXY. An empty geometry other than
 // GEOMETRYCOLLECTION EMPTY is ErrInvalid.
 func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
-	c := converter{noEmpty: true, isoOut: true, swapXY: swapXY}
+	c := converter{noEmpty: true, isoOut: true, xyVisitor: xyVisitor{swapXY: swapXY}}
 	return c.convert(make([]byte, 0, len(bare)-sridSize), bare[sridSize:])
 }
