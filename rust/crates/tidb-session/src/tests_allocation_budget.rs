@@ -231,7 +231,7 @@ fn lock_sites_of_a_statement() {
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
     let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
     let values = [tidb_param::PreparedValue::SignedLongLong(3)];
-    let mut run = |session: &mut Session| match &prepared {
+    let run = |session: &mut Session| match &prepared {
         Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
         None => {
             for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
