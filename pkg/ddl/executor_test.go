@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/assert"
@@ -264,6 +266,67 @@ func TestCreateViewConcurrently(t *testing.T) {
 	err := eg.Wait()
 	require.NoError(t, err)
 	require.NoError(t, counterErr)
+}
+
+func TestCreateViewIfNotExistsConcurrently(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	const sessions = 3
+	var (
+		mu        sync.Mutex
+		submitted int
+		blocked   bool
+	)
+	allSubmitted := make(chan struct{})
+	// Every session passes the executor's existence check and submits a job.
+	// Holding the first job until all are queued makes the others find the
+	// view only inside onCreateView.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+		mu.Lock()
+		defer mu.Unlock()
+		submitted++
+		if submitted == sessions {
+			close(allSubmitted)
+		}
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", func(job *model.Job) {
+		mu.Lock()
+		first := !blocked
+		blocked = true
+		mu.Unlock()
+		if first {
+			<-allSubmitted
+		}
+	})
+
+	var wg sync.WaitGroup
+	warnings := make([][]contextutil.SQLWarn, sessions)
+	errs := make([]error, sessions)
+	for i := range sessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			newTk := testkit.NewTestKit(t, store)
+			newTk.MustExec("use test")
+			_, errs[i] = newTk.Exec("create view if not exists v_ine_conc as select 1")
+			warnings[i] = newTk.Session().GetSessionVars().StmtCtx.GetWarnings()
+		}()
+	}
+	wg.Wait()
+
+	notes := 0
+	for i := range sessions {
+		require.NoError(t, errs[i])
+		for _, w := range warnings[i] {
+			require.True(t, infoschema.ErrTableExists.Equal(w.Err), w.Err)
+			require.Equal(t, "[schema:1050]Table 'test.v_ine_conc' already exists", w.Err.Error())
+			notes++
+		}
+	}
+	require.Equal(t, sessions-1, notes)
+	tk.MustQuery("select * from v_ine_conc").Check(testkit.Rows("1"))
 }
 
 func TestCreateDropCreateTable(t *testing.T) {
