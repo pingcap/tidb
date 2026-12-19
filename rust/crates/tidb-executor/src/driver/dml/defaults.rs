@@ -108,6 +108,12 @@ impl PreparedOnUpdateNow {
         metadata: &[ColumnDefaultMeta],
         explicitly_assigned: impl IntoIterator<Item = usize>,
     ) -> Result<Self, DriverError> {
+        // Most tables have no `ON UPDATE CURRENT_TIMESTAMP` column: then
+        // nothing is collected (the common UPDATE builds no set).
+        let has_clock_column = |meta: &ColumnDefaultMeta| meta.field_type.has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW);
+        if !metadata.iter().any(has_clock_column) {
+            return Ok(Self { columns: Vec::new() });
+        }
         let assigned: std::collections::BTreeSet<usize> = explicitly_assigned.into_iter().collect();
         let mut columns = Vec::new();
         for (offset, meta) in metadata.iter().enumerate() {

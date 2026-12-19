@@ -824,8 +824,22 @@ impl MutationBuffer {
             .map(|(k, v, _)| (k, v))
             .collect()
     }
-    /// Lists staged keys without copying their values. This is used by the
-    /// native transaction commit path for schema-lease table identification.
+
+    /// Each staged key that has a value, read in place in the MemDB
+    /// (no copy of the keys).
+    pub fn for_each_staged_key(&self, mut visit: impl FnMut(&[u8])) {
+        let state = self.state();
+        let mut iter = state.memdb.iter_with_flags(None, None);
+        while iter.valid() {
+            if iter.has_value() {
+                visit(iter.key());
+            }
+            iter.next().expect("MemDB iteration is local");
+        }
+    }
+
+    /// The staged keys that have a value, copied out, without their values.
+    /// The commit reads them in place ([`Self::for_each_staged_key`]).
     pub fn staged_keys(&self) -> Vec<Key> {
         let state = self.state();
         let mut iter = state.memdb.iter_with_flags(None, None);

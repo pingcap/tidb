@@ -1308,14 +1308,22 @@ impl<S: StoreClient> SessionTransaction<S> {
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
     ) -> Result<u64, LockSqlError> {
-        let staged_keys = buffer.staged_keys();
-        let schema_lease = schema_lease_for_keys(
-            self.schema_lease_checker.clone(),
-            staged_keys
-                .iter()
-                .map(Key::as_bytes)
-                .chain(extra.iter().map(BufferMutation::key)),
-        );
+        // The staged keys' tables, read in the MemDB where they are: the
+        // keys are not copied out for it.
+        let schema_lease = self.schema_lease_checker.clone().map(|checker| {
+            let mut related_physical_table_ids = Vec::new();
+            let mut note = |key: &[u8]| {
+                let id = tidb_tablecodec::table_key::decode_table_id(key);
+                if id > 0 {
+                    related_physical_table_ids.push(id);
+                }
+            };
+            buffer.for_each_staged_key(&mut note);
+            extra.iter().map(BufferMutation::key).for_each(note);
+            related_physical_table_ids.sort_unstable();
+            related_physical_table_ids.dedup();
+            SchemaLease { checker, related_physical_table_ids }
+        });
         if buffer.is_empty() && extra.is_empty() {
             let mut state = self
                 .shared.state
@@ -1931,26 +1939,6 @@ pub fn physical_table_ids(mutations: &[BufferMutation]) -> Vec<i64> {
     ids.sort_unstable();
     ids.dedup();
     ids
-}
-
-/// Builds the same schema-lease table set from a native MemDB without
-/// cloning its row/index values.
-fn schema_lease_for_keys<'a>(
-    checker: Option<Arc<dyn SchemaLeaseChecker>>,
-    keys: impl Iterator<Item = &'a [u8]>,
-) -> Option<SchemaLease> {
-    checker.map(|checker| {
-        let mut related_physical_table_ids: Vec<i64> = keys
-            .map(tidb_tablecodec::table_key::decode_table_id)
-            .filter(|id| *id > 0)
-            .collect();
-        related_physical_table_ids.sort_unstable();
-        related_physical_table_ids.dedup();
-        SchemaLease {
-            checker,
-            related_physical_table_ids,
-        }
-    })
 }
 
 /// Go session's commit error as the SQL error it reports:
