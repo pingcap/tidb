@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client/http"
 	"gopkg.in/yaml.v2"
 )
@@ -39,9 +40,9 @@ type Bundle pd.GroupBundle
 
 // NewBundle will create a bundle with the provided ID.
 // Note that you should never pass negative id.
-func NewBundle(id int64) *Bundle {
+func NewBundle(codec tikv.Codec, id int64) *Bundle {
 	return &Bundle{
-		ID: GroupID(id),
+		ID: GroupID(codec, id),
 	}
 }
 
@@ -457,30 +458,61 @@ func (c *constraintsGroup) MergeTransformableRoles() {
 	c.rules = newRules
 }
 
-// GetRangeStartAndEndKeyHex get startKeyHex and endKeyHex of range by rangeBundleID.
-func GetRangeStartAndEndKeyHex(rangeBundleID string) (startKey string, endKey string) {
-	startKey, endKey = "", ""
-	if rangeBundleID == TiDBBundleRangePrefixForMeta {
-		// Use codec.EncodeBytes to properly encode the meta prefix in table mode
-		startKey = hex.EncodeToString(codec.EncodeBytes(nil, metaPrefix))
-		endKey = hex.EncodeToString(codec.EncodeBytes(nil, tablecodec.GenTablePrefix(0)))
+// GetTableKeyRangeHex returns the hex encoded [start, end) key range of a physical
+// table ID. In NextGen keyspace mode the range is prefixed by the tenant keyspace
+// so that the placement rule matches the actual Regions of the tenant.
+func GetTableKeyRangeHex(tikvCodec tikv.Codec, physicalID int64) (startKey string, endKey string) {
+	start, end := tablecodec.GenTablePrefix(physicalID), tablecodec.GenTablePrefix(physicalID+1)
+	if UseKeyspaceAwareRules(tikvCodec) {
+		start, end = tikvCodec.EncodeRegionRange(start, end)
+	} else {
+		start = codec.EncodeBytes(nil, start)
+		end = codec.EncodeBytes(nil, end)
 	}
-	return startKey, endKey
+	return hex.EncodeToString(start), hex.EncodeToString(end)
+}
+
+// GetRangeStartAndEndKeyHex get startKeyHex and endKeyHex of range by rangeBundleID.
+func GetRangeStartAndEndKeyHex(tikvCodec tikv.Codec, rangeBundleID string) (startKey string, endKey string) {
+	switch rangeBundleID {
+	case TiDBBundleRangePrefixForMeta:
+		start, end := metaPrefix, tablecodec.GenTablePrefix(0)
+		if UseKeyspaceAwareRules(tikvCodec) {
+			start, end = tikvCodec.EncodeRegionRange(start, end)
+		} else {
+			// Use codec.EncodeBytes to properly encode the meta prefix in table mode.
+			start = codec.EncodeBytes(nil, start)
+			end = codec.EncodeBytes(nil, end)
+		}
+		return hex.EncodeToString(start), hex.EncodeToString(end)
+	case TiDBBundleRangePrefixForGlobal:
+		if UseKeyspaceAwareRules(tikvCodec) {
+			// Empty bounds mean the whole cluster in classic mode, which would make the
+			// rule cover Regions of every keyspace in NextGen. Restrict it to the
+			// current keyspace instead.
+			start, end := tikvCodec.EncodeRegionRange(nil, nil)
+			return hex.EncodeToString(start), hex.EncodeToString(end)
+		}
+	}
+	return "", ""
 }
 
 // RebuildForRange rebuilds the bundle for system range.
-func (b *Bundle) RebuildForRange(rangeName string, policyName string) *Bundle {
+func (b *Bundle) RebuildForRange(tikvCodec tikv.Codec, rangeName string, policyName string) *Bundle {
 	rule := b.Rules
+	var rangeBundleID string
 	switch rangeName {
 	case KeyRangeGlobal:
-		b.ID = TiDBBundleRangePrefixForGlobal
+		rangeBundleID = TiDBBundleRangePrefixForGlobal
+		b.ID = RangeBundleID(tikvCodec, rangeBundleID)
 		b.Index = RuleIndexKeyRangeForGlobal
 	case KeyRangeMeta:
-		b.ID = TiDBBundleRangePrefixForMeta
+		rangeBundleID = TiDBBundleRangePrefixForMeta
+		b.ID = RangeBundleID(tikvCodec, rangeBundleID)
 		b.Index = RuleIndexKeyRangeForMeta
 	}
 
-	startKey, endKey := GetRangeStartAndEndKeyHex(b.ID)
+	startKey, endKey := GetRangeStartAndEndKeyHex(tikvCodec, rangeBundleID)
 	b.Override = true
 	newRules := make([]*pd.Rule, 0, len(rule))
 	for i, r := range b.Rules {
@@ -497,7 +529,7 @@ func (b *Bundle) RebuildForRange(rangeName string, policyName string) *Bundle {
 }
 
 // Reset resets the bundle ID and keyrange of all rules.
-func (b *Bundle) Reset(ruleIndex int, newIDs []int64) *Bundle {
+func (b *Bundle) Reset(tikvCodec tikv.Codec, ruleIndex int, newIDs []int64) *Bundle {
 	// eliminate the redundant rules.
 	var basicRules []*pd.Rule
 	if len(b.Rules) != 0 {
@@ -514,7 +546,7 @@ func (b *Bundle) Reset(ruleIndex int, newIDs []int64) *Bundle {
 	}
 
 	// extend and reset basic rules for all new ids, the first id should be the group id.
-	b.ID = GroupID(newIDs[0])
+	b.ID = GroupID(tikvCodec, newIDs[0])
 	b.Index = ruleIndex
 	b.Override = true
 	newRules := make([]*pd.Rule, 0, len(basicRules)*len(newIDs))
@@ -531,8 +563,7 @@ func (b *Bundle) Reset(ruleIndex int, newIDs []int64) *Bundle {
 			}
 		}
 		// Involve all the table level objects.
-		startKey := hex.EncodeToString(codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newID)))
-		endKey := hex.EncodeToString(codec.EncodeBytes(nil, tablecodec.GenTablePrefix(newID+1)))
+		startKey, endKey := GetTableKeyRangeHex(tikvCodec, newID)
 		for j, rule := range basicRules {
 			clone := rule.Clone()
 			// for the rules of one element id, distinguishing the rule ids to avoid the PD's overlap.
@@ -576,7 +607,16 @@ func (b *Bundle) ObjectID() (int64, error) {
 	if !strings.HasPrefix(b.ID, BundleIDPrefix) {
 		return 0, ErrInvalidBundleIDFormat
 	}
-	id, err := strconv.ParseInt(b.ID[len(BundleIDPrefix):], 10, 64)
+	idPart := b.ID[len(BundleIDPrefix):]
+	// NextGen bundle IDs are scoped by keyspace: TiDB_DDL_ks<keyspaceID>_<id>.
+	if rest, ok := strings.CutPrefix(idPart, keyspaceBundleIDMarker); ok {
+		idx := strings.IndexByte(rest, '_')
+		if idx <= 0 {
+			return 0, ErrInvalidBundleIDFormat
+		}
+		idPart = rest[idx+1:]
+	}
+	id, err := strconv.ParseInt(idPart, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", ErrInvalidBundleID, err)
 	}
@@ -615,7 +655,7 @@ type PolicyGetter interface {
 // NewTableBundle creates a bundle for table key range.
 // If table is a partitioned table, it also contains the rules that inherited from table for every partition.
 // The bundle does not contain the rules specified independently by each partition
-func NewTableBundle(getter PolicyGetter, tbInfo *model.TableInfo) (*Bundle, error) {
+func NewTableBundle(tikvCodec tikv.Codec, getter PolicyGetter, tbInfo *model.TableInfo) (*Bundle, error) {
 	bundle, err := newBundleFromPolicy(getter, tbInfo.PlacementPolicyRef)
 	if err != nil {
 		return nil, err
@@ -631,32 +671,32 @@ func NewTableBundle(getter PolicyGetter, tbInfo *model.TableInfo) (*Bundle, erro
 			ids = append(ids, pDef.ID)
 		}
 	}
-	bundle.Reset(RuleIndexTable, ids)
+	bundle.Reset(tikvCodec, RuleIndexTable, ids)
 	return bundle, nil
 }
 
 // NewPartitionBundle creates a bundle for partition key range.
 // It only contains the rules specified independently by the partition.
 // That is to say the inherited rules from table is not included.
-func NewPartitionBundle(getter PolicyGetter, def model.PartitionDefinition) (*Bundle, error) {
+func NewPartitionBundle(tikvCodec tikv.Codec, getter PolicyGetter, def model.PartitionDefinition) (*Bundle, error) {
 	bundle, err := newBundleFromPolicy(getter, def.PlacementPolicyRef)
 	if err != nil {
 		return nil, err
 	}
 
 	if bundle != nil {
-		bundle.Reset(RuleIndexPartition, []int64{def.ID})
+		bundle.Reset(tikvCodec, RuleIndexPartition, []int64{def.ID})
 	}
 
 	return bundle, nil
 }
 
 // NewPartitionListBundles creates a bundle list for a partition list
-func NewPartitionListBundles(getter PolicyGetter, defs []model.PartitionDefinition) ([]*Bundle, error) {
+func NewPartitionListBundles(tikvCodec tikv.Codec, getter PolicyGetter, defs []model.PartitionDefinition) ([]*Bundle, error) {
 	bundles := make([]*Bundle, 0, len(defs))
 	// If the partition has the placement rules on their own, build the partition-level bundles additionally.
 	for _, def := range defs {
-		bundle, err := NewPartitionBundle(getter, def)
+		bundle, err := NewPartitionBundle(tikvCodec, getter, def)
 		if err != nil {
 			return nil, err
 		}
@@ -669,9 +709,9 @@ func NewPartitionListBundles(getter PolicyGetter, defs []model.PartitionDefiniti
 }
 
 // NewFullTableBundles returns a bundle list with both table bundle and partition bundles
-func NewFullTableBundles(getter PolicyGetter, tbInfo *model.TableInfo) ([]*Bundle, error) {
+func NewFullTableBundles(tikvCodec tikv.Codec, getter PolicyGetter, tbInfo *model.TableInfo) ([]*Bundle, error) {
 	var bundles []*Bundle
-	tableBundle, err := NewTableBundle(getter, tbInfo)
+	tableBundle, err := NewTableBundle(tikvCodec, getter, tbInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -681,7 +721,7 @@ func NewFullTableBundles(getter PolicyGetter, tbInfo *model.TableInfo) ([]*Bundl
 	}
 
 	if tbInfo.Partition != nil {
-		partitionBundles, err := NewPartitionListBundles(getter, tbInfo.Partition.Definitions)
+		partitionBundles, err := NewPartitionListBundles(tikvCodec, getter, tbInfo.Partition.Definitions)
 		if err != nil {
 			return nil, err
 		}

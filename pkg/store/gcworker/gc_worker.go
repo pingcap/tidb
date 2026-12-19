@@ -1870,7 +1870,7 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 	}
 	bundles := make([]*placement.Bundle, 0, len(physicalTableIDs))
 	for _, id := range physicalTableIDs {
-		bundles = append(bundles, placement.NewBundle(id))
+		bundles = append(bundles, placement.NewBundle(se.GetStore().GetCodec(), id))
 	}
 	err = infosync.PutRuleBundlesWithDefaultRetry(context.TODO(), bundles)
 	if err != nil {

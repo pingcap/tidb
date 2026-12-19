@@ -34,9 +34,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/table"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client/http"
 )
 
@@ -179,7 +178,7 @@ func (e *ShowExec) fetchShowPlacementForTable(ctx context.Context) (err error) {
 	}
 
 	if placement != nil {
-		state, err := fetchTableScheduleState(ctx, nil, tblInfo)
+		state, err := fetchTableScheduleState(ctx, e.Ctx().GetStore().GetCodec(), nil, tblInfo)
 		if err != nil {
 			return err
 		}
@@ -225,7 +224,7 @@ func (e *ShowExec) fetchShowPlacementForPartition(ctx context.Context) (err erro
 	}
 
 	if placement != nil {
-		state, err := fetchPartitionScheduleState(ctx, nil, partition)
+		state, err := fetchPartitionScheduleState(ctx, e.Ctx().GetStore().GetCodec(), nil, partition)
 		if err != nil {
 			return err
 		}
@@ -270,13 +269,14 @@ func (e *ShowExec) fetchAllPlacementPolicies() error {
 }
 
 func (e *ShowExec) fetchRangesPlacementPlocy(ctx context.Context) error {
+	tikvCodec := e.Ctx().GetStore().GetCodec()
 	fetchFn := func(ctx context.Context, rangeBundleID string) error {
-		policyName, err := ddl.GetRangePlacementPolicyName(ctx, rangeBundleID)
+		policyName, err := ddl.GetRangePlacementPolicyName(ctx, tikvCodec, rangeBundleID)
 		if err != nil {
 			return err
 		}
 		if policyName != "" {
-			startKeyHex, endKeyHex := placement.GetRangeStartAndEndKeyHex(rangeBundleID)
+			startKeyHex, endKeyHex := placement.GetRangeStartAndEndKeyHex(tikvCodec, rangeBundleID)
 			startKey, _ := hex.DecodeString(startKeyHex)
 			endKey, _ := hex.DecodeString(endKeyHex)
 			state, err := infosync.GetReplicationState(ctx, startKey, endKey)
@@ -287,7 +287,7 @@ func (e *ShowExec) fetchRangesPlacementPlocy(ctx context.Context) error {
 			if !ok {
 				return errors.Errorf("Policy with name '%s' not found", policyName)
 			}
-			e.appendRow([]any{"RANGE " + rangeBundleID, policy.PlacementSettings.String(), state.String()})
+			e.appendRow([]any{"RANGE " + placement.RangeBundleID(tikvCodec, rangeBundleID), policy.PlacementSettings.String(), state.String()})
 		}
 
 		return nil
@@ -356,6 +356,7 @@ type tableRowSet struct {
 }
 
 func (e *ShowExec) fetchAllTablePlacements(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState) error {
+	tikvCodec := e.Ctx().GetStore().GetCodec()
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 
@@ -378,7 +379,7 @@ func (e *ShowExec) fetchAllTablePlacements(ctx context.Context, scheduleState ma
 			}
 
 			if tblPlacement != nil {
-				state, err := fetchTableScheduleState(ctx, scheduleState, tblInfo)
+				state, err := fetchTableScheduleState(ctx, tikvCodec, scheduleState, tblInfo)
 				if err != nil {
 					return err
 				}
@@ -394,7 +395,7 @@ func (e *ShowExec) fetchAllTablePlacements(ctx context.Context, scheduleState ma
 					}
 
 					if partitionPlacement != nil {
-						state, err := fetchPartitionScheduleState(ctx, scheduleState, &partition)
+						state, err := fetchPartitionScheduleState(ctx, tikvCodec, scheduleState, &partition)
 						if err != nil {
 							return err
 						}
@@ -467,7 +468,8 @@ func (e *ShowExec) getPolicyPlacement(policyRef *model.PolicyRefInfo) (settings 
 func (e *ShowExec) fetchTableScheduleStateByTableID(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState, id int64) (infosync.PlacementScheduleState, error) {
 	state := infosync.PlacementScheduleStateScheduled
 
-	schedule, err := fetchScheduleState(ctx, scheduleState, id)
+	tikvCodec := e.Ctx().GetStore().GetCodec()
+	schedule, err := fetchScheduleState(ctx, tikvCodec, scheduleState, id)
 	if err != nil {
 		return state, err
 	}
@@ -480,15 +482,16 @@ func (e *ShowExec) fetchTableScheduleStateByTableID(ctx context.Context, schedul
 	if !ok {
 		return state, errors.Errorf("Table with ID '%d' not found", id)
 	}
-	return fetchTablePartitionScheduleState(ctx, scheduleState, table.Meta(), state)
+	return fetchTablePartitionScheduleState(ctx, tikvCodec, scheduleState, table.Meta(), state)
 }
 
-func fetchScheduleState(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState, id int64) (infosync.PlacementScheduleState, error) {
+func fetchScheduleState(ctx context.Context, tikvCodec tikv.Codec, scheduleState map[int64]infosync.PlacementScheduleState, id int64) (infosync.PlacementScheduleState, error) {
 	if s, ok := scheduleState[id]; ok {
 		return s, nil
 	}
-	startKey := codec.EncodeBytes(nil, tablecodec.GenTablePrefix(id))
-	endKey := codec.EncodeBytes(nil, tablecodec.GenTablePrefix(id+1))
+	startKeyHex, endKeyHex := placement.GetTableKeyRangeHex(tikvCodec, id)
+	startKey, _ := hex.DecodeString(startKeyHex)
+	endKey, _ := hex.DecodeString(endKeyHex)
 	schedule, err := infosync.GetReplicationState(ctx, startKey, endKey)
 	if err == nil && scheduleState != nil {
 		scheduleState[id] = schedule
@@ -496,14 +499,14 @@ func fetchScheduleState(ctx context.Context, scheduleState map[int64]infosync.Pl
 	return schedule, err
 }
 
-func fetchPartitionScheduleState(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState, part *model.PartitionDefinition) (infosync.PlacementScheduleState, error) {
-	return fetchScheduleState(ctx, scheduleState, part.ID)
+func fetchPartitionScheduleState(ctx context.Context, tikvCodec tikv.Codec, scheduleState map[int64]infosync.PlacementScheduleState, part *model.PartitionDefinition) (infosync.PlacementScheduleState, error) {
+	return fetchScheduleState(ctx, tikvCodec, scheduleState, part.ID)
 }
 
-func fetchTablePartitionScheduleState(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState, table *model.TableInfo, state infosync.PlacementScheduleState) (infosync.PlacementScheduleState, error) {
+func fetchTablePartitionScheduleState(ctx context.Context, tikvCodec tikv.Codec, scheduleState map[int64]infosync.PlacementScheduleState, table *model.TableInfo, state infosync.PlacementScheduleState) (infosync.PlacementScheduleState, error) {
 	if table.GetPartitionInfo() != nil {
 		for _, part := range table.GetPartitionInfo().Definitions {
-			schedule, err := fetchScheduleState(ctx, scheduleState, part.ID)
+			schedule, err := fetchScheduleState(ctx, tikvCodec, scheduleState, part.ID)
 			if err != nil {
 				return infosync.PlacementScheduleStatePending, err
 			}
@@ -517,10 +520,10 @@ func fetchTablePartitionScheduleState(ctx context.Context, scheduleState map[int
 	return state, nil
 }
 
-func fetchTableScheduleState(ctx context.Context, scheduleState map[int64]infosync.PlacementScheduleState, table *model.TableInfo) (infosync.PlacementScheduleState, error) {
+func fetchTableScheduleState(ctx context.Context, tikvCodec tikv.Codec, scheduleState map[int64]infosync.PlacementScheduleState, table *model.TableInfo) (infosync.PlacementScheduleState, error) {
 	state := infosync.PlacementScheduleStateScheduled
 
-	schedule, err := fetchScheduleState(ctx, scheduleState, table.ID)
+	schedule, err := fetchScheduleState(ctx, tikvCodec, scheduleState, table.ID)
 	if err != nil {
 		return state, err
 	}
@@ -529,7 +532,7 @@ func fetchTableScheduleState(ctx context.Context, scheduleState map[int64]infosy
 		return state, nil
 	}
 
-	return fetchTablePartitionScheduleState(ctx, scheduleState, table, state)
+	return fetchTablePartitionScheduleState(ctx, tikvCodec, scheduleState, table, state)
 }
 
 func accumulateState(curr, news infosync.PlacementScheduleState) infosync.PlacementScheduleState {

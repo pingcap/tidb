@@ -207,7 +207,7 @@ func TestPutBundlesRetry(t *testing.T) {
 
 	bundle, err := placement.NewBundleFromOptions(&model.PlacementSettings{PrimaryRegion: "r1", Regions: "r1,r2"})
 	require.NoError(t, err)
-	bundle = bundle.Reset(placement.RuleIndexTable, []int64{1024})
+	bundle = bundle.Reset(nil, placement.RuleIndexTable, []int64{1024})
 
 	t.Run("serviceErrorShouldNotRetry", func(t *testing.T) {
 		require.NoError(t, PutRuleBundles(context.TODO(), []*placement.Bundle{{ID: bundle.ID}}))

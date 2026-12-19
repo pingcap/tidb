@@ -153,22 +153,22 @@ func TestNewTableBundle(t *testing.T) {
 		m := meta.NewMutator(txn)
 
 		// tbl1
-		bundle, err := placement.NewTableBundle(m, s.tbl1)
+		bundle, err := placement.NewTableBundle(nil, m, s.tbl1)
 		require.NoError(t, err)
 		s.checkTableBundle(t, s.tbl1, bundle)
 
 		// tbl2
-		bundle, err = placement.NewTableBundle(m, s.tbl2)
+		bundle, err = placement.NewTableBundle(nil, m, s.tbl2)
 		require.NoError(t, err)
 		s.checkTableBundle(t, s.tbl2, bundle)
 
 		// tbl3
-		bundle, err = placement.NewTableBundle(m, s.tbl3)
+		bundle, err = placement.NewTableBundle(nil, m, s.tbl3)
 		require.NoError(t, err)
 		s.checkTableBundle(t, s.tbl3, bundle)
 
 		// tbl4
-		bundle, err = placement.NewTableBundle(m, s.tbl4)
+		bundle, err = placement.NewTableBundle(nil, m, s.tbl4)
 		require.NoError(t, err)
 		s.checkTableBundle(t, s.tbl4, bundle)
 
@@ -189,12 +189,12 @@ func TestNewPartitionBundle(t *testing.T) {
 		m := meta.NewMutator(txn)
 
 		// tbl1.par0
-		bundle, err := placement.NewPartitionBundle(m, s.tbl1.Partition.Definitions[0])
+		bundle, err := placement.NewPartitionBundle(nil, m, s.tbl1.Partition.Definitions[0])
 		require.NoError(t, err)
 		s.checkPartitionBundle(t, s.tbl1.Partition.Definitions[0], bundle)
 
 		// tbl1.par1
-		bundle, err = placement.NewPartitionBundle(m, s.tbl1.Partition.Definitions[1])
+		bundle, err = placement.NewPartitionBundle(nil, m, s.tbl1.Partition.Definitions[1])
 		require.NoError(t, err)
 		s.checkPartitionBundle(t, s.tbl1.Partition.Definitions[1], bundle)
 
@@ -214,16 +214,16 @@ func TestNewPartitionListBundles(t *testing.T) {
 	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
 		m := meta.NewMutator(txn)
 
-		bundles, err := placement.NewPartitionListBundles(m, s.tbl1.Partition.Definitions)
+		bundles, err := placement.NewPartitionListBundles(nil, m, s.tbl1.Partition.Definitions)
 		require.NoError(t, err)
 		require.Len(t, bundles, 1)
 		s.checkPartitionBundle(t, s.tbl1.Partition.Definitions[1], bundles[0])
 
-		bundles, err = placement.NewPartitionListBundles(m, []model.PartitionDefinition{})
+		bundles, err = placement.NewPartitionListBundles(nil, m, []model.PartitionDefinition{})
 		require.NoError(t, err)
 		require.Len(t, bundles, 0)
 
-		bundles, err = placement.NewPartitionListBundles(m, []model.PartitionDefinition{
+		bundles, err = placement.NewPartitionListBundles(nil, m, []model.PartitionDefinition{
 			s.tbl1.Partition.Definitions[0],
 			s.tbl1.Partition.Definitions[2],
 		})
@@ -246,23 +246,23 @@ func TestNewFullTableBundles(t *testing.T) {
 	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(ctx context.Context, txn kv.Transaction) error {
 		m := meta.NewMutator(txn)
 
-		bundles, err := placement.NewFullTableBundles(m, s.tbl1)
+		bundles, err := placement.NewFullTableBundles(nil, m, s.tbl1)
 		require.NoError(t, err)
 		require.Len(t, bundles, 2)
 		s.checkTableBundle(t, s.tbl1, bundles[0])
 		s.checkPartitionBundle(t, s.tbl1.Partition.Definitions[1], bundles[1])
 
-		bundles, err = placement.NewFullTableBundles(m, s.tbl2)
+		bundles, err = placement.NewFullTableBundles(nil, m, s.tbl2)
 		require.NoError(t, err)
 		require.Len(t, bundles, 1)
 		s.checkPartitionBundle(t, s.tbl2.Partition.Definitions[0], bundles[0])
 
-		bundles, err = placement.NewFullTableBundles(m, s.tbl3)
+		bundles, err = placement.NewFullTableBundles(nil, m, s.tbl3)
 		require.NoError(t, err)
 		require.Len(t, bundles, 1)
 		s.checkTableBundle(t, s.tbl3, bundles[0])
 
-		bundles, err = placement.NewFullTableBundles(m, s.tbl4)
+		bundles, err = placement.NewFullTableBundles(nil, m, s.tbl4)
 		require.NoError(t, err)
 		require.Len(t, bundles, 0)
 
