@@ -547,6 +547,53 @@ Review of this plan (2026-12-18):
   KV send in the 256-thread write profile: 340 -> 264 us per transaction
   (Go 238 including 107 of scheduler time). Still open: the route held
   twice, `Cancellation::cancel_requested`'s box per parent level.
+- [x] D15 the write path by measured cause (2026-12-19, builds g7 and g9;
+  29 commits). Three measurements replaced estimates:
+  (1) the compiler's type sizes (`cargo rustc -p tidb-session --lib --
+  -Zprint-type-sizes`): the pessimistic lock call was ten nested async
+  functions of ~10.5 KB each, every layer holding the next inline, so each
+  layer that moved its future copied 10 KB, and an update needed 180 KB of
+  stack. The cold retry tail now sits behind one box and pure forwarders
+  return the inner future: lock futures 2.4-4 KB, `commit_txn` 7.2 -> 4.8
+  KB, the explicit transaction's stack 268 -> 129 KB, an autocommit
+  update's 177 -> 131 KB; the leader route is a plain function (no
+  allocation, no stack growth).
+  (2) a line-table build (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
+  the testbed's standard build now) with every drop / copy / compare /
+  allocation sample attributed to the source line that causes it
+  (`bench/testbed/callers.sh`, `droptypes.sh`, `callsites.py`): drop glue is
+  12.3% of the server's CPU on write_only, copies 5.8%, allocation 1.8%,
+  compares 1.8%, clock reads 0.9%; by caller the client 7.4%, tidb-session
+  3.6%, tidb-executor 2.5%, store driver 1.4%, statement context 1.2%.
+  No source line of the session, executor or server crates is above 0.26%
+  in its own instructions. From that list: a cached prepared DML rebinds
+  the tree its previous execution ran instead of cloning and dropping the
+  AST; the plan privilege check, the process info's runtime statistics,
+  the statement's KV values, the metadata-lock names and the table storage
+  handle are kept or borrowed instead of rebuilt per statement; six
+  variables every statement read by name are typed `SessionVars` fields
+  as in Go. A prepared update allocates 528 times (571 on the pushed
+  tree), a point select 299 (311).
+  (3) batch sizes per transaction (write_only; Rust g4 / Go): requests per
+  send 3.5 / 2.05 at 64 threads and 13.2 / 5.7 at 256; responses per
+  receive 1.85 / 1.60 and 2.34 / 1.95; a request waits 79 us in the batch
+  queue at 64 threads against 32.
+  Testbed, g7 (before the session cuts), three alternated rounds against
+  Go, write_only QPS at 16 / 64 / 256 threads: 12.2k / 34.3k / 48.0k
+  against 12.1k / 35.9k / 47.5k (level on 6% less CPU, -4.5%, +1% at equal
+  CPU per statement and equal p95).
+- [ ] D16 priority for receive loops (2026-12-19, in build g9, not yet
+  measured). `proc::set_priority` is the scheduler's whole interface, for
+  a goroutine or a transport task: a `High` transport task reads what
+  goroutines wait for, runs ahead of its worker's goroutines and is never
+  held for a batching wait. gRPC's HTTP/2 connection task, client-go's
+  `batchRecvLoop` and PD's `tsoStream.recvLoop` set it (the client through
+  its one `Spawner::set_priority` hook); senders stay `Normal` so requests
+  still share a batch. The worker loop's tunables are one private struct;
+  `TIDB_GOROUTINE_RECEIVERS_FIRST=0` and `TIDB_GOROUTINE_BATCHING_BACKLOG`
+  exist to measure this and the batching threshold in one build and go
+  once measured, as does the server's `TIDB_GOROUTINE_TXN_PRIORITY`
+  experiment (a connection inside a transaction in the High class).
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus
@@ -805,6 +852,17 @@ Review of this plan (2026-12-18):
     stays per connection.
   - Memory under the 256-thread write load: 572 MB resident (235 MB before
     it, 424 MB after), Go's long-running server 3.6 GB.
+
+- 2026-12-19: a goroutine's "short" classification (runs under 20 us on
+  average: woken from another thread it runs before the worker's ordinary
+  goroutines) took each run's wall-clock length at a quarter weight, so one
+  run in which the kernel descheduled the worker (a time slice elsewhere, a
+  quota throttle) made a 3 us goroutine long for nine wakes. A run now
+  counts for at most twice the threshold. Found by a stress run: the
+  ordering test failed 39 of 300 runs on the pushed tip, 0 of 300 after.
+- 2026-12-19: an idle worker spins 20 us, not 50 (CPU per point select at
+  16 threads 274 -> 226 us for under 1% QPS; Go 244), and Go `main`'s
+  GOMAXPROCS (the quota rounded down) is the worker count.
 
 ## Decision Log
 
