@@ -763,3 +763,39 @@ func TestLoadDataLowPrioritySetsKVLowPriority(t *testing.T) {
 	tk.MustQuery("select * from load_data_low_prio").Check(testkit.Rows("1 10"))
 	require.NoError(t, reader.Close())
 }
+
+// TestLoadDataDatesFollowSQLMode checks that LOAD DATA accepts the same dates
+// as INSERT under the current sql_mode.
+// See https://github.com/pingcap/tidb/issues/74204
+func TestLoadDataDatesFollowSQLMode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test; drop table if exists load_data_test;")
+	tk.MustExec("create table load_data_test (id int primary key, d date, dt datetime);")
+	loadSQL := "load data local infile '/tmp/nonexistence.csv' into table load_data_test"
+	selectSQL := "select * from load_data_test order by id;"
+	deleteSQL := "delete from load_data_test"
+	ctx := tk.Session().(sessionctx.Context)
+
+	tk.MustExec("set @@sql_mode = ''")
+	checkCases([]testCase{
+		{[]byte("1\t1980-05-00\t2024-03-00 10:00:00\n2\t1975-00-00\t2024-00-01 00:00:00\n4\t1999-12-31\t2000-01-01 00:00:00\n"),
+			[]string{"1|1980-05-00|2024-03-00 10:00:00", "2|1975-00-00|2024-00-01 00:00:00", "4|1999-12-31|2000-01-01 00:00:00"},
+			"Records: 3  Deleted: 0  Skipped: 0  Warnings: 0"},
+	}, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
+
+	tk.MustExec("set @@sql_mode = 'ALLOW_INVALID_DATES'")
+	checkCases([]testCase{
+		{[]byte("1\t2024-02-30\t2024-02-30 10:00:00\n"),
+			[]string{"1|2024-02-30|2024-02-30 10:00:00"},
+			"Records: 1  Deleted: 0  Skipped: 0  Warnings: 0"},
+	}, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
+
+	// The default sql_mode still rejects zero-in-date values.
+	tk.MustExec("set @@sql_mode = default")
+	checkCases([]testCase{
+		{[]byte("1\t1980-05-00\t2024-03-00 10:00:00\n"),
+			[]string{"1|0000-00-00|0000-00-00 00:00:00"},
+			"Records: 1  Deleted: 0  Skipped: 0  Warnings: 2"},
+	}, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
+}
