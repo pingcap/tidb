@@ -74,6 +74,7 @@ go_test(
     deps = [
         "//pkg/expression",
         "//pkg/kv",
+        "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/sessionctx/stmtctx",
         "//pkg/store/mockstore/unistore/lockstore",
