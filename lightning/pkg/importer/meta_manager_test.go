@@ -380,6 +380,109 @@ type taskMetaMgrSuite struct {
 	mockDB sqlmock.Sqlmock
 }
 
+func TestCheckAndUpdateLocalChecksumBadConnection(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	ctx := context.Background()
+	// Keep sqlmock's driver registered while database/sql discards the bad connection.
+	spare, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		spare.Close()
+		db.Close()
+	})
+	mgr := &dbTableMetaMgr{
+		session: db,
+		taskID:  1,
+		tr: &TableImporter{
+			tableInfo: &importdef.TableInfo{ID: 1},
+			logger:    log.L(),
+		},
+		schemaName: "test",
+		tableName:  "table_meta",
+	}
+	// A connection can become bad after acquisition, even if the driver checked
+	// its liveness when taking it from the pool. database/sql then closes the Conn.
+	mock.ExpectExec("SET SESSION tidb_txn_mode = 'pessimistic';").WillReturnError(driver.ErrBadConn)
+	mock.ExpectClose()
+	mock.ExpectExec("SET SESSION tidb_txn_mode = 'pessimistic';").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT task_id, total_kvs_base, total_bytes_base, checksum_base, total_kvs, total_bytes, checksum, status, has_duplicates from `test`.`table_meta` WHERE table_id = \\? FOR UPDATE").
+		WithArgs(int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"task_id", "total_kvs_base", "total_bytes_base", "checksum_base", "total_kvs", "total_bytes", "checksum", "status", "has_duplicates"}).
+			AddRow(1, 0, 0, 0, 0, 0, 0, metaStatusRestoreFinished.String(), false).
+			AddRow(2, 10, 20, 30, 40, 50, 60, metaStatusChecksumSkipped.String(), false))
+	checksum := verification.MakeKVChecksum(100, 200, 300)
+	mock.ExpectExec("UPDATE `test`.`table_meta` SET total_kvs = \\?, total_bytes = \\?, checksum = \\?, status = \\?, has_duplicates = \\? WHERE table_id = \\? AND task_id = \\?").
+		WithArgs(checksum.SumKVS(), checksum.SumSize(), checksum.Sum(), metaStatusChecksuming.String(), false, int64(1), int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	otherHasDupe, needRemoteDupe, baseChecksum, err := mgr.CheckAndUpdateLocalChecksum(ctx, &checksum, false)
+	require.NoError(t, err)
+	require.False(t, otherHasDupe)
+	require.True(t, needRemoteDupe)
+	expectedChecksum := verification.MakeKVChecksum(70, 50, 30^60)
+	require.Equal(t, &expectedChecksum, baseChecksum)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetPessimisticConnection(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		err      error
+		attempts int
+		canceled bool
+	}{
+		{name: "success", attempts: 1},
+		{name: "nonretryable error", err: errors.New("cannot set session variable"), attempts: 1},
+		{name: "canceled execution", err: context.Canceled, attempts: 1},
+		{name: "canceled acquisition", err: context.Canceled, canceled: true},
+		{name: "retry exhausted", err: driver.ErrBadConn, attempts: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// Keep sqlmock registered even when every attempted connection fails.
+			spare, err := db.Conn(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				spare.Close()
+				db.Close()
+			})
+			if test.canceled {
+				cancel()
+			}
+			for range test.attempts {
+				expected := mock.ExpectExec("SET SESSION tidb_txn_mode = 'pessimistic';")
+				if test.err == nil {
+					expected.WillReturnResult(sqlmock.NewResult(0, 0))
+				} else {
+					expected.WillReturnError(test.err)
+					if test.err == driver.ErrBadConn {
+						mock.ExpectClose()
+					}
+				}
+			}
+
+			conn, err := getPessimisticConnection(ctx, db, log.L())
+			if test.err == nil {
+				require.NoError(t, err)
+				require.NotNil(t, conn)
+				require.NoError(t, conn.Close())
+			} else {
+				require.ErrorIs(t, err, test.err)
+				require.Nil(t, conn)
+			}
+			// Only the spare connection remains reserved after success or failure.
+			require.Equal(t, 1, db.Stats().InUse)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func newTaskMetaMgrSuite(t *testing.T) *taskMetaMgrSuite {
 	db, m, err := sqlmock.New()
 	require.NoError(t, err)
