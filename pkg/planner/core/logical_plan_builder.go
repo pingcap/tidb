@@ -2126,28 +2126,13 @@ func (b *PlanBuilder) buildDistinctForSchema(child base.LogicalPlan, output *exp
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
-	plan4Agg := logicalop.LogicalAggregation{
-		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, output.Len()),
-		GroupByItems: expression.Column2Exprs(util.CloneCols(keys)),
-	}.Init(b.ctx, child.QueryBlockOffset())
+	plan4Agg, err := logicalop.BuildDistinctForSchema(child, output, names, keys)
+	if err != nil {
+		return nil, err
+	}
 	if hintinfo := b.TableHints(); hintinfo != nil {
 		plan4Agg.PreferAggType = hintinfo.PreferAggType
 		plan4Agg.PreferAggToCop = hintinfo.PreferAggToCop
-	}
-	for _, col := range output.Columns {
-		aggDesc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
-		if err != nil {
-			return nil, err
-		}
-		plan4Agg.AggFuncs = append(plan4Agg.AggFuncs, aggDesc)
-	}
-	plan4Agg.SetChildren(child)
-	plan4Agg.SetSchema(output.Clone())
-	plan4Agg.SetOutputNames(names)
-	// Distinct will be rewritten as first_row, we reset the type here since the return type
-	// of first_row is not always the same as the column arg of first_row.
-	for i, col := range plan4Agg.Schema().Columns {
-		col.RetType = plan4Agg.AggFuncs[i].RetTp
 	}
 	return plan4Agg, nil
 }
