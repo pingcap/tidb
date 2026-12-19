@@ -250,8 +250,12 @@ func getEnforcedMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalPrope
 
 // ShouldSkipHashJoin is to judge whether to skip hash join
 func ShouldSkipHashJoin(p *logicalop.LogicalJoin) bool {
+	if (p.PreferJoinType & h.PreferNoHashJoin) > 0 {
+		// The hint decides: the variable has no effect on this join.
+		return true
+	}
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableHashJoin)
-	return (p.PreferJoinType&h.PreferNoHashJoin) > 0 || (p.SCtx().GetSessionVars().DisableHashJoin)
+	return p.SCtx().GetSessionVars().DisableHashJoin
 }
 
 // BuildMergeJoinPlan builds a PhysicalMergeJoin from the given fields. Currently, it is only used for test purpose.

@@ -437,6 +437,21 @@ func TestExplainFormatVars(t *testing.T) {
 	require.Contains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
 	got = explainVars("select a from t1 window w as (partition by a)")
 	require.NotContains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptEnableHashJoin)
+	got = explainVars("select /*+ no_hash_join(t1, t2) */ * from t1 join t2 on t1.a = t2.a")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptEnableHashJoin)
+
+	// The skew distinct rewrite applies on TiKV as well, and is relevant even while it is OFF.
+	got = explainVars("select b, count(distinct a) from t1 group by b")
+	require.Equal(t, []any{"OFF", "OFF"}, got["variable:"+vardef.TiDBOptSkewDistinctAgg])
+	got = explainVars("select b, count(a) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+
+	// The join reorder threshold also adjusts the estimate of a join with several join keys,
+	// including outer joins, which are not reordered by it.
+	got = explainVars("select * from t1 left join t2 on t1.a = t2.a and t1.b = t2.b")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptJoinReorderThreshold)
 
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")

@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 )
 
 // EstimateFullJoinRowCount estimates the row count of a full join.
@@ -42,10 +43,16 @@ func EstimateFullJoinRowCount(sctx planctx.PlanContext,
 		rightKeyNDV, rightColCnt = EstimateColsNDVWithMatchedLen(sctx, rightNAJoinKeys, rightSchema, rightProfile)
 	}
 	count := leftProfile.RowCount * rightProfile.RowCount / max(leftKeyNDV, rightKeyNDV)
+	remainedKeys := len(leftJoinKeys) - max(leftColCnt, rightColCnt)
+	if remainedKeys > 0 {
+		// A positive threshold also turns on the correction below, whatever the join type and
+		// whether or not the join is reordered.
+		sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThreshold)
+	}
 	if sctx.GetSessionVars().TiDBOptJoinReorderThreshold <= 0 {
 		return count
 	}
 	// If we enable the DP choice, we multiple the 0.9 for each remained join key supposing that 0.9 is the correlation factor between them.
 	// This estimation logic is referred to Presto.
-	return count * math.Pow(0.9, float64(len(leftJoinKeys)-max(leftColCnt, rightColCnt)))
+	return count * math.Pow(0.9, float64(remainedKeys))
 }

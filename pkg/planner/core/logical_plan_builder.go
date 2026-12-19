@@ -265,6 +265,10 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	b.optFlag |= rule.FlagEliminateAgg
 	b.optFlag |= rule.FlagEliminateProjection
 
+	// The skew distinct rewrite applies to a DISTINCT aggregate with GROUP BY, on any store.
+	if len(gbyItems) > 0 && slices.ContainsFunc(aggFuncList, func(f *ast.AggregateFuncExpr) bool { return f.Distinct }) {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
+	}
 	if b.ctx.GetSessionVars().EnableSkewDistinctAgg {
 		b.optFlag |= rule.FlagSkewDistinctAgg
 	}

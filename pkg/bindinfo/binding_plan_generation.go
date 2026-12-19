@@ -17,6 +17,7 @@ package bindinfo
 import (
 	"container/list"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -330,10 +331,12 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	visitedStates[startState.Encode()] = struct{}{}
 	stateList.PushBack(startState)
 
+	// Fix controls that plan generation does not tune keep the values the session came with.
+	baseFixControl := sctx.GetSessionVars().OptimizerFixControl
 	maxPlans, maxExploreState := 30, 10000
 	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState && stateList.Len() > 0 {
 		currState := stateList.Remove(stateList.Front()).(*state)
-		plan, err := genPlanUnderState(sctx, stmt, currState)
+		plan, err := genPlanUnderState(sctx, stmt, currState, baseFixControl)
 		if err != nil {
 			return nil, err
 		}
@@ -400,7 +403,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 }
 
 // genPlanUnderState returns a plan generated under the given state (vars and fix-controls).
-func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state) (plan *genedPlan, err error) {
+func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state, baseFixControl map[uint64]string) (plan *genedPlan, err error) {
 	for i, varName := range state.varNames {
 		ev, ok := exploreVars[varName]
 		if !ok {
@@ -416,10 +419,15 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 		}
 		fmt.Fprintf(&fixControlStrBuilder, "%v:%v", fixID, state.fixValues[i])
 	}
-	fixControlMap, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
+	exploredFixControl, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
 	if err != nil {
 		return nil, err
 	}
+	// Overlay the explored values on a copy of the session's own map, so the fix controls that
+	// are not explored keep their configured values instead of falling back to their defaults.
+	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(exploredFixControl))
+	maps.Copy(fixControlMap, baseFixControl)
+	maps.Copy(fixControlMap, exploredFixControl)
 	sctx.GetSessionVars().OptimizerFixControl = fixControlMap
 
 	if sel, isSel := stmt.(*ast.SelectStmt); isSel {
