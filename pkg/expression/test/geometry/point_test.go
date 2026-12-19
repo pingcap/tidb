@@ -185,9 +185,8 @@ func TestGeometrySRID(t *testing.T) {
 	tk.MustQuery("SELECT HEX(ST_SRID(" + bareLon200 + ", 0)), HEX(ST_SRID(" + bare12345 + ", 0))").Check(
 		testkit.Rows(pointHex(0, 200, 1) + " " + pointHex(0, -200, 1)))
 
-	// TiDB only, as the basic design says: an SRID outside the catalog is accepted, as wherever
-	// no SRS axis order applies, and not range-checked. MySQL accepts the SRIDs in its catalog,
-	// checking a geographic one such as 4269, and raises 3548 for the others.
+	// TiDB only: any SRID is accepted and not range-checked. MySQL 9.7.2 raises 3548 outside its
+	// catalog and range-checks a geographic SRID such as 4269.
 	tk.MustQuery(`SELECT ST_SRID(ST_SRID(Point(1, 2), 3857)), HEX(ST_AsEWKB(ST_SRID(Point(1, 200), 4269))), ST_SRID(ST_SRID(Point(1, 2), 4294967295)),
 		HEX(ST_SRID(ST_SRID(Point(1, 2), 12345), 4326))`).Check(testkit.Rows(
 		"3857 0101000020AD100000000000000000F03F0000000000006940 4294967295 " + pointHex(4326, 1, 2)))
@@ -210,13 +209,12 @@ func TestGeometryPointCoordinates(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	// ST_X and ST_Y give 4326 latitude first, as WKT does.
+	// ST_X and ST_Y give latitude first on 4326, its axis order.
 	tk.MustQuery(`SELECT ST_X(Point(1.5, -2.5)), ST_Y(Point(1.5, -2.5)), ST_X(ST_SRID(Point(1, 2), 4326)), ST_Y(ST_SRID(Point(1, 2), 4326)),
 		ST_Longitude(ST_SRID(Point(1, 2), 4326)), ST_Latitude(ST_SRID(Point(1, 2), 4326)), ST_X(` + bare0 + `), ST_Y(` + bare0 + `),
 		ST_X(` + bare4326 + `), ST_Y(` + bare4326 + `), ST_Latitude(` + bare4326 + `)`).Check(testkit.Rows("1.5 -2.5 2 1 1 2 1 2 2 1 2"))
 	tk.MustQuery("SELECT ST_X(NULL) IS NULL, ST_Y(NULL) IS NULL, ST_Latitude(NULL) IS NULL, ST_Longitude(NULL) IS NULL").Check(testkit.Rows("1 1 1 1"))
-	// TiDB only: a getter returns a number, so it reads X and Y of a point with Z or M, as
-	// PostGIS does.
+	// TiDB only, as PostGIS: a getter reads X and Y of a point with Z or M.
 	tk.MustQuery(`SELECT ST_X(ST_GeomFromEWKB(0x0101000040000000000000F03F00000000000000400000000000001040)),
 		ST_Y(ST_GeomFromEWKB(0x0101000040000000000000F03F00000000000000400000000000001040)),
 		ST_X(ST_GeomFromEWKB(0x0101000060E6100000000000000000F03F00000000000000400000000000001040)),
@@ -267,9 +265,9 @@ func TestGeometryPointCoordinates(t *testing.T) {
 		"SELECT ST_X(0x0000000000000000013FF00000000000004000000000000000)":                        wrongEndianess,
 		"SELECT ST_Y(0x0000000000000000013FF00000000000004000000000000000, 5)":                     wrongEndianess,
 		"SELECT ST_Latitude(0xE61000000000000001400000000000000040000000000000003FF0000000000000)": wrongEndianess,
-		// TiDB only, as the basic design says: reading a coordinate needs the SRS's axis order,
-		// so an SRID outside the catalog is 3548, where MySQL answers for the SRIDs in its
-		// catalog: 1 for ST_X on 3857, 3726 for ST_Latitude on 3857, and 2 on 4269.
+		// TiDB only: reading a coordinate needs the SRS's axis order, so an SRID outside the
+		// catalog is 3548. MySQL 9.7.2 gives 1 for ST_X on 3857, 3726 for ST_Latitude on 3857,
+		// and 2 on 4269.
 		"SELECT ST_X(" + bare3857 + ")":                                                      noSRS,
 		"SELECT ST_Latitude(ST_SRID(Point(1, 2), 3857))":                                     noSRS,
 		"SELECT ST_Latitude(ST_SRID(Point(1, 2), 4269))":                                     noSRS,
@@ -417,7 +415,7 @@ func TestGeometryPointZM(t *testing.T) {
 	tk.MustQuery(`SELECT ST_Z(ST_MakePoint(1, 2, 3)), ST_M(ST_MakePoint(1, 2, 3)) IS NULL, ST_Z(ST_MakePoint(1, 2, 3, 4)),
 		ST_M(ST_MakePoint(1, 2, 3, 4)), ST_Z(Point(1, 2)) IS NULL, ST_M(Point(1, 2)) IS NULL, ST_Z(ST_GeomFromEWKB(` + ewkbPointM + `)) IS NULL,
 		ST_M(ST_GeomFromEWKB(` + ewkbPointM + `)), ST_Z(NULL) IS NULL, ST_M(NULL) IS NULL`).Check(testkit.Rows("3 1 3 4 1 1 1 4 1 1"))
-	// Z and M stay last on 4326, and no SRS axis order applies, so any SRID is read.
+	// Z and M follow X and Y in any axis order, so any SRID is read.
 	tk.MustQuery(`SELECT ST_Z(ST_SRID(ST_MakePoint(1, 2, 3), 4326)), ST_M(ST_SetSRID(ST_MakePoint(1, 2, 3, 4), 3857)), ST_Z(` + bareZ4326 + `),
 		ST_Z(CAST(ST_MakePoint(1, 2, -0.5) AS BINARY))`).Check(testkit.Rows("3 4 3 -0.5"))
 
@@ -451,8 +449,8 @@ func TestGeometryMakePoint(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 
-	// PostGIS 3.6.1's ST_AsEWKB of the same calls, with the SRID flag even for SRID 0, which
-	// TiDB's ST_AsEWKB always writes.
+	// PostGIS 3.6.1's EWKB of the same calls, plus the SRID, which TiDB's ST_AsEWKB writes even
+	// for 0.
 	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_MakePoint(1, 2))), HEX(ST_AsEWKB(ST_MakePoint(1, 2, 3))), HEX(ST_AsEWKB(ST_MakePoint(1, 2, 3, 4))),
 		HEX(ST_AsEWKB(ST_Point(1, 2, 4326))), HEX(ST_AsEWKB(ST_SetSRID(ST_MakePoint(1, 2, 3), 4326)))`).Check(testkit.Rows(strings.Join([]string{
 		"010100002000000000000000000000F03F0000000000000040",

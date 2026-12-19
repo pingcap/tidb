@@ -61,7 +61,7 @@ func HasZM(bare []byte) (z, m bool, err error) {
 	return word&ewkbZ != 0, word&ewkbM != 0, nil
 }
 
-// PointXY reads X and Y from a bare value whose root is a point; POINT EMPTY has none.
+// PointXY reads X and Y from a bare value whose root is a point; POINT EMPTY is ErrInvalid.
 func PointXY(bare []byte) (x, y float64, err error) {
 	if _, typ, err := Header(bare); err != nil || typ != TypePoint || len(bare) < pointSize {
 		return 0, 0, ErrInvalid
@@ -75,8 +75,8 @@ func PointXY(bare []byte) (x, y float64, err error) {
 	return x, y, nil
 }
 
-// PointZ reads Z from a bare value whose root is a point; ok is false without Z. POINT EMPTY
-// has none.
+// PointZ reads Z from a bare value whose root is a point; ok is false without Z, and POINT EMPTY
+// is ErrInvalid.
 func PointZ(bare []byte) (z float64, ok bool, err error) {
 	return pointOrdinate(bare, ewkbZ)
 }
@@ -106,7 +106,7 @@ func pointOrdinate(bare []byte, flag uint32) (float64, bool, error) {
 	return math.Float64frombits(binary.LittleEndian.Uint64(coords[8*i:])), true, nil
 }
 
-// WithSRID writes a bare value in the stored format, with the SRID srid.
+// WithSRID returns bare in the stored format with its SRID replaced.
 func WithSRID(bare []byte, srid uint32) []byte {
 	stored := BareToStored(bare)
 	binary.LittleEndian.PutUint32(stored[1:], srid)
