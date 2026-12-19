@@ -71,7 +71,10 @@ func (b *builtinCastIntAsIntSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk,
 	if err := b.args[0].VecEvalInt(ctx, input, result); err != nil {
 		return err
 	}
-	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) {
+	// Only a signed source can hold a negative value. An unsigned source uses the
+	// same bit pattern for values from 2^63 up, which must be kept.
+	if b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) &&
+		!mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag()) {
 		i64s := result.Int64s()
 		// the null array of result is set by its child args[0],
 		// so we can skip it here to make this loop simpler to improve its performance.

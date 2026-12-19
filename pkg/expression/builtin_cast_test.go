@@ -1534,6 +1534,53 @@ func TestCastIntAsIntVec(t *testing.T) {
 	}
 }
 
+// See https://github.com/pingcap/tidb/issues/74178
+func TestCastIntAsIntInUnionWithUnsignedTarget(t *testing.T) {
+	ctx := mock.NewContext()
+	target := types.NewFieldType(mysql.TypeLonglong)
+	target.AddFlag(mysql.UnsignedFlag)
+	big := uint64(11453886605805409154)
+	large := int64(big)
+	signedSource := types.NewFieldType(mysql.TypeLonglong)
+	unsignedSource := types.NewFieldType(mysql.TypeLonglong)
+	unsignedSource.AddFlag(mysql.UnsignedFlag)
+	for _, c := range []struct {
+		name string
+		src  *types.FieldType
+		vals []int64
+		want []int64
+	}{
+		// Values from 2^63 up are negative as int64 and must be kept.
+		{"unsigned source", unsignedSource, []int64{large, -1, 5}, []int64{large, -1, 5}},
+		// A negative value of a signed source becomes 0 in an unsigned UNION column.
+		{"signed source", signedSource, []int64{large, -1, 5}, []int64{0, 0, 5}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			col := &Column{RetType: c.src, Index: 0}
+			baseFunc, err := newBaseBuiltinFunc(ctx, "", []Expression{col}, target.Clone())
+			require.NoError(t, err)
+			cast := &builtinCastIntAsIntSig{newBaseBuiltinCastFunc(baseFunc, true)}
+			input := chunk.NewChunkWithCapacity([]*types.FieldType{c.src}, len(c.vals))
+			for _, v := range c.vals {
+				input.AppendInt64(0, v)
+			}
+			t.Run("row", func(t *testing.T) {
+				for i := range c.vals {
+					got, isNull, err := cast.evalInt(ctx, input.GetRow(i))
+					require.NoError(t, err)
+					require.False(t, isNull)
+					require.Equal(t, c.want[i], got)
+				}
+			})
+			t.Run("vectorized", func(t *testing.T) {
+				result := chunk.NewColumn(target, len(c.vals))
+				require.NoError(t, cast.vecEvalInt(ctx, input, result))
+				require.Equal(t, c.want, result.Int64s())
+			})
+		})
+	}
+}
+
 // for issue https://github.com/pingcap/tidb/issues/16825
 func TestCastStringAsDecimalSigWithUnsignedFlagInUnion(t *testing.T) {
 	col := &Column{RetType: types.NewFieldType(mysql.TypeString), Index: 0}
