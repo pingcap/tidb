@@ -495,6 +495,10 @@ struct TableDerived {
     /// The public columns' types as shared handles (a plan column's type,
     /// Go `Column.RetType` = `&col.FieldType`).
     public_column_types: OnceLock<Arc<[tidb_datatype::SharedFieldType]>>,
+    /// A new-format row's decoder columns and handle column ids, for
+    /// [`PointRowDecoder`] (Go's `NewRowDecoder` inputs, read from the
+    /// columns once per table rather than once per read).
+    point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
@@ -681,7 +685,7 @@ pub enum PointReadValues {
 /// like Go NewRowDecoder. Mixed old/new rows initialize each path at most once.
 pub struct PointRowDecoder {
     ordinary_columns: bool,
-    v2: Option<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>,
+    v2: Option<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     general: Option<RowDecoder>,
 }
 
@@ -707,7 +711,7 @@ impl PointRowDecoder {
         context: &RowDecodeContext,
     ) -> Result<Vec<Datum>, KvTableError> {
         if tidb_rowcodec::is_new_format(entry) && self.ordinary_columns {
-            let (columns, handle_column_ids) = self.v2.get_or_insert_with(|| {
+            let v2 = self.v2.get_or_insert_with(|| Arc::clone(table.derived.point_v2.get_or_init(|| {
                 let columns = table
                     .public_columns
                     .iter()
@@ -735,8 +739,9 @@ impl PointRowDecoder {
                     )
                     .filter_map(|offset| table.public_columns.get(offset).map(|column| column.read().id))
                     .collect();
-                (columns, ids)
-            });
+                Arc::new((columns, ids))
+            })));
+            let (columns, handle_column_ids) = &**v2;
             let codec_handle = match handle {
                 TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
                 TableHandle::Common(encoded) => {

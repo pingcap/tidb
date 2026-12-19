@@ -1077,8 +1077,11 @@ pub(crate) fn update_generated_offsets(
 ) -> Vec<usize> {
     let columns = table.columns();
     // Go's lists add generated columns only (`resolveGeneratedColumns`
-    // skips every column that is not): a table without one adds none.
-    if !columns.iter().any(|column| column.read().is_generated()) {
+    // skips every column that is not): a table without one adds none. A
+    // table's generated column carries its parsed expression (the loader
+    // builds one for every column with a generation expression), so this
+    // asks without reading each column's metadata under its lock.
+    if !columns.iter().any(|column| column.generated.is_some()) {
         return Vec::new();
     }
     let names: Vec<String> = assigned

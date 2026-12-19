@@ -205,10 +205,10 @@ fn statements_stay_within_their_lock_budgets() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-19 (238, 987, 1162, 580, 635, 700, 2139, 203 and 395
+/// Measured 2026-12-19 (238, 987, 1162, 561, 616, 681, 2088, 203 and 376
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 592, 648, 714, 2182, 208, 403];
+const LOCK_BUDGETS: [u64; 9] = [243, 1007, 1186, 573, 629, 695, 2130, 208, 384];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -336,10 +336,10 @@ fn statements_stay_within_their_allocation_budgets() {
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
         ("select c1 from t where id = 3", budget((287, 35_300), (317, 43_400))),
-        ("select * from t where id = 3", budget((340, 52_500), (370, 60_600))),
+        ("select * from t where id = 3", budget((338, 51_500), (370, 60_600))),
         ("select c1 from t where c2 = 3", budget((1044, 244_500), (1086, 246_600))),
         ("select count(*) from t where c2 between 1 and 4", budget((1669, 388_900), (1738, 398_800))),
-        ("select * from w where id = 1", budget((803, 207_800), (833, 215_800))),
+        ("select * from w where id = 1", budget((801, 199_600), (833, 215_800))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -361,7 +361,7 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((486, 87_800), (768, 171_600)),
+            budget((484, 86_700), (768, 171_600)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {
