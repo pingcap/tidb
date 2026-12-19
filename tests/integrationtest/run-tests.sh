@@ -89,9 +89,9 @@ function help_message()
                   and compare the results with the default results in \"r/\", ignoring plan output.
                   Results and a report are written to \"profile-out/<profile-name>/\".
                   A test that has a result file for this profile, \"r/<test-name>.<profile-name>.result\",
-                  is compared with that file exactly instead.
-                  With -r <test-name>|all, record such a file for each test whose result under the
-                  profile differs from its default result.
+                  is compared with that file instead of the default result.
+                  With -r <test-name>|all, record such a file for each test whose rows, errors or
+                  warnings under the profile differ from its default result.
                   Cannot be combined with -P. See README.md.
 
     -T <dir>: Use the tests in \"<dir>/t\" and the results in \"<dir>/r\" instead of the ones here,
@@ -633,7 +633,7 @@ if [[ -n "$profile" ]]; then
         echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
     fi
     if [[ $profile_record = 1 ]]; then
-        go run ./profiletest pin -profile "$profile" -baseline "$test_root/r" -actual "$profile_out/r" \
+        go run ./profiletest pin -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
             -tester-log "$profile_out/mysql_tester.log"
         exit "$profile_race"
     fi

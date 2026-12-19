@@ -47,9 +47,6 @@ const (
 	catError
 	// catRows: different rows.
 	catRows
-	// catPinned: differs from the result file recorded for this profile, which
-	// is compared exactly.
-	catPinned
 	numCategories
 )
 
@@ -57,7 +54,7 @@ var categoryNames = [numCategories]string{
 	"same", "same rows, different order (no ORDER BY)", "plan output differs",
 	"reads a profiled variable", "row order differs despite ORDER BY",
 	"LIMIT without ORDER BY returns different rows", "warnings differ",
-	"error differs", "rows differ", "differs from the profile result file",
+	"error differs", "rows differ",
 }
 
 // needsReview is true for differences that may be legitimate but need a person
@@ -79,7 +76,7 @@ type fileResult struct {
 	// problem is set when the file could not be compared statement by statement.
 	problem string
 	// pinned is set when the test has a result file recorded for this profile.
-	// That file is the expected output and is compared exactly.
+	// That file replaces the default result as the expected output.
 	pinned   bool
 	counts   [numCategories]int
 	findings []finding
@@ -170,15 +167,11 @@ func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string)
 		fr.problem = against + ", but the result file could not be split into statements"
 		return
 	}
-	prefixCat := catRows
-	if fr.pinned {
-		prefixCat = catPinned
-	}
 	if base.prefix != act.prefix {
-		fr.counts[prefixCat]++
+		fr.counts[catRows]++
 		fr.findings = append(fr.findings, finding{
 			stmt: stmt{echo: "(output before the first echoed statement)\n", line: 1},
-			cat:  prefixCat, baseline: base.prefix, actual: act.prefix,
+			cat:  catRows, baseline: base.prefix, actual: act.prefix,
 		})
 	}
 	for i, s := range stmts {
@@ -186,9 +179,6 @@ func diffFile(p *profile, fr *fileResult, stmts []stmt, baseline, actual string)
 		// the text may not belong to this statement, so no exemption applies.
 		strict := s.hasUnechoed || base.ambiguous[i] || act.ambiguous[i]
 		c := classify(p, s, base.outputs[i], act.outputs[i], strict)
-		if fr.pinned && c != catSame {
-			c = catPinned
-		}
 		fr.counts[c]++
 		if c.isFailure() || c.needsReview() {
 			fr.findings = append(fr.findings, finding{stmt: s, cat: c, baseline: base.outputs[i], actual: act.outputs[i]})
@@ -527,11 +517,12 @@ func clip(s string) string {
 }
 
 // pinResults keeps, next to the default result files, the results recorded
-// under the profile that differ from them: r/<test>.<profile>.result. A test
-// whose result equals the default needs no such file, and a stale one is
-// removed. Later runs under the profile compare these tests with their own
-// file, exactly.
-func pinResults(p *profile, baseDir, actualDir, testerLog string) (written, same []string, err error) {
+// under the profile whose rows, errors or warnings differ from the default:
+// r/<test>.<profile>.result. Differences that are expected under any profile,
+// such as plan output, need no such file, and a stale one is removed. Later
+// runs under the profile compare these tests with their own file instead of
+// the default one.
+func pinResults(p *profile, testDir, baseDir, actualDir, testerLog string) (written, notNeeded []string, err error) {
 	aborted := abortReasons(testerLog)
 	if len(aborted) > 0 {
 		names := make([]string, 0, len(aborted))
@@ -553,9 +544,24 @@ func pinResults(p *profile, baseDir, actualDir, testerLog string) (written, same
 			return err
 		}
 		target := profileResultPath(baseDir, test, p.name)
-		baseline, err := os.ReadFile(filepath.Join(baseDir, rel))
-		if err == nil && string(baseline) == string(actual) {
-			same = append(same, test)
+		needed := true
+		if baseline, err := os.ReadFile(filepath.Join(baseDir, rel)); err == nil {
+			// Tests named collation* record one result per new-collation setting.
+			name := strings.TrimSuffix(strings.TrimSuffix(test, "_enabled"), "_disabled")
+			stmts, err := loadStmts(filepath.Join(testDir, name+".test"))
+			if err != nil {
+				stmts, err = loadStmts(filepath.Join(testDir, test+".test"))
+			}
+			if err != nil {
+				return err
+			}
+			var fr fileResult
+			diffFile(p, &fr, stmts, string(baseline), string(actual))
+			// findings holds only failures and differences that need review.
+			needed = fr.problem != "" || len(fr.findings) > 0
+		}
+		if !needed {
+			notNeeded = append(notNeeded, test)
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -568,6 +574,6 @@ func pinResults(p *profile, baseDir, actualDir, testerLog string) (written, same
 		return os.WriteFile(target, actual, 0o644)
 	})
 	sort.Strings(written)
-	sort.Strings(same)
-	return written, same, err
+	sort.Strings(notNeeded)
+	return written, notNeeded, err
 }

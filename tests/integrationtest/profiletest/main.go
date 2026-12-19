@@ -152,6 +152,7 @@ func runDiff(args []string) error {
 func runPin(args []string) error {
 	fs := flag.NewFlagSet("pin", flag.ExitOnError)
 	profilePath := fs.String("profile", "", "profile TOML file")
+	testDir := fs.String("t", "t", "directory of .test files")
 	baseDir := fs.String("baseline", "r", "directory of default .result files; profile result files are written here")
 	actualDir := fs.String("actual", "", "directory of .result files recorded under the profile")
 	testerLog := fs.String("tester-log", "", "mysql-tester output of the profile run")
@@ -160,13 +161,13 @@ func runPin(args []string) error {
 	if err != nil {
 		return err
 	}
-	written, same, err := pinResults(p, *baseDir, *actualDir, *testerLog)
+	written, same, err := pinResults(p, *testDir, *baseDir, *actualDir, *testerLog)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("\nprofile %s: %d tests recorded\n", p.name, len(written)+len(same))
-	fmt.Printf("  %7d  same as the default result, no file needed\n", len(same))
-	fmt.Printf("  %7d  differ from the default result, file written\n", len(written))
+	fmt.Printf("  %7d  no row, error or warning difference from the default result, no file needed\n", len(same))
+	fmt.Printf("  %7d  rows, errors or warnings differ from the default result, file written\n", len(written))
 	for _, test := range written {
 		fmt.Println("    " + profileResultPath(*baseDir, test, p.name))
 	}

@@ -287,56 +287,61 @@ func TestProfileResultFiles(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
-	plan := "explain select 1;\nid\nA\n"
+	read := func(name string) string {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		return string(data)
+	}
+	rows := "explain select 1;\nid\nA\nselect a from t;\na\n1\n"
 	write("t/a/same.test", "select 1;\n")
 	write("t/a/plan.test", "explain select 1;\n")
+	write("t/a/rows.test", "explain select 1;\nselect a from t;\n")
 	write("r/a/same.result", "select 1;\n1\n1\n")
-	write("r/a/plan.result", plan)
-	write("r/a/same.p7.result", "stale\n")
+	write("r/a/plan.result", "explain select 1;\nid\nA\n")
+	write("r/a/rows.result", rows)
+	write("r/a/plan.p7.result", "stale\n")
 	write("out/a/same.result", "select 1;\n1\n1\n")
 	write("out/a/plan.result", "explain select 1;\nid\nB\n")
+	write("out/a/rows.result", "explain select 1;\nid\nB\nselect a from t;\na\n2\n")
 	p := &profile{name: "p7", vars: map[string]string{}}
 	tDir, rDir, outDir := filepath.Join(dir, "t"), filepath.Join(dir, "r"), filepath.Join(dir, "out")
 
-	// Without a profile result file, a plan difference is expected.
-	require.NoError(t, os.Remove(filepath.Join(rDir, "a/same.p7.result")))
+	// Only a test whose rows, errors or warnings differ gets a file; a plan
+	// difference alone does not, and its stale file is removed.
+	written, notNeeded, err := pinResults(p, tDir, rDir, outDir, "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/rows"}, written)
+	require.Equal(t, []string{"a/plan", "a/same"}, notNeeded)
+	require.NoFileExists(t, filepath.Join(rDir, "a/plan.p7.result"))
+	require.NoFileExists(t, filepath.Join(rDir, "a/same.p7.result"))
+	require.Equal(t, read("out/a/rows.result"), read("r/a/rows.p7.result"))
+	// The default result is untouched.
+	require.Equal(t, rows, read("r/a/rows.result"))
+
 	rep, err := diffSuite(p, tDir, rDir, outDir, "", nil)
 	require.NoError(t, err)
 	require.False(t, rep.failed())
-	write("r/a/same.p7.result", "stale\n")
+	require.Contains(t, rep.summary(), "2 test files compared with the default results, 1 with their result files for this profile")
 
-	written, same, err := pinResults(p, rDir, outDir, "")
-	require.NoError(t, err)
-	require.Equal(t, []string{"a/plan"}, written)
-	require.Equal(t, []string{"a/same"}, same)
-	require.NoFileExists(t, filepath.Join(rDir, "a/same.p7.result"))
-	pinned, err := os.ReadFile(filepath.Join(rDir, "a/plan.p7.result"))
-	require.NoError(t, err)
-	require.Equal(t, "explain select 1;\nid\nB\n", string(pinned))
-	// The default result is untouched.
-	base, err := os.ReadFile(filepath.Join(rDir, "a/plan.result"))
-	require.NoError(t, err)
-	require.Equal(t, plan, string(base))
-
+	// Against the profile's file, plan output may still differ, rows may not.
+	write("out/a/rows.result", "explain select 1;\nid\nC\nselect a from t;\na\n2\n")
 	rep, err = diffSuite(p, tDir, rDir, outDir, "", nil)
 	require.NoError(t, err)
 	require.False(t, rep.failed())
-	require.Contains(t, rep.summary(), "1 with their result files for this profile")
-
-	// With a profile result file the comparison is exact, plan output included.
-	write("out/a/plan.result", "explain select 1;\nid\nC\n")
+	write("out/a/rows.result", "explain select 1;\nid\nC\nselect a from t;\na\n3\n")
 	rep, err = diffSuite(p, tDir, rDir, outDir, "", nil)
 	require.NoError(t, err)
 	require.True(t, rep.failed())
-	require.Contains(t, rep.markdown(), "differs from the profile result file")
+	require.Contains(t, rep.markdown(), "Profile result file:")
 
 	// Another profile does not use this profile's file.
 	rep, err = diffSuite(&profile{name: "p8", vars: map[string]string{}}, tDir, rDir, outDir, "", nil)
 	require.NoError(t, err)
-	require.False(t, rep.failed())
+	require.True(t, rep.failed())
+	require.NotContains(t, rep.markdown(), "Profile result file:")
 
 	// Nothing is written when a test did not finish.
 	write("tester.log", "time=x level=error msg=\"run test [a/plan] err: sql:select 1;: boom\"\n")
-	_, _, err = pinResults(p, rDir, outDir, filepath.Join(dir, "tester.log"))
+	_, _, err = pinResults(p, tDir, rDir, outDir, filepath.Join(dir, "tester.log"))
 	require.ErrorContains(t, err, "a/plan")
 }
