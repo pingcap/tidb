@@ -508,7 +508,7 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 		indexArg := args.IndexArgs[0]
 		info.AddIndexes = append(info.AddIndexes, indexArg.IndexName)
 		for _, indexPartSpecification := range indexArg.IndexPartSpecifications {
-			info.RelativeColumns = append(info.RelativeColumns, indexPartSpecification.Column.Name)
+			info.AddIndexColumns = append(info.AddIndexColumns, indexPartSpecification.Column.Name)
 		}
 		for _, c := range indexArg.HiddenCols {
 			for depColName := range c.Dependences {
@@ -598,6 +598,28 @@ func checkOperateSameColAndIdx(info *model.MultiSchemaInfo) error {
 	}
 	if err := checkColumns(info.RelativeColumns, false); err != nil {
 		return err
+	}
+	// Like MySQL, an index or a primary key can be built on columns added by ADD
+	// COLUMN in the same statement. The ADD COLUMN sub-job runs first and reaches
+	// write-reorg before the index sub-job starts, so the index is backfilled with
+	// the column's original default value; both become public in the same schema
+	// version.
+	addedByAddColumn := make(map[string]struct{})
+	for _, sub := range info.SubJobs {
+		if sub.Type != model.ActionAddColumn {
+			continue
+		}
+		if args, ok := sub.JobArgs.(*model.TableColumnArgs); ok && args.Col != nil {
+			addedByAddColumn[args.Col.Name.L] = struct{}{}
+		}
+	}
+	for _, colName := range info.AddIndexColumns {
+		if _, ok := addedByAddColumn[colName.L]; ok {
+			continue
+		}
+		if err := checkColumns([]ast.CIStr{colName}, false); err != nil {
+			return err
+		}
 	}
 
 	if err := checkIndexes(info.AddIndexes, true); err != nil {

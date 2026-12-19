@@ -1141,6 +1141,9 @@ type MultiSchemaInfo struct {
 
 	RelativeColumns []ast.CIStr `json:"-"`
 	PositionColumns []ast.CIStr `json:"-"`
+	// AddIndexColumns are the key columns of ADD INDEX and ADD PRIMARY KEY sub-jobs. Unlike
+	// RelativeColumns, they may refer to columns added by ADD COLUMN sub-jobs.
+	AddIndexColumns []ast.CIStr `json:"-"`
 
 	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"-"`
 }

@@ -374,3 +374,31 @@ alter table child drop foreign key fk1, drop foreign key fk3;
 show create table child;
 alter table child drop foreign key fk1, drop foreign key fk2;
 show create table child;
+
+# TestMultiSchemaChangeAddColumnAndIndexOnIt
+drop table if exists os;
+create table os (order_id bigint unsigned primary key, x int);
+insert into os values (1, 1), (2, 2);
+alter table os add column fulfillment_status varchar(50) default null, add index fulfillment_status (fulfillment_status);
+alter table os add column c int default 7, add unique key (x, c), add index xc (c, x);
+alter table os add column a1 int default 3 first, add column b1 int default 4, add index (a1, b1);
+show create table os;
+select * from os use index(fulfillment_status) where fulfillment_status is null order by order_id;
+select order_id from os use index(xc) where c = 7 order by order_id;
+select order_id from os use index(a1) where a1 = 3 and b1 = 4 order by order_id;
+admin check table os;
+-- error 1062
+alter table os add column d int default 1, add unique key (d);
+-- error 1072
+alter table os add index (e), add column e int;
+drop table os;
+drop table if exists otl;
+create table otl (order_id bigint unsigned not null, tax_rate_id bigint unsigned not null, x int, key (order_id));
+insert into otl values (1, 1, 1), (1, 2, 2);
+-- error 1171
+alter table otl add column order_item_id bigint unsigned, add primary key (order_id, tax_rate_id, order_item_id);
+alter table otl add column order_item_id bigint(20) unsigned not null default 0 after tax_rate_id, add primary key (order_id, tax_rate_id, order_item_id);
+show create table otl;
+select * from otl use index(primary) order by tax_rate_id;
+admin check table otl;
+drop table otl;
