@@ -75,6 +75,18 @@ groups:
       value: '{{ $value }}'
       summary: TiDB auto analyze failed
 
+  - alert: TiDB_auto_analyze_table_repeated_failures
+    expr: max(tidb_statistics_auto_analyze_max_table_failures) >= 3 and (time() - max(tidb_statistics_auto_analyze_max_table_failures_update_timestamp_seconds)) < 3600
+    for: 1m
+    labels:
+      env: ENV_LABELS_ENV
+      level: warning
+      expr: max(tidb_statistics_auto_analyze_max_table_failures) >= 3 and (time() - max(tidb_statistics_auto_analyze_max_table_failures_update_timestamp_seconds)) < 3600
+    annotations:
+      description: 'cluster: ENV_LABELS_ENV, values:{{ $value }}'
+      value: '{{ $value }}'
+      summary: Auto analyze of a TiDB table or partition failed 3 or more times in 24 hours
+
   - alert: TiDB_monitor_keep_alive
     expr: increase(tidb_monitor_keep_alive_total{job="tidb"}[10m]) < 100
     for: 1m

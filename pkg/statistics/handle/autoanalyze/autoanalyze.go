@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -147,6 +148,57 @@ func (sa *Analyzer) CleanupCorruptedAnalyzeJobsOnDeadInstances() error {
 	return statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
 		return CleanupCorruptedAnalyzeJobsOnDeadInstances(sctx)
 	}, statsutil.FlagWrapTxn)
+}
+
+// MaxAutoAnalyzeFailuresPerTable returns the largest number of failed auto analyze runs
+// for a single table (or partition) whose update time is not earlier than since.
+func (sa *Analyzer) MaxAutoAnalyzeFailuresPerTable(ctx context.Context, since time.Time) (maxFailures int64, err error) {
+	err = statsutil.CallWithSCtx(sa.pool.SPool(), func(sctx sessionctx.Context) error {
+		maxFailures, err = MaxAutoAnalyzeFailuresPerTable(ctx, sctx, since)
+		return err
+	})
+	return maxFailures, err
+}
+
+// selectMaxAutoAnalyzeFailuresPerTableSQL counts the failed auto analyze runs per table and partition.
+// Jobs of TiDB instances that were killed during the analyze are marked as failed by
+// CleanupCorruptedAnalyzeJobsOnDeadInstances, so they are counted as well.
+//
+// One run writes one job row per partition, so the rows are grouped by partition. A run that
+// analyzes columns can also write `auto analyze ndv for index ...` sub-job rows for the same
+// table or partition, and a killed run marks all of them as failed. A failed sub-job also
+// fails its run, because buildSamplingStats returns the sub-job error, so the run row is
+// always failed as well. Those rows are excluded, so each run counts once and no failure is
+// missed. `merge global stats for ...` rows have no `auto ` prefix, so a
+// failure in the global stats merge of a partitioned table is not counted.
+const selectMaxAutoAnalyzeFailuresPerTableSQL = `SELECT COALESCE(MAX(cnt), 0)
+		FROM (
+			SELECT COUNT(*) AS cnt
+			FROM mysql.analyze_jobs
+			WHERE state = 'failed'
+			AND job_info LIKE 'auto %%'
+			AND job_info NOT LIKE 'auto analyze ndv for index %%'
+			AND update_time >= CONVERT_TZ(%?, '+00:00', @@TIME_ZONE)
+			GROUP BY table_schema, table_name, partition_name
+		) AS t`
+
+// MaxAutoAnalyzeFailuresPerTable returns the largest number of failed auto analyze runs
+// for a single table (or partition) whose update time is not earlier than since.
+// Exported for testing.
+func MaxAutoAnalyzeFailuresPerTable(ctx context.Context, sctx sessionctx.Context, since time.Time) (int64, error) {
+	rows, _, err := statsutil.ExecRowsWithCtx(
+		kv.WithInternalSourceType(ctx, kv.InternalTxnStats),
+		sctx,
+		selectMaxAutoAnalyzeFailuresPerTableSQL,
+		since.UTC().Format(types.TimeFormat),
+	)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	if len(rows) == 0 || rows[0].IsNull(0) {
+		return 0, nil
+	}
+	return rows[0].GetInt64(0), nil
 }
 
 // SelectAnalyzeJobsOnCurrentInstanceSQL is the SQL to select the analyze jobs whose
