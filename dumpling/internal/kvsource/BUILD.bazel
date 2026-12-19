@@ -47,7 +47,6 @@ go_library(
         "//pkg/tablecodec",
         "//pkg/types",
         "//pkg/util/chunk",
-        "//pkg/util/mock",
         "//pkg/util/ranger/context",
         "//pkg/util/rowcodec",
         "//pkg/util/sli",

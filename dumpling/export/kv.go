@@ -22,15 +22,57 @@ import (
 	"sync/atomic"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	"github.com/pingcap/tidb/dumpling/dumpservice"
 	"github.com/pingcap/tidb/dumpling/internal/kvsource"
 	tidbmeta "github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
+
+func configureDumpServiceSession(d *Dumper) error {
+	conf := d.conf
+	d.kvPreamble = getSpecialComments(conf.ServerInfo.ServerType)
+	if len(conf.SessionParams) == 0 {
+		return nil
+	}
+	params, err := kvsource.NewSessionParams(conf.SessionParams)
+	if err != nil {
+		return err
+	}
+	if !conf.NoData && conf.FileType != FileFormatCSVString {
+		switch params.ResultCharset {
+		case charset.CharsetUTF8, charset.CharsetUTF8MB4:
+		default:
+			return errors.Errorf("--dump-service %s data files require a UTF-8 character_set_results", conf.FileType)
+		}
+	}
+	if !conf.NoSchemas && params.SQLMode.HasNoBackslashEscapesMode() {
+		return errors.New("--dump-service schema files do not support NO_BACKSLASH_ESCAPES in sql_mode")
+	}
+	if !conf.NoSchemas || (!conf.NoData && conf.FileType == FileFormatSQLTextString) {
+		// Forward explicit time_zone for TIMESTAMP literals and ANSI_QUOTES for
+		// SHOW CREATE identifiers. NO_BACKSLASH_ESCAPES needs per-file handling
+		// because schema and data can use different escaping. Importers that parse
+		// whole files before executing SET also need the matching SQL mode up front.
+		preamble := slices.Clone(d.kvPreamble)
+		if params.TimeZone != "" {
+			if strings.EqualFold(params.TimeZone, "SYSTEM") || params.TimeZone == "Local" {
+				return errors.New("--dump-service SQL files require an explicit time_zone offset or zone name")
+			}
+			// Encode the name as a literal that is independent of the importing session's SQL mode.
+			preamble = append(preamble, fmt.Sprintf("/*!40103 SET TIME_ZONE=CONVERT(X'%x' USING utf8mb4) */;", params.TimeZone))
+		}
+		if params.SQLMode.HasANSIQuotesMode() {
+			preamble = append(preamble, "/*!40101 SET SQL_MODE='ANSI_QUOTES' */;")
+		}
+		d.kvPreamble = preamble
+	}
+	d.kvSession = params
+	return nil
+}
 
 type kvTableMeta struct {
 	database string
@@ -40,9 +82,10 @@ type kvTableMeta struct {
 	names    []string
 	selected string
 	create   string
+	specCmts []string
 }
 
-func newKVTableMeta(database string, table *model.TableInfo, columns []*model.ColumnInfo) *kvTableMeta {
+func newKVTableMeta(database string, table *model.TableInfo, columns []*model.ColumnInfo, preamble []string) *kvTableMeta {
 	types := make([]string, 0, len(columns))
 	names := make([]string, 0, len(columns))
 	for _, column := range columns {
@@ -56,11 +99,12 @@ func newKVTableMeta(database string, table *model.TableInfo, columns []*model.Co
 		types:    types,
 		names:    names,
 		selected: strings.Join(columnNamesToSelectFields(names), ","),
+		specCmts: preamble,
 	}
 }
 
-func (*kvTableMeta) SpecialComments() StringIter {
-	return newStringIter(getSpecialComments(version.ServerTypeDumpService)...)
+func (m *kvTableMeta) SpecialComments() StringIter {
+	return newStringIter(m.specCmts...)
 }
 
 func (m *kvTableMeta) DatabaseName() string    { return m.database }
@@ -97,6 +141,7 @@ type kvTableData struct {
 	table   *model.TableInfo
 	columns []*model.ColumnInfo
 	ranges  []dumpservice.Range
+	params  *kvsource.SessionParams
 	iter    *kvRowIter
 }
 
@@ -105,18 +150,20 @@ func newKVTableData(
 	table *model.TableInfo,
 	columns []*model.ColumnInfo,
 	ranges []dumpservice.Range,
+	params *kvsource.SessionParams,
 ) *kvTableData {
 	return &kvTableData{
 		scanner: scanner,
 		table:   table,
 		columns: columns,
 		ranges:  ranges,
+		params:  params,
 	}
 }
 
 func (d *kvTableData) Start(tctx *tcontext.Context, _ *sql.Conn) error {
 	d.iter = &kvRowIter{
-		Rows: kvsource.NewRows(tctx, d.scanner, d.table, d.columns, d.ranges),
+		Rows: kvsource.NewRows(tctx, d.scanner, d.table, d.columns, d.ranges, *d.params),
 		args: make([]any, len(d.columns)),
 	}
 	return d.iter.Error()
@@ -213,9 +260,9 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 				columns = selected
 				filteredTables[key] = true
 			}
-			meta := newKVTableMeta(key.db, table, columns)
+			meta := newKVTableMeta(key.db, table, columns, d.kvPreamble)
 			if !d.conf.NoSchemas {
-				meta.create, err = kvsource.CreateTableSQL(reader, entry.database, table)
+				meta.create, err = kvsource.CreateTableSQL(reader, entry.database, table, d.kvSession)
 				if err != nil {
 					return nil, err
 				}
@@ -228,6 +275,9 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 	}
 
 	schemaParser := parser.New()
+	if len(d.conf.SessionParams) > 0 {
+		schemaParser.SetSQLMode(d.kvSession.SQLMode)
+	}
 	schemas := make(projectedTableSchemas, len(metas))
 	for _, entry := range databases {
 		for _, table := range entry.tables {
@@ -297,6 +347,7 @@ func (d *Dumper) prepareKVDump() (_ *dumpSource, prepareErr error) {
 	return &dumpSource{
 		newWriter: func(tctx *tcontext.Context, id int64) (*Writer, error) {
 			writer := NewWriter(tctx, id, d.conf, nil, d.extStore, d.metrics)
+			writer.schemaPreamble = d.kvPreamble
 			writer.rebuildConnFn = func(conn *sql.Conn, _ bool) (*sql.Conn, error) { return conn, nil }
 			return writer, nil
 		},
@@ -330,7 +381,7 @@ func (d *Dumper) dumpKVTasks(
 	for _, entry := range databases {
 		database := entry.database
 		if !d.conf.NoSchemas {
-			createSQL, err := kvsource.CreateDatabaseSQL(database)
+			createSQL, err := kvsource.CreateDatabaseSQL(database, d.kvSession)
 			if err != nil {
 				return err
 			}
@@ -353,7 +404,7 @@ func (d *Dumper) dumpKVTasks(
 				return err
 			}
 			for chunkIndex, rangeToScan := range ranges {
-				data := newKVTableData(scanner, table, meta.columns, []dumpservice.Range{rangeToScan})
+				data := newKVTableData(scanner, table, meta.columns, []dumpservice.Range{rangeToScan}, &d.kvSession)
 				if err := send(d.newTaskTableData(meta, data, chunkIndex, len(ranges))); err != nil {
 					return err
 				}
