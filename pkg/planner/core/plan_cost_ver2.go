@@ -1108,11 +1108,13 @@ func getPlanCostVer24PhysicalCTE(pp base.PhysicalPlan, taskType property.TaskTyp
 }
 
 func indexJoinSeekingCostVer2(option *costusage.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {
-	if buildRows <= 1 || numRanges <= 1 { // ignore seeking cost
-		return costusage.ZeroCostVer2
-	}
+	// Every lookup of an outer row seeks once per range of the inner side, and at least once: the
+	// inner scan is costed as a scan of the rows that one lookup returns, which is far less than the
+	// seek that finds them. Without this cost a lookup looks about as cheap as scanning a few rows, and
+	// an IndexJoin with many outer rows is chosen over a HashJoin that scans the inner side once.
 	// Large IN lists like `a in (1, 2, 3...)` could generate a large number of ranges and seeking operations, which could be magnified by IndexJoin
 	// and slow down the query performance obviously, we need to consider this part of cost. Please see a case in issue #62499.
+	numRanges = max(numRanges, 1)
 	// To simplify the calculation of seeking cost, we treat a seeking operation as a scan of 10 rows with 8 row-width.
 	// 10 is based on a simple experiment, please see https://github.com/pingcap/tidb/issues/62499#issuecomment-3301796153.
 	return costusage.NewCostVer2(option, scanFactor,

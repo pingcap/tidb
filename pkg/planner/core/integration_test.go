@@ -1276,7 +1276,9 @@ func TestHypoIndexHint(t *testing.T) {
 		testKit.MustHavePlan(`select a from t1 where a=1 and b=1 and c<1`, "TableFullScan")
 		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_a, a, b, c) */ a from t1 where a=1 and b=1 and c<1`, "IndexRangeScan")
 		testKit.MustHavePlan(`select 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "─HashJoin")
-		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "IndexHashJoin")
+		// Without the hypothetical index on t2 there is no index join to choose, see the plan above.
+		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "MergeJoin")
+		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b), INL_HASH_JOIN(t2) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "IndexHashJoin")
 
 		// Expression hypothetical indexes must keep their hidden columns for planning.
 		testKit.MustExec("insert into t1 values (41, 41, 44)")
@@ -3296,6 +3298,50 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tsRows := tk.MustQuery("explain format='cost_trace' select * from t4 where c in (1,2,3) and d > 5").Rows()
 	require.Contains(t, tsRows[len(tsRows)-1][0].(string), "TableRangeScan")
 	require.Contains(t, tsRows[len(tsRows)-1][3].(string), "rangeSeek")
+
+	t.Run("IndexJoinLookup", testIndexJoinSeekCostPerLookup)
+}
+
+// testIndexJoinSeekCostPerLookup is part of TestIndexScanSeekCost: an index join
+// is charged one seek per lookup when the inner side has a single range.
+func testIndexJoinSeekCostPerLookup(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set cte_max_recursion_depth = 20000")
+	tk.MustExec("create table outer_t (id int primary key, flag int, key(flag))")
+	tk.MustExec("create table inner_t (k int, id int, v int, primary key(k, id) clustered)")
+	tk.MustExec(`insert into outer_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
+		select n, n % 100 from cte`)
+	tk.MustExec(`insert into inner_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
+		select n % 2, n, n from cte`)
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
+	tk.MustExec("create table few_t (id int primary key)")
+	tk.MustExec("insert into few_t values (11), (3003), (7007), (11011), (19019)")
+	tk.MustExec("analyze table outer_t, inner_t, few_t all columns")
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
+	tk.MustExec("set tidb_isolation_read_engines='tikv,tidb'")
+
+	joinOf := func(sql string) (name, cost string) {
+		for _, row := range tk.MustQuery("explain format='cost_trace' " + sql).Rows() {
+			if strings.Contains(row[0].(string), "Join") {
+				return row[0].(string), row[3].(string)
+			}
+		}
+		require.Fail(t, "no join", sql)
+		return "", ""
+	}
+	const query = "count(*) from outer_t o join inner_t i on i.k = 1 and i.id = o.id where o.flag = %d"
+	// A lookup with a single range per outer row is charged its seek.
+	name, cost := joinOf(fmt.Sprintf("select /*+ inl_join(i) */ "+query, 1))
+	require.Contains(t, name, "IndexJoin")
+	require.Contains(t, cost, "seeking(")
+	// 200 lookups against the 10000 rows of the inner range: one scan is cheaper.
+	name, _ = joinOf(fmt.Sprintf("select "+query, 1))
+	require.NotContains(t, name, "Index")
+	// A few lookups stay an index join.
+	name, _ = joinOf("select count(*) from few_t o join inner_t i on i.k = 1 and i.id = o.id")
+	require.Contains(t, name, "Index")
 }
 
 func TestIssue72090(t *testing.T) {

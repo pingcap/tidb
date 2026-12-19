@@ -99,21 +99,23 @@
         "SQL": "explain format = 'plan_tree' select t6.id, t7.payload, t8.payload, t9.payload from t7 join t8 on t7.id = t8.id join t9 on t8.id = t9.id join t6 on t6.id = t7.id where t6.category = 'hot' and t9.payload = 1 order by t6.id limit 2",
         "Plan": [
           "Projection root  test.t6.id, test.t7.payload, test.t8.payload, test.t9.payload",
-          "└─TopN root  test.t6.id, offset:0, count:2",
+          "└─Limit root  offset:0, count:2",
           "  └─Projection root  test.t7.payload, test.t8.payload, test.t9.payload, test.t6.id",
-          "    └─IndexJoin root  inner join, inner:IndexReader, outer key:test.t7.id, inner key:test.t6.id, equal cond:eq(test.t7.id, test.t6.id)",
-          "      ├─IndexHashJoin(Build) root  inner join, inner:IndexLookUp, outer key:test.t8.id, inner key:test.t7.id, equal cond:eq(test.t8.id, test.t7.id)",
-          "      │ ├─IndexJoin(Build) root  inner join, inner:IndexLookUp, outer key:test.t9.id, inner key:test.t8.id, equal cond:eq(test.t9.id, test.t8.id)",
-          "      │ │ ├─IndexReader(Build) root  index:IndexRangeScan",
-          "      │ │ │ └─IndexRangeScan cop[tikv] table:t9, index:idx_payload_id(payload, id) range:[1,1], keep order:false",
-          "      │ │ └─IndexLookUp(Probe) root  ",
-          "      │ │   ├─IndexRangeScan(Build) cop[tikv] table:t8, index:idx_id(id) range: decided by [eq(test.t8.id, test.t9.id)], keep order:false",
-          "      │ │   └─TableRowIDScan(Probe) cop[tikv] table:t8 keep order:false",
-          "      │ └─IndexLookUp(Probe) root  ",
-          "      │   ├─IndexRangeScan(Build) cop[tikv] table:t7, index:idx_id(id) range: decided by [eq(test.t7.id, test.t8.id)], keep order:false",
-          "      │   └─TableRowIDScan(Probe) cop[tikv] table:t7 keep order:false",
-          "      └─IndexReader(Probe) root  index:IndexRangeScan",
-          "        └─IndexRangeScan cop[tikv] table:t6, index:idx_category_id_payload(category, id, payload) range: decided by [eq(test.t6.id, test.t7.id) eq(test.t6.category, hot)], keep order:false"
+          "    └─MergeJoin root  inner join, left key:test.t7.id, right key:test.t6.id",
+          "      ├─IndexReader(Build) root  index:IndexRangeScan",
+          "      │ └─IndexRangeScan cop[tikv] table:t6, index:idx_category_id_payload(category, id, payload) range:[\"hot\",\"hot\"], keep order:true",
+          "      └─MergeJoin(Probe) root  inner join, left key:test.t8.id, right key:test.t7.id",
+          "        ├─Projection(Build) root  test.t7.id, test.t7.payload",
+          "        │ └─IndexLookUp root  ",
+          "        │   ├─IndexFullScan(Build) cop[tikv] table:t7, index:idx_id(id) keep order:true",
+          "        │   └─TableRowIDScan(Probe) cop[tikv] table:t7 keep order:false",
+          "        └─MergeJoin(Probe) root  inner join, left key:test.t9.id, right key:test.t8.id",
+          "          ├─Projection(Build) root  test.t8.id, test.t8.payload",
+          "          │ └─IndexLookUp root  ",
+          "          │   ├─IndexFullScan(Build) cop[tikv] table:t8, index:idx_id(id) keep order:true",
+          "          │   └─TableRowIDScan(Probe) cop[tikv] table:t8 keep order:false",
+          "          └─IndexReader(Probe) root  index:IndexRangeScan",
+          "            └─IndexRangeScan cop[tikv] table:t9, index:idx_payload_id(payload, id) range:[1,1], keep order:true"
         ]
       },
       {
@@ -223,7 +225,7 @@
         "Plan": [
           "Projection root  test.obj.txt_val, test.obj.label",
           "└─TopN root  test.obj.label, offset:0, count:1",
-          "  └─IndexHashJoin root  inner join, inner:IndexLookUp, outer key:test.relationship.ref_ojb_id, inner key:test.obj.id, equal cond:eq(test.relationship.ref_ojb_id, test.obj.id)",
+          "  └─HashJoin root  inner join, equal:[eq(test.relationship.ref_ojb_id, test.obj.id)]",
           "    ├─HashJoin(Build) root  inner join, equal:[eq(test.relationship.obj_id, test.obj.id)]",
           "    │ ├─IndexReader(Build) root  index:Selection",
           "    │ │ └─Selection cop[tikv]  not(isnull(test.relationship.ref_ojb_id))",
@@ -231,9 +233,8 @@
           "    │ └─TableReader(Probe) root  data:Selection",
           "    │   └─Selection cop[tikv]  eq(test.obj.type_id, 1)",
           "    │     └─TableFullScan cop[tikv] table:o1 keep order:false",
-          "    └─IndexLookUp(Probe) root  ",
-          "      ├─IndexRangeScan(Build) cop[tikv] table:o, index:idx_id(id) range: decided by [eq(test.obj.id, test.relationship.ref_ojb_id)], keep order:false",
-          "      └─TableRowIDScan(Probe) cop[tikv] table:o keep order:false"
+          "    └─TableReader(Probe) root  data:TableFullScan",
+          "      └─TableFullScan cop[tikv] table:o keep order:false"
         ]
       },
       {
