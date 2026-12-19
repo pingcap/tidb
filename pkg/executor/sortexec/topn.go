@@ -727,7 +727,7 @@ func (e *TopNExec) generateTopNResultsWhenNoSpillTriggered() bool {
 	return false
 }
 
-func (e *TopNExec) generateResultWithMultiWayMerge(offset int64, limit int64) error {
+func (e *TopNExec) generateResultWithMultiWayMerge(offset uint64, limit uint64) error {
 	multiWayMerge := newMultiWayMerger(&diskSource{sortedRowsInDisk: e.spillHelper.sortedRowsInDisk}, e.lessRow)
 
 	err := multiWayMerge.init()
@@ -735,7 +735,7 @@ func (e *TopNExec) generateResultWithMultiWayMerge(offset int64, limit int64) er
 		return err
 	}
 
-	outputRowNum := int64(0)
+	outputRowNum := uint64(0)
 	for {
 		if outputRowNum >= limit {
 			return nil
@@ -815,7 +815,7 @@ func (e *TopNExec) generateTopNResultsWhenSpillTriggered() error {
 	if inDiskNum == 1 {
 		return e.GenerateTopNResultsWhenSpillOnlyOnce()
 	}
-	return e.generateResultWithMultiWayMerge(int64(e.Limit.Offset), int64(e.Limit.Offset+e.Limit.Count))
+	return e.generateResultWithMultiWayMerge(e.Limit.Offset, e.Limit.Offset+e.Limit.Count)
 }
 
 func (e *TopNExec) generateTopNResults() {
