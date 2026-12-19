@@ -1006,22 +1006,116 @@ fn not_exists(schema: &str, table: &str) -> ClusterCatalogError {
 mod tests;
 
 /// Borrowed Rust catalog consumers retain tables for the lifetime of their
-/// reader, as Go callers retain table.Table pointers. Cloning a reader starts
-/// with empty pins; the shared Data cache never owns these reader pins.
-#[derive(Debug, Default)]
+/// reader, as Go callers retain table.Table pointers. The clones of one
+/// reader share its pins (see [`PinSet`]); the shared Data cache never owns
+/// these reader pins.
 pub(crate) struct ReaderPins {
-    entries: BorrowCache<Arc<CachedTable>>,
+    /// Made by the first pin, so a reader that pins nothing allocates nothing.
+    shared: std::sync::OnceLock<Arc<PinSet>>,
+    /// The pins (by index, the first 64) this reader has revalidated: like
+    /// Go's `TableByName` per statement, a reader checks a shared pin against
+    /// the table cache at its first use of it, then serves it from the pin.
+    validated: std::sync::atomic::AtomicU64,
+}
+
+/// The tables a V2 image's readers have looked up, shared by the clones of
+/// one catalog image (a statement reads through its own clone): each is
+/// looked up and pinned once, not once per statement. A reader's first use of
+/// a pin is the V2 table cache's lookup, as Go's per-statement `TableByName`
+/// is: a table the cache dropped goes through Go's load again. A set that has pinned `SHARED_PINS` tables is
+/// not handed to later clones, so what it keeps alive stays bounded.
+#[derive(Debug, Default)]
+struct PinSet {
+    entries: BorrowCache<Pinned>,
+    pinned: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct Pinned {
+    table: Arc<CachedTable>,
+    /// Pin order, the bit of [`ReaderPins::validated`].
+    index: usize,
+    /// The table's V2 cache key; none for the special schemas, which V2
+    /// holds outside its cache.
+    cache_key: Option<TableCacheKey>,
+}
+
+const SHARED_PINS: usize = 256;
+
+impl Default for ReaderPins {
+    fn default() -> Self {
+        Self { shared: std::sync::OnceLock::new(), validated: std::sync::atomic::AtomicU64::new(0) }
+    }
+}
+impl std::fmt::Debug for ReaderPins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderPins").finish_non_exhaustive()
+    }
 }
 impl Clone for ReaderPins {
     fn clone(&self) -> Self {
-        Self {
-            entries: self.entries.clone_empty(),
+        match self.shared.get() {
+            Some(set) if set.pinned.load(std::sync::atomic::Ordering::Relaxed) < SHARED_PINS => Self {
+                shared: std::sync::OnceLock::from(Arc::clone(set)),
+                validated: std::sync::atomic::AtomicU64::new(0),
+            },
+            _ => Self::default(),
         }
     }
 }
 impl ReaderPins {
+    /// An image's pins, made with the image: its statements' clones share
+    /// them from the start.
     pub fn new(_: &InfoSchemaV2) -> Self {
-        Self::default()
+        Self {
+            shared: std::sync::OnceLock::from(Arc::<PinSet>::default()),
+            validated: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    /// A pinned table, revalidated against the V2 table cache (see
+    /// [`PinSet`]).
+    fn revalidate<'a>(
+        &self,
+        is: &InfoSchemaV2,
+        database: &str,
+        table: &str,
+        refill: bool,
+        (key, pinned): (&'a crate::CatalogTableKey, &'a Pinned),
+    ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError> {
+        let bit = 1u64.checked_shl(pinned.index as u32).unwrap_or(0);
+        if bit != 0 && self.validated.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+            return Ok(Some((key, &pinned.table)));
+        }
+        if let Some(cache_key) = &pinned.cache_key {
+            if !is.table_cached(cache_key) {
+                if let Some(item) = is.table_item_by_name(database, table) {
+                    is.table_for_item(&item, refill)?;
+                }
+            }
+        }
+        self.validated.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some((key, &pinned.table)))
+    }
+    fn pin<'a>(
+        &'a self,
+        is: &InfoSchemaV2,
+        item: &TableItem,
+        key: crate::CatalogTableKey,
+        refill: bool,
+    ) -> Result<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>), ClusterCatalogError> {
+        let table = is.table_for_item(item, refill)?;
+        let cache_key = (!is_special_db(item.db_name.lowercase())).then(|| TableCacheKey {
+            table_id: item.table_id,
+            schema_version: item.schema_version,
+        });
+        let set = self.shared.get_or_init(Arc::default);
+        let index = set.pinned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (key, pinned) = set.entries.insert(key, Pinned { table, cache_key, index });
+        // This reader just loaded it (or found it pinned by a racing one).
+        if let Some(bit) = 1u64.checked_shl(pinned.index as u32) {
+            self.validated.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok((key, &pinned.table))
     }
     pub fn get_entry<'a>(
         &'a self,
@@ -1031,17 +1125,13 @@ impl ReaderPins {
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
     {
         is.keep_alive();
-        // A pinned table was visible at this reader's schema version, which
-        // never changes (a new image starts with new pins), so a repeated
-        // lookup is served from the pins without searching the name index.
-        if let Some(entry) = self.entries.get(key) {
-            return Ok(Some(entry));
+        if let Some(entry) = self.shared.get().and_then(|set| set.entries.get(key)) {
+            return self.revalidate(is, &key.database, &key.table, refill, entry);
         }
         let Some(item) = is.table_item_by_name(&key.database, &key.table) else {
             return Ok(None);
         };
-        let table = is.table_for_item(&item, refill)?;
-        Ok(Some(self.entries.insert(key.clone(), table)))
+        self.pin(is, &item, key.clone(), refill).map(Some)
     }
     pub fn get_entry_by_strs<'a>(
         &'a self,
@@ -1052,20 +1142,14 @@ impl ReaderPins {
     ) -> Result<Option<(&'a crate::CatalogTableKey, &'a Arc<CachedTable>)>, ClusterCatalogError>
     {
         is.keep_alive();
-        if let Some(entry) = self.entries.get_by_strs(database, table) {
-            return Ok(Some(entry));
+        if let Some(entry) = self.shared.get().and_then(|set| set.entries.get_by_strs(database, table)) {
+            return self.revalidate(is, database, table, refill, entry);
         }
         let Some(item) = is.table_item_by_name(database, table) else {
             return Ok(None);
         };
-        let loaded = is.table_for_item(&item, refill)?;
-        Ok(Some(self.entries.insert(
-            crate::CatalogTableKey {
-                database: database.to_owned(),
-                table: table.to_owned(),
-            },
-            loaded,
-        )))
+        let key = crate::CatalogTableKey { database: database.to_owned(), table: table.to_owned() };
+        self.pin(is, &item, key, refill).map(Some)
     }
     pub fn get<'a>(
         &'a self,
@@ -1114,12 +1198,6 @@ impl<T> Default for BorrowCache<T> {
     }
 }
 impl<T> BorrowCache<T> {
-    pub(crate) fn clone_empty(&self) -> Self {
-        Self {
-            root: std::sync::OnceLock::new(),
-            hash: self.hash.clone(),
-        }
-    }
     fn hash_parts(&self, database: &str, table: &str) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut hasher = self.hash.build_hasher();

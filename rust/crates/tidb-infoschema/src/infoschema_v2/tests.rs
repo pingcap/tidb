@@ -1332,6 +1332,30 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     }
 }
 
+/// The clones of one V2 reader share its pins: a table one statement looked
+/// up is not read from storage again by the next statement's clone while the
+/// table cache holds it, and each clone's first use of it is a cache hit, as
+/// Go's per-statement `TableByName` is.
+#[test]
+fn reader_clones_share_pins_while_the_table_is_cached() {
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(data.clone(), store.clone(), 1 << 20);
+    for _ in 0..3 {
+        let statement = schema.clone();
+        let hits = data.table_cache.status().hits;
+        assert!(statement.try_get_in("testDB", "test").unwrap().is_some());
+        assert!(statement.try_get_in("testDB", "test").unwrap().is_some());
+        assert!(data.table_cache.status().hits <= hits + 1, "one cache lookup per clone");
+    }
+    assert_eq!(store.reads.lock().unwrap().len(), 1, "loaded once for every clone");
+}
+
 /// A conversion is reused only while the V2 table cache holds its table, as
 /// Go's `TableByName` reads that cache every statement: a hit reads storage
 /// once, and a table the cache dropped is loaded again (here it fails, as
