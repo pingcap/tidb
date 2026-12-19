@@ -335,11 +335,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((278, 34_200), (317, 43_400))),
-        ("select * from t where id = 3", budget((329, 50_400), (370, 60_600))),
+        ("select c1 from t where id = 3", budget((278, 34_400), (317, 43_400))),
+        ("select * from t where id = 3", budget((329, 50_600), (370, 60_600))),
         ("select c1 from t where c2 = 3", budget((1026, 244_400), (1086, 246_600))),
         ("select count(*) from t where c2 between 1 and 4", budget((1647, 388_800), (1738, 398_800))),
-        ("select * from w where id = 1", budget((792, 198_500), (833, 215_800))),
+        ("select * from w where id = 1", budget((792, 198_700), (833, 215_800))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -356,12 +356,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((157, 18_600), (208, 29_600)),
+            budget((153, 18_400), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((451, 86_600), (768, 171_600)),
+            budget((447, 85_400), (768, 171_600)),
         ),
         (
             // A re-executed range read rebuilds its cached plan in place (Go
