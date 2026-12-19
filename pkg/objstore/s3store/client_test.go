@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -907,4 +908,64 @@ func TestDynamicRequestResponseLogging(t *testing.T) {
 		require.False(t, hasReq)
 		require.False(t, hasResp)
 	})
+}
+
+func TestMultipartUploaderReuse(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		uploaded = make(map[string]string)
+	)
+	svc := s3.New(s3.Options{
+		Region:      "us-east-1",
+		Credentials: aws.AnonymousCredentials{},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			payload, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			mu.Lock()
+			uploaded[r.URL.Path] = string(payload)
+			mu.Unlock()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Etag": []string{`"etag"`}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		})},
+	})
+	cli := &s3Client{
+		svc:          svc,
+		BucketPrefix: storeapi.NewBucketPrefix("bucket", "prefix/"),
+		options:      &backuppb.S3{},
+	}
+
+	u1 := cli.MultipartUploader("obj-1", 5*1024*1024, 2).(*multipartUploader)
+	u2 := cli.MultipartUploader("obj-2", 5*1024*1024, 2).(*multipartUploader)
+	uDefault1 := cli.MultipartUploader("obj-d1", 0, 0).(*multipartUploader)
+	uDefault2 := cli.MultipartUploader("obj-d2", manager.DefaultUploadPartSize, manager.DefaultUploadConcurrency).(*multipartUploader)
+	uOther := cli.MultipartUploader("obj-3", 10*1024*1024, 2).(*multipartUploader)
+
+	require.Same(t, u1.uploader, u2.uploader)
+	require.Same(t, uDefault1.uploader, uDefault2.uploader)
+	require.NotSame(t, u1.uploader, uOther.uploader)
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			name := strings.Repeat("a", idx+1)
+			payload := strings.Repeat("x", (idx+1)*16)
+			up := cli.MultipartUploader(name, 5*1024*1024, 2)
+			require.NoError(t, up.Upload(ctx, strings.NewReader(payload)))
+		}(i)
+	}
+	wg.Wait()
+
+	require.Len(t, uploaded, 4)
+	for i := range 4 {
+		name := strings.Repeat("a", i+1)
+		payload := strings.Repeat("x", (i+1)*16)
+		require.Equal(t, payload, uploaded["/prefix/"+name])
+	}
 }

@@ -32,6 +32,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
@@ -318,6 +319,24 @@ func (b *WriterBuilder) Build(
 		membuf.WithBlockSize(b.blockSize),
 	)
 	rnd := rand.New(rand.NewSource(getHash(filenamePrefix)))
+	var (
+		keyspacePrefix []byte
+		tikvCodec      = b.tikvCodec
+	)
+	if tikvCodec != nil {
+		switch tikvCodec.GetAPIVersion() {
+		case kvrpcpb.APIVersion_V1:
+			// API v1 EncodeKey is an identity function.
+			tikvCodec = nil
+		case kvrpcpb.APIVersion_V2:
+			// API v2 EncodeKey prepends the fixed keyspace prefix; copy it
+			// directly into kvBuffer in WriteRow to avoid per-KV allocations.
+			if prefix := tikvCodec.GetKeyspace(); len(prefix) > 0 {
+				keyspacePrefix = slices.Clone(prefix)
+				tikvCodec = nil
+			}
+		}
+	}
 	ret := &Writer{
 		rc:             NewRangePropertiesCollector(b.propSizeDist, b.propKeysDist),
 		store:          store,
@@ -333,7 +352,8 @@ func (b *WriterBuilder) Build(
 		multiFileStats: make([]MultipleFilesStat, 0),
 		fileMinKeys:    make([]tidbkv.Key, 0, MultiFileStatNum),
 		fileMaxKeys:    make([]tidbkv.Key, 0, MultiFileStatNum),
-		tikvCodec:      b.tikvCodec,
+		tikvCodec:      tikvCodec,
+		keyspacePrefix: keyspacePrefix,
 	}
 
 	return ret
@@ -489,7 +509,8 @@ type Writer struct {
 	// since we have 1 stat file per kv file, so no need to count it separately.
 	kvFileCount int
 
-	tikvCodec tikv.Codec
+	tikvCodec      tikv.Codec
+	keyspacePrefix []byte
 	// duplicate key's statistics.
 	conflictInfo engineapi.ConflictInfo
 }
@@ -557,7 +578,8 @@ func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Ha
 		key = w.tikvCodec.EncodeKey(key)
 	}
 
-	keyLen := len(key)
+	prefixLen := len(w.keyspacePrefix)
+	keyLen := prefixLen + len(key)
 	length := keyLen + len(val) + LengthBytes*2
 	dataBuf, loc := w.kvBuffer.AllocBytesWithSliceLocation(length)
 	if dataBuf == nil {
@@ -570,9 +592,12 @@ func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Ha
 			return errors.Errorf("failed to allocate kv buffer: %d", length)
 		}
 	}
-	binary.BigEndian.AppendUint64(dataBuf[:0], uint64(keyLen))
-	binary.BigEndian.AppendUint64(dataBuf[:LengthBytes], uint64(len(val)))
-	copy(dataBuf[2*LengthBytes:], key)
+	binary.BigEndian.PutUint64(dataBuf[:LengthBytes], uint64(keyLen))
+	binary.BigEndian.PutUint64(dataBuf[LengthBytes:2*LengthBytes], uint64(len(val)))
+	if prefixLen > 0 {
+		copy(dataBuf[2*LengthBytes:], w.keyspacePrefix)
+	}
+	copy(dataBuf[2*LengthBytes+prefixLen:], key)
 	copy(dataBuf[2*LengthBytes+keyLen:], val)
 
 	w.updateCommonPrefix(dataBuf[2*LengthBytes : 2*LengthBytes+keyLen])
