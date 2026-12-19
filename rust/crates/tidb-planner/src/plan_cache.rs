@@ -223,7 +223,12 @@ fn install_marker_values<T: tidb_ast::Visitable>(
         };
         match values.get(*order) {
             Some(parameter) => {
-                *value = Some(tidb_ast::ParamValue::new(parameter.clone()));
+                // Go `param.Datum = val`: the marker's own value, set in
+                // place unless a plan still holds the previous one.
+                match value.as_mut().and_then(tidb_ast::ParamValue::downcast_mut::<Datum>) {
+                    Some(datum) => datum.clone_from(parameter),
+                    None => *value = Some(tidb_ast::ParamValue::new(parameter.clone())),
+                }
                 *in_execute = true;
                 *bound += 1;
             }

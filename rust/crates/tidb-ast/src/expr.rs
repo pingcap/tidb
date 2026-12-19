@@ -178,12 +178,18 @@ pub struct ParamValue(std::sync::Arc<dyn ParamValueData>);
 pub trait ParamValueData: std::any::Any + std::fmt::Debug + Send + Sync {
     /// The value, for a typed read.
     fn as_any(&self) -> &dyn std::any::Any;
+    /// The value, for a typed write in place.
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
     /// Whether `other` holds an equal value of the same type.
     fn eq_value(&self, other: &dyn ParamValueData) -> bool;
 }
 
 impl<T: std::any::Any + std::fmt::Debug + PartialEq + Send + Sync> ParamValueData for T {
     fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
 
@@ -201,6 +207,12 @@ impl ParamValue {
     /// The value as `T`, when it is one.
     pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
         self.0.as_any().downcast_ref()
+    }
+
+    /// The value as `T` to overwrite in place, when it is one and nothing
+    /// else holds it (Go sets the marker's embedded datum).
+    pub fn downcast_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
+        std::sync::Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut()
     }
 }
 

@@ -356,12 +356,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             tidb_param::PreparedValue::SignedLongLong(3),
-            budget((172, 20_800), (208, 29_600)),
+            budget((171, 20_700), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             tidb_param::PreparedValue::SignedLongLong(4),
-            budget((482, 86_700), (768, 171_600)),
+            budget((480, 86_600), (768, 171_600)),
         ),
     ];
     for (sql, value, (budget, byte_budget)) in prepared_cases {

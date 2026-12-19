@@ -3541,3 +3541,50 @@ fn autocommit_prepared_point_get_recreates_its_kept_executor() {
     assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
     assert_eq!(recreated(), before + 2);
 }
+
+/// Go `SetParameterValuesIntoSCtx` sets each marker's datum for the
+/// execution. A cached statement's markers take each execution's values in
+/// their order, wherever they sit (a subquery, an IN list, LIMIT, ON
+/// DUPLICATE KEY UPDATE), and a later execution never sees an earlier one's;
+/// a value count that does not match the markers is still 8112.
+#[test]
+fn cached_statements_bind_each_executions_values_in_marker_order() {
+    use tidb_param::PreparedValue::SignedLongLong as V;
+    let mut session = Session::new();
+    session.run("CREATE TABLE bind_order (id INT PRIMARY KEY, c INT)").unwrap();
+    session.run("INSERT INTO bind_order VALUES (1, 10), (2, 20), (3, 30), (4, 40)").unwrap();
+    let text = |output: tidb_executor::StmtOutput| match output {
+        tidb_executor::StmtOutput::Rows { rows, .. } => rows
+            .iter()
+            .map(|row| row.iter().map(crate::tests_support::cell_text).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let select = session
+        .prepare_stmt(
+            "SELECT id FROM bind_order WHERE c > ? AND id IN (?, ?, ?) \
+             AND id <> (SELECT MIN(id) + ? FROM bind_order) ORDER BY id LIMIT ?",
+        )
+        .unwrap();
+    for (values, expected) in [
+        ([V(0), V(1), V(2), V(3), V(0), V(5)], vec!["2", "3"]),
+        ([V(15), V(2), V(3), V(4), V(2), V(1)], vec!["2"]),
+        ([V(0), V(1), V(2), V(4), V(9), V(2)], vec!["1", "2"]),
+    ] {
+        assert_eq!(text(session.execute_prepared_stmt(&select, &values).unwrap()), expected, "{values:?}");
+    }
+    let upsert = session
+        .prepare_stmt("INSERT INTO bind_order VALUES (?, ?) ON DUPLICATE KEY UPDATE c = c + ?")
+        .unwrap();
+    for values in [[V(1), V(0), V(5)], [V(5), V(50), V(7)], [V(1), V(0), V(100)]] {
+        session.execute_prepared_stmt(&upsert, &values).unwrap();
+    }
+    assert_eq!(
+        row_text(session.run("SELECT id, c FROM bind_order WHERE id IN (1, 5) ORDER BY id")),
+        vec![vec!["1".to_owned(), "115".to_owned()], vec!["5".to_owned(), "50".to_owned()]]
+    );
+    let error = session.execute_prepared_stmt(&upsert, &[V(1), V(2)]).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 8112, "{error:?}");
+    let error = session.execute_prepared_stmt(&select, &[V(1)]).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 8112, "{error:?}");
+}
