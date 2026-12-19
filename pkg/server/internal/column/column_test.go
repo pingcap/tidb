@@ -273,3 +273,42 @@ func mustDecodeStr(t *testing.T, b []byte) string {
 	require.NoError(t, err)
 	return string(str)
 }
+
+func TestDumpGeometry(t *testing.T) {
+	columns := []*Info{{Type: mysql.TypeGeometry, Charset: mysql.BinaryDefaultCollationID}}
+	dp := textrow.NewResultEncoder(charset.CharsetUTF8MB4)
+	for _, bare := range [][]byte{
+		// POINT(1 2) at SRID 4326, latitude 1 and longitude 2, as MySQL 9.7.2 sends it.
+		{
+			0xE6, 0x10, 0x00, 0x00,
+			0x01, 0x01, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F,
+		},
+		// POINT Z (1 2 3) at SRID 0.
+		{
+			0x00, 0x00, 0x00, 0x00,
+			0x01, 0x01, 0x00, 0x00, 0x80,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x40,
+		},
+	} {
+		row := chunk.MutRowFromDatums([]types.Datum{types.NewBytesDatum(append([]byte{1}, bare...))}).ToRow()
+		bs, err := DumpTextRow(nil, columns, row, dp)
+		require.NoError(t, err)
+		require.Equal(t, string(bare), mustDecodeStr(t, bs))
+
+		bs, err = DumpBinaryRow(nil, columns, row, dp)
+		require.NoError(t, err)
+		// One OK header byte and one null-bitmap byte precede the value.
+		require.Equal(t, []byte{mysql.OKHeader, 0}, bs[:2])
+		require.Equal(t, string(bare), mustDecodeStr(t, bs[2:]))
+	}
+
+	row := chunk.MutRowFromDatums([]types.Datum{types.NewBytesDatum([]byte{0x02, 0, 0, 0, 0})}).ToRow()
+	_, err := DumpTextRow(nil, columns, row, dp)
+	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	_, err = DumpBinaryRow(nil, columns, row, dp)
+	require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+}

@@ -25,6 +25,10 @@ import (
 
 func TestErrorCode(t *testing.T) {
 	require.Equal(t, mysql.ErrBadNull, int(terror.ToSQLError(ErrColumnCantNull).Code))
+	sqlErr := terror.ToSQLError(ErrColumnCantNullNotIgnored)
+	require.Equal(t, mysql.ErrBadNullNotIgnored, int(sqlErr.Code))
+	require.Equal(t, "23000", sqlErr.State)
+	require.EqualError(t, ErrColumnCantNullNotIgnored.FastGenByArgs("g"), "[table:3673]Column 'g' cannot be null")
 	require.Equal(t, mysql.ErrBadField, int(terror.ToSQLError(ErrUnknownColumn).Code))
 	require.Equal(t, mysql.ErrFieldSpecifiedTwice, int(terror.ToSQLError(errDuplicateColumn).Code))
 	require.Equal(t, mysql.ErrFieldGetDefaultFailed, int(terror.ToSQLError(errGetDefaultFailed).Code))

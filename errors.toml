@@ -1301,6 +1301,11 @@ error = '''
 Expression of expression index '%s' contains a disallowed function
 '''
 
+["ddl:3760"]
+error = '''
+Spatial expression index is not supported
+'''
+
 ["ddl:3761"]
 error = '''
 The used storage engine cannot index the expression '%s'
@@ -2211,6 +2216,16 @@ error = '''
 Invalid argument for logarithm
 '''
 
+["expression:3037"]
+error = '''
+Invalid GIS data provided to function %s.
+'''
+
+["expression:3055"]
+error = '''
+Geometry byte string must be little endian.
+'''
+
 ["expression:3064"]
 error = '''
 Incorrect type for argument %s in function %s.
@@ -2219,6 +2234,56 @@ Incorrect type for argument %s in function %s.
 ["expression:3146"]
 error = '''
 Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required.
+'''
+
+["expression:3516"]
+error = '''
+%.64s value is a geometry of unexpected type %.64s in %.64s.
+'''
+
+["expression:3558"]
+error = '''
+Invalid option key '%.192s' in function %.192s.
+'''
+
+["expression:3559"]
+error = '''
+Invalid value '%.192s' for option '%.192s' in function '%.192s'.
+'''
+
+["expression:3560"]
+error = '''
+The string '%.192s' is not a valid key %s value pair in function %.192s.
+'''
+
+["expression:3564"]
+error = '''
+Duplicate option key '%.192s' in function '%.192s'.
+'''
+
+["expression:3616"]
+error = '''
+Longitude %f is out of range in function %.192s. It must be within (%f, %f].
+'''
+
+["expression:3617"]
+error = '''
+Latitude %f is out of range in function %.192s. It must be within [%f, %f].
+'''
+
+["expression:3726"]
+error = '''
+Function %s is only defined for geographic spatial reference systems, but one of its arguments is in SRID %d, which is not geographic.
+'''
+
+["expression:3731"]
+error = '''
+A parameter of function %.192s contains a geometry with longitude %f, which is out of range. It must be within (%f, %f].
+'''
+
+["expression:3732"]
+error = '''
+A parameter of function %.192s contains a geometry with latitude %f, which is out of range. It must be within [%f, %f].
 '''
 
 ["expression:3752"]
@@ -3306,6 +3371,11 @@ error = '''
 Found a row not matching the given partition set
 '''
 
+["table:3673"]
+error = '''
+Column '%-.192s' cannot be null
+'''
+
 ["table:3819"]
 error = '''
 Check constraint '%s' is violated.
@@ -3536,6 +3606,11 @@ error = '''
 Incorrect %-.32s value: '%-.128s' for function %-.32s
 '''
 
+["types:1416"]
+error = '''
+Cannot get geometry object from data you send to the GEOMETRY field
+'''
+
 ["types:1425"]
 error = '''
 Too big scale %d specified for column '%-.192s'. Maximum is %d.
@@ -3584,6 +3659,16 @@ The path expression '$' is not allowed in this context.
 ["types:3154"]
 error = '''
 The oneOrAll argument to %s may take these values: 'one' or 'all'.
+'''
+
+["types:3548"]
+error = '''
+There's no spatial reference system with SRID %d.
+'''
+
+["types:3643"]
+error = '''
+The SRID of the geometry does not match the SRID of the column '%.64s'. The SRID of the geometry is %d, but the SRID of the column is %d. Consider changing the SRID of the geometry or the SRID property of the column.
 '''
 
 ["types:8029"]

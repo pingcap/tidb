@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -43,6 +44,17 @@ type baseFuncDesc struct {
 
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
+	if err := b.TypeInfer(ctx); err != nil {
+		return b, err
+	}
+	// A geometry result takes stored arguments; COUNT reads no byte.
+	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct ||
+		!slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
+		return b, nil
+	}
+	wrapped := slices.Clone(args)
+	expression.WrapGeometryArgs(ctx, b.Name, wrapped)
+	b = baseFuncDesc{Name: b.Name, Args: wrapped}
 	err := b.TypeInfer(ctx)
 	return b, err
 }
@@ -125,6 +137,9 @@ func (a *baseFuncDesc) StringWithCtx(ctx expression.ParamValues, redact string) 
 
 // TypeInfer infers the arguments and return types of an function.
 func (a *baseFuncDesc) TypeInfer(ctx expression.BuildContext) error {
+	if err := expression.CheckGeometryOrdering(ctx.GetEvalCtx(), a.Name, a.Args); err != nil {
+		return err
+	}
 	switch a.Name {
 	case ast.AggFuncCount:
 		a.typeInfer4Count()

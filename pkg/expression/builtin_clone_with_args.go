@@ -3820,3 +3820,165 @@ func (b *builtinMaskDateSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }
+
+func (b *builtinGeometryToBareSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinGeometryToBareSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinPointSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinPointSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStSRIDSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStSRIDSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStSRIDSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStSRIDSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStXSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStXSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStXSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStXSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStYSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStYSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStYSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStYSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStLatitudeSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStLatitudeSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStLatitudeSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStLatitudeSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStLongitudeSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStLongitudeSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStLongitudeSetSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStLongitudeSetSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStMakePointSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStMakePointSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStPointSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStPointSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStZSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStZSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStMSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStMSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStHasZSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStHasZSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStHasMSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStHasMSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStCoordDimSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStCoordDimSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStAsEWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsEWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStAsEWKTSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsEWKTSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStGeomFromEWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromEWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStGeomFromEWKTSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromEWKTSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStGeomFromWKBSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromWKBSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStAsBinarySig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsBinarySig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStGeomFromTextSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStGeomFromTextSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
+func (b *builtinStAsTextSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStAsTextSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}

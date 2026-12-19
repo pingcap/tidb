@@ -20,6 +20,30 @@
 //   - The stored format: a version byte, then the bare value.
 //
 // Both hold the seven OGC geometry types, type codes 1 to 7.
+//
+// # Axis order
+//
+// A bare value holds each position as X, Y, then Z and M if flagged. On a geographic SRS, X
+// is always the longitude and Y the latitude: TiDB and MySQL store this order, and PostGIS's
+// EWKB and EWKT, and TiDB's EWKB and EWKT functions, use it.
+//
+// TiDB's and MySQL's WKT and WKB functions (ST_GeomFromText, ST_GeomFromWKB, ST_AsText,
+// ST_AsBinary and their synonyms) and ST_X and ST_Y instead follow the standard, the axis
+// order of the SRS definition, which for EPSG 4326 is latitude first. The WKT and WKB
+// functions take an options argument, 'axis-order=srid-defined' (the default), 'lat-long' or
+// 'long-lat', that overrides it. A position's first and second coordinate, or what the first
+// and the second function get or set, are:
+//
+//	                               SRID 0          SRID 4326
+//	                               first   second  first         second
+//	bare value, EWKB, EWKT         X       Y       longitude     latitude
+//	WKT, WKB under srid-defined    X       Y       latitude      longitude
+//	WKT, WKB under lat-long        X       Y       latitude      longitude
+//	WKT, WKB under long-lat        X       Y       longitude     latitude
+//	ST_X, ST_Y                     X       Y       ST_X=latitude ST_Y=longitude
+//	ST_Latitude, ST_Longitude      ERROR 3726      latitude      longitude
+//
+// On a non-geographic SRS, such as SRID 0, the axis-order option is accepted and has no effect.
 package geocodec
 
 import (
@@ -127,6 +151,65 @@ func StoredToBare(stored []byte) ([]byte, error) {
 		return nil, ErrUnsupportedVersion
 	}
 	return stored[1:], nil
+}
+
+// Force2D drops Z and M from every position of a bare value and keeps every geometry, empty
+// ones included, with POINT EMPTY's NaNs as they are. A 2D value is returned as it is.
+func Force2D(bare []byte) ([]byte, error) {
+	if err := CheckBare(bare); err != nil {
+		return nil, err
+	}
+	_, d, _, _ := splitType(binary.LittleEndian.Uint32(bare[sridSize+1:]))
+	if d == dimsXY {
+		return bare, nil
+	}
+	f := flattener{c: cursor{buf: bare[sridSize:]}, size: d.size(), out: make([]byte, sridSize, len(bare))}
+	copy(f.out, bare)
+	f.geometry()
+	return f.out, nil
+}
+
+// flattener copies WKB that CheckBare accepted to out, each position cut to X and Y, so it
+// ignores the cursor's errors. Every member has the root's position size, as CheckBare
+// requires.
+type flattener struct {
+	c    cursor
+	size int
+	out  []byte
+}
+
+func (f *flattener) geometry() {
+	_ = f.c.littleEndian()
+	word, _ := f.c.uint32()
+	typ := GeomType(word &^ ewkbFlags)
+	f.out = binary.LittleEndian.AppendUint32(append(f.out, byteOrderLittle), uint32(typ))
+	switch typ {
+	case TypePoint:
+		f.positions(1)
+	case TypeLineString:
+		f.positions(f.count())
+	case TypePolygon:
+		for range f.count() {
+			f.positions(f.count())
+		}
+	default:
+		for range f.count() {
+			f.geometry()
+		}
+	}
+}
+
+func (f *flattener) count() int {
+	n, _ := f.c.count(1)
+	f.out = binary.LittleEndian.AppendUint32(f.out, uint32(n))
+	return n
+}
+
+func (f *flattener) positions(n int) {
+	coords, _ := f.c.next(n * f.size)
+	for i := 0; i < len(coords); i += f.size {
+		f.out = append(f.out, coords[i:i+dimsXY.size()]...)
+	}
 }
 
 // Header reads only the root header of a bare value.
@@ -264,6 +347,10 @@ type validator struct {
 	// fix, if set, gets each POINT EMPTY as emptyPointNaN, at c.buf's offsets; it may be c.buf.
 	fix []byte
 
+	// visit, if set, gets each position until it returns an error, kept in visitErr.
+	visit    func(x, y float64) error
+	visitErr error
+
 	// broken is reported only after the whole value is read, so ErrTooDeep comes first.
 	broken  bool
 	rewrite bool
@@ -353,8 +440,15 @@ func (v *validator) point(size int) error {
 	return nil
 }
 
-// positions widens the envelope over the positions just read, if bare.
+// positions gives the positions just read to visit, and widens the envelope over them if bare.
 func (v *validator) positions(coords []byte, size int) {
+	if v.visit != nil {
+		for i := 0; i < len(coords) && v.visitErr == nil; i += size {
+			x := math.Float64frombits(binary.LittleEndian.Uint64(coords[i:]))
+			y := math.Float64frombits(binary.LittleEndian.Uint64(coords[i+8:]))
+			v.visitErr = v.visit(x, y)
+		}
+	}
 	if !v.bare {
 		return
 	}
