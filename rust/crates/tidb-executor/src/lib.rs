@@ -209,6 +209,8 @@ pub mod view;
 pub use apply::ApplyExec;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
+#[cfg(any(test, feature = "test-util"))]
+pub use driver::physical_builder::POINT_GET_EXECUTORS_RECREATED;
 pub use ddl_sequence::show_create_sequence;
 pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;

@@ -3472,3 +3472,61 @@ fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
     assert_eq!(cache_flag(&mut session), "0");
     session.run("rollback").unwrap();
 }
+
+/// Go `ExecStmt.PointGet`: an autocommit prepared point get reading at
+/// `math.MaxUint64` keeps its executor (`PsStmt.PointGet.Executor`) and
+/// `Recreated`s it for the next execution, which reads the newly bound key.
+/// An explicit transaction takes the ordinary path (no executor is kept or
+/// reused), and a schema change replans, whose first execution builds anew.
+#[test]
+fn autocommit_prepared_point_get_recreates_its_kept_executor() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE kept_point (id INT PRIMARY KEY, u INT, v VARCHAR(10), UNIQUE KEY uu(u))")
+        .unwrap();
+    session
+        .run("INSERT INTO kept_point VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')")
+        .unwrap();
+    let recreated = || tidb_executor::POINT_GET_EXECUTORS_RECREATED.with(std::cell::Cell::get);
+    let rows = |session: &mut Session, prepared: &crate::domain::session_api::PreparedGeneral, key: i64| {
+        match session.execute_prepared_stmt(prepared, &[SignedLongLong(key)]).unwrap() {
+            tidb_executor::StmtOutput::Rows { rows, .. } => rows
+                .iter()
+                .map(|row| row.iter().map(crate::tests_support::cell_text).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    };
+    let expect = |value: Option<&str>| value.map(|value| vec![vec![value.to_owned()]]).unwrap_or_default();
+    // A handle read and a unique-index read.
+    for (sql, keys) in [
+        ("SELECT v FROM kept_point WHERE id = ?", [1, 3, 4, 2, 1]),
+        ("SELECT v FROM kept_point WHERE u = ?", [10, 30, 40, 20, 10]),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let before = recreated();
+        for (key, value) in keys.into_iter().zip([Some("one"), Some("three"), None, Some("two"), Some("one")]) {
+            assert_eq!(rows(&mut session, &prepared, key), expect(value), "{sql} with {key}");
+        }
+        // The first execution builds; each later one runs the kept tree.
+        assert_eq!(recreated() - before, 4, "{sql}");
+    }
+    let prepared = session.prepare_stmt("SELECT v FROM kept_point WHERE id = ?").unwrap();
+    assert_eq!(rows(&mut session, &prepared, 2), expect(Some("two")));
+    session.run("BEGIN").unwrap();
+    let before = recreated();
+    assert_eq!(rows(&mut session, &prepared, 1), expect(Some("one")));
+    session.run("UPDATE kept_point SET v = 'uno' WHERE id = 1").unwrap();
+    assert_eq!(rows(&mut session, &prepared, 1), expect(Some("uno")));
+    assert_eq!(recreated(), before, "an explicit transaction builds its executor");
+    session.run("COMMIT").unwrap();
+    assert_eq!(rows(&mut session, &prepared, 3), expect(Some("three")));
+    assert_eq!(recreated(), before + 1);
+    // A schema change replans; the new plan's first execution builds.
+    session.run("ALTER TABLE kept_point ADD COLUMN w INT").unwrap();
+    assert_eq!(rows(&mut session, &prepared, 1), expect(Some("uno")));
+    assert_eq!(recreated(), before + 1, "a replanned statement builds its executor");
+    assert_eq!(rows(&mut session, &prepared, 2), expect(Some("two")));
+    assert_eq!(recreated(), before + 2);
+}

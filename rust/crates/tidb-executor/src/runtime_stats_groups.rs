@@ -129,13 +129,65 @@ impl RuntimeStats for ApplyJoinRuntimeStats {
 /// `BatchPointGetExec.Close` do with their snapshot stats.
 pub(crate) struct RegisterStatsOnClose<F> {
     child: Box<dyn Executor>,
-    /// The collection, the plan id, and the stats to build at close; held
-    /// unboxed, so wrapping an executor allocates only the wrapper.
-    register: Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64, F)>,
+    plan_id: i64,
+    /// The collection and the stats to build at close; held unboxed, so
+    /// wrapping an executor allocates only the wrapper.
+    register: Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, F)>,
+}
+
+/// The stats group an executor registers at `Close`, built then.
+pub(crate) trait StatsOnClose: Send + 'static {
+    fn into_stats(self) -> Box<dyn RuntimeStats>;
+
+    /// Go `PointGetExecutor.Recreated`: the registration of a kept
+    /// executor's next execution, taken from the builder's parts; `None`
+    /// when this registration is not one a kept executor makes.
+    fn recreated(_parts: &mut dyn std::any::Any) -> Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, Self)>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+impl<F: FnOnce() -> Box<dyn RuntimeStats> + Send + 'static> StatsOnClose for F {
+    fn into_stats(self) -> Box<dyn RuntimeStats> {
+        self()
+    }
+}
+
+/// Go `PointGetExecutor.Close`'s `RegisterStats(e.ID(), e.stats)` of the
+/// reader's `runtimeStatsWithSnapshot`, after merging its read-pool task
+/// details into the statement's.
+pub(crate) struct PointSnapshotRegistration {
+    pub(crate) source: std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+    pub(crate) sink: Option<std::sync::Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    pub(crate) stats: std::sync::Arc<tikv_client::SnapshotRuntimeStats>,
+}
+
+/// [`PointSnapshotRegistration`] once its collection is held beside it.
+pub(crate) struct PointSnapshotStatsOnClose {
+    sink: Option<std::sync::Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    stats: std::sync::Arc<tikv_client::SnapshotRuntimeStats>,
+}
+
+impl StatsOnClose for PointSnapshotStatsOnClose {
+    fn into_stats(self) -> Box<dyn RuntimeStats> {
+        if let Some(sink) = &self.sink {
+            sink.merge_read_pool_task_details(self.stats.read_pool_task_details().as_ref());
+        }
+        Box::new(RuntimeStatsWithSnapshot::new(self.stats))
+    }
+
+    fn recreated(parts: &mut dyn std::any::Any) -> Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, Self)> {
+        let parts = parts.downcast_mut::<crate::point_get::PointGetRecreate>()?;
+        let PointSnapshotRegistration { source, sink, stats } = parts.registration.take()?;
+        Some((source, Self { sink, stats }))
+    }
 }
 
 impl RegisterStatsOnClose<()> {
-    /// `child`, registering `stats()` under `plan_id` when it closes, or
+    /// `child`, registering `stats` under `plan_id` when it closes, or
     /// `child` itself when the statement collects no runtime stats.
     pub(crate) fn wrap(
         child: Box<dyn Executor>,
@@ -146,11 +198,17 @@ impl RegisterStatsOnClose<()> {
         let Some(source) = ctx.executor_runtime_stats_source().cloned() else {
             return child;
         };
-        Box::new(RegisterStatsOnClose { child, register: Some((source, plan_id, stats)) })
+        Box::new(RegisterStatsOnClose { child, plan_id, register: Some((source, stats)) })
+    }
+
+    /// A point reader registering its snapshot stats at `Close`.
+    pub(crate) fn wrap_point_snapshot(child: Box<dyn Executor>, plan_id: i64, registration: PointSnapshotRegistration) -> Box<dyn Executor> {
+        let PointSnapshotRegistration { source, sink, stats } = registration;
+        Box::new(RegisterStatsOnClose { child, plan_id, register: Some((source, PointSnapshotStatsOnClose { sink, stats })) })
     }
 }
 
-impl<F: FnOnce() -> Box<dyn RuntimeStats> + Send + 'static> Executor for RegisterStatsOnClose<F> {
+impl<F: StatsOnClose> Executor for RegisterStatsOnClose<F> {
     /// Not an executor of Go's: every optional hook answers as the executor
     /// it wraps does (Go's `Detach` included).
     fn transparent_child(&mut self) -> Option<&mut dyn Executor> {
@@ -172,10 +230,25 @@ impl<F: FnOnce() -> Box<dyn RuntimeStats> + Send + 'static> Executor for Registe
     /// Go's deferred `RegisterStats`: after the executor's own `Close`.
     fn close(&mut self) -> Result<(), crate::ExecError> {
         let result = self.child.close();
-        if let Some((source, plan_id, stats)) = self.register.take() {
-            source.register_stats(plan_id, stats());
+        if let Some((source, stats)) = self.register.take() {
+            source.register_stats(self.plan_id, stats.into_stats());
         }
         result
+    }
+
+    /// Go `Recreated`'s `Init`: the reader's new snapshot stats, registered
+    /// at its next `Close`.
+    fn recreated(&mut self, recreate: &mut tidb_executor_internal_exec::Recreate<'_>) -> bool {
+        let Some(register) = F::recreated(recreate.builder) else {
+            return false;
+        };
+        self.register = Some(register);
+        self.child.recreated(recreate)
+    }
+
+    fn kept_for_reuse(&mut self) -> bool {
+        self.register = None;
+        self.child.kept_for_reuse()
     }
 
     fn schema(&self) -> &tidb_expr::schema::Schema {

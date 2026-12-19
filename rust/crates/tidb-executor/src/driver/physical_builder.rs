@@ -399,7 +399,7 @@ impl BuildState {
         let trace = next_region.and_then(|_| GoExecutorTrace::for_plan(plan));
         executor = Box::new(SqlKillerCheckExec {
             child: executor,
-            memory,
+            memory: Some(memory),
             runtime_stats,
             next_region,
             trace,
@@ -414,7 +414,9 @@ impl BuildState {
 /// trait methods directly, so each built node needs its own boundary.
 struct SqlKillerCheckExec {
     child: Box<dyn Executor>,
-    memory: crate::StatementMemory,
+    /// The statement's memory and killer; `None` while the executor is kept
+    /// between executions ([`Executor::kept_for_reuse`]).
+    memory: Option<crate::StatementMemory>,
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStats>>,
     /// Go `exec.Next`'s `tracing.StartRegionEx(ctx, <type>.Next)` for the
     /// executor Go builds for the node.
@@ -549,7 +551,7 @@ fn checked_executor_with_stats(
 ) -> Box<dyn Executor> {
     Box::new(SqlKillerCheckExec {
         child,
-        memory,
+        memory: Some(memory),
         runtime_stats,
         next_region: None,
         trace: None,
@@ -617,9 +619,12 @@ impl Executor for SqlKillerCheckExec {
             hooks.register_top_profiling();
         }
         let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
-            self.memory.check().map_err(crate::ExecError::from)?;
+            let check = |memory: &Option<crate::StatementMemory>| {
+                memory.as_ref().map_or(Ok(()), |memory| memory.check().map_err(crate::ExecError::from))
+            };
+            check(&self.memory)?;
             self.child.next(req)?;
-            self.memory.check().map_err(crate::ExecError::from)
+            check(&self.memory)
         });
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {
             stats.record_next(start.elapsed(), req.num_rows() as i64);
@@ -677,6 +682,33 @@ impl Executor for SqlKillerCheckExec {
         self.child.new_chunk()
     }
 
+    /// Go `Recreated`'s new `BaseExecutor`: the statement's memory, runtime
+    /// stats and profiling hooks for `exec.Next`.
+    fn recreated(&mut self, recreate: &mut tidb_executor_internal_exec::Recreate<'_>) -> bool {
+        let Some(parts) = recreate.builder.downcast_mut::<crate::point_get::PointGetRecreate>() else {
+            return false;
+        };
+        let Some(crate::point_get::KillerCheckRecreate { memory, runtime_stats, top_profiling }) = parts.killer.take() else {
+            return false;
+        };
+        if self.trace.is_some() {
+            return false;
+        }
+        self.memory = Some(memory);
+        self.runtime_stats = runtime_stats;
+        self.top_profiling = top_profiling;
+        self.child.recreated(recreate)
+    }
+
+    fn kept_for_reuse(&mut self) -> bool {
+        if self.trace.is_some() || !self.child.kept_for_reuse() {
+            return false;
+        }
+        self.memory = None;
+        self.runtime_stats = None;
+        self.top_profiling = None;
+        true
+    }
 }
 
 /// Go `BatchPointGetExec.initialize`'s `slices.SortFunc(e.handles, less)`.
@@ -4194,18 +4226,45 @@ fn point_output(
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
 ) -> Result<crate::point_get::PointOutput, DriverError> {
-    struct Kept {
-        table: Arc<crate::TableCommon>,
-        output: crate::point_get::PointOutput,
+    Ok(point_get_memo(memo, schema, table)?.output.clone())
+}
+
+/// What a point plan's executor derives from the plan and its table, kept
+/// with the (cached) plan: the output columns and their decoder, and Go's
+/// `PlanCacheStmt.PointGet.Executor`.
+pub(crate) struct PointGetMemo {
+    table: Arc<crate::TableCommon>,
+    output: crate::point_get::PointOutput,
+    /// Go `PsStmt.PointGet.Executor`: the tree a clean execution returned,
+    /// taken by the next one.
+    executor: std::sync::Mutex<Option<Box<dyn Executor>>>,
+}
+
+impl PointGetMemo {
+    fn take_executor(&self) -> Option<Box<dyn Executor>> {
+        self.executor.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
-    if let Some(kept) = memo.get::<Kept>() {
+
+    /// Keeps `executor`, closed cleanly, for the plan's next execution.
+    pub(crate) fn keep_executor(&self, executor: Box<dyn Executor>) {
+        *self.executor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
+    }
+}
+
+fn point_get_memo(
+    memo: &tidb_planner_core_operator_physicalop::ExecMemo,
+    schema: &Schema,
+    table: &Arc<crate::TableCommon>,
+) -> Result<Arc<PointGetMemo>, DriverError> {
+    if let Some(kept) = memo.get::<PointGetMemo>() {
         if Arc::ptr_eq(&kept.table, table) {
-            return Ok(kept.output.clone());
+            return Ok(kept);
         }
     }
     let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
-    memo.set(Arc::new(Kept { table: Arc::clone(table), output: output.clone() }));
-    Ok(output)
+    let kept = Arc::new(PointGetMemo { table: Arc::clone(table), output, executor: std::sync::Mutex::new(None) });
+    memo.set(Arc::clone(&kept));
+    Ok(kept)
 }
 
 fn table_output_columns(
@@ -6517,16 +6576,25 @@ fn register_snapshot_stats_on_close(
     plan: &PhysicalPlan,
     snapshot_stats: Option<&Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Box<dyn Executor> {
-    let Some(snapshot_stats) = snapshot_stats.cloned() else {
-        return executor;
-    };
-    let sink = ctx.cop_response_sink();
-    crate::runtime_stats_groups::RegisterStatsOnClose::wrap(executor, ctx, i64::from(plan.id()), move || {
-        if let Some(sink) = &sink {
-            sink.merge_read_pool_task_details(snapshot_stats.read_pool_task_details().as_ref());
-        }
-        Box::new(crate::runtime_stats_groups::RuntimeStatsWithSnapshot::new(snapshot_stats))
-    })
+    match point_snapshot_registration(ctx, snapshot_stats) {
+        Some(registration) => crate::runtime_stats_groups::RegisterStatsOnClose::wrap_point_snapshot(
+            executor,
+            i64::from(plan.id()),
+            registration,
+        ),
+        None => executor,
+    }
+}
+
+/// What a point reader registers at `Close` (Go `e.stats`), when the
+/// statement collects runtime stats.
+fn point_snapshot_registration(
+    ctx: &crate::StmtContext,
+    snapshot_stats: Option<&Arc<tikv_client::SnapshotRuntimeStats>>,
+) -> Option<crate::runtime_stats_groups::PointSnapshotRegistration> {
+    let stats = Arc::clone(snapshot_stats?);
+    let source = ctx.executor_runtime_stats_source()?.clone();
+    Some(crate::runtime_stats_groups::PointSnapshotRegistration { source, sink: ctx.cop_response_sink(), stats })
 }
 
 /// Go `executorBuilder.getSnapshotTS` / `getSnapshot`: building a reader
@@ -8195,12 +8263,12 @@ pub(super) fn open_query(
     // or, for a prepared point get in autocommit (`stmt.PsStmt`, set when
     // `IsSafeToReusePointGetExecutor` holds and the plan is a
     // `PointGetPlan`), `ExecStmt.PointGet`.
-    if matches!(&**shared, PhysicalPlan::PointGet(_))
+    let short_point_get = matches!(&**shared, PhysicalPlan::PointGet(_))
         && ctx.is_prepared_execution()
         && !ctx.pessimistic_transaction()
         && !ctx.optimistic_transaction()
-        && !ctx.is_staleness()
-    {
+        && !ctx.is_staleness();
+    if short_point_get {
         ctx.set_short_point_get();
         super::begin_point_get_region();
     } else {
@@ -8210,7 +8278,11 @@ pub(super) fn open_query(
     crate::isolation_advise::advise_optimize_with_plan(ctx, shared, false);
     crate::explain::publish_shared_physical_process_info(ctx, shared, catalog)?;
     let physical: &PhysicalPlan = shared;
-    let root = build(physical, catalog, ctx)?;
+    let (root, keep) = if short_point_get {
+        build_short_point_get(physical, catalog, ctx)?
+    } else {
+        (build(physical, catalog, ctx)?, None)
+    };
     let columns = match query {
         tidb_ast::QueryStmt::Select(select) => {
             result_columns(select, root.schema(), physical.base().base.output_names())
@@ -8222,7 +8294,131 @@ pub(super) fn open_query(
     let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
-        .map(|record_set| record_set.with_output_names(output_names, current_db))
+        .map(|record_set| record_set.with_output_names(output_names, current_db).with_point_get_memo(keep))
+}
+
+/// Go `ExecStmt.PointGet`'s executor: with `useMaxTS` (an autocommit point
+/// read at `math.MaxUint64`), the tree a previous execution of the cached
+/// plan kept (`PsStmt.PointGet.Executor`), `Recreated` for this one;
+/// otherwise a new tree, and the memo to keep it in when Go keeps it (a
+/// `PointGetExecutor`, not a table dual, over an unpartitioned table, read
+/// at `math.MaxUint64`).
+fn build_short_point_get(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
+    let PhysicalPlan::PointGet(point) = plan else {
+        return Ok((build(plan, catalog, ctx)?, None));
+    };
+    // Go `GetStmtReadTS`, as `build` reads it; a locking read builds the
+    // lock around the reader, which is never kept.
+    let use_max_ts = point.select_lock.is_none()
+        && ctx.txn_store_ref().map(|store| store.stmt_read_ts()).transpose()? == Some(u64::MAX);
+    if !use_max_ts {
+        return Ok((build(plan, catalog, ctx)?, None));
+    }
+    let read_ctx = ctx.statement_read_view();
+    let read = read_ctx.as_ref().unwrap_or(ctx);
+    let memo = match catalog.physical_kv_table_by_id(point.table_id) {
+        Some(table) if table.meta().read().get_partition_info().is_none() => {
+            let table = table_with_plan_index(table, point.index_id, read)?;
+            Some((point_get_memo(&point.exec_memo, &*plan_schema(plan)?, &table)?, table))
+        }
+        _ => None,
+    };
+    let Some((memo, table)) = memo else {
+        return Ok((build(plan, catalog, ctx)?, None));
+    };
+    if let Some(mut kept) = memo.take_executor() {
+        if recreate_point_get(kept.as_mut(), plan, point, table, read)? {
+            #[cfg(any(test, feature = "test-util"))]
+            POINT_GET_EXECUTORS_RECREATED.with(|count| count.set(count.get() + 1));
+            return Ok((kept, Some(memo)));
+        }
+    }
+    Ok((build(plan, catalog, ctx)?, Some(memo)))
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    /// How many prepared point gets this thread ran on a kept executor.
+    pub static POINT_GET_EXECUTORS_RECREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Go `PointGetExecutor.Recreated(p, ctx)`: `NewBaseExecutor`,
+/// `buildIndexUsageReporter`, `Init(p)` and `InitSnapshotWithSessCtx`,
+/// handed to the kept tree's layers; `false` when the tree is not the one
+/// `build` makes for `plan` now.
+fn recreate_point_get(
+    kept: &mut dyn Executor,
+    plan: &PhysicalPlan,
+    point: &PointGetPlan,
+    table: Arc<crate::TableCommon>,
+    ctx: &crate::StmtContext,
+) -> Result<bool, DriverError> {
+    let source = ctx.executor_runtime_stats_source().cloned();
+    let snapshot_stats = source.is_some().then(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+    let point_snapshot = configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats.clone());
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
+        let assert_scope = val.string();
+        if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
+            panic!("point get replica option fail");
+        }
+    }
+    let (handle, idx) = match point.index_id {
+        Some(index_id) => {
+            let mut values = unique_index_point_values(&table, index_id, &point.ranges, ctx, false, false, false)?;
+            if values.len() != 1 {
+                return Err(DriverError::unsupported(
+                    "a physical unique-index PointGet does not retain exactly one key",
+                ));
+            }
+            (None, values.pop().map(|values| (index_id, values)))
+        }
+        None => {
+            let mut handles = point_handles(&table, &point.ranges, ctx)?;
+            if handles.len() != 1 {
+                return Err(DriverError::unsupported(
+                    "a physical PointGet does not retain exactly one key",
+                ));
+            }
+            (handles.pop(), None)
+        }
+    };
+    let plan_id = i64::from(plan.base().base.id());
+    let mut parts = crate::point_get::PointGetRecreate {
+        killer: Some(crate::point_get::KillerCheckRecreate {
+            memory: ctx.statement_memory(),
+            runtime_stats: (plan_id > 0)
+                .then(|| source.as_ref().and_then(|source| source.for_executor(plan_id)))
+                .flatten(),
+            top_profiling: ctx.statement_hooks(),
+        }),
+        registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
+        point: Some(crate::point_get::PointGetInit {
+            alloc_pool: ctx.chunk_allocator(),
+            store: point_store(&table, ctx),
+            consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
+                .then(|| crate::admin_check::ReportContext::of(ctx)),
+            table,
+            handle,
+            idx,
+            lock: point_lock(point.lock, point.select_lock, ctx),
+            decode_context: RowDecodeContext::for_query(ctx),
+            masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
+        }),
+    };
+    let mut recreate = tidb_executor_internal_exec::Recreate {
+        index_usage: Some(tidb_executor_internal_exec::index_usage_reporter::PointIndexUsageRecreate {
+            store: crate::statement_store(ctx),
+            collector: ctx.index_usage_collector().cloned(),
+            snapshot_stats: point_snapshot,
+        }),
+        builder: &mut parts,
+    };
+    let recreated = kept.recreated(&mut recreate);
+    Ok(recreated && recreate.index_usage.is_none() && parts.all_taken())
 }
 
 /// Go `runStmt` -> `ExecStmt.Exec` for a planned SHOW: the executor built
@@ -8451,7 +8647,7 @@ use super::*;
                     meta: tidb_executor_internal_exec::ExecutorMeta::new(Schema::new(Vec::new()), 1, 1, 1),
                     close_for,
                 }),
-                memory: crate::StatementMemory::default(),
+                memory: Some(crate::StatementMemory::default()),
                 runtime_stats: None,
                 next_region: Some("*executor.LimitExec.Next"),
                 top_profiling: None,
