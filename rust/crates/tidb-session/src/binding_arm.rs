@@ -51,6 +51,16 @@ impl GlobalBindingSource {
             Self::Domain(slot) => Some(slot.get().map(|handle| handle.cache())),
         }
     }
+
+    /// [`Self::cache`] holds no binding (or is Go's nil handle), read in
+    /// place; `None` for a session that reads storage itself.
+    fn is_empty(&self) -> Option<bool> {
+        match self {
+            Self::Storage => None,
+            Self::Cache(cache) => Some(cache.is_empty()),
+            Self::Domain(slot) => Some(slot.get().is_none_or(|handle| handle.cache_is_empty())),
+        }
+    }
 }
 
 impl Session {
@@ -346,6 +356,10 @@ impl binding::BindingMatchContext for Session {
 
     fn global_binding_cache(&self) -> Option<Option<tidb_bindinfo::binding_cache::SharedBindingCache>> {
         self.global_binding_source.cache()
+    }
+
+    fn global_bindings_empty(&self) -> Option<bool> {
+        self.global_binding_source.is_empty()
     }
 
     fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {

@@ -524,6 +524,13 @@ pub trait BindingMatchContext {
     /// `mysql.bind_info` itself (outside any domain), `Some(None)` for Go's
     /// nil handle.
     fn global_binding_cache(&self) -> Option<Option<crate::binding_cache::SharedBindingCache>>;
+    /// Whether no global binding can match, when that is known without
+    /// taking a handle on the shared cache: `Some(true)` for an empty cache
+    /// or Go's nil handle, `None` when [`Self::global_binding_cache`] must
+    /// decide. A statement with no bindings to match stops here.
+    fn global_bindings_empty(&self) -> Option<bool> {
+        None
+    }
     /// The global bindings read from `mysql.bind_info`.
     ///
     /// # Errors
@@ -545,6 +552,9 @@ pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
     ctx: &mut C,
     stmt: &Stmt,
 ) -> Option<(tidb_hint::HintsSet, String)> {
+    if ctx.session_bindings().is_empty() && ctx.global_bindings_empty() == Some(true) {
+        return None;
+    }
     let source = ctx.global_binding_cache();
     let global = source.clone().flatten().map(|cache| cache.load());
     let has_global = match (&source, &global) {
