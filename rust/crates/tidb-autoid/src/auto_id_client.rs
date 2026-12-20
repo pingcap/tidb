@@ -67,7 +67,15 @@ enum Command {
 /// One joined runtime and generation-bound channel cache per process.
 pub struct AutoIdClient {
     sender: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The worker, started by the first allocation: only `AUTO_ID_CACHE 1`
+    /// tables allocate through the service, so most servers never start it.
+    worker: Mutex<Worker>,
+}
+
+enum Worker {
+    NotStarted(Arc<dyn AutoIdLeader>, ClusterSecurity, tokio::sync::mpsc::UnboundedReceiver<Command>),
+    Started(std::thread::JoinHandle<()>),
+    Stopped,
 }
 impl std::fmt::Debug for AutoIdClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,49 +237,77 @@ async fn bounded<T>(
 impl AutoIdClient {
     /// Starts the process owner without dialing until the first allocation.
     pub fn new(leader: Arc<dyn AutoIdLeader>, security: ClusterSecurity) -> Result<Self, Error> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Ok(Self {
+            sender: Some(sender),
+            worker: Mutex::new(Worker::NotStarted(leader, security, receiver)),
+        })
+    }
+
+    /// Starts the worker on the first command.
+    fn start(&self) -> Result<(), Error> {
+        let mut worker = self.worker.lock().map_err(|_| Error::Other("AutoID worker poisoned".into()))?;
+        let Worker::NotStarted(..) = &*worker else {
+            return Ok(());
+        };
+        let Worker::NotStarted(leader, security, receiver) = std::mem::replace(&mut *worker, Worker::Stopped) else {
+            unreachable!("checked above");
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| Error::Other(e.to_string()))?;
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let worker = std::thread::Builder::new().name("tidb-autoid".into()).spawn(move || {
-            runtime.go_block_on(async move {
-                let discovery = Arc::new(Discovery { leader, security, cached: tokio::sync::Mutex::new(DiscoveryState::default()) });
-                let mut requests = tokio::task::JoinSet::new();
-                loop {
-                    tokio::select! {
-                        command = receiver.recv() => {
-                            let Some(command) = command else { break; };
-                            let discovery = discovery.clone();
-                            requests.spawn(async move {
-                                match command {
-                                    Command::Alloc(call, request, reply) => { let _ = reply.send(bounded(&call, discovery.alloc(&call,request)).await); }
-                                    Command::Rebase(call, request, reply) => { let _ = reply.send(bounded(&call, discovery.rebase(&call,request)).await); }
-                                }
-                            });
-                        }
-                        _ = requests.join_next(), if !requests.is_empty() => {},
-                    }
-                }
-                requests.abort_all();
-                while requests.join_next().await.is_some() {}
-            });
-        }).map_err(|e| Error::Other(e.to_string()))?;
-        Ok(Self {
-            sender: Some(sender),
-            worker: Mutex::new(Some(worker)),
-        })
+        let handle = std::thread::Builder::new()
+            .name("tidb-autoid".into())
+            .spawn(move || run_worker(&runtime, leader, security, receiver))
+            .map_err(|e| Error::Other(e.to_string()))?;
+        *worker = Worker::Started(handle);
+        Ok(())
     }
+
+    fn send(&self, command: Command) -> Result<(), Error> {
+        self.start()?;
+        self.sender
+            .as_ref()
+            .ok_or_else(|| Error::Other("AutoID client closed".into()))?
+            .send(command)
+            .map_err(|_| Error::Other("AutoID client closed".into()))
+    }
+}
+
+fn run_worker(
+    runtime: &tokio::runtime::Runtime,
+    leader: Arc<dyn AutoIdLeader>,
+    security: ClusterSecurity,
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<Command>,
+) {
+    runtime.go_block_on(async move {
+        let discovery = Arc::new(Discovery { leader, security, cached: tokio::sync::Mutex::new(DiscoveryState::default()) });
+        let mut requests = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                command = receiver.recv() => {
+                    let Some(command) = command else { break; };
+                    let discovery = discovery.clone();
+                    requests.spawn(async move {
+                        match command {
+                            Command::Alloc(call, request, reply) => { let _ = reply.send(bounded(&call, discovery.alloc(&call,request)).await); }
+                            Command::Rebase(call, request, reply) => { let _ = reply.send(bounded(&call, discovery.rebase(&call,request)).await); }
+                        }
+                    });
+                }
+                _ = requests.join_next(), if !requests.is_empty() => {},
+            }
+        }
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
+    });
 }
 impl Drop for AutoIdClient {
     fn drop(&mut self) {
         self.sender.take();
-        if let Some(worker) = self
-            .worker
-            .get_mut()
-            .expect("AutoID worker poisoned")
-            .take()
-        {
+        let worker = std::mem::replace(self.worker.get_mut().expect("AutoID worker poisoned"), Worker::Stopped);
+        if let Worker::Started(worker) = worker {
             let _ = worker.join();
         }
     }
@@ -283,11 +319,7 @@ impl AutoIdServiceRpc for AutoIdClient {
         request: AutoIdServiceAllocRequest,
     ) -> Result<(i64, i64), Error> {
         let (reply, receive) = mpsc::unbounded();
-        self.sender
-            .as_ref()
-            .ok_or_else(|| Error::Other("AutoID client closed".into()))?
-            .send(Command::Alloc(call.clone(), request, reply))
-            .map_err(|_| Error::Other("AutoID client closed".into()))?;
+        self.send(Command::Alloc(call.clone(), request, reply))?;
         receive
             .recv()
             .map_err(|_| Error::Other("AutoID client closed".into()))?
@@ -298,11 +330,7 @@ impl AutoIdServiceRpc for AutoIdClient {
         request: AutoIdServiceRebaseRequest,
     ) -> Result<(), Error> {
         let (reply, receive) = mpsc::unbounded();
-        self.sender
-            .as_ref()
-            .ok_or_else(|| Error::Other("AutoID client closed".into()))?
-            .send(Command::Rebase(call.clone(), request, reply))
-            .map_err(|_| Error::Other("AutoID client closed".into()))?;
+        self.send(Command::Rebase(call.clone(), request, reply))?;
         receive
             .recv()
             .map_err(|_| Error::Other("AutoID client closed".into()))?

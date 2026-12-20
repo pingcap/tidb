@@ -34,10 +34,12 @@ use tidb_domain::cluster_topology::ClusterServer;
 use tidb_pd_client::ClusterSecurity;
 use tidb_proto::diagnosticspb as pb;
 
-/// Owns the gRPC runtime the synchronous SQL executors borrow.
+/// Owns the gRPC runtime the synchronous SQL executors borrow. The runtime
+/// starts with the first diagnostics query (`CLUSTER_INFO`, `CLUSTER_LOG`,
+/// ...), so a server that serves none runs none of its threads.
 pub struct ClusterDiagnosticsClient {
     security: ClusterSecurity,
-    runtime: tokio::runtime::Runtime,
+    runtime: std::sync::OnceLock<tokio::runtime::Runtime>,
 }
 
 impl std::fmt::Debug for ClusterDiagnosticsClient {
@@ -272,15 +274,20 @@ fn heap_push(h: &mut Vec<LogStreamResult>, x: LogStreamResult) {
 impl ClusterDiagnosticsClient {
     /// Uses the same cluster TLS policy as the other internal transports.
     pub fn new(security: &ClusterSecurity) -> Result<Self, String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("tidb-diagnostics-client")
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
         Ok(Self {
             security: security.clone(),
-            runtime,
+            runtime: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("tidb-diagnostics-client")
+                .enable_all()
+                .build()
+                .expect("start the diagnostics client runtime")
         })
     }
 
@@ -293,7 +300,7 @@ impl ClusterDiagnosticsClient {
     {
         tidb_goruntime::thread::scope(|scope| {
             scope
-                .spawn(|| self.runtime.go_block_on(future))
+                .spawn(|| self.runtime().go_block_on(future))
                 .join()
                 .expect("diagnostics client worker panicked")
         })
