@@ -93,18 +93,18 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
     };
     // (statement, budget in bytes)
     let cases: [(&str, usize); 6] = [
-        ("select c1 from t where id = 3", STACK_BUDGETS[0]),
-        ("select c1 from t where c2 = 3", STACK_BUDGETS[1]),
-        ("select count(*) from t where c2 between 1 and 4", STACK_BUDGETS[2]),
-        ("update t set c1 = c1 + 1 where id = 4", STACK_BUDGETS[3]),
-        ("update t set c2 = c2 + 1 where id = 5", STACK_BUDGETS[4]),
-        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", STACK_BUDGETS[5]),
+        ("select c1 from t where id = 3", stack_budgets()[0]),
+        ("select c1 from t where c2 = 3", stack_budgets()[1]),
+        ("select count(*) from t where c2 between 1 and 4", stack_budgets()[2]),
+        ("update t set c1 = c1 + 1 where id = 4", stack_budgets()[3]),
+        ("update t set c2 = c2 + 1 where id = 5", stack_budgets()[4]),
+        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", stack_budgets()[5]),
     ];
     for (sql, budget) in cases {
         check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
     }
     // sysbench's write transaction: pessimistic locks, then two-phase commit.
-    check(&mut session, "begin; update (index); update; delete; insert; commit", STACK_BUDGETS[6], &mut |session| {
+    check(&mut session, "begin; update (index); update; delete; insert; commit", stack_budgets()[6], &mut |session| {
         for sql in [
             "begin",
             "update t set c2 = c2 + 1 where id = 6",
@@ -118,8 +118,8 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
     });
     // The binary protocol's cached executions.
     for (sql, budget) in [
-        ("select c1 from t where id = ?", STACK_BUDGETS[7]),
-        ("update t set c1 = c1 + 1 where id = ?", STACK_BUDGETS[8]),
+        ("select c1 from t where id = ?", stack_budgets()[7]),
+        ("update t set c1 = c1 + 1 where id = ?", stack_budgets()[8]),
     ] {
         let prepared = session.prepare_stmt(sql).unwrap();
         let values = [tidb_param::PreparedValue::SignedLongLong(3)];
@@ -377,13 +377,27 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
 /// down: lower one when a change lowers its statement's use.
 ///
 /// Measured 2026-12-21 on a goroutine, as connections run (the synchronous
-/// client-go stack and request plans: the writes fell from ~120 to ~73-89
-/// KB), on aarch64 macOS under the gate profile (44.4, 137.3, 140.8, 74.9,
-/// 74.9, 153.5, 88.8, 43.7 and 72.4 KB), with ~3% of room for the NextGen build (the three that did
+/// client-go stack and request plans: the writes fell from ~120 to ~74-94
+/// KB; the lock attempt's frames are on the stack since the call deadline
+/// became the goroutine's), on aarch64 macOS under the gate profile (45.5,
+/// 137.3, 140.8, 76.3, 76.3, 153.5, 93.7, 44.8 and 73.8 KB), with ~3% of room for the NextGen build (the three that did
 /// not fall keep their earlier budgets). Frame layout is the compiler's for
 /// one target, so other targets only print.
+fn stack_budgets() -> [usize; 9] {
+    if tidb_config_kerneltype::is_next_gen() { NEXTGEN_STACK_BUDGETS } else { STACK_BUDGETS }
+}
+
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [45_800, 151_000, 151_000, 77_200, 77_200, 158_100, 91_500, 45_000, 74_600]
+    [46_900, 151_000, 151_000, 78_600, 78_600, 158_100, 96_500, 46_100, 76_000]
+} else {
+    [usize::MAX; 9]
+};
+
+/// [`STACK_BUDGETS`] on the NextGen kernel, whose autocommit DML is
+/// pessimistic (each update takes its row lock): measured 2026-12-21 (43.8,
+/// 100.4, 146.0, 92.7, 92.7, 76.8, 92.6, 42.7 and 88.1 KB), ~3% of room.
+const NEXTGEN_STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    [46_900, 151_000, 151_000, 95_500, 95_500, 158_100, 98_000, 46_100, 90_800]
 } else {
     [usize::MAX; 9]
 };

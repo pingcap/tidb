@@ -2520,18 +2520,30 @@ impl KvRpcClient {
                 Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
             },
         };
+        let rpc_deadline = crate::go::rpc_deadline();
         let response = crate::go::block_on(async {
+            let scoped_deadline = async {
+                match rpc_deadline {
+                    Some(at) => crate::go::transport::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 response = crate::go::timer::timeout_at(deadline, submission.recv()) => Some(response),
                 () = ctx.done() => None,
+                () = scoped_deadline => None,
             }
         });
         let Some(response) = response else {
             // client-go `sendBatchRequest` on `ctx.Done()`: the entry is
             // canceled and the context's error returned.
             submission.cancellation.cancel();
-            let error = ctx.err().unwrap_or(crate::Error::ContextCanceled);
+            let error = ctx.err().unwrap_or(if rpc_deadline.is_some() {
+                crate::Error::ContextDeadlineExceeded
+            } else {
+                crate::Error::ContextCanceled
+            });
             submission.complete_with_error(&error);
             store_metrics.rpc.observe(request, None, started_at.elapsed());
             return Err(error);
@@ -2884,7 +2896,7 @@ fn wait_for<T>(
     ctx: &crate::context::Context,
     send: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    crate::go::block_on(async {
+    crate::go::block_on_within_deadline(async {
         tokio::select! {
             biased;
             result = send => result,

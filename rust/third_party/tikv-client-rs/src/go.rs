@@ -102,6 +102,50 @@ pub fn set_goroutine_local_slot(slot: GoroutineLocalSlot) {
 pub(crate) struct SyncScopes {
     /// [`crate::trace::with_trace_context_blocking`]'s context.
     pub(crate) trace: Option<crate::trace::TraceContext>,
+    /// [`with_rpc_deadline_blocking`]'s deadline.
+    pub(crate) rpc_deadline: Option<std::time::Instant>,
+}
+
+/// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
+/// on this goroutine (a batch reply, a bridged transport) ends with
+/// [`Error::ContextDeadlineExceeded`] once `deadline` passes. Nested scopes
+/// keep the earlier deadline.
+pub fn with_rpc_deadline_blocking<R>(deadline: std::time::Instant, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            with_sync_scopes(|scopes| scopes.rpc_deadline = previous);
+        }
+    }
+    let _restore = Restore(with_sync_scopes(|scopes| {
+        let previous = scopes.rpc_deadline;
+        scopes.rpc_deadline = Some(previous.map_or(deadline, |previous| previous.min(deadline)));
+        previous
+    }));
+    run()
+}
+
+/// The goroutine's [`with_rpc_deadline_blocking`] deadline, if any.
+pub fn rpc_deadline() -> Option<std::time::Instant> {
+    with_sync_scopes(|scopes| scopes.rpc_deadline)
+}
+
+/// Waits for `future` on the goroutine, ending it with
+/// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
+pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    match rpc_deadline() {
+        None => block_on(future),
+        Some(deadline) => block_on(async move {
+            tokio::select! {
+                biased;
+                result = future => result,
+                () = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    Err(Error::ContextDeadlineExceeded)
+                }
+            }
+        }),
+    }
 }
 
 std::thread_local! {
