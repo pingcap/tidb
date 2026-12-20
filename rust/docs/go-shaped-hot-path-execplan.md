@@ -709,7 +709,27 @@ scheduling applies to every KV wait.
   client-go's timer and `ctx.Done()` select; ResolveLock collapse, client
   spans, dialling, unary, debug and a full queue go through the async path
   under the same ctx). No caller yet.
-- [ ] F3 next: the per-attempt layer synchronous. `Dispatch::execute_attempt`
+- [x] F3/F4 first slice (2026-12-21, 70aa983eb9): `Dispatch::execute_attempt_blocking`
+  (validateReadTS parks only if it must ask PD; settlement shared with the
+  async attempt as `settle_send`), `KvClient::send_request_blocking`,
+  `PointGet::run_entry_direct_blocking` + `DirectGetAttempt::run` (built
+  under the trace scope, run outside it: a synchronous task-local scope must
+  never stay installed across a park), `KvSnapshot::get_blocking`,
+  `UnionStore::get_blocking`; TiDB's `TikvSnapshot::get` takes it on a
+  goroutine without a trace span. Attempts under a client span, an
+  execution-details tracer or an active interceptor still wait for the
+  async attempt.
+- [ ] F5 design note (2026-12-21): every write RPC passes TiDB's
+  `CallInterceptor`, which emulates Go's `ctx` (the statement's deadline
+  and cancellation, and the statement's own RPC interceptor, TopSQL's KV
+  counter) because the async client API has no ctx. On the synchronous
+  stack TiDB passes them in `Context` (Go `LockKeys(ctx, ...)`,
+  `Commit(ctx)`): `sendBatchRequest` selects on `ctx.Done()` and the
+  attempt runs `interceptor.GetRPCInterceptorFromCtx(ctx)` as client-go's
+  `interceptedClient` does, through a synchronous `RpcInterceptor::wrap`
+  (client-go's `RPCInterceptorFunc` is a plain function). The call
+  interceptor then serves only the async paths.
+- [ ] F3 rest: the per-attempt layer synchronous. `Dispatch::execute_attempt`
   and `send_admitted` are mostly synchronous logic around five awaits, each
   needing its synchronous form: (1) `acquire_dispatch_token`'s read-timestamp
   validator (PD; only for validated reads: bridge), (2) `admit_wait` (a
