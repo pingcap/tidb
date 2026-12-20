@@ -201,6 +201,34 @@ fn statements_stay_within_their_lock_budgets() {
     assert!(!over, "a statement exceeds its lock budget:\n{report}");
 }
 
+/// client-go reads a key on the statement's goroutine with no request plan
+/// or future around it (Part F of the go-shaped hot path plan): a prepared
+/// point select a connection's goroutine runs allocates less than the same
+/// statement on a plain thread, which still goes through the async Get.
+#[test]
+fn a_point_select_on_a_goroutine_reads_through_the_synchronous_get() {
+    tidb_logutil::set_level("info").unwrap();
+    fn allocations_per_point_select() -> u64 {
+        let mut session = Session::new();
+        session.run("create table t (id int primary key, c1 int)").unwrap();
+        session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+        let prepared = session.prepare_stmt("select c1 from t where id = ?").unwrap();
+        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+        for _ in 0..3 {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        }
+        measure(20, || drop(session.execute_prepared_stmt(&prepared, &values).unwrap())).0
+    }
+    let on_thread = allocations_per_point_select();
+    let on_goroutine = tidb_goruntime::go::spawn(allocations_per_point_select).join().unwrap();
+    // The async Get's future, task-local scopes and boxed attempt (three
+    // allocations a read) are what the goroutine's read does without.
+    assert!(
+        on_goroutine < on_thread,
+        "a goroutine's point select allocates {on_goroutine} times, a thread's {on_thread}"
+    );
+}
+
 /// Locks per statement shape, in the order
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.

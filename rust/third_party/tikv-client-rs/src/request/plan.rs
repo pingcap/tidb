@@ -639,6 +639,12 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .await
                 .map_err(Error::Oracle)?;
         }
+        self.acquire_store_token()
+    }
+
+    /// The store-token half of [`Self::acquire_dispatch_token`]: client-go's
+    /// store limit, taken without waiting.
+    fn acquire_store_token(&self) -> Result<Option<crate::store::StoreToken>> {
         let store_token_limit = crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         let store_token_addr = if self.forwarded_host.is_empty() {
             self.target.as_str()
@@ -659,6 +665,144 @@ impl<Req: KvRequest> Dispatch<Req> {
                 )
             })
             .transpose()
+    }
+
+    /// [`Plan::execute_attempt`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the token, the request's preparation and
+    /// dispatch context, client-go's resource-control interceptor and the
+    /// transport, with no future around them; the transport parks the
+    /// goroutine on the reply. An attempt under a client span, an
+    /// execution-details tracer or an active
+    /// RPC interceptor waits for the async attempt instead (the same steps,
+    /// run as a future), so what it observes is unchanged.
+    pub(crate) fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Req::Response> {
+        if !self.sends_blocking() {
+            return crate::go::block_on(ctx.scope(self.execute_attempt()));
+        }
+        // client-go `SendReqCtx`'s `validateReadTS`: a check against the
+        // oracle's cached timestamp, which parks only when it must ask PD.
+        if let Some(validation) = &self.read_timestamp_validation {
+            crate::go::block_on(validation.validator.validate_read_timestamp(
+                validation.read_timestamp,
+                validation.stale_read,
+                &validation.option,
+            ))
+            .map_err(Error::Oracle)?;
+        }
+        let _store_token = self.acquire_store_token()?;
+        if let Some(prepare) = &self.request_preparer {
+            prepare(&mut self.request)?;
+        }
+        let mut dispatched_target = None;
+        let result = {
+            let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
+            let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+            let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
+            if !own_context && self.request.tikv_context_mut().is_none() {
+                let mut request = self.request.clone();
+                self.apply_dispatch_context(&mut request);
+                self.send_physical_blocking(ctx, &mut request, Some(&mut dispatched_target))
+            } else {
+                let attempt = if own_context {
+                    DispatchContextAttempt::own(self)
+                } else {
+                    DispatchContextAttempt::begin(self, trace_flags)
+                };
+                let dispatch = &mut *attempt.dispatch;
+                let mut admission = dispatch.admit(&dispatch.request);
+                if admission.waits {
+                    crate::go::block_on(ctx.scope(dispatch.admit_wait(&dispatch.request, &mut admission)));
+                }
+                if let Some(patch) = admission.patch.take() {
+                    dispatch.request.apply_resource_control_patch(&patch);
+                    admission.applied = true;
+                }
+                dispatch.send_admitted_blocking(ctx, &dispatch.request, &mut admission, Some(&mut dispatched_target))
+            }
+        };
+        if let Some(target) = dispatched_target {
+            self.last_dispatched_target = Some(target);
+        }
+        result
+    }
+
+    /// Whether [`Self::execute_attempt_blocking`] runs the attempt itself:
+    /// nothing on the send needs the async scopes or the async interceptor.
+    fn sends_blocking(&self) -> bool {
+        self.execution_details_trace_handler.is_none()
+            && crate::trace::current_execution_details_trace_handler().is_none()
+            && crate::trace::current_client_span_context().is_none()
+            && self.interceptor.as_ref().is_none_or(RpcInterceptorChain::is_passthrough)
+            && crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context)
+                .as_ref()
+                .is_none_or(RpcInterceptorChain::is_passthrough)
+    }
+
+    /// [`Self::send_physical`] on the caller's goroutine.
+    fn send_physical_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &mut Req,
+        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+    ) -> Result<Req::Response> {
+        let mut admission = self.admit(request);
+        if admission.waits {
+            crate::go::block_on(ctx.scope(self.admit_wait(request, &mut admission)));
+        }
+        if let Some(patch) = admission.patch.take() {
+            request.apply_resource_control_patch(&patch);
+            admission.applied = true;
+        }
+        self.send_admitted_blocking(ctx, request, &mut admission, dispatched_target)
+    }
+
+    /// [`Self::send_admitted`] on the caller's goroutine, for an attempt
+    /// [`Self::sends_blocking`] admits (no active interceptor, no tracer).
+    fn send_admitted_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &Req,
+        admission: &mut Admission,
+        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+    ) -> Result<Req::Response> {
+        let admission_result = std::mem::replace(&mut admission.result, Ok(()));
+        let (charged, applied) = (admission.charged, admission.applied);
+        let (trace_kv_request, started_at) = (admission.trace_kv_request, admission.started_at);
+        let controller = match self.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => admission.global_rc.as_deref(),
+        };
+        let selected_resource_control = match (charged, controller, request.resource_group_name()) {
+            (Some(charged), Some(controller), Some(name)) => {
+                Some(crate::resource_control::SelectedResourceControl {
+                    resource_group_name: Cow::Borrowed(name),
+                    controller: controller.as_ref(),
+                    request: charged,
+                })
+            }
+            _ => None,
+        };
+        let client = self
+            .kv_client
+            .as_ref()
+            .expect("Unreachable: kv_client has not been initialised in Dispatch");
+        let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        let result = match admission_result {
+            Ok(()) => {
+                if let Some(slot) = dispatched_target {
+                    *slot = Some(self.target.clone());
+                }
+                let started = snapshot_read.and_then(|hook| hook.start(request));
+                let result =
+                    client.send_request_blocking(ctx, request, None, self.request_timeout, &self.forwarded_host);
+                if let Some(hook) = snapshot_read {
+                    hook.finish(request, started, &result);
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        self.settle_send(request, result, started_at, &admission.stats, trace_kv_request, applied, selected_resource_control)
     }
 
     /// The dispatch's trace fields, written into the request's context where
@@ -956,6 +1100,27 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
             Err(error) => Err(error),
         };
+        self.settle_send(request.as_ref(), result, started_at, stats, trace_kv_request, applied, selected_resource_control)
+    }
+
+    /// What follows a send's transport call, on both the async and the
+    /// synchronous attempt: the prewrite-ambiguity hook, the region request's
+    /// runtime statistics, the statement's KV wait, the transaction's
+    /// details, traffic and resource-control settlement, the KV-request
+    /// trace, the store's slow score, the request's own counter, and the
+    /// typed, decoded response.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_send(
+        &self,
+        request: &Req,
+        result: crate::interceptor::RpcDispatchResult,
+        started_at: Instant,
+        stats: &crate::stats::RequestStats,
+        trace_kv_request: bool,
+        applied: bool,
+        selected_resource_control: Option<crate::resource_control::SelectedResourceControl<'_, '_>>,
+    ) -> Result<Req::Response> {
+        let request: Cow<'_, Req> = Cow::Borrowed(request);
         if let Some(hook) = self.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
             hook.observe_response(request.as_ref(), &result);
         }

@@ -356,6 +356,121 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         self.get_with_options_key(key.into(), options).await
     }
 
+    /// client-go `KVSnapshot.Get` on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the snapshot cache, then the direct first
+    /// pass built under the statement's trace scope and run outside it, the
+    /// goroutine parked on the reply. A response the retry layers handle, a
+    /// key the first pass hands back, and a read the first pass does not
+    /// take (follower or stale reads, a client span) continue in the async
+    /// Get, waited for on the goroutine.
+    pub fn get_blocking(
+        &self,
+        key: impl Into<Key>,
+        options: &[crate::GetOption],
+    ) -> Result<Option<ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        let mut get_options = crate::kv::GetOptions::default();
+        get_options.apply(options);
+        let return_commit_ts = get_options.return_commit_ts();
+        let mut key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
+        // client-go `KVSnapshot.get`'s loop, first pass: the request sent on
+        // the key's region with no retry machinery around it. Anything but an
+        // answer hands the key to the request plan below.
+        let direct = {
+            let mu = self.read_mu();
+            let internal = mu.request_source.is_internal();
+            if let Some(entry) = mu.cache.get(&key, return_commit_ts) {
+                drop(mu);
+                let _timer = crate::stats::snapshot_command_timer("get", internal);
+                return Ok(entry);
+            }
+            let leader_read = !mu.replica_read_config.read_type.is_follower_read()
+                && !mu.replica_read_config.stale_read;
+            if leader_read && crate::trace::current_client_span_context().is_none() {
+                let trace = snapshot_read_trace_context_of(
+                    mu.exec_details.as_ref(),
+                    mu.caller_context.as_ref(),
+                    mu.timestamp.version(),
+                );
+                let rg_name = mu
+                    .snapshot_resource_group_name
+                    .as_deref()
+                    .or(mu.resource_group_name.as_deref());
+                // `UpdateSnapshotCache` needs the key the request takes; a
+                // read at `MaxUint64` reads the latest data and is not cached.
+                let cache_key = (mu.timestamp.version() != u64::MAX).then(|| key.clone());
+                let request_key = std::mem::take(&mut key);
+                let build = || {
+                    PointGet::run_entry_direct_blocking(
+                        self.rpc.clone(),
+                        self.keyspace,
+                        self.keyspace_name.as_deref(),
+                        &mu.timestamp,
+                        mu.effective_rpc_interceptor.as_ref(),
+                        mu.runtime_stats.as_ref(),
+                        &mu.variables,
+                        rg_name,
+                        mu.resource_control.as_ref(),
+                        mu.ru_details.as_ref(),
+                        mu.priority,
+                        mu.not_fill_cache,
+                        mu.isolation_level,
+                        mu.task_id,
+                        mu.resource_group_tag.as_ref(),
+                        mu.resource_group_tagger.as_ref(),
+                        mu.transaction_resource_group_tagger.as_ref(),
+                        mu.read_timeout,
+                        mu.read_timestamp_validator.as_ref(),
+                        mu.visibility_validator.clone(),
+                        &mu.read_replica_scope,
+                        mu.replica_read_config.clone(),
+                        &mu.read_lock_context,
+                        mu.request_source_value(),
+                        request_key,
+                        return_commit_ts,
+                    )
+                };
+                let read = match &trace {
+                    Some(statement) => crate::trace::with_trace_context_sync(statement.clone(), build),
+                    None => build(),
+                };
+                Some((internal, trace, cache_key, read))
+            } else {
+                None
+            }
+        };
+        let Some((internal, _trace, cache_key, attempt)) = direct else {
+            return crate::go::block_on(self.get_planned(key, return_commit_ts, None));
+        };
+        let timer = crate::stats::snapshot_command_timer("get", internal);
+        match attempt.run()? {
+            crate::transaction::transaction::DirectGet::Done(entry) => {
+                if let Some(cache_key) = cache_key {
+                    self.write_mu().cache.update_point(cache_key, entry.clone());
+                }
+                crate::transaction::transaction::ensure_snapshot_commit_ts(return_commit_ts, entry.as_ref())?;
+                drop(timer);
+                Ok(entry.map(|mut entry| {
+                    if !return_commit_ts {
+                        entry.commit_ts = 0;
+                    }
+                    entry
+                }))
+            }
+            crate::transaction::transaction::DirectGet::Resume(resume) => {
+                let entry = crate::go::block_on(self.get_resumed(*resume, cache_key, return_commit_ts));
+                drop(timer);
+                entry
+            }
+            crate::transaction::transaction::DirectGet::Retry(returned) => {
+                crate::go::block_on(self.get_planned(returned, return_commit_ts, Some(timer)))
+            }
+        }
+    }
+
     async fn get_with_options_key(
         &self,
         key: Key,
@@ -458,51 +573,73 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     }));
                 }
                 crate::transaction::transaction::DirectGet::Resume(resume) => {
-                    let (trace, read) = {
-                        let mu = self.read_mu();
-                        let trace = snapshot_read_trace_context_of(
-                            mu.exec_details.as_ref(),
-                            mu.caller_context.as_ref(),
-                            mu.timestamp.version(),
-                        );
-                        let build = || {
-                            resume.run(
-                                self.keyspace,
-                                &mu.timestamp,
-                                &mu.lock_backoff,
-                                mu.runtime_stats.as_ref(),
-                                &mu.variables,
-                                &mu.read_lock_context,
-                                &mu.lock_resolver_context,
-                            )
-                        };
-                        let read = match &trace {
-                            Some(statement) => crate::trace::with_trace_context_sync(statement.clone(), build),
-                            None => build(),
-                        };
-                        (trace, read)
-                    };
-                    let entry = match trace {
-                        Some(trace) => crate::trace::with_trace_context(trace, read).await,
-                        None => read.await,
-                    }?;
-                    if let Some(cache_key) = cache_key {
-                        self.write_mu().cache.update_point(cache_key, entry.clone());
-                    }
-                    crate::transaction::transaction::ensure_snapshot_commit_ts(
-                        return_commit_ts,
-                        entry.as_ref(),
-                    )?;
-                    return Ok(entry.map(|mut entry| {
-                        if !return_commit_ts {
-                            entry.commit_ts = 0;
-                        }
-                        entry
-                    }));
+                    return self.get_resumed(*resume, cache_key, return_commit_ts).await;
                 }
                 crate::transaction::transaction::DirectGet::Retry(returned) => key = returned,
             }
         }
+        self.get_planned(key, return_commit_ts, timer).await
+    }
+
+    /// client-go `KVSnapshot.get`'s loop from the direct pass's first
+    /// response on, under the statement's trace scope.
+    async fn get_resumed(
+        &self,
+        resume: crate::transaction::transaction::DirectGetResume<PdC>,
+        cache_key: Option<Key>,
+        return_commit_ts: bool,
+    ) -> Result<Option<ValueEntry>> {
+        let (trace, read) = {
+            let mu = self.read_mu();
+            let trace = snapshot_read_trace_context_of(
+                mu.exec_details.as_ref(),
+                mu.caller_context.as_ref(),
+                mu.timestamp.version(),
+            );
+            let build = || {
+                resume.run(
+                    self.keyspace,
+                    &mu.timestamp,
+                    &mu.lock_backoff,
+                    mu.runtime_stats.as_ref(),
+                    &mu.variables,
+                    &mu.read_lock_context,
+                    &mu.lock_resolver_context,
+                )
+            };
+            let read = match &trace {
+                Some(statement) => crate::trace::with_trace_context_sync(statement.clone(), build),
+                None => build(),
+            };
+            (trace, read)
+        };
+        let entry = match trace {
+            Some(trace) => crate::trace::with_trace_context(trace, read).await,
+            None => read.await,
+        }?;
+        if let Some(cache_key) = cache_key {
+            self.write_mu().cache.update_point(cache_key, entry.clone());
+        }
+        crate::transaction::transaction::ensure_snapshot_commit_ts(
+            return_commit_ts,
+            entry.as_ref(),
+        )?;
+        Ok(entry.map(|mut entry| {
+            if !return_commit_ts {
+                entry.commit_ts = 0;
+            }
+            entry
+        }))
+    }
+
+    /// The Get's request plan, where the direct first pass does not apply or
+    /// handed the key back.
+    async fn get_planned(
+        &self,
+        key: Key,
+        return_commit_ts: bool,
+        timer: Option<crate::stats::SnapshotCommandTimer>,
+    ) -> Result<Option<ValueEntry>> {
         let (internal, trace, cache_key, run_entry) = {
             let mu = self.read_mu();
             let internal = mu.request_source.is_internal();

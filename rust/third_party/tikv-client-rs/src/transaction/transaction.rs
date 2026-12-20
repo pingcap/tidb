@@ -1344,6 +1344,84 @@ pub(crate) struct DirectGetResume<PdC: PdClient> {
     snapshot_version: u64,
 }
 
+/// A direct Get built by [`PointGet::run_entry_direct_blocking`] (under the
+/// statement's trace scope) and run by [`Self::run`] outside it: a
+/// synchronous scope must not stay installed while the goroutine parks, or
+/// the worker's other goroutines would read it.
+pub(crate) struct DirectGetAttempt<PdC: PdClient> {
+    rpc: Arc<PdC>,
+    plan: PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget>,
+    hints: crate::transaction::ReadLockHintsInRequest,
+    killed: bool,
+    visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
+    snapshot_version: u64,
+}
+
+impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
+    /// client-go `KVSnapshot.get`'s first pass on the caller's goroutine.
+    pub(crate) fn run(self) -> Result<DirectGet<PdC>> {
+        let Self { rpc, mut plan, hints, killed, visibility_validator, snapshot_version } = self;
+            let retry = |mut plan: PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget>| {
+                Ok(DirectGet::Retry(Key::from(std::mem::take(&mut plan.plan_mut().request.key))))
+            };
+            if killed {
+                return retry(plan);
+            }
+            let dispatch = plan.plan_mut();
+            let region = {
+                let key: &Key = (&dispatch.request.key).into();
+                crate::go::block_on(rpc.region_for_key(key))?
+            };
+            let Ok(store) = crate::go::block_on(rpc.map_region_to_store_with_replica(
+                region,
+                dispatch.replica_read_config(),
+                dispatch.replica_selector_state(),
+                true,
+            )) else {
+                return retry(plan);
+            };
+            if dispatch.apply_store(&store).is_err() {
+                return retry(plan);
+            }
+            let started_at = crate::util::monotonic::Instant::now();
+            // client-go `s.client.SendRequest(bo.GetCtx(), ...)` on a fresh
+            // Backoffer's ctx.
+            let result = dispatch.execute_attempt_blocking(
+                &crate::context::Context::background()
+                    .with_cancellation(crate::async_util::Cancellation::default()),
+            );
+            let response = match result {
+                Ok(response) if response.region_error.is_none() && response.error.is_none() => response,
+                result => {
+                    return Ok(DirectGet::Resume(Box::new(DirectGetResume {
+                        plan,
+                        first: crate::request::plan::FirstAttempt { region_store: store, result, hints: Some(hints), started_at },
+                        visibility_validator,
+                        snapshot_version,
+                    })))
+                }
+            };
+            // client-go `replicaSelector.onSendSuccess`.
+            if !store.forwarded_host.is_empty() {
+                if let Some(proxy_store_id) = store.physical_store_id {
+                    crate::go::block_on(
+                        rpc.record_forwarding_proxy(store.region_with_leader.ver_id(), proxy_store_id),
+                    );
+                }
+            }
+            if let Some(leader) = store.successful_forced_leader_peer() {
+                let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
+            }
+            if let Some(validator) = visibility_validator {
+                crate::go::block_on(validator.check_visibility(snapshot_version))?;
+            }
+            Ok(DirectGet::Done(
+                (!response.not_found && !response.value.is_empty())
+                    .then(|| ValueEntry::new(response.value, response.commit_ts)),
+            ))
+    }
+}
+
 impl<PdC: PdClient> DirectGetResume<PdC> {
     /// client-go `KVSnapshot.get`'s loop from its first response on: the
     /// lock resolver and the region retry around the request, as
@@ -1729,6 +1807,97 @@ impl<PdC: PdClient> PointGet<PdC> {
                     .then(|| ValueEntry::new(response.value, response.commit_ts)),
             ))
         })
+    }
+
+    /// [`Self::run_entry_direct`] built for the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the region lookups return their cache hit
+    /// without suspending, the attempt is
+    /// [`Dispatch::execute_attempt_blocking`], and the rare steps (a PD
+    /// load, a forwarding proxy, a leader update, a visibility check) park
+    /// the goroutine on their futures.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_entry_direct_blocking(
+        rpc: Arc<PdC>,
+        keyspace: Keyspace,
+        keyspace_name: Option<&str>,
+        timestamp: &Timestamp,
+        rpc_interceptor: Option<&RpcInterceptorChain>,
+        runtime_stats: Option<&Arc<SnapshotRuntimeStats>>,
+        variables: &Variables,
+        resource_group_name: Option<&str>,
+        resource_control: Option<&ResourceGroupControllerHandle>,
+        ru_details: Option<&Arc<crate::RuDetails>>,
+        priority: Priority,
+        not_fill_cache: bool,
+        isolation_level: kvrpcpb::IsolationLevel,
+        task_id: u64,
+        resource_group_tag: Option<&Vec<u8>>,
+        resource_group_tagger: Option<&SnapshotResourceGroupTagger>,
+        transaction_resource_group_tagger: Option<&TransactionResourceGroupTagger>,
+        read_timeout: Option<Duration>,
+        read_timestamp_validator: Option<&Arc<dyn ReadTimestampValidator>>,
+        visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
+        read_replica_scope: &str,
+        replica_read_config: ReplicaReadConfig,
+        read_lock_context: &ReadLockContext,
+        request_source: &str,
+        key: Key,
+        need_commit_ts: bool,
+    ) -> DirectGetAttempt<PdC>
+    where
+        PdC: 'static,
+    {
+        let snapshot_version = timestamp.version();
+        let mut request = new_get_request(key, timestamp.clone());
+        request.need_commit_ts = need_commit_ts;
+        let resource_group_tag = apply_snapshot_resource_group_tag(
+            &mut request,
+            resource_group_tag,
+            transaction_resource_group_tagger,
+            resource_group_tagger,
+            SnapshotRequestType::Get,
+        );
+        let stale_read = replica_read_config.stale_read;
+        let txn_scope = if read_timestamp_validator.is_some() {
+            read_replica_scope.to_owned()
+        } else {
+            String::new()
+        };
+        let mut plan = plan_with_keyspace_name(
+            Arc::clone(&rpc),
+            keyspace,
+            keyspace_name,
+            rpc_interceptor.cloned(),
+            resource_group_name,
+            resource_control.cloned(),
+            ru_details.cloned(),
+            replica_read_config,
+            request,
+        );
+        plan.set_request_source(request_source.to_owned());
+        plan.set_priority(priority);
+        plan.set_not_fill_cache(not_fill_cache);
+        plan.set_isolation_level(isolation_level);
+        plan.set_task_id(task_id);
+        plan.set_resource_group_tag(resource_group_tag);
+        plan.set_snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT);
+        plan.set_validate_read_timestamp(
+            read_timestamp_validator.cloned(),
+            snapshot_version,
+            stale_read,
+            txn_scope,
+        );
+        // What the plan's layers set on the request before its first send.
+        let dispatch = plan.plan_mut();
+        dispatch.set_region_request_runtime_stats(
+            runtime_stats.map(|stats| stats.region_request_runtime_stats()),
+        );
+        let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
+        dispatch.set_read_lock_context(resolved_locks, committed_locks);
+        // client-go `sendReqState.next` stops a killed query before a send;
+        // the plan reports it.
+        let killed = killed_before_send(variables);
+        DirectGetAttempt { rpc, plan, hints, killed, visibility_validator, snapshot_version }
     }
 
     /// Builds the Get synchronously and returns the single boxed execution

@@ -90,6 +90,19 @@ impl<PdC: PdClient> UnionStore<PdC> {
         self.get_key(key.into()).await
     }
 
+    /// client-go `KVUnionStore.Get` on the caller's goroutine: the buffer,
+    /// then [`KvSnapshot::get_blocking`].
+    pub fn get_blocking(&self, key: impl Into<Key>) -> Result<Option<Value>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        if let Some(value) = self.buffered(&key)? {
+            return Ok(value);
+        }
+        Ok(self.snapshot.get_blocking(key, &[])?.map(|entry| entry.value))
+    }
+
     async fn get_key(&self, key: Key) -> Result<Option<Value>> {
         if let Some(value) = self.buffered(&key)? {
             return Ok(value);

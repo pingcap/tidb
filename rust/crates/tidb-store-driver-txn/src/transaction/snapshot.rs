@@ -234,9 +234,15 @@ impl<S: PdClient> TikvSnapshot<S> {
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
-        let value = self
-            .read(|store| store.get(key.to_vec()))
-            .map_err(TikvTxn::<S>::client_read_error)?;
+        // client-go's `KVSnapshot.Get` runs on the statement's goroutine:
+        // without a trace span to carry into the client, the synchronous Get
+        // parks the goroutine on the reply with no future around it.
+        let value = if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+            self.union.inner().get_blocking(key.to_vec())
+        } else {
+            self.read(|store| store.get(key.to_vec()))
+        }
+        .map_err(TikvTxn::<S>::client_read_error)?;
         // The store checks the read against its txn safe point after it
         // returns (client-go `KVSnapshot.Get`'s `CheckVisibility`).
         Ok(SnapshotGetResult {

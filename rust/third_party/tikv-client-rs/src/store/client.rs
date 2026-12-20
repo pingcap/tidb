@@ -1503,6 +1503,24 @@ pub trait KvClient {
         }
     }
 
+    /// client-go `Client.SendRequest` on the caller's goroutine (Part F of
+    /// the go-shaped hot path plan). The default waits for
+    /// [`Self::dispatch_patched`] under `ctx`; the TiKV transport queues a
+    /// batched request and parks on its reply.
+    fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        req: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>>
+    where
+        Self: Sync,
+    {
+        wait_for(ctx, ctx.scope(self.dispatch_patched(req, patch, timeout, forwarded_host)))
+    }
+
     /// Installs the source `ClientEventListener` for this concrete transport.
     /// Test/custom clients may retain the default no-op behavior.
     fn set_event_listener(&self, _listener: Arc<dyn ClientEventListener>) {}
@@ -2786,6 +2804,17 @@ impl KvClient for KvRpcClient {
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         self.dispatch_patched_inner(request, patch, timeout, forwarded_host).await
+    }
+
+    fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        KvRpcClient::send_request_blocking(self, ctx, request, patch, timeout, forwarded_host)
     }
 
     fn set_event_listener(&self, listener: Arc<dyn ClientEventListener>) {
