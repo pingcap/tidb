@@ -719,7 +719,7 @@ index 0000000..3af9ad4
 +    }
 +}
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..c9bc779 100644
+index 5be9b58..da38921 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -741,7 +741,7 @@ index 5be9b58..c9bc779 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -54,14 +54,606 @@ fn spawner() -> Option<&'static Spawner> {
+@@ -54,14 +54,620 @@ fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
  
@@ -855,8 +855,13 @@ index 5be9b58..c9bc779 100644
 +        Self { index: OnceLock::new(), _value: std::marker::PhantomData }
 +    }
 +
-+    /// Runs `f` on the calling goroutine's (else thread's) cell of this value.
-+    fn with_cell<R>(&'static self, f: impl FnOnce(&std::cell::RefCell<Option<T>>) -> R) -> R {
++    /// The calling goroutine's (else thread's) cell of this value, boxed in
++    /// its cells, which only grow and live as long as it does: valid for
++    /// the caller's call on that goroutine, also across a park (a goroutine
++    /// keeps its cells). Not inlined: the lookup stays out of its callers'
++    /// frames.
++    #[inline(never)]
++    fn cell(&'static self) -> *const std::cell::RefCell<Option<T>> {
 +        let index = *self
 +            .index
 +            .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -881,29 +886,28 @@ index 5be9b58..c9bc779 100644
 +            }),
 +            None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
 +        }
-+        // SAFETY: the cell is boxed in the calling goroutine's (or thread's)
-+        // cells, which only grow and live as long as it does; `f` runs on
-+        // that goroutine (a park keeps its cells), and the slot's own borrow
-+        // ended above, so `f` may reach other task-locals.
-+        f(unsafe { &*cell })
++        cell
 +    }
 +
 +    /// `tokio::task::LocalKey::try_with`.
 +    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
-+        self.with_cell(|cell| match cell.try_borrow() {
++        // SAFETY: see `cell`; the slot's borrow ended there, so `f` may
++        // reach other task-locals.
++        let cell = unsafe { &*self.cell() };
++        match cell.try_borrow() {
 +            Ok(value) => value.as_ref().map(f).ok_or(AccessError),
 +            Err(_) => Err(AccessError),
-+        })
++        }
 +    }
 +
 +    /// `tokio::task::LocalKey::sync_scope`: `run` sees `value`, also while
 +    /// its goroutine parks.
 +    pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
-+        self.with_cell(|cell| {
-+            let previous = enter(cell, Some(value));
-+            let _restore = Restore { cell, previous };
-+            run()
-+        })
++        // SAFETY: see `cell`.
++        let cell = unsafe { &*self.cell() };
++        let previous = enter(cell, Some(value));
++        let _restore = Restore { cell, previous };
++        run()
 +    }
 +
 +    /// `tokio::task::LocalKey::scope`: `future` sees `value` on each poll.
@@ -948,24 +952,34 @@ index 5be9b58..c9bc779 100644
 +
 +    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
 +        let this = self.project();
-+        let (key, slot, mut future) = (*this.key, this.slot, this.future);
-+        key.with_cell(|cell| {
-+            let previous = enter(cell, slot.take());
-+            let mut restore = Restore { cell, previous };
-+            let poll = future
-+                .as_mut()
-+                .as_pin_mut()
-+                .expect("`TaskLocalFuture` polled after completion")
-+                .poll(cx);
-+            if poll.is_ready() {
-+                future.set(None);
-+            }
-+            // Leave the scope: the value goes back to the future.
-+            *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
-+            std::mem::forget(restore);
-+            poll
-+        })
++        let (key, slot, future) = (*this.key, this.slot, this.future);
++        // SAFETY: see `TaskLocal::cell`.
++        let cell = unsafe { &*key.cell() };
++        let previous = enter(cell, slot.take());
++        let mut restore = Restore { cell, previous };
++        let poll = poll_scoped(future, cx);
++        // Leave the scope: the value goes back to the future.
++        *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
++        std::mem::forget(restore);
++        poll
 +    }
++}
++
++/// The scoped future's poll, dropping it in place once it completes. Its own
++/// frame: inlined into [`TaskLocalFuture::poll`], a large future's poll
++/// (a rollback's, ~30 KB) and the scope's frame did not share their slots,
++/// and the pair took ~54 KB of a goroutine's stack.
++#[inline(never)]
++fn poll_scoped<F: Future>(mut future: Pin<&mut Option<F>>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
++    let poll = future
++        .as_mut()
++        .as_pin_mut()
++        .expect("`TaskLocalFuture` polled after completion")
++        .poll(cx);
++    if poll.is_ready() {
++        future.set(None);
++    }
++    poll
 +}
 +
 +#[pin_project::pinned_drop]
@@ -977,16 +991,16 @@ index 5be9b58..c9bc779 100644
 +        }
 +        let (key, slot, mut future) = (*this.key, this.slot, this.future);
 +        // tokio drops an unfinished future inside its scope.
-+        key.with_cell(|cell| {
-+            let Ok(mut current) = cell.try_borrow_mut() else {
-+                future.set(None);
-+                return;
-+            };
-+            let previous = std::mem::replace(&mut *current, slot.take());
-+            drop(current);
-+            let _restore = Restore { cell, previous };
++        // SAFETY: see `TaskLocal::cell`.
++        let cell = unsafe { &*key.cell() };
++        let Ok(mut current) = cell.try_borrow_mut() else {
 +            future.set(None);
-+        });
++            return;
++        };
++        let previous = std::mem::replace(&mut *current, slot.take());
++        drop(current);
++        let _restore = Restore { cell, previous };
++        future.set(None);
 +    }
 +}
 +
@@ -1350,7 +1364,7 @@ index 5be9b58..c9bc779 100644
      }
  }
  
-@@ -72,13 +664,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +678,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -1385,7 +1399,7 @@ index 5be9b58..c9bc779 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +711,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +725,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -1395,7 +1409,7 @@ index 5be9b58..c9bc779 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -122,7 +734,7 @@ pub(crate) struct LocalExecutor;
+@@ -122,7 +748,7 @@ pub(crate) struct LocalExecutor;
  impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
      fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
          if let Err(future) = go_local(future) {
@@ -1404,7 +1418,7 @@ index 5be9b58..c9bc779 100644
          }
      }
  }
-@@ -143,33 +755,111 @@ impl LocalGoroutine {
+@@ -143,33 +769,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -1428,15 +1442,15 @@ index 5be9b58..c9bc779 100644
 +    shared: std::sync::Arc<GroupShared<T>>,
 +    /// Goroutines started and not yet collected.
 +    pending: usize,
++}
++
++struct GroupShared<T> {
++    aborted: std::sync::atomic::AtomicBool,
++    state: std::sync::Mutex<GroupState<T>>,
  }
  
 -impl<T> Future for Goroutine<T> {
 -    type Output = Option<T>;
-+struct GroupShared<T> {
-+    aborted: std::sync::atomic::AtomicBool,
-+    state: std::sync::Mutex<GroupState<T>>,
-+}
-+
 +struct GroupState<T> {
 +    /// Results in completion order; `None` for a goroutine that panicked.
 +    done: std::collections::VecDeque<Option<T>>,
@@ -1446,9 +1460,7 @@ index 5be9b58..c9bc779 100644
 +    /// (it then ends at once, dropping its work, as `Abortable` did).
 +    running: Vec<Option<std::task::Waker>>,
 +}
- 
--    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
--        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
++
 +impl<T> GroupShared<T> {
 +    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
 +        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1476,7 +1488,9 @@ index 5be9b58..c9bc779 100644
 +            collector.wake();
 +        }
 +    }
-+
+ 
+-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+-        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
 +    fn abort(&self) {
 +        let running = {
 +            let mut state = self.lock();
@@ -1531,7 +1545,7 @@ index 5be9b58..c9bc779 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +870,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +884,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -1582,7 +1596,7 @@ index 5be9b58..c9bc779 100644
              }
          }
      }
-@@ -198,9 +916,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +930,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -1617,7 +1631,7 @@ index 5be9b58..c9bc779 100644
          }
      }
  
-@@ -208,11 +948,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +962,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -1632,7 +1646,7 @@ index 5be9b58..c9bc779 100644
              }
          }
      }
-@@ -220,9 +958,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +972,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -1645,7 +1659,7 @@ index 5be9b58..c9bc779 100644
              }
          }
      }
-@@ -233,6 +971,8 @@ mod tests {
+@@ -233,6 +985,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -10701,7 +10715,7 @@ index 1226c19..bc5801d 100644
          }
      }
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 31fe043..44795cd 100644
+index 31fe043..8b3e438 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -686,7 +686,7 @@ type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
@@ -11994,7 +12008,7 @@ index 31fe043..44795cd 100644
          // client-go `KVTxn.Commit`'s deferred publication into
          // `CommitDetailCtxKey`: a retried commit only counts the retry.
          if let Some(slot) = commit_details {
-@@ -5280,175 +6070,568 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5280,175 +6070,593 @@ impl<PdC: PdClient> Transaction<PdC> {
          res
      }
  
@@ -12702,6 +12716,31 @@ index 31fe043..44795cd 100644
 +        Ok(())
 +    }
 +
++    /// client-go `KVTxn.Rollback` for a transaction with no committer: nothing
++    /// was prewritten, flushed or pessimistically locked, so Go closes it
++    /// without a request (`txn.committer == nil`). `None` when the rollback
++    /// has requests to send: [`Self::rollback`]. It ends a read-only
++    /// statement's transaction without building the committer's rollback
++    /// future.
++    pub fn rollback_without_committer(&mut self) -> Option<Result<()>> {
++        if self.prewritten || self.is_pipelined() || self.aggressive_locking.is_some() {
++            return None;
++        }
++        if matches!(self.options.kind, TransactionKind::Pessimistic(_))
++            && !self.buffer.pessimistic_lock_keys().is_empty()
++        {
++            return None;
++        }
++        if !self.transit_status(
++            |status| matches!(status, TransactionStatus::Active),
++            TransactionStatus::StartedRollback,
++        ) {
++            return Some(Err(crate::error::StaticError::InvalidTransaction.into()));
++        }
++        self.set_status(TransactionStatus::Rolledback);
++        Some(Ok(()))
++    }
++
 +    /// [`Self::rollback`] under its statement ctx. The future is built on the
 +    /// heap in this frame, so the common path keeps `rollback`'s own stack use.
 +    fn rollback_with_statement(
@@ -12709,7 +12748,7 @@ index 31fe043..44795cd 100644
          statement: crate::trace::TraceContext,
      ) -> futures::future::BoxFuture<'_, Result<()>> {
          Box::pin(crate::trace::with_trace_context(statement, self.rollback()))
-@@ -5526,7 +6709,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5526,7 +6734,7 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
      pub fn set_scope(&mut self, scope: impl Into<String>) {
@@ -12718,7 +12757,7 @@ index 31fe043..44795cd 100644
      }
  
      pub fn scope(&self) -> &str {
-@@ -5667,720 +6850,1556 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5667,720 +6875,1556 @@ impl<PdC: PdClient> Transaction<PdC> {
          &self.commit_settings.request_source
      }
  
@@ -14906,7 +14945,7 @@ index 31fe043..44795cd 100644
          &mut self,
          mut locks: Vec<(Key, kvrpcpb::Assertion)>,
          need_value: bool,
-@@ -6402,12 +8421,12 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6402,12 +8446,12 @@ impl<PdC: PdClient> Transaction<PdC> {
          // Go `twoPhaseCommitter.pessimisticLockMutations`.
          if self.commit_settings.session_id > 0 {
              if let Some(value) =
@@ -14921,7 +14960,7 @@ index 31fe043..44795cd 100644
                              "fail" => return Err(Error::StringError("injected failure at pessimistic lock".into())),
                              _ => {},
                          }
-@@ -6445,7 +8464,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6445,7 +8489,9 @@ impl<PdC: PdClient> Transaction<PdC> {
              existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
          let for_update_ts = match context.as_deref() {
              Some(context) => Timestamp::from_version(context.for_update_ts),
@@ -14932,7 +14971,7 @@ index 31fe043..44795cd 100644
          };
          let requested_wait_timeout = match context.as_deref_mut() {
              Some(context) => context.lock_wait_time(),
-@@ -6470,8 +8491,8 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6470,8 +8516,8 @@ impl<PdC: PdClient> Transaction<PdC> {
              },
          };
          // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
@@ -14943,7 +14982,7 @@ index 31fe043..44795cd 100644
              return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
          }
          let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
-@@ -6516,50 +8537,52 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6516,50 +8562,52 @@ impl<PdC: PdClient> Transaction<PdC> {
          if request.mutations.len()
              >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
          {
@@ -15019,7 +15058,7 @@ index 31fe043..44795cd 100644
              (located_shards.len() > 1)
                  .then(|| {
                      located_shards.iter().find_map(|((mutations, _), _)| {
-@@ -6578,22 +8601,22 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6578,22 +8626,22 @@ impl<PdC: PdClient> Transaction<PdC> {
  
          let output = if let Some(primary_mutations) = primary_batch {
              let context_ref = context.as_deref();
@@ -15047,7 +15086,7 @@ index 31fe043..44795cd 100644
                          let primary_keys = primary_mutations
                              .iter()
                              .map(|mutation| mutation.key.clone())
-@@ -6603,14 +8626,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6603,14 +8651,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                              .mutations
                              .retain(|mutation| !primary_keys.contains(&mutation.key));
                          match self
@@ -15065,7 +15104,7 @@ index 31fe043..44795cd 100644
                          {
                              Ok(mut secondary_output) => {
                                  primary_output.pairs.append(&mut secondary_output.pairs);
-@@ -6639,17 +8662,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6639,17 +8687,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                          }
                      }
                  }
@@ -15087,7 +15126,7 @@ index 31fe043..44795cd 100644
          };
  
          if output.is_err() && assigned_primary {
-@@ -6691,7 +8713,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6691,7 +8738,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                      || (max_execution_limits_wait && crate::error::is_lock_wait_timeout(error))
                  {
                      if let Ok(remaining) = deadline.duration_since(now) {
@@ -15096,7 +15135,7 @@ index 31fe043..44795cd 100644
                      }
                      return Err(crate::error::QueryInterruptedWithSignalError {
                          signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
-@@ -6728,19 +8750,19 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6728,19 +8775,19 @@ impl<PdC: PdClient> Transaction<PdC> {
              let definitive_single_key_failure = locks.len() == 1
                  && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
              if !is_shared_lock_upgrade && !definitive_single_key_failure {
@@ -15124,7 +15163,7 @@ index 31fe043..44795cd 100644
              }
              if let Some(deadlock) = deadlock {
                  Err(crate::error::DeadlockError {
-@@ -6824,7 +8846,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6824,7 +8871,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              let aggressive = self.aggressive_locking.is_some()
                  && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
              if any_locked {
@@ -15133,7 +15172,7 @@ index 31fe043..44795cd 100644
              }
              if aggressive && any_locked {
                  self.aggressive_locking_dirty = true;
-@@ -6924,7 +8946,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6924,7 +8971,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          if let Some(value) = crate::util::eval_failpoint_async("beforeAsyncPessimisticRollback", crate::util::FailpointValue).await.ok().flatten() {
              match value.as_string() {
                  Some("skip") => return Ok(()),
@@ -15142,7 +15181,7 @@ index 31fe043..44795cd 100644
                  _ => {},
              }
          }
-@@ -7065,7 +9087,13 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7065,7 +9112,13 @@ impl<PdC: PdClient> Transaction<PdC> {
          let control_for_task = heartbeat_control.clone();
          let status_for_task = status.clone();
          let start_ts_for_log = start_ts.version();
@@ -15157,7 +15196,7 @@ index 31fe043..44795cd 100644
              crate::async_util::Cancellation::default(),
              async move {
                  if let Some(pre) = lifecycle_hooks.pre {
-@@ -7074,7 +9102,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7074,7 +9127,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
                  let mut consecutive_failures = 0_u32;
                  loop {
@@ -15166,7 +15205,7 @@ index 31fe043..44795cd 100644
                      if control_for_task.current_generation() != generation {
                          break;
                      }
-@@ -7184,8 +9212,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7184,8 +9237,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                  }
                  control_for_task.clear_if_generation(generation);
              },
@@ -15180,7 +15219,7 @@ index 31fe043..44795cd 100644
          if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
              heartbeat_control.cancel();
          }
-@@ -7699,7 +9730,7 @@ pub struct TransactionOptions {
+@@ -7699,7 +9755,7 @@ pub struct TransactionOptions {
      /// Priority carried by read and write request contexts.
      priority: Priority,
      /// Transaction timestamp scope retained by commit timestamp allocation.
@@ -15189,7 +15228,7 @@ index 31fe043..44795cd 100644
      /// Optional caller-supplied start timestamp, matching root `tikv.WithStartTS`.
      start_timestamp: Option<Timestamp>,
      /// Optional pipelined transaction protocol.
-@@ -7779,7 +9810,7 @@ impl TransactionOptions {
+@@ -7779,7 +9835,7 @@ impl TransactionOptions {
              retry_options: RetryOptions::default_optimistic(),
              check_level: CheckLevel::Panic,
              priority: Priority::Normal,
@@ -15198,7 +15237,7 @@ index 31fe043..44795cd 100644
              start_timestamp: None,
              pipelined: PipelinedTxnOptions::default(),
              heartbeat_option: HeartbeatOption::Managed,
-@@ -7796,7 +9827,7 @@ impl TransactionOptions {
+@@ -7796,7 +9852,7 @@ impl TransactionOptions {
              retry_options: RetryOptions::default_pessimistic(),
              check_level: CheckLevel::Panic,
              priority: Priority::Normal,
@@ -15207,7 +15246,7 @@ index 31fe043..44795cd 100644
              start_timestamp: None,
              pipelined: PipelinedTxnOptions::default(),
              heartbeat_option: HeartbeatOption::Managed,
-@@ -7861,7 +9892,7 @@ impl TransactionOptions {
+@@ -7861,7 +9917,7 @@ impl TransactionOptions {
  
      #[must_use]
      pub fn scope(mut self, scope: impl Into<String>) -> TransactionOptions {
@@ -15216,7 +15255,7 @@ index 31fe043..44795cd 100644
          self
      }
  
-@@ -8416,7 +10447,11 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8416,7 +10472,11 @@ impl<PdC: PdClient> Committer<PdC> {
      /// A pipelined transaction's one committer detail (client-go keeps the
      /// `InitPipelinedMemDB` detail; `Commit` skips `initKeysAndMutations`).
      fn with_pipelined_commit_detail(mut self) -> Self {
@@ -15229,7 +15268,7 @@ index 31fe043..44795cd 100644
          self
      }
  
-@@ -8464,22 +10499,136 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8464,22 +10524,136 @@ impl<PdC: PdClient> Committer<PdC> {
                      "2PC pessimistic lock rollback finished"
                  ),
              }
@@ -15374,7 +15413,7 @@ index 31fe043..44795cd 100644
  
          if result.is_err() && !self.committed && !self.undetermined {
              if self.txn_file_chunks.is_empty() {
-@@ -8512,11 +10661,12 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8512,11 +10686,12 @@ impl<PdC: PdClient> Committer<PdC> {
                  let cancellation = self.lock_resolver_context.background_cancellation();
                  // Boxed: the txn-file path is cold, and inline its future is
                  // most of every commit's future.
@@ -15392,7 +15431,7 @@ index 31fe043..44795cd 100644
                  {
                      log::error!(error:% = error; "txn file: rollback on error failed");
                  }
-@@ -8546,9 +10696,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8546,9 +10721,8 @@ impl<PdC: PdClient> Committer<PdC> {
                      .ok()
                      .and_then(|timestamp| timestamp.as_ref())
                      .map_or(0, |timestamp| timestamp.version() as i64);
@@ -15404,7 +15443,7 @@ index 31fe043..44795cd 100644
              }
          }
  
-@@ -8562,7 +10711,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8562,7 +10736,7 @@ impl<PdC: PdClient> Committer<PdC> {
              };
              let error = result.as_ref().err().map(ToString::to_string);
              let info = TxnInfo {
@@ -15413,7 +15452,7 @@ index 31fe043..44795cd 100644
                  start_ts: self.start_version.version(),
                  commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
                  txn_commit_mode: commit_mode.to_owned(),
-@@ -8578,7 +10727,252 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8578,7 +10752,252 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
  
@@ -15667,7 +15706,7 @@ index 31fe043..44795cd 100644
          &mut self,
          discard_values: &mut Option<F>,
      ) -> Result<Option<Timestamp>>
-@@ -8600,26 +10994,27 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8600,26 +11019,27 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.pipelined.enable {
              self.options.async_commit = false;
              self.options.try_one_pc = false;
@@ -15704,7 +15743,7 @@ index 31fe043..44795cd 100644
                  )
              } else {
                  None
-@@ -8637,11 +11032,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8637,11 +11057,10 @@ impl<PdC: PdClient> Committer<PdC> {
          {
              let started = Instant::now();
              let latest = match &prewrite_owner {
@@ -15718,7 +15757,7 @@ index 31fe043..44795cd 100644
                  }
              }
              .version();
-@@ -8656,16 +11050,18 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8656,16 +11075,18 @@ impl<PdC: PdClient> Committer<PdC> {
          // Go `twoPhaseCommitter.execute`: after calculateMaxCommitTS, before prewrite starts.
          #[cfg(any(test, feature = "failpoints"))]
          if self.settings.session_id > 0 {
@@ -15740,7 +15779,7 @@ index 31fe043..44795cd 100644
                  let primary = self.primary_key.as_ref().unwrap().clone();
                  let binlog_prewrite = async move {
                      Some(
-@@ -8679,9 +11075,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8679,9 +11100,8 @@ impl<PdC: PdClient> Committer<PdC> {
                      binlog_prewrite
                  )
              })
@@ -15751,7 +15790,7 @@ index 31fe043..44795cd 100644
          };
          // client-go `commitDetail.PrewriteTime`.
          self.detail.lock().unwrap().prewrite_time = prewrite_started.elapsed();
-@@ -8694,7 +11089,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8694,7 +11114,9 @@ impl<PdC: PdClient> Committer<PdC> {
          let min_commit_ts = match prewrite_result {
              Ok(min_commit_ts) => min_commit_ts,
              Err(error) => {
@@ -15762,7 +15801,7 @@ index 31fe043..44795cd 100644
              }
          };
  
-@@ -8741,16 +11138,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8741,16 +11163,13 @@ impl<PdC: PdClient> Committer<PdC> {
              self.validate_commit_timestamp(&commit_timestamp)?;
              commit_timestamp
          } else if self.mutations.is_empty() {
@@ -15781,7 +15820,7 @@ index 31fe043..44795cd 100644
                  Ok(commit_ts) => commit_ts,
                  Err(e) => {
                      return if self.undetermined {
-@@ -8784,13 +11178,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8784,13 +11203,13 @@ impl<PdC: PdClient> Committer<PdC> {
          }
          // client-go `go func() { ... commitSecondaries }`.
          crate::go::go_detached(async move {
@@ -15797,7 +15836,7 @@ index 31fe043..44795cd 100644
                      if async_commit {
                          log::warn!(
                              sessionID = session_id,
-@@ -8894,7 +11288,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8894,7 +11313,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let secondary = self.clone().detached();
          let secondary_commit_timestamp = commit_timestamp.clone();
          let hooks = self.settings.lifecycle_hooks.clone();
@@ -15806,7 +15845,7 @@ index 31fe043..44795cd 100644
              secondary.lock_resolver_context.background_cancellation(),
              async move {
                  if let Some(pre) = hooks.pre {
-@@ -8954,7 +11348,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8954,7 +11373,7 @@ impl<PdC: PdClient> Committer<PdC> {
                      loop {
                          tokio::select! {
                              _ = cancellation.cancelled() => break,
@@ -15815,7 +15854,7 @@ index 31fe043..44795cd 100644
                          }
                          match committer.send_pipelined_heartbeat().await {
                              Ok(false) => consecutive_failures = 0,
-@@ -9025,9 +11419,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9025,9 +11444,9 @@ impl<PdC: PdClient> Committer<PdC> {
              );
              return Ok(true);
          }
@@ -15828,7 +15867,7 @@ index 31fe043..44795cd 100644
          let new_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
          log::info!(
              startTS = self.start_version.version(),
-@@ -9036,7 +11430,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9036,7 +11455,7 @@ impl<PdC: PdClient> Committer<PdC> {
              "send TxnHeartBeat"
          );
          let mut request = new_heart_beat_request(self.start_version.clone(), primary, new_ttl);
@@ -15837,7 +15876,7 @@ index 31fe043..44795cd 100644
          self.settings
              .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
          plan_with_keyspace_name(
-@@ -9425,7 +11819,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9425,7 +11844,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let status = kvrpcpb::TxnStatus {
              start_ts: self.start_version.version(),
              min_commit_ts: include_min_commit_ts
@@ -15846,7 +15885,7 @@ index 31fe043..44795cd 100644
                  .unwrap_or_default(),
              commit_ts: commit_version,
              rolled_back,
-@@ -9470,7 +11864,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9470,7 +11889,7 @@ impl<PdC: PdClient> Committer<PdC> {
                  }
              }
          };
@@ -15855,7 +15894,7 @@ index 31fe043..44795cd 100644
      }
  
      async fn finish_pipelined_locks(&self, commit_version: u64) -> Result<()> {
-@@ -9496,7 +11890,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9496,7 +11915,7 @@ impl<PdC: PdClient> Committer<PdC> {
              session = self.settings.session_id;
              "[pipelined dml] resolve flushed locks done"
          );
@@ -15864,7 +15903,7 @@ index 31fe043..44795cd 100644
          self.broadcast_pipelined_status(commit_version, true, rolled_back, false)
              .await;
          Ok(())
-@@ -9629,7 +12023,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9629,7 +12048,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let Some(controller) = self
              .resource_control
              .clone()
@@ -15873,7 +15912,7 @@ index 31fe043..44795cd 100644
          else {
              return Ok(None);
          };
-@@ -9791,7 +12185,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9791,7 +12210,7 @@ impl<PdC: PdClient> Committer<PdC> {
                      )
                      .await?;
                      if resolution.ms_before_expired > 0 {
@@ -15882,7 +15921,7 @@ index 31fe043..44795cd 100644
                              resolution.ms_before_expired as u64,
                          ))
                          .await;
-@@ -9805,7 +12199,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9805,7 +12224,7 @@ impl<PdC: PdClient> Committer<PdC> {
              let delay = backoff.next_delay_duration().ok_or_else(|| {
                  Error::StringError("txn file: pre-split retry exhausted".to_owned())
              })?;
@@ -15891,7 +15930,7 @@ index 31fe043..44795cd 100644
              pending = retry_keys;
          }
          Ok(())
-@@ -9873,7 +12267,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9873,7 +12292,7 @@ impl<PdC: PdClient> Committer<PdC> {
              let mut secondary = self.clone().detached();
              let secondary_chunks = chunks.clone();
              let hooks = self.settings.lifecycle_hooks.clone();
@@ -15900,7 +15939,7 @@ index 31fe043..44795cd 100644
                  secondary.lock_resolver_context.background_cancellation(),
                  async move {
                      let mut retry_backoff =
-@@ -10528,177 +12922,529 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10528,177 +12947,529 @@ impl<PdC: PdClient> Committer<PdC> {
                  attempts = attempts.saturating_add(1);
                  last = self.store_timestamp_with_retry(&mut backoffer).await?;
              }
@@ -16579,7 +16618,7 @@ index 31fe043..44795cd 100644
          &mut self,
          source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
      ) -> Result<Option<Timestamp>> {
-@@ -10715,7 +13461,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10715,7 +13486,7 @@ impl<PdC: PdClient> Committer<PdC> {
              lock_ttl = lock_ttl.max(safe_ttl);
          }
          // Go `actionPrewrite.handleSingleBatch` applies this after the async-commit TTL bound.
@@ -16588,7 +16627,7 @@ index 31fe043..44795cd 100644
              lock_ttl = 1;
          }
          let pessimistic_for_update_ts = match &self.options.kind {
-@@ -10766,7 +13512,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10766,7 +13537,7 @@ impl<PdC: PdClient> Committer<PdC> {
          request.use_async_commit = self.options.async_commit;
          request.try_one_pc = self.options.try_one_pc;
          let skip_assertion_check_from_prewrite =
@@ -16597,7 +16636,7 @@ index 31fe043..44795cd 100644
                  .ok()
                  .flatten()
                  .is_some();
-@@ -10864,6 +13610,153 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10864,6 +13635,153 @@ impl<PdC: PdClient> Committer<PdC> {
              }
              None => rpc_interceptor,
          };
@@ -16751,7 +16790,7 @@ index 31fe043..44795cd 100644
          let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
          let resource_group_tagger = self.settings.resource_group_tagger.clone();
          let mut plan = plan_with_keyspace_name(
-@@ -10909,84 +13802,23 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10909,84 +13827,23 @@ impl<PdC: PdClient> Committer<PdC> {
                  self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
                  matches!(self.options.kind, TransactionKind::Optimistic),
              );
@@ -16847,7 +16886,7 @@ index 31fe043..44795cd 100644
      }
  
      async fn prepare_primary_commit_timestamp(&self) -> Result<Timestamp> {
-@@ -11010,9 +13842,44 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11010,9 +13867,44 @@ impl<PdC: PdClient> Committer<PdC> {
                          if action == "fail" && !self.options.async_commit {
                              return Err(Error::StringError("injected failure before commit".to_owned()));
                          } else if action == "delay" {
@@ -16894,7 +16933,7 @@ index 31fe043..44795cd 100644
                          }
                      }
                  }
-@@ -11078,51 +13945,98 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11078,51 +13970,98 @@ impl<PdC: PdClient> Committer<PdC> {
          *retained_request = Some(req.clone());
          let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
          let tracked_undetermined = Arc::clone(&primary_undetermined);
@@ -17033,7 +17072,7 @@ index 31fe043..44795cd 100644
          let plan = plan_with_keyspace_name(
              self.rpc.clone(),
              self.keyspace,
-@@ -11141,34 +14055,68 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11141,34 +14080,68 @@ impl<PdC: PdClient> Committer<PdC> {
              self.keyspace,
              self.lock_resolver_context.clone(),
          );
@@ -17125,7 +17164,7 @@ index 31fe043..44795cd 100644
      }
  
      /// client-go `appendBatchMutationsBySize` over the primary key's region
-@@ -11304,6 +14252,79 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11304,6 +14277,79 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
  
@@ -17205,7 +17244,7 @@ index 31fe043..44795cd 100644
      /// client-go `twoPhaseCommitter.commitMutations` on the caller's ctx:
      /// the primary batch, retried with a fresh commit timestamp on
      /// `CommitTsExpired`. Secondaries are committed in the background on the
-@@ -11388,6 +14409,85 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11388,6 +14434,85 @@ impl<PdC: PdClient> Committer<PdC> {
          }
      }
  
@@ -17291,7 +17330,7 @@ index 31fe043..44795cd 100644
      /// This committer for work client-go runs on `store.Ctx()` or
      /// `context.Background()` rather than the caller's context: secondary
      /// commits, cleanup and pipelined resolution. client-go binds a
-@@ -11398,7 +14498,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11398,7 +14523,9 @@ impl<PdC: PdClient> Committer<PdC> {
          self
      }
  
@@ -17302,7 +17341,7 @@ index 31fe043..44795cd 100644
          // client-go uses store.Ctx() for secondary commits, including async commit.
          let committer = self.detached();
          let cancellation = committer.lock_resolver_context.background_cancellation();
-@@ -11409,133 +14511,139 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11409,133 +14536,139 @@ impl<PdC: PdClient> Committer<PdC> {
                  result = committer.commit_secondary_in_background(commit_version) => result,
              }
          })
@@ -17558,7 +17597,7 @@ index 31fe043..44795cd 100644
      }
  
      async fn execute_cleanup_request(
-@@ -19371,6 +22479,46 @@ mod tests {
+@@ -19371,6 +22504,46 @@ mod tests {
          txn.set_status(TransactionStatus::Rolledback);
      }
  
