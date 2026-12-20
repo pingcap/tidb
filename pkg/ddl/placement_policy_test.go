@@ -868,8 +868,8 @@ func TestAlterRangePlacementPolicy(t *testing.T) {
 	tk.MustExec("alter range meta placement policy fiveReplicas")
 	tk.MustQuery(`show placement;`).Sort().Check(testkit.Rows(
 		"POLICY fiveReplicas FOLLOWERS=4 NULL",
-		"RANGE "+globalBundleID+" FOLLOWERS=4 PENDING",
-		"RANGE "+metaBundleID+" FOLLOWERS=4 PENDING"))
+		"RANGE TiDB_GLOBAL FOLLOWERS=4 PENDING",
+		"RANGE TiDB_META FOLLOWERS=4 PENDING"))
 	bundle, err = infosync.GetRuleBundle(context.TODO(), metaBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))
@@ -879,8 +879,8 @@ func TestAlterRangePlacementPolicy(t *testing.T) {
 	tk.MustExec("alter placement policy fiveReplicas followers=4 SURVIVAL_PREFERENCES=\"[region]\"")
 	tk.MustQuery(`show placement;`).Sort().Check(testkit.Rows(
 		"POLICY fiveReplicas FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" NULL",
-		"RANGE "+globalBundleID+" FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING",
-		"RANGE "+metaBundleID+" FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING"))
+		"RANGE TiDB_GLOBAL FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING",
+		"RANGE TiDB_META FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING"))
 	bundle, err = infosync.GetRuleBundle(context.TODO(), globalBundleID)
 	require.NoError(t, err)
 	require.Equal(t, 1, len(bundle.Rules))

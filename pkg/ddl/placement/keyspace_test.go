@@ -49,6 +49,9 @@ func TestKeyspaceAwareBundleIDs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(100), id)
 
+	_, err = (&Bundle{ID: "TiDB_DDL_ksabc_100"}).ObjectID()
+	require.ErrorIs(t, err, ErrInvalidBundleIDFormat)
+
 	// Classic bundle IDs are still parsed, but are not visible to a NextGen
 	// keyspace. Bundles of another keyspace are hidden as well.
 	require.False(t, IsBundleForKeyspace(codec, "TiDB_DDL_100"))

@@ -287,7 +287,7 @@ func (e *ShowExec) fetchRangesPlacementPlocy(ctx context.Context) error {
 			if !ok {
 				return errors.Errorf("Policy with name '%s' not found", policyName)
 			}
-			e.appendRow([]any{"RANGE " + placement.RangeBundleID(tikvCodec, rangeBundleID), policy.PlacementSettings.String(), state.String()})
+			e.appendRow([]any{"RANGE " + rangeBundleID, policy.PlacementSettings.String(), state.String()})
 		}
 
 		return nil

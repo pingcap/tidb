@@ -2305,7 +2305,7 @@ func TestGCPlacementRules(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/gcworker/gcDeletePlacementRuleCounter"))
 	}()
 
-	bundleID := "TiDB_DDL_10"
+	bundleID := placement.GroupID(s.store.GetCodec(), 10)
 	bundle, err := placement.NewBundleFromOptions(&model.PlacementSettings{
 		PrimaryRegion: "r1",
 		Regions:       "r1, r2",
@@ -2722,7 +2722,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 			}
 			for _, id := range allIDs {
 				current := bundle.Clone()
-				current.ID = fmt.Sprintf("TiDB_DDL_%d", id)
+				current.ID = placement.GroupID(s.store.GetCodec(), id)
 				require.NoError(t, infosync.PutRuleBundles(context.Background(), []*placement.Bundle{current}))
 				require.NoError(t, infosync.ConfigureTiFlashPDForTable(id, 1, &[]string{}))
 			}
@@ -2733,7 +2733,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 			for _, id := range retiredIDs {
 				_, ok := gcPlacementRuleCache.Load(id)
 				require.True(t, ok)
-				got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", id))
+				got, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(s.store.GetCodec(), id))
 				require.NoError(t, err)
 				require.True(t, got.IsEmpty())
 				_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(id))
@@ -2744,7 +2744,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 				require.False(t, ok)
 				_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(id))
 				require.True(t, ok)
-				got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", id))
+				got, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(s.store.GetCodec(), id))
 				require.NoError(t, err)
 				require.False(t, got.IsEmpty())
 			}
@@ -2814,7 +2814,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 			require.NoError(t, err)
 			for _, id := range []int64{20, 30, 40, 50} {
 				current := bundle.Clone()
-				current.ID = fmt.Sprintf("TiDB_DDL_%d", id)
+				current.ID = placement.GroupID(s.store.GetCodec(), id)
 				require.NoError(t, infosync.PutRuleBundles(context.Background(), []*placement.Bundle{current}))
 				require.NoError(t, infosync.ConfigureTiFlashPDForTable(id, 1, &[]string{}))
 			}
@@ -2827,7 +2827,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 
 			_, ok := gcPlacementRuleCache.Load(int64(50))
 			require.True(t, ok)
-			got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", 50))
+			got, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(s.store.GetCodec(), 50))
 			require.NoError(t, err)
 			require.True(t, got.IsEmpty())
 			_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(50))
@@ -2838,7 +2838,7 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 				require.False(t, ok)
 				_, ok = tiflash.GetPlacementRule(infosync.MakeRuleID(id))
 				require.True(t, ok)
-				got, err := infosync.GetRuleBundle(context.Background(), fmt.Sprintf("TiDB_DDL_%d", id))
+				got, err := infosync.GetRuleBundle(context.Background(), placement.GroupID(s.store.GetCodec(), id))
 				require.NoError(t, err)
 				require.False(t, got.IsEmpty())
 			}

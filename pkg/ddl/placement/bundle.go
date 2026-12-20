@@ -614,6 +614,9 @@ func (b *Bundle) ObjectID() (int64, error) {
 		if idx <= 0 {
 			return 0, ErrInvalidBundleIDFormat
 		}
+		if _, err := strconv.ParseUint(rest[:idx], 10, 32); err != nil {
+			return 0, ErrInvalidBundleIDFormat
+		}
 		idPart = rest[idx+1:]
 	}
 	id, err := strconv.ParseInt(idPart, 10, 64)
