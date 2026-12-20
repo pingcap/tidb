@@ -3023,7 +3023,7 @@ index 99c6ecb..4d94852 100644
                  None => std::future::pending::<()>().await,
              }
 diff --git a/src/pd/resource_group/controller/global_controller.rs b/src/pd/resource_group/controller/global_controller.rs
-index 6c452be..c451f92 100644
+index 6c452be..b7bad85 100644
 --- a/src/pd/resource_group/controller/global_controller.rs
 +++ b/src/pd/resource_group/controller/global_controller.rs
 @@ -240,7 +240,7 @@ pub struct ResourceGroupsController {
@@ -3121,7 +3121,7 @@ index 6c452be..c451f92 100644
          let Ok(gc) = self
              .try_get_resource_group_controller(resource_group_name, false)
              .await
-@@ -1293,45 +1317,67 @@ impl ResourceGroupsController {
+@@ -1293,45 +1317,71 @@ impl ResourceGroupsController {
          resource_group_name: &str,
          request_resource: &str,
      ) -> bool {
@@ -3169,11 +3169,14 @@ index 6c452be..c451f92 100644
 +        // `None`: not cached; `Some(None)`: tombstoned.
 +        let own = self.with_group_controller(resource_group_name, |gc| {
 +            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-+                gc.with_meta(|meta| {
-+                    meta.background_settings.is_some().then(|| {
-+                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
++                // No settings: the default group decides, without a load.
++                gc.has_background_settings.load(Ordering::Acquire).then(|| {
++                    gc.with_meta(|meta| {
++                        meta.background_settings.is_some().then(|| {
++                            background_job_types_contain(meta.background_settings.as_ref(), request_resource)
++                        })
 +                    })
-+                })
++                }).flatten()
 +            })
 +        });
 +        match own {
@@ -3184,9 +3187,10 @@ index 6c452be..c451f92 100644
 +        }
 +        let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
 +            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-+                gc.with_meta(|meta| {
-+                    background_job_types_contain(meta.background_settings.as_ref(), request_resource)
-+                })
++                gc.has_background_settings.load(Ordering::Acquire)
++                    && gc.with_meta(|meta| {
++                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
++                    })
 +            })
 +        });
 +        match default {
@@ -3216,10 +3220,10 @@ index 6c452be..c451f92 100644
  
      /// The meta setting of the given resource group.
 diff --git a/src/pd/resource_group/controller/global_controller_tests.rs b/src/pd/resource_group/controller/global_controller_tests.rs
-index 0774268..c483585 100644
+index 0774268..8d21a41 100644
 --- a/src/pd/resource_group/controller/global_controller_tests.rs
 +++ b/src/pd/resource_group/controller/global_controller_tests.rs
-@@ -952,3 +952,41 @@ async fn interceptor_settles_through_go_on_response() {
+@@ -952,3 +952,60 @@ async fn interceptor_settles_through_go_on_response() {
          .unwrap();
      assert_eq!(settled.wait_duration, Duration::ZERO);
  }
@@ -3260,9 +3264,28 @@ index 0774268..c483585 100644
 +    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
 +    // Not cached: false (and the fetch starts).
 +    assert!(!controller.is_background_request_cached("not-cached", "internal_br"));
++    // Changed metadata is read again: a default without settings decides
++    // false, and settings added to a group decide for it.
++    controller
++        .load_group_controller(DEFAULT_RESOURCE_GROUP_NAME)
++        .unwrap()
++        .modify_meta(Arc::new(ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0)));
++    assert!(!controller.is_background_request_cached("plain", "internal_br"));
++    let mut plain_now = ru_group("plain", 1000000, 0);
++    plain_now.background_settings = Some(BackgroundSettings {
++        job_types: vec!["ddl".to_owned()],
++        ..BackgroundSettings::default()
++    });
++    controller.load_group_controller("plain").unwrap().modify_meta(Arc::new(plain_now));
++    assert!(controller.is_background_request_cached("plain", "internal_ddl"));
++    controller
++        .load_group_controller("plain")
++        .unwrap()
++        .modify_meta(Arc::new(ru_group("plain", 1000000, 0)));
++    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
 +}
 diff --git a/src/pd/resource_group/controller/group_controller.rs b/src/pd/resource_group/controller/group_controller.rs
-index db1995f..efa8f48 100644
+index db1995f..7299f79 100644
 --- a/src/pd/resource_group/controller/group_controller.rs
 +++ b/src/pd/resource_group/controller/group_controller.rs
 @@ -5,7 +5,7 @@
@@ -3274,7 +3297,7 @@ index db1995f..efa8f48 100644
  
  // Go `groupCostController.mu` is a `sync.Mutex`, which spins before it
  // parks: every request of a group takes it, and a pthread mutex sends each
-@@ -54,7 +54,10 @@ pub(crate) struct GroupCostController {
+@@ -54,7 +54,14 @@ pub(crate) struct GroupCostController {
      pub(crate) mode: i32,
      pub(crate) main_cfg: Arc<RUConfig>,
      // Meta info.
@@ -3283,19 +3306,24 @@ index db1995f..efa8f48 100644
 +    /// load writes no line the other readers share (a read lock and an `Arc`
 +    /// clone each wrote two).
 +    pub(crate) meta: arc_swap::ArcSwap<ResourceGroup>,
++    /// Whether [`Self::meta`] has `background_settings`, kept beside it as
++    /// [`Self::priority`] is: every request asks whether it is a background
++    /// one, and most groups have none to look at.
++    pub(crate) has_background_settings: AtomicBool,
      pub(crate) priority: std::sync::atomic::AtomicU32,
  
      // Used by the token limiter.
-@@ -299,7 +302,7 @@ pub(crate) fn new_group_cost_controller(
+@@ -299,7 +306,8 @@ pub(crate) fn new_group_cost_controller(
          ],
          main_cfg,
          priority: std::sync::atomic::AtomicU32::new(group.priority),
 -        meta: RwLock::new(group),
++        has_background_settings: AtomicBool::new(group.background_settings.is_some()),
 +        meta: arc_swap::ArcSwap::new(group),
          metrics,
          mu: Mutex::new(GroupCostMu::default()),
          burstable: AtomicBool::new(burstable),
-@@ -467,7 +470,7 @@ impl GroupCostController {
+@@ -467,7 +475,7 @@ impl GroupCostController {
              }
          };
          tokio::select! {
@@ -3304,7 +3332,7 @@ index db1995f..efa8f48 100644
                  let cancel_ch = {
                      let mut notify = lock(&counter.notify);
                      let same_cancel = notify
-@@ -676,12 +679,17 @@ impl GroupCostController {
+@@ -676,12 +684,18 @@ impl GroupCostController {
      }
  
      pub(crate) fn get_meta(&self) -> Arc<ResourceGroup> {
@@ -3320,11 +3348,12 @@ index db1995f..efa8f48 100644
      pub(crate) fn modify_meta(&self, new_meta: Arc<ResourceGroup>) {
          self.priority.store(new_meta.priority, Ordering::Release);
 -        *self.meta.write().unwrap_or_else(|e| e.into_inner()) = new_meta;
++        self.has_background_settings.store(new_meta.background_settings.is_some(), Ordering::Release);
 +        self.meta.store(new_meta);
      }
  
      fn calc_request(&self, run: &GroupRunState, counter: &TokenCounter) -> f64 {
-@@ -759,7 +767,7 @@ impl GroupCostController {
+@@ -759,7 +773,7 @@ impl GroupCostController {
                      return (d, Err(error.into()));
                  }
                  _ = reconfigured_ch.cancelled() => {}
@@ -3333,7 +3362,7 @@ index db1995f..efa8f48 100644
              }
              *wait_duration += wait_start.elapsed();
          }
-@@ -903,7 +911,7 @@ impl GroupCostController {
+@@ -903,7 +917,7 @@ impl GroupCostController {
              penalty
          };
  
@@ -5679,7 +5708,7 @@ index 1a48555..5088d25 100644
      #[test]
      fn pd_batch_adapter_uses_go_collector_and_exact_buckets() {
 diff --git a/src/store/batch.rs b/src/store/batch.rs
-index e39d368..a1fe98f 100644
+index e39d368..9db1699 100644
 --- a/src/store/batch.rs
 +++ b/src/store/batch.rs
 @@ -18,7 +18,6 @@ use crate::proto::tikvpb;
@@ -6385,7 +6414,7 @@ index e39d368..a1fe98f 100644
          let worker = BatchCommandsWorker {
              sender,
 -            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
-+            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
++            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
              dispatcher,
          };
  
@@ -6403,7 +6432,7 @@ index e39d368..a1fe98f 100644
          let worker = BatchCommandsWorker {
              sender,
 -            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
-+            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
++            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
              dispatcher,
          };
  
@@ -6520,7 +6549,7 @@ index e39d368..a1fe98f 100644
              ready: Arc::new(tokio::sync::Notify::new()),
              cancellation,
 -            supervisor: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
-+            supervisor: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
++            supervisor: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
          };
          let mut builder = BatchCommandsBuilder::new();
          let mut submission = builder.push(empty(1), 0, "");

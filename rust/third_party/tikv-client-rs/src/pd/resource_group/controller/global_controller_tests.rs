@@ -989,4 +989,23 @@ async fn cached_background_requests_follow_the_group_then_the_default() {
     assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
     // Not cached: false (and the fetch starts).
     assert!(!controller.is_background_request_cached("not-cached", "internal_br"));
+    // Changed metadata is read again: a default without settings decides
+    // false, and settings added to a group decide for it.
+    controller
+        .load_group_controller(DEFAULT_RESOURCE_GROUP_NAME)
+        .unwrap()
+        .modify_meta(Arc::new(ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0)));
+    assert!(!controller.is_background_request_cached("plain", "internal_br"));
+    let mut plain_now = ru_group("plain", 1000000, 0);
+    plain_now.background_settings = Some(BackgroundSettings {
+        job_types: vec!["ddl".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    controller.load_group_controller("plain").unwrap().modify_meta(Arc::new(plain_now));
+    assert!(controller.is_background_request_cached("plain", "internal_ddl"));
+    controller
+        .load_group_controller("plain")
+        .unwrap()
+        .modify_meta(Arc::new(ru_group("plain", 1000000, 0)));
+    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
 }

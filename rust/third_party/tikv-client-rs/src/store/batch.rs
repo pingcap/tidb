@@ -3996,7 +3996,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -4038,7 +4038,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -5258,7 +5258,7 @@ mod tests {
             outbound_ready: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(tokio::sync::Notify::new()),
             cancellation,
-            supervisor: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+            supervisor: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
         };
         let mut builder = BatchCommandsBuilder::new();
         let mut submission = builder.push(empty(1), 0, "");

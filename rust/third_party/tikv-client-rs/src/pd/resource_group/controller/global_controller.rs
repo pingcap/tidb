@@ -1339,11 +1339,14 @@ impl ResourceGroupsController {
         // `None`: not cached; `Some(None)`: tombstoned.
         let own = self.with_group_controller(resource_group_name, |gc| {
             (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-                gc.with_meta(|meta| {
-                    meta.background_settings.is_some().then(|| {
-                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                // No settings: the default group decides, without a load.
+                gc.has_background_settings.load(Ordering::Acquire).then(|| {
+                    gc.with_meta(|meta| {
+                        meta.background_settings.is_some().then(|| {
+                            background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                        })
                     })
-                })
+                }).flatten()
             })
         });
         match own {
@@ -1354,9 +1357,10 @@ impl ResourceGroupsController {
         }
         let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
             (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-                gc.with_meta(|meta| {
-                    background_job_types_contain(meta.background_settings.as_ref(), request_resource)
-                })
+                gc.has_background_settings.load(Ordering::Acquire)
+                    && gc.with_meta(|meta| {
+                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                    })
             })
         });
         match default {
