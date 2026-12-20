@@ -749,7 +749,7 @@ func getPlanCostVer24PhysicalHashAgg(pp base.PhysicalPlan, taskType property.Tas
 }
 
 // getPlanCostVer24PhysicalMergeJoin returns the plan-cost of this sub-plan, which is:
-// plan-cost = left-child-cost + right-child-cost + filter-cost + group-cost
+// plan-cost = left-child-cost + right-child-cost + filter-cost + compare-cost
 func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.TaskType, option *costusage.PlanCostOption, _ ...bool) (costusage.CostVer2, error) {
 	p := pp.(*physicalop.PhysicalMergeJoin)
 	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
@@ -763,8 +763,18 @@ func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.T
 	filterCost := costusage.SumCostVer2(filterCostVer2(option, leftRows, p.LeftConditions, cpuFactor),
 		filterCostVer2(option, rightRows, p.RightConditions, cpuFactor),
 		filterCostVer2(option, leftRows+rightRows, p.OtherConditions, cpuFactor)) // OtherConditions are applied to both sides
-	groupCost := costusage.SumCostVer2(groupCostVer2(option, leftRows, expression.Column2Exprs(p.LeftJoinKeys), cpuFactor),
-		groupCostVer2(option, rightRows, expression.Column2Exprs(p.RightJoinKeys), cpuFactor))
+	// A merge join compares the join keys of the rows of both inputs on a single thread. The keys are
+	// columns, which groupCostVer2 counts as nearly free, so a row of a merge join was costed about 40
+	// times cheaper than a row probed by a hash join with 5 workers. mergeJoinCompareRatio is measured:
+	// with it a merge join that reads all of a large input costs the same as the index join or hash join
+	// that takes the same time.
+	const mergeJoinCompareRatio = 0.5
+	numKeys := max(1, float64(len(p.LeftJoinKeys)))
+	groupCost := costusage.NewCostVer2(option, cpuFactor,
+		(leftRows+rightRows)*numKeys*mergeJoinCompareRatio*cpuFactor.Value,
+		func() string {
+			return fmt.Sprintf("compare((%v+%v)*keys(%v)*%v*%v)", leftRows, rightRows, numKeys, mergeJoinCompareRatio, cpuFactor)
+		})
 
 	leftChildCost, err := p.Children()[0].GetPlanCostVer2(taskType, option)
 	if err != nil {

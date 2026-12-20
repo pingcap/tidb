@@ -83,11 +83,11 @@
       {
         "SQL": "select * from foo join bar on foo.a=bar.a where rand() > 0.5;",
         "Plan": [
-          "MergeJoin root  inner join, left key:test.foo.a, right key:test.bar.a, other cond:gt(rand(), 0.5)",
+          "HashJoin root  inner join, equal:[eq(test.foo.a, test.bar.a)], other cond:gt(rand(), 0.5)",
           "├─TableReader(Build) root  data:TableFullScan",
-          "│ └─TableFullScan cop[tikv] table:bar keep order:true, stats:pseudo",
+          "│ └─TableFullScan cop[tikv] table:bar keep order:false, stats:pseudo",
           "└─TableReader(Probe) root  data:TableFullScan",
-          "  └─TableFullScan cop[tikv] table:foo keep order:true, stats:pseudo"
+          "  └─TableFullScan cop[tikv] table:foo keep order:false, stats:pseudo"
         ],
         "Result": null,
         "Warning": null
@@ -95,13 +95,13 @@
       {
         "SQL": "select * from foo join bar on foo.a=bar.a where foo.a = rand();",
         "Plan": [
-          "MergeJoin root  inner join, left key:test.foo.a, right key:test.bar.a, other cond:eq(Column, Column)",
+          "HashJoin root  inner join, equal:[eq(test.foo.a, test.bar.a)], other cond:eq(Column, Column)",
           "├─Projection(Build) root  test.bar.a, test.bar.b, test.bar.c, rand()->Column",
           "│ └─TableReader root  data:TableFullScan",
-          "│   └─TableFullScan cop[tikv] table:bar keep order:true, stats:pseudo",
+          "│   └─TableFullScan cop[tikv] table:bar keep order:false, stats:pseudo",
           "└─Projection(Probe) root  test.foo.a, test.foo.b, test.foo.c, cast(test.foo.a, double BINARY)->Column",
           "  └─TableReader root  data:TableFullScan",
-          "    └─TableFullScan cop[tikv] table:foo keep order:true, stats:pseudo"
+          "    └─TableFullScan cop[tikv] table:foo keep order:false, stats:pseudo"
         ],
         "Result": null,
         "Warning": [

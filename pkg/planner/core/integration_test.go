@@ -1276,9 +1276,7 @@ func TestHypoIndexHint(t *testing.T) {
 		testKit.MustHavePlan(`select a from t1 where a=1 and b=1 and c<1`, "TableFullScan")
 		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_a, a, b, c) */ a from t1 where a=1 and b=1 and c<1`, "IndexRangeScan")
 		testKit.MustHavePlan(`select 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "─HashJoin")
-		// Without the hypothetical index on t2 there is no index join to choose, see the plan above.
-		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "MergeJoin")
-		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b), INL_HASH_JOIN(t2) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "IndexHashJoin")
+		testKit.MustHavePlan(`select /*+ HYPO_INDEX(t1, idx_ab, a, b), HYPO_INDEX(t2, idx_b, b) */ 1 from t1, t2 where t1.a=1 and t1.b=t2.b`, "IndexHashJoin")
 
 		// Expression hypothetical indexes must keep their hidden columns for planning.
 		testKit.MustExec("insert into t1 values (41, 41, 44)")
@@ -3309,10 +3307,10 @@ func testIndexJoinSeekCostPerLookup(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set cte_max_recursion_depth = 20000")
-	tk.MustExec("create table outer_t (id int primary key, flag int, key(flag))")
+	tk.MustExec("create table outer_t (id int primary key, flag int, flag2 int, key(flag), key(flag2))")
 	tk.MustExec("create table inner_t (k int, id int, v int, primary key(k, id) clustered)")
 	tk.MustExec(`insert into outer_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
-		select n, n % 100 from cte`)
+		select n, n % 50, n % 100 from cte`)
 	tk.MustExec(`insert into inner_t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
 		select n % 2, n, n from cte`)
 	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
@@ -3336,9 +3334,13 @@ func testIndexJoinSeekCostPerLookup(t *testing.T) {
 	name, cost := joinOf(fmt.Sprintf("select /*+ inl_join(i) */ "+query, 1))
 	require.Contains(t, name, "IndexJoin")
 	require.Contains(t, cost, "seeking(")
-	// 200 lookups against the 10000 rows of the inner range: one scan is cheaper.
+	// 400 lookups against the 10000 rows of the inner range: one scan is cheaper.
 	name, _ = joinOf(fmt.Sprintf("select "+query, 1))
 	require.NotContains(t, name, "Index")
+	// 200 lookups, with both inputs in the order of the join key: a merge join needs no sort, but it
+	// reads and compares all 10000 rows of the inner range, which takes longer than the lookups.
+	name, _ = joinOf("select count(*) from outer_t o join inner_t i on i.k = 1 and i.id = o.id where o.flag2 = 1")
+	require.Contains(t, name, "Index")
 	// A few lookups stay an index join.
 	name, _ = joinOf("select count(*) from few_t o join inner_t i on i.k = 1 and i.id = o.id")
 	require.Contains(t, name, "Index")

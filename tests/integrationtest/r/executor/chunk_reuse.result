@@ -77,12 +77,11 @@ select @@last_sql_use_alloc;
 0
 explain format='plan_tree' select t1.id1 from t1,t2 where t1.id2 > '1'and t1.id1 = t2.id1;
 id	task	access object	operator info
-MergeJoin	root		inner join, left key:executor__chunk_reuse.t1.id1, right key:executor__chunk_reuse.t2.id1
-├─TableReader(Build)	root		data:TableFullScan
-│ └─TableFullScan	cop[tikv]	table:t2	keep order:true, stats:pseudo
-└─TableReader(Probe)	root		data:Selection
-  └─Selection	cop[tikv]		gt(executor__chunk_reuse.t1.id2, "1")
-    └─TableFullScan	cop[tikv]	table:t1	keep order:true, stats:pseudo
+HashJoin	root		inner join, equal:[eq(executor__chunk_reuse.t1.id1, executor__chunk_reuse.t2.id1)]
+├─IndexReader(Build)	root		index:IndexRangeScan
+│ └─IndexRangeScan	cop[tikv]	table:t1, index:id2(id2)	range:("1",+inf], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexFullScan
+  └─IndexFullScan	cop[tikv]	table:t2, index:id2(id2)	keep order:false, stats:pseudo
 select t1.id1 from t1,t2 where t1.id2 > '1' and t1.id1 = t2.id1;
 id1
 2
