@@ -13457,8 +13457,7 @@ impl<PdC: PdClient> Committer<PdC> {
             }
             None => rpc_interceptor,
         };
-        let response_result = crate::go::block_on(self
-            .prewrite_send(request, rpc_interceptor, source_retry_owner));
+        let response_result = self.prewrite_send_blocking(request, rpc_interceptor, source_retry_owner);
         let response = match response_result {
             Ok(response) => response,
             Err(error) => {
@@ -13594,6 +13593,78 @@ impl<PdC: PdClient> Committer<PdC> {
                     .plan()
                     .execute_once(),
             ))
+        }
+    }
+
+    /// [`Self::prewrite_send`] run on the caller's goroutine (Part F).
+    #[inline(never)]
+    fn prewrite_send_blocking(
+        &self,
+        request: kvrpcpb::PrewriteRequest,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<Vec<kvrpcpb::PrewriteResponse>> {
+        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+        let resource_group_tagger = self.settings.resource_group_tagger.clone();
+        let mut plan = plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            rpc_interceptor,
+            self.resource_group_name.as_deref(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            request,
+        );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context_and_pessimistic_region(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+                None,
+            )
+            .prewrite_lock_conflict(
+                self.start_version.version(),
+                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
+                matches!(self.options.kind, TransactionKind::Optimistic),
+            );
+        if let Some(owner) = source_retry_owner {
+            plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once_blocking()
+        } else {
+            plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once_blocking()
         }
     }
 
@@ -13780,6 +13851,106 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(commit_version)
     }
 
+    /// [`Self::commit_primary_at_version`] on the caller's goroutine (Part F).
+    fn commit_primary_at_version_blocking<F>(
+        &mut self,
+        commit_version: Timestamp,
+        discard_values: &mut Option<F>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+        retained_request: &mut Option<kvrpcpb::CommitRequest>,
+    ) -> Result<Timestamp>
+    where
+        F: FnOnce() + Send,
+    {
+        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
+        if let Some(discard_values) = discard_values.take() {
+            discard_values();
+        }
+        let req = match retained_request.take() {
+            Some(mut request) => {
+                // CommitTsExpired retries mutate only CommitVersion on the
+                // request that was already decorated for this physical batch.
+                // In particular, a dynamic tagger is not called again and any
+                // other request edits it made remain intact.
+                request.commit_version = commit_version.version();
+                request
+            }
+            None => {
+                self.primary_commit_batch = crate::go::block_on(self.primary_commit_batch(&primary_key))?;
+                let mut request = new_commit_request(
+                    self.primary_commit_batch.iter().cloned(),
+                    self.start_version.clone(),
+                    commit_version.clone(),
+                );
+                request.primary_key = primary_key.into();
+                request.commit_role = kvrpcpb::CommitRole::Primary as i32;
+                self.attach_resource_group_name(&mut request);
+                self.settings
+                    .apply_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+                request
+            }
+        };
+        *retained_request = Some(req.clone());
+        let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
+        let tracked_undetermined = Arc::clone(&primary_undetermined);
+        let ambiguity_interceptor = crate::interceptor::new_rpc_interceptor(
+            "tikv-client-transaction-primary-ambiguity",
+            move |_, request, next| {
+                let tracks_primary = request
+                    .as_any()
+                    .downcast_ref::<kvrpcpb::CommitRequest>()
+                    .is_some();
+                let tracked_undetermined = Arc::clone(&tracked_undetermined);
+                Box::pin(async move {
+                    let result = next().await;
+                    if tracks_primary {
+                        match &result {
+                            Err(error) if is_transaction_transport_error(error) => {
+                                tracked_undetermined.store(true, atomic::Ordering::SeqCst);
+                            }
+                            Ok(response) => {
+                                if let Some(response) =
+                                    response.downcast_ref::<kvrpcpb::CommitResponse>()
+                                {
+                                    if response
+                                        .region_error
+                                        .as_ref()
+                                        .is_some_and(|error| error.undetermined_result.is_some())
+                                    {
+                                        tracked_undetermined.store(true, atomic::Ordering::SeqCst);
+                                    } else if response.region_error.is_none() {
+                                        // A response evaluated by TiKV is definitive even
+                                        // when it carries a key error such as CommitTsExpired.
+                                        tracked_undetermined.store(false, atomic::Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    result
+                })
+                    as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
+            },
+        );
+        let mut rpc_interceptor = RpcInterceptorChain::new();
+        rpc_interceptor.link(ambiguity_interceptor);
+        if let Some(existing) = self.rpc_interceptor.clone() {
+            rpc_interceptor.link(Arc::new(existing));
+        }
+        let result = self
+            .commit_primary_send_blocking(req, rpc_interceptor, source_retry_owner);
+        self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
+        if let Err(error) = &result {
+            if has_undetermined_region_error(error) {
+                self.undetermined = true;
+            }
+        }
+        result?;
+
+        Ok(commit_version)
+    }
+
     /// The primary commit's request plan and its first execution, built in
     /// a frame of their own (see [`Self::prewrite_send`]).
     #[inline(never)]
@@ -13825,6 +13996,49 @@ impl<PdC: PdClient> Committer<PdC> {
                     .plan()
                     .execute_once(),
             ))
+        }
+    }
+
+    /// [`Self::commit_primary_send`] run on the caller's goroutine (Part F).
+    #[inline(never)]
+    fn commit_primary_send_blocking(
+        &self,
+        req: kvrpcpb::CommitRequest,
+        rpc_interceptor: RpcInterceptorChain,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<Vec<Result<kvrpcpb::CommitResponse>>> {
+        let plan = plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            Some(rpc_interceptor),
+            self.resource_group_name.as_deref(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            req,
+        )
+        .priority(self.options.priority)
+        .resolve_lock_with_context(
+            self.start_version.clone(),
+            self.options.retry_options.lock_backoff.clone(),
+            self.keyspace,
+            self.lock_resolver_context.clone(),
+        );
+        if let Some(owner) = source_retry_owner {
+            plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
+                    .extract_error()
+                    .plan()
+                    .execute_once_blocking()
+        } else {
+            plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .extract_error()
+                    .plan()
+                    .execute_once_blocking()
         }
     }
 
@@ -14133,14 +14347,12 @@ impl<PdC: PdClient> Committer<PdC> {
     {
         let mut retained_request = None;
         loop {
-            match crate::go::block_on(self
-                .commit_primary_at_version(
-                    commit_version.clone(),
-                    discard_values,
-                    source_retry_owner.clone(),
-                    &mut retained_request,
-                ))
-            {
+            match self.commit_primary_at_version_blocking(
+                commit_version.clone(),
+                discard_values,
+                source_retry_owner.clone(),
+                &mut retained_request,
+            ) {
                 Ok(commit_version) => return Ok(commit_version),
                 Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
                     Some(Error::KeyError(key_err)) => {

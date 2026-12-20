@@ -377,13 +377,13 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
 /// down: lower one when a change lowers its statement's use.
 ///
 /// Measured 2026-12-21 on a goroutine, as connections run (the synchronous
-/// client-go stack: the writes fell from ~120 to ~92 KB), on aarch64 macOS
-/// under the gate profile (44.4, 137.3, 140.8, 93.7, 93.7, 153.5, 92.0, 43.7
-/// and 91.2 KB), with ~3% of room for the NextGen build (the three that did
+/// client-go stack and request plans: the writes fell from ~120 to ~73-89
+/// KB), on aarch64 macOS under the gate profile (44.4, 137.3, 140.8, 74.9,
+/// 74.9, 153.5, 88.8, 43.7 and 72.4 KB), with ~3% of room for the NextGen build (the three that did
 /// not fall keep their earlier budgets). Frame layout is the compiler's for
 /// one target, so other targets only print.
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [45_800, 151_000, 151_000, 96_600, 96_600, 158_100, 94_800, 45_000, 94_000]
+    [45_800, 151_000, 151_000, 77_200, 77_200, 158_100, 91_500, 45_000, 74_600]
 } else {
     [usize::MAX; 9]
 };

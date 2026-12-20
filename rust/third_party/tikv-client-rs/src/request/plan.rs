@@ -83,6 +83,14 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         self.execute()
     }
 
+    /// [`Self::execute_attempt`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan). The default waits for the async attempt
+    /// under `ctx`'s scopes; plans on the hot path send synchronously.
+    #[doc(hidden)]
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        crate::go::block_on(ctx.scope(self.execute_attempt()))
+    }
+
     /// [`Self::execute_attempt`] from the point where the request's own
     /// first send has answered with `first`: what the plan's layers do with
     /// a response (resolve the locks it reports and send again). `hints` are
@@ -510,6 +518,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             }
             result
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        Dispatch::execute_attempt_blocking(self, ctx)
     }
 
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
@@ -2325,6 +2337,280 @@ where
         }
     }
 
+    /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
+    /// `handleSingleBatch` per shard, its first send synchronous; every
+    /// other wait parks the goroutine on its future.
+    #[allow(clippy::too_many_arguments)]
+    fn single_plan_handler_blocking(
+        pd_client: &Arc<PdC>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        permits: Option<&Arc<Semaphore>>,
+        concurrency: usize,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        snapshot_async_batch_get: bool,
+        relocated_from: Option<crate::region::RegionVerId>,
+    ) -> Result<<Self as Plan>::Result> {
+        let mut shards = crate::go::block_on(current_plan.take_shards(pd_client).collect::<Vec<_>>());
+        // client-go `doActionOnGroupMutations` on the request's grouping. A
+        // region error's `batch.relocate` retries a batch whose first key
+        // stays in the same region in place, and otherwise runs the action on
+        // the batch's keys again, regrouping them.
+        if shards.len() == 1 {
+            if let Ok((_, region)) = &shards[0] {
+                if relocated_from
+                    .as_ref()
+                    .is_none_or(|previous| region.ver_id() != *previous)
+                {
+                    current_plan.observe_grouping(1, 1, relocated_from.is_some());
+                }
+                if let Some(internal) = snapshot_region_scope {
+                    crate::stats::observe_snapshot_regions(internal, 1);
+                }
+            }
+        } else {
+            if shards.iter().all(Result::is_ok)
+                && relocated_from.as_ref().is_none_or(|previous| {
+                    shards
+                        .first()
+                        .and_then(|shard| shard.as_ref().ok())
+                        .map(|(_, region)| region.ver_id())
+                        .as_ref()
+                        != Some(previous)
+                })
+            {
+                let mut regions = shards
+                    .iter()
+                    .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.id()))
+                    .collect::<Vec<_>>();
+                regions.dedup();
+                current_plan.observe_grouping(regions.len(), shards.len(), relocated_from.is_some());
+            }
+            if let Some(internal) = snapshot_region_scope {
+                if shards.iter().all(Result::is_ok) {
+                    let regions = shards
+                        .iter()
+                        .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.ver_id()))
+                        .collect::<std::collections::HashSet<_>>()
+                        .len();
+                    crate::stats::observe_snapshot_regions(internal, regions);
+                }
+            }
+        }
+        if let Some(error_index) = shards.iter().position(Result::is_err) {
+            let error = match shards.remove(error_index) {
+                Err(error) => error,
+                Ok(_) => unreachable!("selected shard entry must be an error"),
+            };
+            // client-go finishes GroupKeysByRegion/LocateKey before spawning
+            // any physical request. A later grouping failure therefore must
+            // not race already-started shards.
+            return Err(error);
+        }
+        if let Some(reverse) = one_region {
+            let selected = if reverse {
+                shards.pop()
+            } else if shards.is_empty() {
+                None
+            } else {
+                Some(shards.remove(0))
+            };
+            shards = selected.into_iter().collect();
+        }
+        let shards_len = shards.len();
+        let record_async_batch_get_metric =
+            snapshot_region_scope.is_some() && snapshot_async_batch_get && shards_len > 1;
+        if shards_len == 0 {
+            return Ok(Vec::new());
+        }
+        if shards_len == 1 {
+            let (shard, region) = shards
+                .pop()
+                .expect("single shard must exist")
+                .expect("all shard lookups were validated before dispatch");
+            // client-go sends a one-region request as the request it built:
+            // the shard goes on the caller's plan in place.
+            let plan = current_plan;
+            plan.apply_shard(shard);
+            plan.set_async_batch_get_metrics(false);
+            if let Some(owner) = backoff.snapshot_retry_owner() {
+                plan.set_snapshot_retry_owner(owner);
+            }
+            // Get, one-region BatchGet, and scanner refills use their owning
+            // backoffer directly in client-go. Forking is fanout-only.
+            let first = match Self::send_shard_first_blocking(pd_client, plan, &region, backoff, permits.map(Arc::as_ref), relocated_from.is_none()) {
+                ShardFirst::Done(result) => return result,
+                ShardFirst::Answered(first) => Some(first),
+                ShardFirst::NotSent => None,
+            };
+            return crate::go::block_on(Self::traced_single_shard_handler(
+                pd_client,
+                plan,
+                region,
+                backoff,
+                permits,
+                concurrency,
+                preserve_region_results,
+                one_region,
+                false,
+                first,
+            ));
+        }
+        let owned_permits;
+        let permits = match permits {
+            Some(permits) => permits,
+            None => {
+                owned_permits = Arc::new(Semaphore::new(concurrency));
+                &owned_permits
+            }
+        };
+        let (forked_backoff, cancel) = backoff.fork();
+        let mut forked_backoff = Some(forked_backoff);
+        let first_pass = relocated_from.is_none();
+        let mut join_set = GoSet::new();
+        for (idx, shard) in shards.into_iter().enumerate() {
+            let (shard, region) = shard.expect("all shard lookups were validated before fanout");
+            let mut clone = current_plan.clone_then_apply_shard(shard);
+            clone.set_async_batch_get_metrics(record_async_batch_get_metric);
+            let pd_client = pd_client.clone();
+            let backoff = if snapshot_region_scope.is_some() {
+                // client-go forks the request backoffer once, clones that
+                // fork for every non-final region batch, and gives the fork
+                // itself to the final batch.
+                if idx + 1 == shards_len {
+                    forked_backoff
+                        .take()
+                        .expect("final snapshot shard must own the forked backoffer")
+                } else {
+                    forked_backoff
+                        .as_ref()
+                        .expect("snapshot backoffer must exist before the final shard")
+                        .clone_for_snapshot_sibling()
+                }
+            } else {
+                forked_backoff
+                    .as_ref()
+                    .expect("raw multi-region parent backoffer must exist")
+                    .fork()
+                    .0
+            };
+            if let Some(owner) = backoff.snapshot_retry_owner() {
+                clone.set_snapshot_retry_owner(owner);
+            }
+            let permits = permits.clone();
+            // The shard's work goes to the heap once, before the context
+            // wrappers and the spawn: each of them moves what it is given,
+            // and by value that was this ~5 KB future four more times per
+            // shard.
+            join_set.spawn(crate::trace::inherit_trace_context(
+                crate::async_util::inherit_background_rpc_context(
+                    crate::trace::inherit_client_spans(Box::pin(async move {
+                        let mut backoff = backoff;
+                        let first = match Self::send_shard_first_blocking(&pd_client, &mut clone, &region, &backoff, Some(&permits), first_pass) {
+                            ShardFirst::Done(result) => return (idx, (result, backoff)),
+                            ShardFirst::Answered(first) => Some(first),
+                            ShardFirst::NotSent => None,
+                        };
+                        let result = crate::go::block_on(Self::traced_single_shard_handler(
+                            &pd_client,
+                            &mut clone,
+                            region,
+                            &mut backoff,
+                            Some(&permits),
+                            concurrency,
+                            preserve_region_results,
+                            one_region,
+                            record_async_batch_get_metric,
+                            first,
+                        ));
+                        (idx, (result, backoff))
+                    })),
+                ),
+            ));
+        }
+
+        let mut results = std::iter::repeat_with(|| None)
+            .take(shards_len)
+            .collect::<Vec<Option<Result<<Self as Plan>::Result>>>>();
+        let snapshot_waits_for_all_shards = snapshot_region_scope.is_some();
+        let mut selected_error_index = None;
+        let mut selected_error_is_assertion = false;
+        let mut last_forked = None;
+        while let Some(joined) = crate::go::block_on(join_set.join_next()) {
+            let (index, (result, forked)) = joined?;
+            if let Some(error) = multi_region_shard_error(&result) {
+                if snapshot_waits_for_all_shards {
+                    // client-go's synchronous and callback BatchGet fanout
+                    // both wait for every region and overwrite the returned
+                    // error in completion order.
+                    selected_error_index = Some(index);
+                    selected_error_is_assertion = assertion_only_error(error);
+                } else {
+                    let assertion_only = assertion_only_error(error);
+                    // Prewrite keeps the first assertion failure while it
+                    // waits for a stronger error from another batch. Any
+                    // non-assertion failure cancels sibling retries now.
+                    if selected_error_index.is_none()
+                        || (selected_error_is_assertion && !assertion_only)
+                    {
+                        selected_error_index = Some(index);
+                        selected_error_is_assertion = assertion_only;
+                    }
+                    if !assertion_only {
+                        cancel.cancel();
+                    }
+                }
+            }
+            if let Some((sleep_ms, types)) = forked.sleep_and_types() {
+                current_plan.observe_batch_backoff(sleep_ms, &types);
+            }
+            last_forked = Some(forked);
+            results[index] = Some(result);
+        }
+        // client-go's 2PC batch executor never merges a batch's forked
+        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
+        // resolver fan-outs).
+        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
+            backoff.update_using_forked(forked);
+        }
+
+        // client-go defers the fork cancellation: snapshot errors must not
+        // cancel in-flight siblings, but the fork is always released after
+        // every region callback or goroutine has completed.
+        cancel.cancel();
+        if preserve_region_results {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            Ok(results
+                .into_iter()
+                .flat_map_ok(|results| results)
+                .map(|result| result.and_then(|result| result))
+                .collect())
+        } else if let Some(error_index) = selected_error_index {
+            let error = into_multi_region_shard_error(
+                results
+                    .into_iter()
+                    .nth(error_index)
+                    .expect("selected shard index must exist")
+                    .expect("completed failing shard must produce a result"),
+            );
+            Err(error)
+        } else {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            results
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .map(|results| results.into_iter().flatten().collect())
+        }
+    }
+
     /// client-go's `bo` ctx for this request: the retry state's own
     /// Backoffer, else the Backoffer of the enclosing client-go code in this
     /// task, else a Backoffer made from the current (or build-time) ctx.
@@ -2415,6 +2701,74 @@ where
         // client-go `replicaSelector.onSendSuccess`.
         if let Some(leader) = region_store.successful_forced_leader_peer() {
             let _ = pd_client.update_leader(region_store.region_with_leader.ver_id(), leader).await;
+        }
+        ShardFirst::Done(Ok(vec![Ok(response)]))
+    }
+
+    /// [`Self::send_shard_first`] on the caller's goroutine (Part F): client-go's
+    /// `handleSingleBatch` per shard, its first send synchronous; every
+    /// other wait parks the goroutine on its future.
+    fn send_shard_first_blocking(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        region: &RegionWithLeader,
+        backoff: &R,
+        permits: Option<&Semaphore>,
+        first_pass: bool,
+    ) -> ShardFirst<P::Result> {
+        if !first_pass
+            || crate::trace::current_client_span_context().is_some()
+            || plan.client_span_context().is_some()
+            || crate::trace::is_category_enabled(crate::trace::Category::TransactionTwoPhaseCommit)
+            || backoff.is_cancelled()
+        {
+            return ShardFirst::NotSent;
+        }
+        // client-go `sendReqState.next`: an interruptible request stops
+        // before each attempt once its query is killed.
+        if plan.is_interruptible() {
+            if let Err(error) = crate::go::block_on(backoff.check_killed()) {
+                return ShardFirst::Done(Err(error));
+            }
+        }
+        let Ok(region_store) = crate::go::block_on(pd_client
+            .map_region_to_store_with_replica(
+                region.clone(),
+                plan.replica_read_config(),
+                plan.replica_selector_state(),
+                plan.is_read_request(),
+            ))
+        else {
+            return ShardFirst::NotSent;
+        };
+        // Every route names its physical store; a forwarded one (a proxy in
+        // front of the target) has a forwarded host.
+        if !region_store.forwarded_host.is_empty() || plan.apply_store(&region_store).is_err() {
+            return ShardFirst::NotSent;
+        }
+        let permit = match permits {
+            Some(permits) => Some(crate::go::block_on(permits.acquire()).unwrap()),
+            None => None,
+        };
+        let started_at = Instant::now();
+        let ctx = match backoff.request_cancellation() {
+            Some(cancellation) => crate::context::Context::background().with_cancellation(cancellation),
+            None => crate::context::Context::background(),
+        };
+        let result = plan.execute_attempt_blocking(&ctx);
+        drop(permit);
+        let mut response = match result {
+            Ok(response) if !response.has_region_error() => response,
+            result => {
+                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at });
+            }
+        };
+        if let Some(errors) = response.key_errors() {
+            return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+        }
+        // client-go `replicaSelector.onSendSuccess`.
+        if let Some(leader) = region_store.successful_forced_leader_peer() {
+            let _ = crate::go::block_on(pd_client.update_leader(region_store.region_with_leader.ver_id(), leader));
         }
         ShardFirst::Done(Ok(vec![Ok(response)]))
     }
@@ -3663,6 +4017,38 @@ where
         }
     }
 
+    /// [`Self::execute_once`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): client-go's `doActionOnMutations` with each
+    /// shard's `handleSingleBatch` synchronous. A point request (its own
+    /// first pass is the caller's) and a reported Backoffer span (an async
+    /// client span scope) run as the async call.
+    pub(crate) fn execute_once_blocking(mut self) -> Result<Vec<Result<P::Result>>> {
+        let concurrency = if self.snapshot_region_scope.is_some() {
+            Semaphore::MAX_PERMITS
+        } else {
+            self.concurrency.max(1)
+        };
+        let slot = crate::go::block_on(Self::bo_span_slot(&self.backoff, &self.inner));
+        if self.inner.point_key().is_some() || slot.is_traced() || crate::trace::client_span_scope_present() {
+            return crate::go::block_on(self.execute_once());
+        }
+        let result = Self::single_plan_handler_blocking(
+            &self.pd_client,
+            &mut self.inner,
+            &mut self.backoff,
+            None,
+            concurrency,
+            self.preserve_region_results,
+            self.one_region,
+            self.snapshot_region_scope,
+            self.snapshot_async_batch_get,
+            None,
+        );
+        crate::go::block_on(self.backoff.record_stats());
+        let _ = self.inner.take_last_dispatched_target();
+        result
+    }
+
     pub(crate) fn execute_once_with_target(
         mut self,
     ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)>> + Send {
@@ -3943,6 +4329,12 @@ pub struct MergeResponse<P: Plan, In, M: Merge<In>> {
 /// Runs an owned one-shot plan without cloning the plan or its request payload.
 pub(crate) trait PlanOnce: Plan {
     fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send;
+
+    /// [`Self::execute_once`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan); the default waits for the async run.
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        crate::go::block_on(self.execute_once())
+    }
 }
 
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> PlanOnce
@@ -3952,6 +4344,10 @@ where
 {
     fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send {
         RetryableMultiRegion::execute_once(self)
+    }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        RetryableMultiRegion::execute_once_blocking(self)
     }
 }
 
@@ -3974,6 +4370,10 @@ impl<In: Clone + Send + Sync + 'static, P: PlanOnce<Result = Vec<Result<In>>>, M
         self.inner
             .execute_once()
             .map(move |result| merge.merge(result?))
+    }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        self.merge.merge(self.inner.execute_once_blocking()?)
     }
 }
 
@@ -4286,6 +4686,37 @@ where
             })
             .await
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
+            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
+            self.inner.set_read_lock_context(resolved_locks, committed_locks);
+            Some(hints)
+        } else {
+            None
+        };
+        let mut result = match self.inner.execute_attempt_blocking(ctx) {
+            Ok(result) => result,
+            Err(error) => {
+                if self.record_async_batch_get_metric {
+                    crate::stats::increment_async_batch_get("other_error");
+                }
+                return Err(error);
+            }
+        };
+        if self.record_async_batch_get_metric {
+            record_async_batch_get_result(&result);
+        }
+        let locks = self.take_result_locks(&mut result);
+        if locks.is_empty() {
+            return Ok(result);
+        }
+        // Lock resolution, the cold path, as the async call under `ctx`.
+        let this: &Self = self;
+        crate::go::block_on(ctx.scope(crate::async_util::box_built(move || {
+            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
+        })))
     }
 
     fn resume_attempt(
@@ -4924,6 +5355,10 @@ where
             .execute_once()
             .map(|result| extract_plan_errors(result?))
     }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        extract_plan_errors(self.inner.execute_once_blocking()?)
+    }
 }
 
 /// When executed, the plan clones the shard and execute its inner plan, then
@@ -4972,6 +5407,16 @@ where
                 .clone();
             Ok(ResponseWithShard(res, shard))
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        let res = self.inner.execute_attempt_blocking(ctx)?;
+        let shard = self
+            .shard
+            .as_ref()
+            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
+            .clone();
+        Ok(ResponseWithShard(res, shard))
     }
 
     fn resume_attempt(
