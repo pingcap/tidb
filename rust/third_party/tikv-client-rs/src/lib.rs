@@ -206,6 +206,7 @@ mod close_inherited_pipes {
 
 pub mod async_util;
 pub mod backoff;
+pub mod context;
 pub mod error;
 pub mod go;
 pub mod interceptor;

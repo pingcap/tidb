@@ -79,6 +79,12 @@ fn task_runtime() -> &'static tokio::runtime::Handle {
     })
 }
 
+/// Go's blocking wait on a leaf future (a batch reply, a timer, a PD load)
+/// from the synchronous client-go stack: the calling goroutine parks.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    crate::transaction::block_on_bridged(future)
+}
+
 /// Go `go f()` for a task the client may stop or wait for: a goroutine of
 /// the embedder's when the caller is one (work a statement starts), else a
 /// tokio task on the caller's runtime or the task runtime

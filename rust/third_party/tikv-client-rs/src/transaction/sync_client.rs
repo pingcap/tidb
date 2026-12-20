@@ -42,7 +42,7 @@ pub struct BlockingBridge {
     /// Whether the calling context waits through `run`.
     pub applies: fn() -> bool,
     /// Drives the future to completion.
-    pub run: fn(&tokio::runtime::Handle, std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
+    pub run: fn(std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
 }
 
 static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLock::new();
@@ -50,6 +50,26 @@ static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLoc
 /// Installs the process's [`BlockingBridge`]; the first installation wins.
 pub fn set_blocking_bridge(bridge: BlockingBridge) {
     let _ = BLOCKING_BRIDGE.set(bridge);
+}
+
+/// Go's blocking wait, for the synchronous client-go stack (Part F of the
+/// go-shaped hot path plan): parks the calling goroutine until `future`
+/// completes, through the embedder's [`BlockingBridge`]. Outside a goroutine
+/// (the client's own tests) it blocks the thread: in place on a
+/// multi-threaded tokio runtime, else on a local executor.
+pub(crate) fn block_on_bridged<F: std::future::Future>(future: F) -> F::Output {
+    let output = std::cell::Cell::new(None);
+    {
+        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+        match BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
+            Some(bridge) => (bridge.run)(future.as_mut()),
+            None => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future.as_mut())),
+                Err(_) => futures::executor::block_on(future.as_mut()),
+            },
+        }
+    }
+    output.into_inner().expect("the blocking wait completed its future")
 }
 
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
@@ -77,7 +97,7 @@ where
         let output = std::cell::Cell::new(None);
         {
             let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
-            (bridge.run)(runtime.handle(), future.as_mut());
+            (bridge.run)(future.as_mut());
         }
         return output.into_inner().expect("blocking bridge completed the future");
     }
@@ -328,7 +348,7 @@ mod tests {
         static RUNS: AtomicUsize = AtomicUsize::new(0);
         super::set_blocking_bridge(super::BlockingBridge {
             applies: || true,
-            run: |_, future| {
+            run: |future| {
                 RUNS.fetch_add(1, Ordering::SeqCst);
                 futures::executor::block_on(future);
             },

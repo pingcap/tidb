@@ -194,7 +194,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // between a goroutine inside the runtime and one outside it.
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
-                run: |_handle, future| tidb_goruntime::proc::block_on(future),
+                run: |future| tidb_goruntime::proc::block_on(future),
             });
             tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool

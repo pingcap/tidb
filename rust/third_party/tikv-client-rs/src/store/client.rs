@@ -2434,6 +2434,108 @@ impl KvRpcClient {
         self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
     }
 
+    /// client-go `RPCClient.SendRequest` on the caller's goroutine (Part F1
+    /// of the go-shaped hot path plan): a batched request is queued and the
+    /// goroutine parks on its reply until the timeout or `ctx` ends, as
+    /// client-go's `sendBatchRequest` selects on the entry's response, its
+    /// timer and `ctx.Done()`. A collapsible ResolveLock, a request under a
+    /// client span, a pool still dialling, the unary and debug transports and
+    /// a full queue take the async path, waited for the same way.
+    pub(crate) fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if let Some(error) = ctx.err() {
+            return Err(error);
+        }
+        if request.as_any().is::<kvrpcpb::ResolveLockRequest>()
+            || crate::trace::current_client_span_context().is_some()
+        {
+            return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
+        }
+        match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
+            connection_thread::HomedDispatch::Hit(client, timeout) => {
+                client.send_batch_blocking(ctx, request, patch, Some(timeout), forwarded_host)
+            }
+            connection_thread::HomedDispatch::Dial(send) => wait_for(ctx, send),
+            connection_thread::HomedDispatch::Bypass => {
+                self.send_batch_blocking(ctx, request, patch, timeout, forwarded_host)
+            }
+        }
+    }
+
+    /// [`Self::send_request_blocking`]'s batch hot path.
+    fn send_batch_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if self.connection_pool_is_closed() {
+            return Err(self.connection_pool_closed_error());
+        }
+        if request.as_any().is::<crate::proto::debugpb::GetRegionPropertiesRequest>() {
+            return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
+        }
+        let store_metrics = self.store_metrics(request);
+        let started_at = crate::util::monotonic::Instant::now();
+        let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+            return wait_for(
+                ctx,
+                self.send_unpatched_unary_request(request, patch, timeout, forwarded_host, &store_metrics, started_at),
+            );
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        let deadline = started_at + timeout;
+        let mut submission = match submit_result {
+            Ok(submission) => submission,
+            Err(waiting) => match wait_for(ctx, async {
+                Ok(self.submit_batch_when_room(waiting, deadline).await)
+            })? {
+                Ok(submission) => submission,
+                Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
+            },
+        };
+        let response = crate::go::block_on(async {
+            tokio::select! {
+                biased;
+                response = crate::go::timer::timeout_at(deadline, submission.recv()) => Some(response),
+                () = ctx.done() => None,
+            }
+        });
+        let Some(response) = response else {
+            // client-go `sendBatchRequest` on `ctx.Done()`: the entry is
+            // canceled and the context's error returned.
+            submission.cancellation.cancel();
+            let error = ctx.err().unwrap_or(crate::Error::ContextCanceled);
+            submission.complete_with_error(&error);
+            store_metrics.rpc.observe(request, None, started_at.elapsed());
+            return Err(error);
+        };
+        self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
+    }
+
+    /// The async dispatch of `request`, waited for on the caller's goroutine
+    /// under `ctx`'s scopes.
+    #[cold]
+    #[inline(never)]
+    fn send_request_bridged(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        wait_for(ctx, ctx.scope(self.dispatch_patched_inner(request, patch, timeout, forwarded_host)))
+    }
+
     fn connection_pool_is_closed(&self) -> bool {
         self.connection.load().as_deref().is_some_and(ConnectionInfo::is_closed)
     }
@@ -2745,4 +2847,19 @@ impl KvClient for KvRpcClient {
             );
         }
     }
+}
+
+/// Waits on the caller's goroutine for `send` or the end of `ctx`
+/// (`ContextCanceled` / `ContextDeadlineExceeded`).
+fn wait_for<T>(
+    ctx: &crate::context::Context,
+    send: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    crate::go::block_on(async {
+        tokio::select! {
+            biased;
+            result = send => result,
+            () = ctx.done() => Err(ctx.err().unwrap_or(crate::Error::ContextCanceled)),
+        }
+    })
 }

@@ -399,6 +399,83 @@ Review of this plan (2026-12-18):
   co-locates TiKV, so it ranks changes but does not size them; 16-thread
   latency is ~75% network and TiKV, so no lever here moves it much.
 
+### Part F: client-go's synchronous transaction stack, end to end (2026-12-20, governs A2-A6, D0, D2, E4)
+
+Why. The per-statement census of 2026-12-20 (testbed, 256 threads, build
+g30 against Go master, profiles in `tidb-wt/bench/testbed` tools): Rust is
+cheaper than Go in every statement stage except the KV and transaction
+layers. Excluding runtime and kernel time a write transaction does ~1,450
+us of work against Go's ~1,255; the excess is KV send (+130 us/txn, 16.5 us
+per request against 7.8) and session/transaction glue (+231 us/txn). The
+line-level profile shows what that is: no hot line, but per transaction
+~77 us of lock fast paths (~200 locks a point select, ~43 of them in the
+layers between the session and the client transaction), ~56 us of `Arc`
+count updates, ~70 us of drop glue and ~80 us of `memmove`, much of it async
+futures and request plans moved through the client's layers. Go runs that
+whole path as plain synchronous code on one goroutine:
+`session.LazyTxn` -> `store/driver/txn.tikvTxn` -> `transaction.KVTxn` ->
+`twoPhaseCommitter` / `txnsnapshot.KVSnapshot` -> `locate.RegionRequestSender`
+-> `client.Client` (batch). The port has async request plans
+(`Dispatch`, `ResolveLock`, `RetryableMultiRegion`, task locals,
+cancellation futures, a goroutine per shard, type-erased responses), a
+`block_on` bridge at every call from TiDB, and ~6 `Arc`/`Mutex` layers
+(`ClusterTableStorage`, `SwappableSnapshot`, `SessionSnapshot`,
+`MaxTsSnapshot`, `SessionTransaction`, `TikvTxn`) where Go has three plain
+ones. Trimming sites inside that shape has run out (A1, D2, D13, D15:
+each 1-3%).
+
+Target. The vendored client's transactional path becomes client-go's,
+synchronous, on the caller's goroutine, under client-go's names and file
+layout, ported one Go package at a time:
+- `internal/client`: `Client.SendRequest` waits for its batch entry by
+  parking the goroutine (the embedder's blocking bridge), with client-go's
+  timeout and context cancellation.
+- `config/retry`: `Backoffer` owned by the operation and passed `&mut`;
+  `Fork`/`Clone` as Go; sleeps park the goroutine.
+- `internal/locate`: `RegionRequestSender.SendReqCtx` with the
+  `replicaSelector`, `onSendFail`, `onRegionError`; `RegionCache.LocateKey`
+  with the cache hit inline and a PD load behind the bridge.
+- `txnkv/txnsnapshot`: `KVSnapshot.Get` / `BatchGet` loops.
+- `txnkv/transaction`: `twoPhaseCommitter` (`doActionOnMutations`,
+  `groupMutations`, `doActionOnBatches` with the `batchExecutor`'s
+  goroutines and rate limit), each action's `handleSingleBatch`
+  (prewrite, commit, pessimistic lock and rollback, cleanup), `KVTxn`'s
+  `LockKeys`, `Commit`, `Rollback`.
+- `txnkv/txnlock`: `LockResolver` for the paths above.
+- TiDB: `store/driver/txn` `tikvTxn` / `tikvSnapshot` as Go's thin
+  wrappers calling the synchronous client directly, owned by the session's
+  `LazyTxn`; the intermediate storage layers and the `store_runtime`
+  bridges go.
+Coexistence: the async request plans stay for callers not yet moved
+(coprocessor, raw KV, DDL and BR helpers); each milestone moves a set of
+callers and deletes the async code it replaced. The synchronous stack
+asserts it runs on a goroutine (a blocking wait on a tokio worker would
+stall it).
+
+Milestones (each lands with its client-go tests ported, the client suite in
+the upstream clone, the TiDB suites of the crates that call it, realtikv
+tests where behaviour depends on TiKV, and a testbed A/B; failpoints keep
+client-go's paths):
+- F1 `Client.SendRequest` synchronous; the existing first sends (A1, D2)
+  call it.
+- F2 `Backoffer` by `&mut`.
+- F3 `RegionRequestSender.SendReqCtx` + `replicaSelector` (leader, follower,
+  stale read, forwarding) + `RegionCache.LocateKey` fast path.
+- F4 `KVSnapshot.Get` / `BatchGet`; delete the Get and BatchGet plans.
+- F5 2PC and pessimistic lock actions; `KVTxn.LockKeys` / `Commit` /
+  `Rollback`; `LockResolver` on the same stack; delete their plans.
+- F6 TiDB's `tikvTxn` / `tikvSnapshot` / `LazyTxn` in Go's shape; delete
+  the intermediate layers and bridges.
+- F7 the remaining commands on the one sender (E4); delete the plan
+  machinery.
+- F8 measure: per-transaction table and stage table against Go.
+Expected: KV send at or below Go's own work (-100 us/txn), the seam's locks
+and bridges gone (-60..-100 us/txn), fewer copies and drops; together
+-12..-18% CPU per write transaction, -8..-10% per point select. Beyond the
+numbers: a client that reads as client-go line for line, so client-go's
+later changes and tests port mechanically, and the goroutine runtime's
+scheduling applies to every KV wait.
+
 ## Progress
 
 - [x] A0 baseline (2026-12-17, Mac): `bench_snapshot_get` median 1881 ns
@@ -623,6 +700,35 @@ Review of this plan (2026-12-18):
 - [ ] E3 copies, reference counts and locks.
 - [ ] E4 one request sender for every command.
 - [ ] E5 per-statement arenas (only if E0 and the post-E3 profile call for it).
+- [ ] F1 `Client.SendRequest` on the caller's goroutine (2026-12-20, in
+  progress): `tikv_client::context::Context` (Go `ctx`: the operation's
+  cancellation and the store's; `scope` installs them as the async scopes
+  for a bridged path), `go::block_on` (parks the goroutine through the
+  embedder's `BlockingBridge`, whose `run` no longer takes a tokio handle),
+  `KvRpcClient::send_request_blocking` (batch submit, park on the reply with
+  client-go's timer and `ctx.Done()` select; ResolveLock collapse, client
+  spans, dialling, unary, debug and a full queue go through the async path
+  under the same ctx). No caller yet.
+- [ ] F3 next: the per-attempt layer synchronous. `Dispatch::execute_attempt`
+  and `send_admitted` are mostly synchronous logic around five awaits, each
+  needing its synchronous form: (1) `acquire_dispatch_token`'s read-timestamp
+  validator (PD; only for validated reads: bridge), (2) `admit_wait` (a
+  resource group out of tokens: bridge), (3) the `KvClient` trait's
+  `dispatch_patched` (add `send_request_blocking` to the trait, default =
+  the async dispatch bridged, so mocks keep working; `KvRpcClient` overrides
+  with F1), (4) the interceptor chain (`RpcInterceptorChain::dispatch` is
+  async with an async `next`; client-go's interceptors are plain functions,
+  and TiDB's `call_interceptor` is active on every write RPC: give the chain
+  a synchronous `dispatch_blocking` with a synchronous `next`), (5) the
+  task-local scopes the send reads (`execution_details_trace_handler`,
+  `with_rpc_send_async`, the trace context, the client span, the RPC
+  cancellation): fields of `Context`. The region lookups
+  (`region_for_key`, `map_region_to_store_with_replica`) already return
+  their cache hit without suspending: `go::block_on` of a ready future.
+  Then `PointGet::run_entry_direct` and `send_pessimistic_lock_first` /
+  `send_shard_first` call the synchronous attempt, and TiDB's
+  `TikvSnapshot::get` calls a synchronous `KvSnapshot::get` without the
+  `store_runtime` closure, `Traced` and task-local wrappers.
 
 ## Surprises & Discoveries
 
