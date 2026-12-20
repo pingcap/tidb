@@ -141,6 +141,10 @@ pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>
 /// thread. A goroutine's values here park with it.
 pub(crate) struct TaskLocal<T: 'static> {
     index: OnceLock<usize>,
+    /// Whether any goroutine or thread ever scoped the value: until then a
+    /// read finds nothing without looking (the client-span locals stay
+    /// unset while tracing is off).
+    scoped: std::sync::atomic::AtomicBool,
     _value: std::marker::PhantomData<fn() -> T>,
 }
 
@@ -161,7 +165,7 @@ std::thread_local! {
 
 impl<T: 'static> TaskLocal<T> {
     pub(crate) const fn new() -> Self {
-        Self { index: OnceLock::new(), _value: std::marker::PhantomData }
+        Self { index: OnceLock::new(), scoped: std::sync::atomic::AtomicBool::new(false), _value: std::marker::PhantomData }
     }
 
     /// The calling goroutine's (else thread's) cell of this value, boxed in
@@ -188,7 +192,10 @@ impl<T: 'static> TaskLocal<T> {
             }
             let boxed = match &mut cells.0[index] {
                 Some(boxed) => boxed,
-                slot @ None if create => slot.insert(Box::new(std::cell::RefCell::new(None::<T>))),
+                slot @ None if create => {
+                    self.scoped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    slot.insert(Box::new(std::cell::RefCell::new(None::<T>)))
+                }
                 None => return,
             };
             cell = boxed
@@ -215,6 +222,9 @@ impl<T: 'static> TaskLocal<T> {
     pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
         // SAFETY: see `cell`; the slot's borrow ended there, so `f` may
         // reach other task-locals.
+        if !self.scoped.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AccessError);
+        }
         let cell = self.cell(false);
         if cell.is_null() {
             return Err(AccessError);
