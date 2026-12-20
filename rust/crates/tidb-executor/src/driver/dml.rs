@@ -135,22 +135,23 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         let mut compiled = compile_insert_plan(insert, catalog, current_db, ctx)?;
         return run_compiled_insert(insert, catalog, current_db, ctx, &mut compiled);
     };
-    resolve_insert_target(insert, catalog, current_db, ctx)?;
     let optimize = super::start_optimize_region();
-    // A cache hit's plan, or EXPLAIN ANALYZE's completed build.
+    // A cache hit's plan, or EXPLAIN ANALYZE's completed build. Its target
+    // was resolved when the plan was built (Go `buildInsert`); the execution
+    // below resolves the columns it writes.
     let check_visits = built.is_some();
     let planned = match built {
         Some(planned) => planned,
         None => {
             let expressions = match physical {
                 tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
-                    root.insert_expressions.take(),
+                    root.insert_expressions.clone(),
                 _ => None,
             };
             let expressions = match expressions {
                 Some(expressions) => expressions,
-                None => super::planner_bridge::cached_insert_expressions(&crate::driver::planner_bridge::driver_hooks(catalog), insert, physical, catalog, current_db, ctx,
-                ).map_err(super::planner_error_to_driver)?,
+                None => std::sync::Arc::new(super::planner_bridge::cached_insert_expressions(&crate::driver::planner_bridge::driver_hooks(catalog), insert, physical, catalog, current_db, ctx,
+                ).map_err(super::planner_error_to_driver)?),
             };
             PlannedInsert::new(expressions, physical, Vec::new(), Vec::new(), Vec::new())
         }
@@ -652,17 +653,14 @@ pub(crate) fn validate_insert_for_explain(
 /// planner's expressions, the ON DUPLICATE KEY UPDATE assignments, and how many
 /// of an `INSERT ... SELECT`'s outputs fill the insert.
 pub(crate) struct PlannedInsert {
-    /// Go `Insert.Lists`: the planner's expressions over the target, in the
+    /// Go `Insert.Lists` (the planner's expressions over the target, in the
     /// order of the statement's columns; a generated column's own DEFAULT has
-    /// none.
-    lists: Vec<Vec<Option<Expression>>>,
-    /// Go `Insert.OnDuplicate`, over `Schema4OnDuplicate`.
-    on_duplicate: Vec<tidb_planner::plan_builder::insert_on_duplicate::OnDuplicateAssign>,
+    /// none), `Insert.OnDuplicate` over `Schema4OnDuplicate`, and
+    /// `Insert.GenCols` (each generated column's expression over the table's
+    /// complete stored row, per table column): the plan's, shared.
+    expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
     /// Go `actualColLen`.
     actual_col_len: Option<usize>,
-    /// Go `Insert.GenCols`: each generated column's expression over the
-    /// table's complete stored row, per table column.
-    generated: Vec<Option<Expression>>,
     /// Go `SessionVars.MapScalarSubQ`, in this build's registration order.
     pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
     /// Go `PlanBuilder.GetVisitInfo`, in the order this builder collected it.
@@ -676,7 +674,7 @@ pub(crate) struct PlannedInsert {
 impl PlannedInsert {
     /// Go `physicalop.Insert`: retain the expressions and source output width.
     fn new(
-        expressions: tidb_planner_core_operator_physicalop::InsertExpressions,
+        expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
         physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
         visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
         scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
@@ -688,9 +686,7 @@ impl PlannedInsert {
             _ => None,
         };
         Self {
-            lists: expressions.lists,
-            on_duplicate: expressions.on_duplicate,
-            generated: expressions.generated,
+            expressions,
             actual_col_len,
             visits,
             scalar_subqueries,
@@ -783,10 +779,10 @@ fn run_insert_rows(
     let target_layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
     let (planned_lists, planned_on_duplicate, actual_col_len, planned_generated) = match planned {
         Some(planned) => (
-            planned.lists.as_slice(),
-            planned.on_duplicate.as_slice(),
+            planned.expressions.lists.as_slice(),
+            planned.expressions.on_duplicate.as_slice(),
             planned.actual_col_len,
-            Some(planned.generated.as_slice()).filter(|generated| !generated.is_empty()),
+            Some(planned.expressions.generated.as_slice()).filter(|generated| !generated.is_empty()),
         ),
         None => (&[][..], &[][..], None, None),
     };

@@ -3841,10 +3841,10 @@ pub struct PhysicalDmlRoot {
     /// What the planner decided about an `INSERT ... SELECT`'s source: the
     /// names of its outputs and how many of them fill the insert.
     pub insert_select: Option<InsertSelectOutput>,
-    /// Expressions of a fresh INSERT build, consumed by its executor. A
-    /// prepared cache hit rewrites expressions against the newly bound AST;
-    /// a cache miss retains the expressions its one builder already built.
-    pub insert_expressions: Option<InsertExpressions>,
+    /// Go `Insert.Lists`/`OnDuplicate`/`GenCols`: the expressions of the
+    /// INSERT's build, shared by every execution of a cached plan (prepared
+    /// parameters are marker constants read at evaluation, as Go's).
+    pub insert_expressions: Option<std::sync::Arc<InsertExpressions>>,
     /// Go `SessionVars.PlanID` once the statement's plan was built: where a
     /// foreign-key cascade's plan, built while the statement runs, continues
     /// the statement's plan ids.

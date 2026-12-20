@@ -1850,7 +1850,7 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     ).unwrap() else {
         panic!("physical INSERT");
     };
-    let expressions = plan.insert_expressions.as_mut().unwrap();
+    let expressions = std::sync::Arc::get_mut(plan.insert_expressions.as_mut().unwrap()).unwrap();
     let Expression::Constant(constant) = expressions.lists[0][0].as_mut().unwrap() else {
         panic!("literal expression");
     };

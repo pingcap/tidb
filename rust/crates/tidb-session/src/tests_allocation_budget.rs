@@ -383,6 +383,24 @@ fn statements_stay_within_their_allocation_budgets() {
         let (count, bytes) = measure(20, || run(&mut session));
         check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     }
+    // A cached INSERT reuses its plan's value expressions (Go `Insert.Lists`,
+    // parameters as marker constants): a hit builds none of them again.
+    let sql = "insert into t values (?, ?, ?, ?, ?, ?)";
+    let prepared = session.prepare_stmt(sql).unwrap();
+    let mut id = 1000;
+    let mut insert = |session: &mut Session| {
+        id += 1;
+        let value = tidb_param::PreparedValue::SignedLongLong;
+        session
+            .execute_prepared_stmt(&prepared, &[value(id), value(id), value(1), value(id), value(id), value(id)])
+            .unwrap();
+    };
+    for _ in 0..3 {
+        insert(&mut session);
+    }
+    let (count, bytes) = measure(20, || insert(&mut session));
+    let (budget, byte_budget) = budget((462, 79_400), (620, 104_000));
+    check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
 }

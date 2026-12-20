@@ -1817,10 +1817,6 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // An INSERT's expressions are the statement's, not the entry's.
-                if let PhysicalPlan::Dml(root) = guard.physical_mut() {
-                    root.insert_expressions = None;
-                }
                 // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`.
                 let checks = std::sync::Arc::clone(&guard.masking_policy_checks);
                 if !checks.is_empty() {
