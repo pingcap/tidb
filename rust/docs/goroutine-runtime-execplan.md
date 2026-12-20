@@ -64,23 +64,30 @@ blocks its OS thread) is in the Decision Log and gated by
 2. read_only throughput at 16 threads (was 1.8k vs Go 2.5k TPS): latency,
    not CPU; re-measure, then profile the range queries.
 3. No tokio runtime in a SQL server (Go has one runtime). Measured
-   2026-12-20 on a fresh playground (1 PD, 1 TiKV), `sample <pid>`: 222 OS
-   threads at idle; about 40 belong to tokio runtimes:
-   - etcd (`tidb-pd-client/src/etcd.rs`, ~24): a multi-thread runtime for
-     KV (`etcd-kv-io`), a current-thread runtime per watcher (`etcd-watch`)
-     and per lease session, all over `etcd-client`'s tonic channels.
-     Replace `etcd-client` with a client over `tidb_proto::etcdserverpb`
-     stubs on the goroutine HTTP/2 driver; workers become goroutines.
-     The driver (`tidb-kv/src/driver/transport.rs`) moves to a crate below
-     `tidb-pd-client` so the etcd client can dial with it.
-   - `tidb-diagnostics-client` (4), `tidb-autoid` (2), `tidb-status` (the
-     status HTTP/gRPC listener, hyper + tonic server), `topsql-single-target`,
-     `reqwest-internal-sync-runtime` (2), two unnamed `tokio-rt-worker`.
-   - `tidb-background` (2): the goroutine runtime's own tokio runtime, used
-     for DNS and TLS-file reads at dial time; start it on first use.
+   2026-12-20 on a fresh playground (1 PD, 1 TiKV) with `sample <pid>`,
+   counting threads with a `tokio::runtime` frame: 40 at idle before this
+   milestone, 17 after the etcd step. Done: hot-path tokio mpsc/Notify
+   (7ce87d9961), the HTTP/2 driver as `tidb-grpc-transport` (078257c83f),
+   etcd on goroutines over generated stubs (5d9bed9117), TopSQL sink on
+   goroutines, autoid and diagnostics runtimes started on first use
+   (1ea7920d8d). Remaining at idle:
+   - `reqwest-internal-sync-runtime` (2): the cached internal HTTP client
+     (`tidb-store-driver-txn/src/cluster_http.rs`, Go
+     `util.InternalHTTPClient`), used at idle (PD HTTP API: TiFlash replica
+     poll and others; 13 call sites). Needs a goroutine HTTP/1.1 client
+     (hyper client conn over `proc::TcpStream`, goroutine timers, Go's
+     `ProxyFromEnvironment`) with the subset of reqwest's blocking API the
+     callers use (get/post/delete, header, body/json, timeout, send; status,
+     headers, text, bytes).
+   - `tidb-status` (1): the status listener (hyper server + tonic routes,
+     `tidb-server/src/status_transport.rs`) needs a goroutine listener,
+     hyper executor and timer.
+   - `tidb-background` (2): DNS and TLS-file reads at dial time and the
+     tikv-client task runtime (`go::set_task_runtime`).
+   - two default-named `tokio-rt-worker` threads from a dependency; lldb
+     could not resolve symbols in the gate binary to find the builder.
    Done when `sample` of an idle server on a playground shows no thread with
-   a `tokio::runtime` frame. Step 1 of this goal (hot-path tokio channel and
-   Notify replaced by `tidb_goruntime::chan` / `notify`) landed 7ce87d9961.
+   a `tokio::runtime` frame.
 4. The other ~167 OS threads at idle are background loops (`etcd-watch`
    callers, `mvservice-task`, `stats-sync-load`, `ttl-worker`, owner
    campaign and lease, dxf scheduler loops, ...) that Go runs as goroutines.
