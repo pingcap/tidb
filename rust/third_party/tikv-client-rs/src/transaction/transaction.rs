@@ -5553,6 +5553,21 @@ impl<PdC: PdClient> Transaction<PdC> {
         crate::trace::client_span("tikvTxn.Commit", Box::pin(self.commit_txn())).await
     }
 
+    /// client-go `KVTxn.Commit` on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the statement's trace context is the
+    /// goroutine's for the call, the committer runs synchronously, and its
+    /// sends park the goroutine. Under a reported client span the commit is
+    /// the async call, waited for on the goroutine.
+    pub fn commit_blocking(&mut self) -> Result<Option<Timestamp>> {
+        if let Some(statement) = self.statement_trace_context() {
+            return crate::trace::with_trace_context_blocking(statement, || self.commit_blocking());
+        }
+        if crate::trace::current_client_span_context().is_some() {
+            return crate::go::block_on(crate::trace::client_span("tikvTxn.Commit", Box::pin(self.commit_txn())));
+        }
+        self.commit_txn_blocking()
+    }
+
     /// [`Self::commit`] under its statement ctx. The future is built on the
     /// heap in this frame, so the common path keeps `commit`'s own stack use.
     fn commit_with_statement(
@@ -5874,6 +5889,345 @@ impl<PdC: PdClient> Transaction<PdC> {
             committer.commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
         }
         .await;
+        // client-go `KVTxn.Commit`'s deferred publication into
+        // `CommitDetailCtxKey`: a retried commit only counts the retry.
+        if let Some(slot) = commit_details {
+            let mut slot = slot.lock().unwrap();
+            match slot.as_mut() {
+                Some(published) => published.transaction_retry += 1,
+                None => {
+                    // client-go publishes the committer's detail itself,
+                    // `PrewriteReqNum` included (which `Clone` drops).
+                    let detail = detail.lock().unwrap();
+                    let mut published = detail.clone();
+                    published.prewrite_request_num = detail.prewrite_request_num;
+                    *slot = Some(published);
+                }
+            }
+        }
+
+        if let (Some(latch), Ok(Some(commit_timestamp))) = (&latch, &res) {
+            latch.set_commit_timestamp(commit_timestamp.version());
+        }
+
+        if let Ok(commit_ts) = &res {
+            self.commit_timestamp = commit_ts.clone();
+            self.set_status(TransactionStatus::Committed);
+        }
+        res
+    }
+
+    /// [`Self::commit_txn`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn commit_txn_blocking(&mut self) -> Result<Option<Timestamp>> {
+        // client-go `KVTxn.Commit`: a transaction without a committer yet
+        // creates one with the ctx's `util.SessionID`.
+        if !self.committer_initialized {
+            self.commit_settings.session_id = self.context_session_id;
+        }
+        if self.get_status() == TransactionStatus::Active {
+            if let Some(error) = self.shared_lock_abort_error() {
+                return Err(error);
+            }
+        }
+        if !self.transit_status(
+            |status| matches!(status, TransactionStatus::Active),
+            TransactionStatus::StartedCommit,
+        ) {
+            return Err(crate::error::StaticError::InvalidTransaction.into());
+        }
+        let _close_on_error = TransactionAttemptGuard::new(
+            self.status.clone(),
+            self.heartbeat_control.clone(),
+            TransactionStatus::StartedCommit,
+        );
+        // Record that the commit path has been entered; prewrite may place 2PC
+        // locks. A later rollback needs this even after the status has moved on
+        // to `StartedRollback` (see `rollback`).
+        self.prewritten = true;
+
+        if self.aggressive_locking.is_some() {
+            if self
+                .aggressive_locking
+                .as_ref()
+                .is_some_and(|context| !context.current.is_empty())
+            {
+                return Err(Error::StringError(
+                    "trying to commit transaction when aggressive locking is pending".to_owned(),
+                ));
+            }
+            // Cold (aggressive locking is normally done before a commit):
+            // built off this frame.
+            crate::go::block_on(crate::async_util::box_built(|| self.cancel_aggressive_locking()))?;
+        }
+
+        // client-go `KVTxn.Commit`: mockCommitError fails the commit once,
+        // while mockCommitErrorOpt is enabled, and disables that.
+        if crate::go::block_on(crate::util::eval_failpoint_async("mockCommitError", |value| value))
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|value| value == "true")
+            && crate::util::eval_failpoint("mockCommitErrorOpt", |_| ()).ok().flatten().is_some()
+        {
+            fail::remove("tikvclient/mockCommitErrorOpt");
+            return Err(Error::StringError("mock commit error".to_owned()));
+        }
+
+        // client-go initializes the pipelined committer eagerly, then treats an
+        // untouched MemBuffer as an ordinary read-only commit. Do not rotate an
+        // empty generation: without a flushed key range there are no locks to
+        // commit or resolve.
+        if self.is_pipelined() && !self.buffer.mem_buffer().dirty() {
+            self.prewritten = false;
+            self.commit_timestamp = None;
+            self.set_status(TransactionStatus::Committed);
+            return Ok(None);
+        }
+
+        // Pipelined transactions commit only after the authoritative MemDB's
+        // final mutable generation has been handed to the background flush
+        // worker and every flush result has been observed.
+        if self.is_pipelined() {
+            self.configure_pipelined_memdb();
+            if let Err(error) = self.buffer.mem_buffer().flush(true).map_err(Error::from) {
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
+                return Err(error);
+            }
+            if let Err(error) = self.buffer.mem_buffer().flush_wait().map_err(Error::from) {
+                if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
+                return Err(error);
+            }
+            if let Some(cancellation) = &self.pipelined_cancellation { cancellation.cancel(); }
+            self.sync_pipelined_state_from_memdb();
+            if self.pipelined_state.range_start.is_none()
+                || self.pipelined_state.range_end.is_none()
+            {
+                return Err(Error::StringError(
+                    "unexpected empty pipelinedStart or pipelinedEnd".to_owned(),
+                ));
+            }
+        }
+
+        let mut stashed_assertion = None;
+        let mut prewrite_only_keys = Vec::new();
+        // client-go invokes KvFilter while walking every value-bearing MemDB
+        // entry, before operation lowering. The buffer builder also preserves
+        // the mutation prefix when the callback fails so pessimistic locks can
+        // be rolled back with the same key set as initKeysAndMutations.
+        let built = if let Some(filter) = &self.commit_settings.kv_filter {
+            match self.buffer.to_commit_mutations_with_filter(filter.as_ref()) {
+                Ok(built) => built,
+                Err((partial_mutations, error)) => {
+                    self.prewritten = false;
+                    self.spawn_pessimistic_initialization_rollback(partial_mutations);
+                    return Err(error);
+                }
+            }
+        } else {
+            self.buffer.to_commit_mutations()
+        };
+        let mut mutations = built.mutations;
+        let mutation_flags = built.flags;
+        let has_any_constraint_check = built.has_any_constraint_check;
+        let extra_presume_key_not_exists_keys = built.extra_presume_key_not_exists_keys;
+        let skip_assertion_check_from_lock =
+            crate::go::block_on(crate::util::eval_failpoint_async("assertionSkipCheckFromLock", |_| ()))
+                .ok()
+                .flatten()
+                .is_some();
+        let clear_assertions = self.commit_settings.assertion_level == kvrpcpb::AssertionLevel::Off;
+        let check_lock_assertions =
+            self.is_pessimistic() && !clear_assertions && !skip_assertion_check_from_lock;
+        for (mutation, &flag_bits) in mutations.iter_mut().zip(mutation_flags.iter()) {
+            if clear_assertions {
+                mutation.assertion = kvrpcpb::Assertion::None as i32;
+            } else if check_lock_assertions
+                && stashed_assertion.is_none()
+                && (flag_bits & COMMIT_MUTATION_FLAG_LOCKED) != 0
+            {
+                let exists = (flag_bits & COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS) != 0;
+                let failed = match kvrpcpb::Assertion::try_from(mutation.assertion) {
+                    Ok(kvrpcpb::Assertion::Exist) => !exists,
+                    Ok(kvrpcpb::Assertion::NotExist) => exists,
+                    _ => false,
+                };
+                if failed {
+                    stashed_assertion = Some(kvrpcpb::AssertionFailed {
+                        start_ts: self.timestamp.version(),
+                        key: mutation.key.clone(),
+                        assertion: mutation.assertion,
+                        ..Default::default()
+                    });
+                }
+            }
+            if mutation.op == kvrpcpb::Op::CheckNotExists as i32 {
+                let logical_key = match self.keyspace {
+                    Keyspace::Enable { .. } => Key::from(mutation.key.clone())
+                        .truncate_keyspace(self.keyspace)
+                        .into(),
+                    _ => mutation.key.clone(),
+                };
+                prewrite_only_keys.push(logical_key);
+            }
+        }
+        for key in prewrite_only_keys {
+            self.buffer
+                .mem_buffer()
+                .update_flags(&key, &[FlagsOp::SetPrewriteOnly]);
+        }
+        let has_shared_locks = mutations.iter().any(|mutation| {
+            matches!(
+                kvrpcpb::Op::try_from(mutation.op),
+                Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
+            )
+        });
+        let has_flushed_pipelined_mutations =
+            self.is_pipelined() && self.pipelined_state.generation > 0;
+        let primary_key = self
+            .buffer
+            .get_primary_key()
+            .filter(|primary| {
+                has_flushed_pipelined_mutations
+                    || mutations.iter().any(|mutation| {
+                        mutation.key.as_slice() == <&[u8]>::from(primary)
+                            && !matches!(
+                                kvrpcpb::Op::try_from(mutation.op),
+                                Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
+                            )
+                    })
+            })
+            .or_else(|| {
+                mutations
+                    .iter()
+                    .find(|mutation| {
+                        !matches!(
+                            kvrpcpb::Op::try_from(mutation.op),
+                            Ok(kvrpcpb::Op::CheckNotExists
+                                | kvrpcpb::Op::SharedLock
+                                | kvrpcpb::Op::SharedPessimisticLock)
+                        )
+                    })
+                    .map(|mutation| Key::from(mutation.key.clone()))
+            })
+            .or_else(|| {
+                (!has_shared_locks)
+                    .then(|| {
+                        mutations
+                            .first()
+                            .map(|mutation| Key::from(mutation.key.clone()))
+                    })
+                    .flatten()
+            });
+        if mutations.is_empty() && !has_flushed_pipelined_mutations {
+            assert!(primary_key.is_none());
+            self.prewritten = false;
+            self.commit_timestamp = None;
+            self.set_status(TransactionStatus::Committed);
+            return Ok(None);
+        }
+        if primary_key.is_none() {
+            self.prewritten = false;
+            if has_shared_locks {
+                self.spawn_pessimistic_initialization_rollback(mutations);
+                return Err(Error::StringError(
+                    "shared lock key cannot be used as transaction primary key".to_owned(),
+                ));
+            }
+            self.spawn_pessimistic_initialization_rollback(mutations);
+            return Err(Error::NoPrimaryKey);
+        }
+        // client-go derives txnSize while pushing the final mutation list:
+        // filtered entries and newly-inserted tombstones that lower to no
+        // operation do not affect lock TTL or the TTL-manager threshold.
+        // Count logical key bytes because API-V2 request encoding is a Rust
+        // transport boundary, not part of client-go's MemDB size.
+        let write_size = mutations.iter().fold(0_u64, |total, mutation| {
+            let logical_key_len = match self.keyspace {
+                Keyspace::Enable { .. } => {
+                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.keyspace);
+                    <&[u8]>::from(&logical_key).len()
+                }
+                _ => mutation.key.len(),
+            };
+            total
+                .saturating_add(logical_key_len as u64)
+                .saturating_add(mutation.value.len() as u64)
+        });
+        let buffer_size = self.buffer.get_write_size() as u64;
+        // Direct MemDB writers intentionally do not maintain a second primary
+        // field. Once commit selects the first eligible mutation, retain that
+        // source primary for heartbeat and rollback ownership.
+        self.buffer
+            .primary_key_or(primary_key.as_ref().expect("primary checked above"));
+        if self.timestamp.version() == u64::MAX {
+            self.prewritten = false;
+            self.spawn_pessimistic_initialization_rollback(mutations);
+            return Err(Error::StringError(format!(
+                "try to commit with invalid txnStartTS: {}",
+                self.timestamp.version()
+            )));
+        }
+
+        let mut local_latch_time = Duration::ZERO;
+        let latch = if self.is_pipelined() || self.is_pessimistic() {
+            None
+        } else if let Some(scheduler) = &self.latches {
+            let keys = mutations
+                .iter()
+                .map(|mutation| mutation.key.clone())
+                .collect();
+            let started = Instant::now();
+            let latch = crate::go::block_on(scheduler.lock(self.timestamp.version(), keys));
+            // client-go `commitDetail.LocalLatchTime`.
+            local_latch_time = started.elapsed();
+            if latch.is_stale() {
+                return Err(crate::error::WriteConflictInLatchError {
+                    start_timestamp: self.timestamp.version(),
+                }
+                .into());
+            }
+            Some(latch)
+        } else {
+            None
+        };
+
+        let trace_context = crate::trace::current_trace_context();
+        let commit_details = crate::util::commit_details_from_context(&trace_context).cloned();
+        let write_keys = mutations.len();
+        let auto_heartbeat_starter = if self.is_heartbeat_started.load(atomic::Ordering::Acquire) {
+            None
+        } else {
+            let config = crate::config::get_global_config();
+            let may_need_heartbeat = may_need_auto_heartbeat(write_size, &config);
+            if may_need_heartbeat {
+                self.auto_heartbeat_starter(None)
+            } else {
+                None
+            }
+        };
+        // The committer is moved into its commit future; built in a block,
+        // its own slot is not kept beside that future (client-go's
+        // committer is one heap object every step reads).
+        let detail;
+        let res = {
+            let committer = self.new_committer(
+                primary_key,
+                mutations,
+                mutation_flags,
+                has_any_constraint_check,
+                extra_presume_key_not_exists_keys,
+                stashed_assertion,
+                auto_heartbeat_starter,
+                write_size,
+                buffer_size,
+                write_keys,
+                local_latch_time,
+            );
+            detail = Arc::clone(&committer.detail);
+            committer.commit_with_value_discard_blocking(|| self.buffer.mem_buffer().discard_values())
+        };
         // client-go `KVTxn.Commit`'s deferred publication into
         // `CommitDetailCtxKey`: a retried commit only counts the retry.
         if let Some(slot) = commit_details {
@@ -10115,6 +10469,111 @@ impl<PdC: PdClient> Committer<PdC> {
         }
     }
 
+    /// [`Self::commit_with_value_discard`] on the caller's goroutine.
+    fn commit_with_value_discard_blocking<F>(mut self, discard_values: F) -> Result<Option<Timestamp>>
+    where
+        F: FnOnce() + Send,
+    {
+        let mut discard_values = Some(discard_values);
+        let result = self.execute_commit_blocking(&mut discard_values);
+
+        if result.is_err() && !self.committed && !self.undetermined {
+            if self.txn_file_chunks.is_empty() {
+                // A failed 1PC prewrite is atomic and leaves no 2PC locks for
+                // optimistic transactions. Pessimistic transactions may still
+                // own their earlier pessimistic locks, which must be released
+                // with PessimisticRollback. Once 1PC has fallen back, its flag
+                // is false and ordinary BatchRollback cleanup applies.
+                let cleanup_prewritten = if self.options.try_one_pc {
+                    matches!(self.options.kind, TransactionKind::Pessimistic(_)).then_some(false)
+                } else {
+                    Some(true)
+                };
+                if let Some(cleanup_prewritten) = cleanup_prewritten {
+                    let mut cleanup = self.clone();
+                    if !cleanup_prewritten && self.options.try_one_pc {
+                        // client-go rolls back every mutation after a failed
+                        // pessimistic 1PC attempt because the response cannot
+                        // identify which pre-existing locks were involved.
+                        cleanup.pessimistic_lock_keys = cleanup
+                            .mutations
+                            .iter()
+                            .map(|mutation| mutation.key.clone())
+                            .collect();
+                    }
+                    cleanup.cleanup_without_wait(cleanup_prewritten);
+                }
+            } else {
+                let chunks = self.txn_file_chunks.clone();
+                let cancellation = self.lock_resolver_context.background_cancellation();
+                // Boxed: the txn-file path is cold, and inline its future is
+                // most of every commit's future.
+                if let Err(error) = crate::go::block_on(crate::async_util::box_built(|| {
+                    crate::async_util::with_background_rpc_context(
+                        cancellation,
+                        self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
+                    )
+                }))
+                {
+                    log::error!(error:% = error; "txn file: rollback on error failed");
+                }
+            }
+        }
+
+        let protocol = if self.options.try_one_pc {
+            crate::metrics::TxnCommitProtocol::OnePc
+        } else if self.options.async_commit {
+            crate::metrics::TxnCommitProtocol::AsyncCommit
+        } else {
+            crate::metrics::TxnCommitProtocol::TwoPc
+        };
+        let metric_succeeded = match protocol {
+            crate::metrics::TxnCommitProtocol::OnePc
+            | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
+            crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
+        };
+        crate::metrics::record_txn_commit(protocol, metric_succeeded);
+
+        if let Some(binlog) = &self.settings.binlog {
+            if self.binlog_skipped {
+                binlog.skip();
+            } else {
+                let commit_timestamp = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|timestamp| timestamp.as_ref())
+                    .map_or(0, |timestamp| timestamp.version() as i64);
+                crate::go::block_on(binlog
+                    .commit(crate::async_util::Cancellation::default(), commit_timestamp));
+            }
+        }
+
+        if let Some(callback) = &self.settings.commit_callback {
+            let commit_mode = if self.options.try_one_pc {
+                "1pc"
+            } else if self.options.async_commit {
+                "async_commit"
+            } else {
+                "2pc"
+            };
+            let error = result.as_ref().err().map(ToString::to_string);
+            let info = TxnInfo {
+                txn_scope: self.settings.scope.to_string(),
+                start_ts: self.start_version.version(),
+                commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
+                txn_commit_mode: commit_mode.to_owned(),
+                async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
+                one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
+                err_msg: error.clone().unwrap_or_default(),
+                pipelined: self.settings.pipelined.enable,
+                flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+            };
+            callback(info.marshal(), error);
+        }
+
+        result
+    }
+
     async fn execute_commit<F>(
         &mut self,
         discard_values: &mut Option<F>,
@@ -10332,6 +10791,247 @@ impl<PdC: PdClient> Committer<PdC> {
             if !skip_async_commit {
                 let commit_ts = secondary_commit_ts.version();
                 if let Err(error) = Box::pin(secondary.commit_secondary(secondary_commit_ts)).await {
+                    if async_commit {
+                        log::warn!(
+                            sessionID = session_id,
+                            startTS = start_ts,
+                            commitTS = commit_ts,
+                            error:% = error;
+                            "2PC async commit failed"
+                        );
+                    } else {
+                        log::debug!(
+                            session = session_id,
+                            "action type" = "commit",
+                            error:% = error;
+                            "2PC async doActionOnBatches"
+                        );
+                    }
+                }
+            }
+            if let Some(post) = hooks.post {
+                post();
+            }
+        });
+        Ok(Some(commit_ts))
+    }
+
+    /// [`Self::execute_commit`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn execute_commit_blocking<F>(
+        &mut self,
+        discard_values: &mut Option<F>,
+    ) -> Result<Option<Timestamp>>
+    where
+        F: FnOnce() + Send,
+    {
+        let killed = self
+            .settings
+            .variables
+            .killed
+            .load(atomic::Ordering::Acquire);
+        if killed != 0 {
+            return Err(crate::error::QueryInterruptedWithSignalError { signal: killed }.into());
+        }
+        if let Some(handler) = &self.settings.variables.kill_signal_handler {
+            handler.handle_signal()?;
+        }
+
+        if self.settings.pipelined.enable {
+            self.options.async_commit = false;
+            self.options.try_one_pc = false;
+            return crate::go::block_on(crate::async_util::box_built(|| self.execute_pipelined_commit()));
+        }
+        if self.should_use_txn_file() {
+            self.options.async_commit = false;
+            self.options.try_one_pc = false;
+            // Boxed for the same reason as the txn-file rollback above.
+            return crate::go::block_on(crate::async_util::box_built(|| self.execute_txn_file(discard_values)));
+        }
+        let stashed_assertion_error: Option<Error> =
+            if let Some(assertion) = self.stashed_assertion.clone() {
+                self.options.async_commit = false;
+                self.options.try_one_pc = false;
+                Some(
+                    crate::go::block_on(crate::async_util::box_built(|| {
+                        self.check_schema_on_assertion_failure(
+                            crate::error::AssertionFailedError {
+                                assertion_failed: assertion,
+                            }
+                            .into(),
+                        )
+                    })),
+                )
+            } else {
+                None
+            };
+        self.configure_commit_protocols();
+        self.min_commit_ts
+            .elevate_write_access(WriteAccessLevel::TwoPc);
+        // client-go makes the prewrite Backoffer here and fetches the
+        // linearizability timestamp with it, so `prewriteMutations` reports
+        // under that fetch's span.
+        let prewrite_bo = crate::trace::BoSpanSlot::from_current();
+        let prewrite_owner = self.prewrite_backoffer(&prewrite_bo);
+        if (self.options.async_commit || self.options.try_one_pc)
+            && (!self.settings.causal_consistency || self.settings.commit_wait_until_tso > 0)
+        {
+            let started = Instant::now();
+            let latest = match &prewrite_owner {
+                Some(owner) => self.get_timestamp_for_commit_with_bo_blocking(&mut *crate::go::block_on(owner.lock()))?,
+                None => {
+                    let max_sleep = PREWRITE_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
+                    self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(&prewrite_bo, max_sleep))?
+                }
+            }
+            .version();
+            // client-go `commitDetail.GetLatestTsTime`.
+            self.detail.lock().unwrap().get_latest_ts_time = started.elapsed();
+            self.min_commit_ts
+                .try_update(latest.saturating_add(1), WriteAccessLevel::TwoPc);
+        }
+        if self.options.async_commit || self.options.try_one_pc {
+            self.calculate_max_commit_ts()?;
+        }
+        // Go `twoPhaseCommitter.execute`: after calculateMaxCommitTS, before prewrite starts.
+        #[cfg(any(test, feature = "failpoints"))]
+        if self.settings.session_id > 0 {
+            crate::go::block_on(crate::util::eval_failpoint_async("beforePrewrite", |_| ())).ok();
+        }
+        if self.mutations.len()
+            >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
+        {
+            crate::go::block_on(crate::async_util::box_built(|| self.pre_split_large_transaction_regions()));
+        }
+        let prewrite_started = Instant::now();
+        let (prewrite_result, binlog_result) = if let Some(binlog) = self.settings.binlog.clone() {
+            // The binlog prewrite runs beside the prewrite, as client-go's
+            // goroutine does: the pair is the async join, waited for here.
+            crate::go::block_on(async {
+                let primary = self.primary_key.as_ref().unwrap().clone();
+                let binlog_prewrite = async move {
+                    Some(
+                        binlog
+                            .prewrite(crate::async_util::Cancellation::default(), primary.as_ref())
+                            .await,
+                    )
+                };
+                tokio::join!(
+                    self.prewrite_with_bo(&prewrite_bo, prewrite_owner),
+                    binlog_prewrite
+                )
+            })
+        } else {
+            (self.prewrite_with_bo_blocking(&prewrite_bo, prewrite_owner), None)
+        };
+        // client-go `commitDetail.PrewriteTime`.
+        self.detail.lock().unwrap().prewrite_time = prewrite_started.elapsed();
+        if let Some(binlog_result) = binlog_result {
+            self.binlog_skipped = binlog_result.skipped();
+            if let Some(error) = binlog_result.get_error() {
+                return Err(Error::StringError(error.to_string()));
+            }
+        }
+        let min_commit_ts = match prewrite_result {
+            Ok(min_commit_ts) => min_commit_ts,
+            Err(error) => {
+                return Err(
+                    crate::go::block_on(crate::async_util::box_built(|| self.check_schema_on_assertion_failure(error))),
+                );
+            }
+        };
+
+        fail_point!("after-prewrite", |_| {
+            Err(Error::StringError(
+                "failpoint: after-prewrite return error".to_owned(),
+            ))
+        });
+
+        if let Some(error) = stashed_assertion_error {
+            return Err(error);
+        }
+
+        // `CheckNotExists` verifies delete-your-write constraints during
+        // prewrite but creates no lock and must not appear in commit RPCs.
+        if let Some(flags) = self.mutation_flags.as_mut() {
+            let mut keep = 0;
+            for idx in 0..self.mutations.len() {
+                if self.mutations[idx].op != kvrpcpb::Op::CheckNotExists as i32 {
+                    if keep != idx {
+                        self.mutations.swap(keep, idx);
+                        flags.swap(keep, idx);
+                    }
+                    keep += 1;
+                }
+            }
+            self.mutations.truncate(keep);
+            flags.truncate(keep);
+        } else {
+            self.mutations.retain(|mutation| {
+                kvrpcpb::Op::try_from(mutation.op) != Ok(kvrpcpb::Op::CheckNotExists)
+            });
+        }
+
+        // If we didn't use 1pc, prewrite will set `try_one_pc` to false.
+        if self.options.try_one_pc {
+            self.committed = true;
+            return Ok(min_commit_ts);
+        }
+
+        let commit_ts = if self.options.async_commit {
+            let commit_timestamp =
+                min_commit_ts.expect("async commit prewrite returned a minimum commit timestamp");
+            self.validate_commit_timestamp(&commit_timestamp)?;
+            commit_timestamp
+        } else if self.mutations.is_empty() {
+            let commit_timestamp = self.prepare_primary_commit_timestamp_blocking()?;
+            if let Some(discard_values) = discard_values.take() {
+                discard_values();
+            }
+            commit_timestamp
+        } else {
+            match self.commit_primary_with_retry_and_value_discard_blocking(discard_values) {
+                Ok(commit_ts) => commit_ts,
+                Err(e) => {
+                    return if self.undetermined {
+                        Err(Error::UndeterminedError(Box::new(e)))
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        };
+        self.committed = true;
+        if self.mutations.is_empty() {
+            return Ok(Some(commit_ts));
+        }
+        let hooks = self.settings.lifecycle_hooks.clone();
+        if !cfg!(any(test, feature = "failpoints", feature = "integration-tests"))
+            && !self.options.async_commit
+            && self.mutations.len() <= self.primary_commit_batch.len().max(1)
+            && hooks.pre.is_none()
+            && hooks.post.is_none()
+        {
+            return Ok(Some(commit_ts));
+        }
+        let secondary = Box::new(self.take_for_secondary_commit());
+        let secondary_commit_ts = commit_ts.clone();
+        let async_commit = self.options.async_commit;
+        let session_id = self.settings.session_id;
+        let start_ts = self.start_version.version();
+        if let Some(pre) = &hooks.pre {
+            pre();
+        }
+        // client-go `go func() { ... commitSecondaries }`.
+        crate::go::go_detached(async move {
+            let skip_async_commit = crate::go::block_on(crate::util::eval_failpoint_async("asyncCommitDoNothing", |_| ()))
+                .ok()
+                .flatten()
+                .is_some();
+            if !skip_async_commit {
+                let commit_ts = secondary_commit_ts.version();
+                if let Err(error) = crate::go::block_on(Box::pin(secondary.commit_secondary(secondary_commit_ts))) {
                     if async_commit {
                         log::warn!(
                             sessionID = session_id,
@@ -12086,6 +12786,80 @@ impl<PdC: PdClient> Committer<PdC> {
         result
     }
 
+    /// [`Self::get_timestamp_for_commit_with_bo`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn get_timestamp_for_commit_with_bo_blocking(&self, bo: &mut RetryBackoffer) -> Result<Timestamp> {
+        let first = crate::go::block_on(self.store_timestamp_with_retry(bo))?;
+        let expected = self.settings.commit_wait_until_tso;
+        if expected == 0 || first.version() > expected {
+            return Ok(first);
+        }
+        let started = Instant::now();
+        let mut attempts = 1_u64;
+        let timeout = self.settings.commit_wait_until_tso_timeout;
+        let result = {
+            if timeout.is_zero() {
+                return Err(Error::CommitTimestampLag {
+                    message: format!(
+                        "PD TSO '{}' lags the expected timestamp '{}', fail immediately since zero max sleep time is set",
+                        first.version(), expected
+                    ),
+                    source: crate::error::StaticError::CommitTimestampLag,
+                });
+            }
+
+            let drift_ms = crate::oracle::extract_physical(expected)
+                .saturating_sub(crate::oracle::extract_physical(first.version()));
+            if drift_ms > timeout.as_millis().try_into().unwrap_or(i64::MAX) {
+                return Err(Error::CommitTimestampLag {
+                    message: format!(
+                        "PD TSO '{}' lags the expected timestamp '{}', clock drift {}ms exceeds maximum allowed timeout {:?}",
+                        first.version(), expected, drift_ms, timeout
+                    ),
+                    source: crate::error::StaticError::CommitTimestampLag,
+                });
+            }
+
+            // client-go `bo = retry.NewBackoffer(bo.GetCtx(), maxSleep)`.
+            let mut backoffer = RetryBackoffer::new(
+                crate::async_util::Cancellation::default(),
+                timeout.as_millis().try_into().unwrap_or(u64::MAX),
+            );
+            backoffer.share_client_span_slot(bo.client_span_slot().copied());
+            let mut last = first.clone();
+            while last.version() <= expected {
+                if crate::go::block_on(backoffer
+                    .backoff(BO_COMMIT_TS_LAG, "clock drift from the upstream cluster"))
+                    .is_err()
+                {
+                    return Err(Error::CommitTimestampLag {
+                        message: format!(
+                            "PD TSO '{}' lags the expected timestamp '{}', retry timeout: {:?}, attempts: {}, last attempted commit TS: {}",
+                            first.version(), expected, timeout, attempts, last.version()
+                        ),
+                        source: crate::error::StaticError::CommitTimestampLag,
+                    });
+                }
+                attempts = attempts.saturating_add(1);
+                last = crate::go::block_on(self.store_timestamp_with_retry(&mut backoffer))?;
+            }
+            Ok(last)
+        };
+
+        let wait_time = started.elapsed();
+        crate::stats::observe_commit_ts_lag(wait_time, attempts, result.is_ok());
+        {
+            self.detail.lock().unwrap().lag_details = crate::util::CommitTsLagDetails {
+                wait_time,
+                backoff_count: attempts.saturating_sub(1).try_into().unwrap_or(i32::MAX),
+                first_lag_ts: first.version(),
+                wait_until_ts: expected,
+            };
+        }
+        result
+    }
+
     fn validate_commit_timestamp(&self, commit_timestamp: &Timestamp) -> Result<()> {
         if self.start_instant.elapsed() > Duration::from_millis(MAX_TXN_TIME_USE) {
             return Err(Error::StringError(format!(
@@ -12225,6 +12999,53 @@ impl<PdC: PdClient> Committer<PdC> {
             ),
         )
         .await;
+        drop(span);
+        // client-go `execute`: the prewrite Backoffer's sleep, when longer
+        // than any batch's.
+        if let Some(owner) = source_retry_owner {
+            if let Ok(owner) = owner.try_lock() {
+                detail
+                    .lock()
+                    .unwrap()
+                    .record_prewrite_backoff(owner.total_sleep_ms(), &owner.types());
+            }
+        }
+        result
+    }
+
+    /// [`Self::prewrite_with_bo`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn prewrite_with_bo_blocking(
+        &mut self,
+        bo: &crate::trace::BoSpanSlot,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<Option<Timestamp>> {
+        let span = bo.start_span("twoPhaseCommitter.prewriteMutations");
+        let detail = Arc::clone(&self.detail);
+        let trace_context = crate::util::context_with_committer_detail(
+            &crate::trace::current_trace_context(),
+            crate::util::CommitterDetail {
+                detail: Arc::clone(&detail),
+                merge_commit_primary: false,
+            },
+        );
+        // The Backoffer's span slot is a client span scope, reported only
+        // when the statement is traced: then the prewrite runs as the async
+        // call under it.
+        let result = if bo.is_traced() || crate::trace::client_span_scope_present() {
+            crate::go::block_on(crate::trace::with_trace_context(
+                trace_context,
+                crate::trace::with_bo_span_slot(
+                    bo.clone(),
+                    Box::pin(self.prewrite_with_retry_owner(source_retry_owner.clone())),
+                ),
+            ))
+        } else {
+            crate::trace::with_trace_context_blocking(trace_context, || {
+                self.prewrite_with_retry_owner_blocking(source_retry_owner.clone())
+            })
+        };
         drop(span);
         // client-go `execute`: the prewrite Backoffer's sleep, when longer
         // than any batch's.
@@ -12467,6 +13288,236 @@ impl<PdC: PdClient> Committer<PdC> {
             .then(|| Timestamp::from_version(self.min_commit_ts.get())))
     }
 
+    /// [`Self::prewrite_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn prewrite_with_retry_owner_blocking(
+        &mut self,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<Option<Timestamp>> {
+        let primary_lock = self.primary_key.clone().unwrap();
+        let elapsed = self.start_instant.elapsed().as_millis() as u64;
+        let mut lock_ttl = self.calc_txn_lock_ttl().saturating_add(elapsed);
+        if self.options.async_commit && matches!(self.options.kind, TransactionKind::Pessimistic(_))
+        {
+            let safe_ttl = crate::oracle::extract_physical(self.max_commit_ts)
+                .saturating_sub(crate::oracle::extract_physical(
+                    self.start_version.version(),
+                ))
+                .saturating_add(1) as u64;
+            lock_ttl = lock_ttl.max(safe_ttl);
+        }
+        // Go `actionPrewrite.handleSingleBatch` applies this after the async-commit TTL bound.
+        if self.settings.session_id > 0 && crate::go::block_on(crate::util::eval_failpoint_async("twoPCShortLockTTL", crate::util::FailpointValue)).ok().flatten().is_some() {
+            lock_ttl = 1;
+        }
+        let pessimistic_for_update_ts = match &self.options.kind {
+            TransactionKind::Pessimistic(for_update_ts)
+                if for_update_ts.version() == 0 && self.has_any_constraint_check_keys() =>
+            {
+                self.start_version.clone()
+            }
+            TransactionKind::Pessimistic(for_update_ts) => for_update_ts.clone(),
+            TransactionKind::Optimistic => Timestamp::from_version(0),
+        };
+        // Prewrite is the sole consumer of mutation values; commit, rollback,
+        // and error validation inspect only keys and ops. Move each value out
+        // instead of cloning every row payload into the request.
+        let mut request_mutations = Vec::with_capacity(self.mutations.len());
+        for mutation in &mut self.mutations {
+            request_mutations.push(kvrpcpb::Mutation {
+                op: mutation.op,
+                key: mutation.key.clone(),
+                value: std::mem::take(&mut mutation.value),
+                assertion: mutation.assertion,
+            });
+        }
+        let mut request = new_prewrite_request(
+            request_mutations,
+            primary_lock,
+            self.start_version.clone(),
+            lock_ttl,
+        );
+        if matches!(self.options.kind, TransactionKind::Pessimistic(_)) {
+            request.for_update_ts = pessimistic_for_update_ts.version();
+            request.pessimistic_actions = self
+                .mutations
+                .iter()
+                .enumerate()
+                .map(|(index, mutation)| {
+                    if self.is_pessimistic_lock_mutation(index, &mutation.key) {
+                        kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck as i32
+                    } else if self.is_constraint_check_mutation(index, &mutation.key) {
+                        kvrpcpb::prewrite_request::PessimisticAction::DoConstraintCheck as i32
+                    } else {
+                        kvrpcpb::prewrite_request::PessimisticAction::SkipPessimisticCheck as i32
+                    }
+                })
+                .collect();
+        }
+
+        request.use_async_commit = self.options.async_commit;
+        request.try_one_pc = self.options.try_one_pc;
+        let skip_assertion_check_from_prewrite =
+            crate::go::block_on(crate::util::eval_failpoint_async("assertionSkipCheckFromPrewrite", |_| ()))
+                .ok()
+                .flatten()
+                .is_some();
+        request.assertion_level = if skip_assertion_check_from_prewrite {
+            kvrpcpb::AssertionLevel::Off as i32
+        } else {
+            self.settings.assertion_level as i32
+        };
+        request.min_commit_ts = prewrite_min_commit_ts(
+            self.start_version.version(),
+            pessimistic_for_update_ts.version(),
+            self.min_commit_ts.get(),
+        );
+        request.max_commit_ts = self.max_commit_ts;
+        if !self.for_update_ts_constraints.is_empty() {
+            request.for_update_ts_constraints = self
+                .mutations
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mutation)| {
+                    self.for_update_ts_constraints
+                        .get(&mutation.key)
+                        .copied()
+                        .map(|expected_for_update_ts| {
+                            kvrpcpb::prewrite_request::ForUpdateTsConstraint {
+                                index: index as u32,
+                                expected_for_update_ts,
+                            }
+                        })
+                })
+                .collect();
+        }
+        self.settings
+            .apply_request_context(&mut request, MAX_WRITE_EXECUTION_TIME);
+        request.secondaries = if self.options.async_commit {
+            let primary_bytes = <&[u8]>::from(self.primary_key.as_ref().unwrap());
+            self.mutations
+                .iter()
+                .filter(|mutation| {
+                    mutation.key.as_slice() != primary_bytes
+                        && mutation.op != kvrpcpb::Op::CheckNotExists as i32
+                })
+                .map(|mutation| mutation.key.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let tracks_ambiguity = self.options.async_commit || self.options.try_one_pc;
+        let needs_large_txn_heartbeat = self.write_size
+            > crate::config::get_global_config()
+                .tikv_client
+                .ttl_refreshed_txn_size
+                .max(0) as u64
+            && self.auto_heartbeat_starter.is_some();
+
+        // A transport failure for any async-commit/1PC prewrite shard makes
+        // the transaction result ambiguous unless that same shard later
+        // receives a definitive successful response. Track physical attempts
+        // by key so region re-sharding can clear only the recovered subset,
+        // borrowing `request` across `next().await` so the happy path avoids
+        // key cloning and mutex locking.
+        let ambiguous_prewrite_keys: Option<Arc<(atomic::AtomicBool, Mutex<BTreeSet<Vec<u8>>>)>> =
+            tracks_ambiguity.then(|| {
+                Arc::new((
+                    atomic::AtomicBool::new(false),
+                    Mutex::new(BTreeSet::<Vec<u8>>::new()),
+                ))
+            });
+        let rpc_interceptor = if needs_large_txn_heartbeat {
+            let mut chain = RpcInterceptorChain::new();
+            if needs_large_txn_heartbeat {
+                if let Some(start_heartbeat) = self.auto_heartbeat_starter.clone() {
+                    let primary_key = <&[u8]>::from(self.primary_key.as_ref().unwrap()).to_vec();
+                    let min_commit_ts = self.min_commit_ts.clone();
+                    chain.link(Arc::new(LargeTxnHeartbeatInterceptor {
+                        start_heartbeat,
+                        min_commit_ts,
+                        primary_key,
+                    }));
+                }
+            }
+            if let Some(existing) = self.rpc_interceptor.clone() {
+                chain.link(Arc::new(existing));
+            }
+            Some(chain)
+        } else {
+            self.rpc_interceptor.clone()
+        };
+        let rpc_interceptor = match ambiguous_prewrite_keys.as_ref().map(Arc::clone) {
+            Some(tracked_state) => {
+                let mut chain = rpc_interceptor.unwrap_or_default();
+                chain.set_prewrite_ambiguity(PrewriteAmbiguityHook { tracked_state });
+                Some(chain)
+            }
+            None => rpc_interceptor,
+        };
+        let response_result = crate::go::block_on(self
+            .prewrite_send(request, rpc_interceptor, source_retry_owner));
+        let response = match response_result {
+            Ok(response) => response,
+            Err(error) => {
+                let ambiguous = ambiguous_prewrite_keys
+                    .as_ref()
+                    .is_some_and(|state| !state.1.lock().unwrap().is_empty())
+                    || has_undetermined_region_error(&error);
+                let error = normalize_prewrite_error(self.validate_key_exists_error(error));
+                if (self.options.async_commit || self.options.try_one_pc) && ambiguous {
+                    self.undetermined = true;
+                    return Err(Error::UndeterminedError(Box::new(error)));
+                }
+                return Err(error);
+            }
+        };
+
+        let attempted_one_pc = self.options.try_one_pc && response.len() == 1;
+        if attempted_one_pc && response[0].one_pc_commit_ts != 0 {
+            return Ok(Timestamp::try_from_version(response[0].one_pc_commit_ts));
+        }
+
+        if response
+            .iter()
+            .any(|response| response.one_pc_commit_ts != 0)
+        {
+            return Err(Error::StringError(
+                "non-1PC transaction committed with the 1PC protocol".to_owned(),
+            ));
+        }
+        if attempted_one_pc {
+            if response[0].min_commit_ts != 0 {
+                return Err(Error::StringError(
+                    "MinCommitTs must be 0 when 1pc falls back to 2pc".to_owned(),
+                ));
+            }
+            // A real one-batch 1PC fallback disables the async bit as well.
+            // Multi-batch transactions never send try_one_pc and may still
+            // proceed with async commit, matching checkOnePCFallBack.
+            self.options.async_commit = false;
+        }
+        self.options.try_one_pc = false;
+
+        if self.options.async_commit {
+            if response.iter().any(|response| response.min_commit_ts == 0) {
+                self.options.async_commit = false;
+            } else if let Some(min_commit_ts) =
+                response.iter().map(|response| response.min_commit_ts).max()
+            {
+                self.min_commit_ts
+                    .try_update(min_commit_ts, WriteAccessLevel::TwoPc);
+            }
+        }
+
+        Ok(self
+            .options
+            .async_commit
+            .then(|| Timestamp::from_version(self.min_commit_ts.get())))
+    }
+
     /// The prewrite's request plan and its first execution, built in a
     /// frame of their own: each plan-builder step moved the whole plan by
     /// value, and inline those moves were some twenty 1.4-1.9 KB slots of
@@ -12570,6 +13621,41 @@ impl<PdC: PdClient> Committer<PdC> {
                             Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 5000))).await;
                         } else if let Some(millis) = action.strip_prefix("delay(").and_then(|value| value.strip_suffix(')')) {
                             Box::pin(crate::go::transport::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))).await;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(commit_version)
+    }
+
+    /// [`Self::prepare_primary_commit_timestamp`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn prepare_primary_commit_timestamp_blocking(&self) -> Result<Timestamp> {
+        crate::trace::client_span_event(|| "start get commit ts".to_owned());
+        let started = Instant::now();
+        let commit_version = crate::go::block_on(self.get_timestamp_for_commit())?;
+        // client-go `commitDetail.GetCommitTsTime`.
+        self.detail.lock().unwrap().get_commit_ts_time = started.elapsed();
+        crate::trace::client_span_event(|| "finish get commit ts".to_owned());
+        crate::trace::client_span_tag("commitTs", || commit_version.version().to_string());
+        // Standard 2PC validates schema before transaction lifetime and the
+        // optional commit-TS upper bound. This ordering is observable when
+        // more than one check would reject the same timestamp.
+        self.check_schema_valid(commit_version.version())?;
+        self.validate_commit_timestamp(&commit_version)?;
+        // Go `twoPhaseCommitter.execute`'s beforeCommit test actions.
+        if self.settings.session_id > 0 {
+            if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async("beforeCommit", crate::util::FailpointValue)).ok().flatten() {
+                if let Some(actions) = value.as_string() {
+                    for action in actions.split(',') {
+                        if action == "fail" && !self.options.async_commit {
+                            return Err(Error::StringError("injected failure before commit".to_owned()));
+                        } else if action == "delay" {
+                            crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 5000))));
+                        } else if let Some(millis) = action.strip_prefix("delay(").and_then(|value| value.strip_suffix(')')) {
+                            crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))));
                         }
                     }
                 }
@@ -12875,6 +13961,79 @@ impl<PdC: PdClient> Committer<PdC> {
         result
     }
 
+    /// [`Self::commit_primary_with_retry_and_value_discard`] on the caller's goroutine.
+    fn commit_primary_with_retry_and_value_discard_blocking<F>(
+        &mut self,
+        discard_values: &mut Option<F>,
+    ) -> Result<Timestamp>
+    where
+        F: FnOnce() + Send,
+    {
+        let commit_version = self.prepare_primary_commit_timestamp_blocking()?;
+        let source_retry_owner =
+            self.source_retry_owner(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
+        // client-go `commitBo := NewBackofferWithVars(ctx, ...)`; the
+        // `commitMutations` span becomes its ctx.
+        let commit_bo = match &source_retry_owner {
+            Some(owner) => owner
+                .try_lock()
+                .expect("a new commit Backoffer is idle")
+                .client_span_slot(),
+            None => crate::trace::BoSpanSlot::from_current(),
+        };
+        let span = commit_bo.start_span("twoPhaseCommitter.commitMutations");
+        let started = Instant::now();
+        let trace_context = crate::util::context_with_committer_detail(
+            &crate::trace::current_trace_context(),
+            crate::util::CommitterDetail {
+                detail: Arc::clone(&self.detail),
+                merge_commit_primary: !self.options.async_commit,
+            },
+        );
+        // A reported Backoffer span is a client span scope: then the commit
+        // runs as the async call under it.
+        let result = if commit_bo.is_traced() || crate::trace::client_span_scope_present() {
+            crate::go::block_on(crate::trace::with_trace_context(
+                trace_context,
+                crate::trace::with_bo_span_slot(
+                    commit_bo.clone(),
+                    Box::pin(self.commit_mutations(
+                        commit_version,
+                        discard_values,
+                        source_retry_owner.clone(),
+                        &commit_bo,
+                    )),
+                ),
+            ))
+        } else {
+            crate::trace::with_trace_context_blocking(trace_context, || {
+                self.commit_mutations_blocking(commit_version, discard_values, source_retry_owner.clone(), &commit_bo)
+            })
+        };
+        let mut detail = self.detail.lock().unwrap();
+        // client-go `commitTxn`'s `commitDetail.CommitTime`, and the commit
+        // Backoffer's sleep and classes.
+        detail.commit_time = started.elapsed();
+        if let Some(owner) = source_retry_owner {
+            if let Ok(owner) = owner.try_lock() {
+                let sleep_ms = owner.total_sleep_ms();
+                if sleep_ms > 0 {
+                    detail.detail.commit_backoff_time_ns = detail
+                        .detail
+                        .commit_backoff_time_ns
+                        .wrapping_add(i64::try_from(sleep_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX));
+                    detail
+                        .detail
+                        .commit_backoff_types
+                        .extend(owner.types().into_iter().map(str::to_owned));
+                }
+            }
+        }
+        drop(detail);
+        drop(span);
+        result
+    }
+
     /// client-go `twoPhaseCommitter.commitMutations` on the caller's ctx:
     /// the primary batch, retried with a fresh commit timestamp on
     /// `CommitTsExpired`. Secondaries are committed in the background on the
@@ -12944,6 +14103,87 @@ impl<PdC: PdClient> Committer<PdC> {
                                     let max_sleep = COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
                                     self.get_timestamp_for_commit_with_bo(&mut self.new_txn_backoffer(bo, max_sleep))
                                         .await?
+                                }
+                            };
+                            continue;
+                        } else {
+                            return Err(Error::KeyError(key_err));
+                        }
+                    }
+                    Some(err) => return Err(err),
+                    None => unreachable!(),
+                },
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// [`Self::commit_mutations`] on the caller's goroutine (Part F): the same steps,
+    /// with the commit chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn commit_mutations_blocking<F>(
+        &mut self,
+        mut commit_version: Timestamp,
+        discard_values: &mut Option<F>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+        bo: &crate::trace::BoSpanSlot,
+    ) -> Result<Timestamp>
+    where
+        F: FnOnce() + Send,
+    {
+        let mut retained_request = None;
+        loop {
+            match crate::go::block_on(self
+                .commit_primary_at_version(
+                    commit_version.clone(),
+                    discard_values,
+                    source_retry_owner.clone(),
+                    &mut retained_request,
+                ))
+            {
+                Ok(commit_version) => return Ok(commit_version),
+                Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
+                    Some(Error::KeyError(key_err)) => {
+                        if let Some(expired) = key_err.commit_ts_expired {
+                            // Ref: https://github.com/tikv/client-go/blob/tidb-8.5/txnkv/transaction/commit.go
+                            log::info!(
+                                txnStartTS = self.start_version.version(),
+                                info:% = crate::logutil::hex(&expired);
+                                "2PC commitTS rejected by TiKV, retry with a newer commitTS"
+                            );
+
+                            let primary_key = self.primary_key.as_ref().unwrap();
+                            // Go codecV2 has already decoded the response key.
+                            let logical_primary = primary_key.clone().truncate_keyspace(self.keyspace);
+                            if <&[u8]>::from(&logical_primary) != expired.key.as_slice() {
+                                log::error!(
+                                    txnStartTS = self.start_version.version(),
+                                    key:% = crate::redact::key(&expired.key),
+                                    primary:% = crate::redact::key(primary_key),
+                                    batchIsPrimary = true;
+                                    "2PC commitTS rejected by TiKV, but the key is not the primary key"
+                                );
+                                return Err(Error::StringError("2PC commitTS rejected by TiKV, but the key is not the primary key".to_string()));
+                            }
+
+                            // Do not retry for a txn which has a too large min_commit_ts.
+                            // 3600000 << 18 = 943718400000
+                            if commit_ts_expired_gap_is_too_large(&expired) {
+                                let msg = format!("2PC min_commit_ts is too large, we got min_commit_ts: {}, and attempted_commit_ts: {}",
+                                                     expired.min_commit_ts, expired.attempted_commit_ts);
+                                return Err(Error::StringError(msg));
+                            }
+                            // client-go's actionCommit retry allocates a fresh
+                            // timestamp and updates CommitVersion in place. The
+                            // initial schema, lifetime, and upper-bound checks
+                            // are deliberately not repeated at this boundary.
+                            // client-go `actionCommit` retries on its batch
+                            // Backoffer, whose ctx the commit's sends set.
+                            commit_version = match &source_retry_owner {
+                                Some(owner) => self.get_timestamp_for_commit_with_bo_blocking(&mut *crate::go::block_on(owner.lock()))?,
+                                None => {
+                                    let max_sleep = COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed);
+                                    self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(bo, max_sleep))?
                                 }
                             };
                             continue;

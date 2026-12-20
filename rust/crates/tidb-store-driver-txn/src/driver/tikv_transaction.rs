@@ -257,6 +257,25 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// Go `txn.KVTxn.Commit(ctx)`.
     pub fn kv_commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
         let commit_details = self.commit_details.clone();
+        // client-go's `Commit` runs on the statement's goroutine: without a
+        // trace span to carry into the client, the committer runs
+        // synchronously and parks the goroutine on its sends.
+        if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+            let transaction = self.kv_txn.inner_mut();
+            let committed = match commit_details {
+                // Go `doCommit`'s `context.WithValue(ctx,
+                // util.CommitDetailCtxKey, &commitDetail)`.
+                Some(slot) => {
+                    let context = tikv_client::util::context_with_commit_details(
+                        &tikv_client::trace::current_trace_context(),
+                        slot,
+                    );
+                    tikv_client::trace::with_trace_context_blocking(context, || transaction.commit_blocking())
+                }
+                None => transaction.commit_blocking(),
+            };
+            return Ok(committed?.map(|timestamp| timestamp.version()));
+        }
         Ok(self
             .run(move |transaction| async move {
                 match commit_details {

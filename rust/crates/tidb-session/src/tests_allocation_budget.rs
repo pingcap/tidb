@@ -59,6 +59,12 @@ fn measure(runs: u64, mut run: impl FnMut()) -> (u64, u64) {
 /// then lists the frames' slots by function.
 #[test]
 fn statements_stay_within_their_stack_budgets() {
+    // On a goroutine, as a connection runs its statements: the KV calls take
+    // the synchronous client-go stack there.
+    tidb_goruntime::go::spawn(statements_stay_within_their_stack_budgets_on_a_goroutine).join().unwrap();
+}
+
+fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
     tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
     session
@@ -335,6 +341,10 @@ fn lock_sites_of_a_statement() {
 #[test]
 #[ignore = "diagnostic: lists a statement's deepest call chain"]
 fn stack_chain_of_a_statement() {
+    tidb_goruntime::go::spawn(stack_chain_of_a_statement_on_a_goroutine).join().unwrap();
+}
+
+fn stack_chain_of_a_statement_on_a_goroutine() {
     tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
     session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
@@ -366,13 +376,14 @@ fn stack_chain_of_a_statement() {
 /// `statements_stay_within_their_stack_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's use.
 ///
-/// Measured 2026-12-19 on aarch64 macOS under the gate profile (48.7, 136.9,
-/// 141.2, 122.1, 122.1, 153.4, 120.2, 47.9 and 119.7 KB), with ~3% of room
-/// for the NextGen build (the two that did not fall keep their earlier
-/// budgets). Frame layout is the compiler's for one target, so
-/// other targets only print.
+/// Measured 2026-12-21 on a goroutine, as connections run (the synchronous
+/// client-go stack: the writes fell from ~120 to ~92 KB), on aarch64 macOS
+/// under the gate profile (44.4, 137.3, 140.8, 93.7, 93.7, 153.5, 92.0, 43.7
+/// and 91.2 KB), with ~3% of room for the NextGen build (the three that did
+/// not fall keep their earlier budgets). Frame layout is the compiler's for
+/// one target, so other targets only print.
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [50_200, 151_000, 151_000, 125_800, 125_800, 158_100, 124_000, 49_400, 123_300]
+    [45_800, 151_000, 151_000, 96_600, 96_600, 158_100, 94_800, 45_000, 94_000]
 } else {
     [usize::MAX; 9]
 };

@@ -41,7 +41,7 @@ for size, name in sorted(rows, reverse=True)[:25]:
     print(f"CHAIN {size:8d}  {name[:170]}")
 PY
 # `-k`: what lldb runs when the process crashes (the overflow).
-TRACE_SQL="$sql" TRACE_SETUP="$setup" STACK_CHAIN_OVERFLOW=1 lldb -b -o run \
+TRACE_SQL="$sql" TRACE_SETUP="$setup" STACK_CHAIN_OVERFLOW=1 STACK_CHAIN_MARGIN=${STACK_CHAIN_MARGIN:-2048} lldb -b -o run \
     -k "script exec(open('$dump').read())" -k "process kill" -k quit -- \
     "$binary" --ignored --exact tests_allocation_budget::stack_chain_of_a_statement --nocapture --test-threads=1 2>&1 \
     | grep -E "^CHAIN|bytes of stack:" | sed 's/^CHAIN //'
