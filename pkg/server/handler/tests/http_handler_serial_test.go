@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/server/handler"
 	"github.com/pingcap/tidb/pkg/server/handler/tikvhandler"
 	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -62,6 +63,35 @@ func TestPostSettings(t *testing.T) {
 	defer ts.stopServer(t)
 	se, err := session.CreateSession(ts.store)
 	require.NoError(t, err)
+
+	var runtimeHookMu sync.Mutex
+	var syncedGeneralLog []bool
+	var syncedCheckMb4 []bool
+	var syncedTrxSummaryCapacity []uint
+	var syncedTrxMinDuration []uint
+	tikvhandler.RegisterRuntimeSettingsHooks(&tikvhandler.RuntimeSettingsHooks{
+		OnCheckMb4ValueInUTF8Changed: func(enabled bool) {
+			runtimeHookMu.Lock()
+			syncedCheckMb4 = append(syncedCheckMb4, enabled)
+			runtimeHookMu.Unlock()
+		},
+		OnGeneralLogChanged: func(enabled bool) {
+			runtimeHookMu.Lock()
+			syncedGeneralLog = append(syncedGeneralLog, enabled)
+			runtimeHookMu.Unlock()
+		},
+		OnTransactionSummaryCapacityChanged: func(capacity uint) {
+			runtimeHookMu.Lock()
+			syncedTrxSummaryCapacity = append(syncedTrxSummaryCapacity, capacity)
+			runtimeHookMu.Unlock()
+		},
+		OnTransactionIDDigestMinDurationChanged: func(duration uint) {
+			runtimeHookMu.Lock()
+			syncedTrxMinDuration = append(syncedTrxMinDuration, duration)
+			runtimeHookMu.Unlock()
+		},
+	})
+	defer tikvhandler.RegisterRuntimeSettingsHooks(nil)
 
 	form := make(url.Values)
 	form.Set("log_level", "error")
@@ -223,6 +253,75 @@ func TestPostSettings(t *testing.T) {
 	hookMu.Unlock()
 	require.Equal(t, []uint{5, 6}, gotCapacities)
 	require.Equal(t, []bool{true, false}, gotCollectRetryable)
+
+	// test runtime settings hooks for transaction_summary_* and invalid arguments
+	origTrxSummary := config.GetGlobalConfig().TrxSummary
+	defer func() {
+		cfg := config.GetGlobalConfig()
+		cfg.TrxSummary = origTrxSummary
+		config.StoreGlobalConfig(cfg)
+		txninfo.Recorder.ResizeSummaries(origTrxSummary.TransactionSummaryCapacity)
+		txninfo.Recorder.SetMinDuration(time.Duration(origTrxSummary.TransactionIDDigestMinDuration) * time.Millisecond)
+	}()
+
+	form = make(url.Values)
+	form.Set("tidb_general_log", "2")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	form = make(url.Values)
+	form.Set("check_mb4_value_in_utf8", "2")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	form = make(url.Values)
+	form.Set("transaction_summary_capacity", "123")
+	form.Set("transaction_id_digest_min_duration", "2500")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, uint(123), config.GetGlobalConfig().TrxSummary.TransactionSummaryCapacity)
+	require.Equal(t, uint(2500), config.GetGlobalConfig().TrxSummary.TransactionIDDigestMinDuration)
+
+	form = make(url.Values)
+	form.Set("transaction_summary_capacity", "0")
+	form.Set("transaction_id_digest_min_duration", "0")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, uint(0), config.GetGlobalConfig().TrxSummary.TransactionSummaryCapacity)
+	require.Equal(t, uint(0), config.GetGlobalConfig().TrxSummary.TransactionIDDigestMinDuration)
+
+	form = make(url.Values)
+	form.Set("transaction_summary_capacity", "5001")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	form = make(url.Values)
+	form.Set("transaction_id_digest_min_duration", "2147483648")
+	resp, err = ts.FormStatus("/settings", form)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+
+	runtimeHookMu.Lock()
+	gotGeneralLog := append([]bool(nil), syncedGeneralLog...)
+	gotCheckMb4 := append([]bool(nil), syncedCheckMb4...)
+	gotTrxSummaryCapacity := append([]uint(nil), syncedTrxSummaryCapacity...)
+	gotTrxMinDuration := append([]uint(nil), syncedTrxMinDuration...)
+	runtimeHookMu.Unlock()
+	require.Equal(t, []bool{true, false}, gotGeneralLog)
+	require.Equal(t, []bool{true, false}, gotCheckMb4)
+	require.Equal(t, []uint{123, 0}, gotTrxSummaryCapacity)
+	require.Equal(t, []uint{2500, 0}, gotTrxMinDuration)
 
 	// restore original value.
 	config.GetGlobalConfig().Instance.CheckMb4ValueInUTF8.Store(true)

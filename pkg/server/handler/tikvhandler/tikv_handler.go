@@ -92,6 +92,35 @@ func RegisterDeadlockHistorySettingsHooks(onCapacityChanged func(uint), onCollec
 	})
 }
 
+// RuntimeSettingsHooks holds optional callbacks invoked when POST /settings
+// updates instance-level runtime settings not persisted via
+// mysql.global_variables. Callbacks may be invoked concurrently from HTTP
+// handler goroutines; standalone Go TiDB leaves hooks unset.
+type RuntimeSettingsHooks struct {
+	OnCheckMb4ValueInUTF8Changed            func(bool)
+	OnGeneralLogChanged                     func(bool)
+	OnTransactionSummaryCapacityChanged     func(uint)
+	OnTransactionIDDigestMinDurationChanged func(uint)
+}
+
+var runtimeSettingsHooks atomic.Pointer[RuntimeSettingsHooks]
+
+// RegisterRuntimeSettingsHooks installs optional callbacks invoked when
+// POST /settings updates check_mb4_value_in_utf8, tidb_general_log,
+// transaction_summary_capacity, or transaction_id_digest_min_duration.
+// Passing nil or an all-nil struct clears any previously installed hooks.
+func RegisterRuntimeSettingsHooks(hooks *RuntimeSettingsHooks) {
+	if hooks == nil || (hooks.OnCheckMb4ValueInUTF8Changed == nil &&
+		hooks.OnGeneralLogChanged == nil &&
+		hooks.OnTransactionSummaryCapacityChanged == nil &&
+		hooks.OnTransactionIDDigestMinDurationChanged == nil) {
+		runtimeSettingsHooks.Store(nil)
+		return
+	}
+	copied := *hooks
+	runtimeSettingsHooks.Store(&copied)
+}
+
 // SettingsHandler is the handler for list tidb server settings.
 type SettingsHandler struct {
 	*handler.TikvHandlerTool
@@ -447,14 +476,19 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			config.GetGlobalConfig().Log.Level = levelStr
 		}
 		if generalLog := req.Form.Get("tidb_general_log"); generalLog != "" {
+			var enabled bool
 			switch generalLog {
 			case "0":
-				variable.ProcessGeneralLog.Store(false)
+				enabled = false
 			case "1":
-				variable.ProcessGeneralLog.Store(true)
+				enabled = true
 			default:
 				handler.WriteError(w, errors.New("illegal argument"))
 				return
+			}
+			variable.ProcessGeneralLog.Store(enabled)
+			if hooks := runtimeSettingsHooks.Load(); hooks != nil && hooks.OnGeneralLogChanged != nil {
+				hooks.OnGeneralLogChanged(enabled)
 			}
 		}
 		if asyncCommit := req.Form.Get("tidb_enable_async_commit"); asyncCommit != "" {
@@ -512,14 +546,19 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		if checkMb4ValueInUtf8 := req.Form.Get("check_mb4_value_in_utf8"); checkMb4ValueInUtf8 != "" {
+			var enabled bool
 			switch checkMb4ValueInUtf8 {
 			case "0":
-				config.GetGlobalConfig().Instance.CheckMb4ValueInUTF8.Store(false)
+				enabled = false
 			case "1":
-				config.GetGlobalConfig().Instance.CheckMb4ValueInUTF8.Store(true)
+				enabled = true
 			default:
 				handler.WriteError(w, errors.New("illegal argument"))
 				return
+			}
+			config.GetGlobalConfig().Instance.CheckMb4ValueInUTF8.Store(enabled)
+			if hooks := runtimeSettingsHooks.Load(); hooks != nil && hooks.OnCheckMb4ValueInUTF8Changed != nil {
+				hooks.OnCheckMb4ValueInUTF8Changed(enabled)
 			}
 		}
 		if deadlockHistoryCapacity := req.Form.Get("deadlock_history_capacity"); deadlockHistoryCapacity != "" {
@@ -587,6 +626,9 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			cfg.TrxSummary.TransactionSummaryCapacity = uint(capacity)
 			config.StoreGlobalConfig(cfg)
 			txninfo.Recorder.ResizeSummaries(uint(capacity))
+			if hooks := runtimeSettingsHooks.Load(); hooks != nil && hooks.OnTransactionSummaryCapacityChanged != nil {
+				hooks.OnTransactionSummaryCapacityChanged(uint(capacity))
+			}
 		}
 		if transactionIDDigestMinDuration := req.Form.Get("transaction_id_digest_min_duration"); transactionIDDigestMinDuration != "" {
 			duration, err := strconv.Atoi(transactionIDDigestMinDuration)
@@ -601,6 +643,9 @@ func (h SettingsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			cfg.TrxSummary.TransactionIDDigestMinDuration = uint(duration)
 			config.StoreGlobalConfig(cfg)
 			txninfo.Recorder.SetMinDuration(time.Duration(duration) * time.Millisecond)
+			if hooks := runtimeSettingsHooks.Load(); hooks != nil && hooks.OnTransactionIDDigestMinDurationChanged != nil {
+				hooks.OnTransactionIDDigestMinDurationChanged(uint(duration))
+			}
 		}
 	} else {
 		handler.WriteData(w, config.GetGlobalConfig())
