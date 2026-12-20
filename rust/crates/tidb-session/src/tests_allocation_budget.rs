@@ -394,10 +394,11 @@ const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch =
 };
 
 /// [`STACK_BUDGETS`] on the NextGen kernel, whose autocommit DML is
-/// pessimistic (each update takes its row lock): measured 2026-12-21 (43.8,
-/// 100.4, 146.0, 92.7, 92.7, 76.8, 92.6, 42.7 and 88.1 KB), ~3% of room.
+/// pessimistic (each update takes its row lock): measured 2026-12-21 with
+/// the synchronous lock attempt (45.0, 100.4, 146.0, 96.8, 96.8, 78.0, 96.7,
+/// 44.0 and 92.1 KB), ~3% of room.
 const NEXTGEN_STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 151_000, 151_000, 95_500, 95_500, 158_100, 98_000, 46_100, 90_800]
+    [46_900, 151_000, 151_000, 99_700, 99_700, 158_100, 99_700, 46_100, 94_900]
 } else {
     [usize::MAX; 9]
 };
