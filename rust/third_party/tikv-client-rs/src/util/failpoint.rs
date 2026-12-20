@@ -43,7 +43,7 @@ pub async fn eval_failpoint_async<R>(
     }
     let name = format!("{FAILPOINT_PREFIX}{name}");
     while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        crate::go::transport::sleep(std::time::Duration::from_millis(1)).await;
     }
     Ok(fail::eval(&name, action))
 }

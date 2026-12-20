@@ -639,7 +639,7 @@ impl RetryBackoffer {
             true
         } else {
             tokio::select! {
-                _ = tokio::time::sleep(wait.duration()) => true,
+                _ = crate::go::transport::sleep(wait.duration()) => true,
                 _ = self.cancellation.cancelled() => false,
             }
         };

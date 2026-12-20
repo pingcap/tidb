@@ -2047,7 +2047,7 @@ impl BatchCommandsStream {
         );
         let supervisor = match crate::go::go_transport(supervise) {
             Ok(task) => LoopTask::Go(task),
-            Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
+            Err(supervise) => LoopTask::Tokio(crate::go::spawn(supervise)),
         };
         let stream_labels = Arc::new(BatchStreamMetricLabels {
             connection_index,
@@ -2588,10 +2588,10 @@ impl BatchCommandsDispatcher {
         let task = if local || crate::go::transport::shared().is_some() {
             match crate::go::go_transport(send_loop) {
                 Ok(task) => LoopTask::Go(task),
-                Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
+                Err(send_loop) => LoopTask::Tokio(crate::go::spawn(send_loop)),
             }
         } else {
-            LoopTask::Tokio(tokio::spawn(send_loop))
+            LoopTask::Tokio(crate::go::spawn(send_loop))
         };
         BatchCommandsWorker {
             sender,

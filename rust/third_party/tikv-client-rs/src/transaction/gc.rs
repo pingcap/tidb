@@ -127,7 +127,7 @@ impl<PdC: PdClient> BaseRegionLockResolver<PdC> {
 async fn backoff_or(backoff: &mut Backoff, error: Error) -> Result<()> {
     match backoff.next_delay_duration() {
         Some(delay) => {
-            tokio::time::sleep(delay).await;
+            crate::go::transport::sleep(delay).await;
             Ok(())
         }
         None => Err(error),

@@ -445,7 +445,7 @@ impl ResourceGroupsController {
         let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
         *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
         let this = self.clone();
-        let handle = tokio::spawn(async move { this.main_loop(loop_ctx, receivers).await });
+        let handle = crate::go::spawn(async move { this.main_loop(loop_ctx, receivers).await });
         if let Ok(mut wg) = self.wg.try_lock() {
             *wg = Some(handle);
         }
@@ -655,7 +655,7 @@ impl ResourceGroupsController {
                 LoopEvent::TokenBucketUpdate(gc) => {
                     if let Some(gc) = gc {
                         let ctx = ctx.clone();
-                        tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
+                        crate::go::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
                     }
                 }
             }
@@ -1168,7 +1168,7 @@ impl ResourceGroupsController {
         let provider = self.provider.clone();
         let token_response_chan = self.token_response_chan.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        crate::go::spawn(async move {
             log_controller_trace!(
                 now:% = crate::logutil::zap_time(sent_at),
                 req:% = crate::logutil::go_json_protobuf_slice(Some(req.requests.as_slice())),

@@ -184,11 +184,17 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
     static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            // The client's synchronous reads wait like `block_on_runtime`:
-            // in place on a goroutine.
+            // The client's synchronous reads and writes wait in place on a
+            // goroutine, in no tokio runtime: the client's waits use the
+            // goroutine timers, the tasks it starts go to its task runtime,
+            // and the few operations that need tokio's reactor enter it
+            // themselves (`tikv_client::go::in_task_runtime`). Entering here
+            // counted on the runtime's handle, which every connection
+            // shares, for each call and again whenever a worker switched
+            // between a goroutine inside the runtime and one outside it.
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
-                run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+                run: |_handle, future| tidb_goruntime::proc::block_on(future),
             });
             super::transport::install();
             // Batch requests from the same SQL worker together. The pool
@@ -203,8 +209,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 applies: tidb_goruntime::proc::is_goroutine,
                 spawn: |job| {
                     let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                        let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
-                        tidb_goruntime::proc::block_on_in(runtime.handle(), job);
+                        tidb_goruntime::proc::block_on(job);
                     });
                     if let Err(error) = started {
                         panic!("start a client goroutine: {error}");
@@ -213,8 +218,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 spawn_local: |job| {
                     if let Err(error) =
                         tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                            let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
-                            tidb_goruntime::proc::block_on_in(runtime.handle(), job);
+                            tidb_goruntime::proc::block_on(job);
                         })
                     {
                         panic!("start a client goroutine: {error}");
@@ -236,8 +240,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 let handle = tidb_goruntime::proc::background_runtime().expect("PD runtime").handle().clone();
                 tidb_goruntime::proc::spawn_io_shared(InRuntime { handle, job });
             });
-            tidb_goruntime::proc::background_runtime()
-                .map_err(|error| error.to_string())
+            let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
+            tikv_client::go::set_task_runtime(runtime.handle().clone());
+            Ok(runtime)
         })
         .clone()
 }
@@ -561,6 +566,21 @@ impl<PdC: PdClient> TikvStore<PdC> {
             &self.runtime,
             crate::rpc::trace::with_span_ctx(span, operation),
         )
+    }
+
+    /// [`Self::block_on`] for an operation that is the client's own (a call
+    /// into `tikv_client`): on a goroutine it is polled in place in no
+    /// tokio runtime, which the client does not need.
+    pub fn block_on_client<F>(&self, operation: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        if tidb_goruntime::proc::is_goroutine() {
+            let span = tidb_tracing::current_span();
+            return tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation));
+        }
+        self.block_on(operation)
     }
 
     /// client-go `KVStore.CheckVisibility`.

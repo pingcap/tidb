@@ -382,7 +382,12 @@ impl ChunkWriterClient {
         })
     }
 
-    async fn build_chunk(&self, mut payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
+    /// [`Self::build_chunk_in_runtime`] where `reqwest` finds tokio's reactor.
+    async fn build_chunk(&self, payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
+        crate::go::in_task_runtime(self.build_chunk_in_runtime(payload, cancellation)).await
+    }
+
+    async fn build_chunk_in_runtime(&self, mut payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
         let checksum = crc32fast::hash(&payload);
         payload.extend_from_slice(&checksum.to_le_bytes());
         let mut backoffer = RetryBackoffer::new(cancellation, build_txn_file_max_backoff_ms());

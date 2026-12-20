@@ -119,24 +119,29 @@ impl HttpClient {
     pub async fn do_request(&self, req: HttpRequest) -> Result<HttpResponse> {
         match &self.transport {
             Transport::Custom(transport) => transport.round_trip(req).await,
+            // `reqwest` needs tokio's reactor: inside a runtime whatever the
+            // caller runs on.
             Transport::Reqwest(client) => {
-                let mut builder = client
-                    .request(req.method.clone(), req.url.as_str())
-                    .headers(req.headers.clone());
-                if !req.body.is_empty() {
-                    builder = builder.body(req.body.clone());
-                }
-                let resp = builder.send().await.map_err(transport_error)?;
-                let status = resp.status();
-                let headers = resp.headers().clone();
-                let body = resp.bytes().await.map_err(transport_error)?.to_vec();
-                Ok(HttpResponse {
-                    status_code: status.as_u16(),
-                    status: status.to_string(),
-                    headers,
-                    body,
-                    request: req,
+                crate::go::in_task_runtime(async {
+                    let mut builder = client
+                        .request(req.method.clone(), req.url.as_str())
+                        .headers(req.headers.clone());
+                    if !req.body.is_empty() {
+                        builder = builder.body(req.body.clone());
+                    }
+                    let resp = builder.send().await.map_err(transport_error)?;
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let body = resp.bytes().await.map_err(transport_error)?.to_vec();
+                    Ok(HttpResponse {
+                        status_code: status.as_u16(),
+                        status: status.to_string(),
+                        headers,
+                        body,
+                        request: req,
+                    })
                 })
+                .await
             }
         }
     }

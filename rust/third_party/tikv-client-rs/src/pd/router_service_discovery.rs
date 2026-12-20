@@ -161,8 +161,8 @@ impl RouterServiceDiscovery {
             );
         }
         let mut workers = self.workers.lock().await;
-        workers.push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
-        workers.push(tokio::spawn(Arc::clone(self).node_health_check_loop()));
+        workers.push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
+        workers.push(crate::go::spawn(Arc::clone(self).node_health_check_loop()));
     }
 
     /// Go `GetServiceURLs`.

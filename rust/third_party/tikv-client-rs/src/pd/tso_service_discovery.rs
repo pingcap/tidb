@@ -172,7 +172,7 @@ impl TsoServiceDiscovery {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
+            .push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
         Ok(())
     }
 

@@ -299,7 +299,7 @@ impl TsoDispatcher {
                 let remaining_batch_time =
                     goal_batch_time.saturating_sub(current_batch_start_time.elapsed());
                 if !remaining_batch_time.is_zero() {
-                    let timer = tokio::time::sleep(remaining_batch_time);
+                    let timer = crate::go::transport::sleep(remaining_batch_time);
                     tokio::pin!(timer);
                     if let Err(error) = controller
                         .fetch_requests_with_timer(&ctx, &mut *request_rx, timer)

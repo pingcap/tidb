@@ -1398,7 +1398,7 @@ where
             let (sender, receiver) = watch::channel(None);
             flights.insert(target.clone(), receiver.clone());
             let flight_target = target.clone();
-            tokio::spawn(async move {
+            crate::go::spawn(async move {
                 let liveness = probe().await;
                 let _ = sender.send(Some(liveness));
                 STORE_LIVENESS_FLIGHTS.lock().await.remove(&flight_target);

@@ -28,7 +28,7 @@ index edb09c0..0cd68c1 100644
  libc = "0.2"
  tikv-jemallocator = "0.7"
 diff --git a/src/async_util.rs b/src/async_util.rs
-index e75d2c7..533d721 100644
+index e75d2c7..c2e096d 100644
 --- a/src/async_util.rs
 +++ b/src/async_util.rs
 @@ -29,6 +29,22 @@ pub(crate) fn with_rpc_cancellation<T>(
@@ -293,6 +293,15 @@ index e75d2c7..533d721 100644
      }
  
      /// Returns whether the scope ended: cancelled, or past its deadline.
+@@ -305,7 +485,7 @@ impl Cancellation {
+             Some(deadline) => {
+                 tokio::select! {
+                     _ = self.cancel_requested() => {}
+-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
++                    _ = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                 }
+             }
+             None => self.cancel_requested().await,
 @@ -317,9 +497,10 @@ impl Cancellation {
              // notify_waiters does not retain a permit for a future waiter.
              // Register before checking state so cancellation cannot fall into
@@ -477,7 +486,7 @@ index 9c053f1..370fc07 100644
                  (Some(cert), Some(key)) => Some((
                      load_pem_file("certificate", &cert)?,
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..ee8827b 100644
+index 5be9b58..09e3552 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -499,7 +508,76 @@ index 5be9b58..ee8827b 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -72,13 +72,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -54,6 +54,59 @@ fn spawner() -> Option<&'static Spawner> {
+     SPAWNER.get().filter(|spawner| (spawner.applies)())
+ }
+ 
++static TASK_RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
++
++/// Names the runtime that hosts what the client starts or drives for a
++/// caller with no current runtime (an embedder's goroutine, which polls the
++/// client's futures in place): its spawned tasks, and the few operations
++/// that need tokio's reactor ([`in_task_runtime`]). The first call wins.
++pub fn set_task_runtime(handle: tokio::runtime::Handle) {
++    let _ = TASK_RUNTIME.set(handle);
++}
++
++fn task_runtime() -> &'static tokio::runtime::Handle {
++    TASK_RUNTIME
++        .get()
++        .expect("a client task outside a runtime needs go::set_task_runtime")
++}
++
++/// `tokio::spawn` that needs no current runtime: the caller's runtime when
++/// it is in one, else the task runtime ([`set_task_runtime`]).
++#[track_caller]
++pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
++where
++    F: Future + Send + 'static,
++    F::Output: Send + 'static,
++{
++    match tokio::runtime::Handle::try_current() {
++        Ok(handle) => handle.spawn(future),
++        Err(_) => task_runtime().spawn(future),
++    }
++}
++
++/// `future`, polled inside a runtime: the caller's when it is in one, else
++/// the task runtime, entered for each poll. For the operations that need
++/// tokio's reactor or its ambient spawner (sockets, `reqwest`, `JoinSet`,
++/// intervals); everything else the client awaits needs no runtime.
++pub(crate) fn in_task_runtime<F: Future>(future: F) -> InTaskRuntime<F> {
++    InTaskRuntime(Box::pin(future))
++}
++
++/// See [`in_task_runtime`].
++pub(crate) struct InTaskRuntime<F>(Pin<Box<F>>);
++
++impl<F: Future> Future for InTaskRuntime<F> {
++    type Output = F::Output;
++
++    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
++        if tokio::runtime::Handle::try_current().is_ok() {
++            return self.0.as_mut().poll(cx);
++        }
++        let _entered = task_runtime().enter();
++        self.0.as_mut().poll(cx)
++    }
++}
++
+ /// Go `go f()` for a goroutine nobody waits for.
+ pub(crate) fn go_detached<F>(future: F)
+ where
+@@ -61,7 +114,7 @@ where
+ {
+     match spawner() {
+         Some(spawner) => (spawner.spawn)(Box::pin(future)),
+-        None => drop(tokio::spawn(future)),
++        None => drop(spawn(future)),
+     }
+ }
+ 
+@@ -72,13 +125,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -534,7 +612,7 @@ index 5be9b58..ee8827b 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +119,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +172,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -544,7 +622,16 @@ index 5be9b58..ee8827b 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -143,33 +163,111 @@ impl LocalGoroutine {
+@@ -122,7 +195,7 @@ pub(crate) struct LocalExecutor;
+ impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
+     fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+         if let Err(future) = go_local(future) {
+-            drop(tokio::spawn(future));
++            drop(crate::go::spawn(future));
+         }
+     }
+ }
+@@ -143,33 +216,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -558,8 +645,10 @@ index 5be9b58..ee8827b 100644
 +pub(crate) enum GoSet<T> {
 +    Tokio(JoinSet<T>),
 +    Go(GoGroup<T>),
-+}
-+
+ }
+ 
+-impl<T> Future for Goroutine<T> {
+-    type Output = Option<T>;
 +/// client-go `doActionOnBatches`' fan-out: goroutines that each send their
 +/// batch's result on one channel the caller reads. Every goroutine of the
 +/// set shares one completion queue, so starting one costs its job and a
@@ -573,10 +662,8 @@ index 5be9b58..ee8827b 100644
 +struct GroupShared<T> {
 +    aborted: std::sync::atomic::AtomicBool,
 +    state: std::sync::Mutex<GroupState<T>>,
- }
- 
--impl<T> Future for Goroutine<T> {
--    type Output = Option<T>;
++}
++
 +struct GroupState<T> {
 +    /// Results in completion order; `None` for a goroutine that panicked.
 +    done: std::collections::VecDeque<Option<T>>,
@@ -591,13 +678,13 @@ index 5be9b58..ee8827b 100644
 +    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
 +        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
-+
-+    fn is_aborted(&self) -> bool {
-+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
-+    }
  
 -    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
 -        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
++    fn is_aborted(&self) -> bool {
++        self.aborted.load(std::sync::atomic::Ordering::Acquire)
++    }
++
 +    /// Records goroutine `index`'s end: its result, or `None` when it
 +    /// panicked. An aborted set collects nothing.
 +    fn finish(&self, index: usize, result: Option<T>) {
@@ -671,7 +758,7 @@ index 5be9b58..ee8827b 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +278,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +331,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -722,7 +809,7 @@ index 5be9b58..ee8827b 100644
              }
          }
      }
-@@ -198,9 +324,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +377,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -757,7 +844,7 @@ index 5be9b58..ee8827b 100644
          }
      }
  
-@@ -208,11 +356,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +409,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -772,7 +859,7 @@ index 5be9b58..ee8827b 100644
              }
          }
      }
-@@ -220,9 +366,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +419,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -785,7 +872,7 @@ index 5be9b58..ee8827b 100644
              }
          }
      }
-@@ -233,6 +379,8 @@ mod tests {
+@@ -233,6 +432,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -1125,10 +1212,10 @@ index 9d090ee..3002d4b 100644
      std::future::poll_fn(|cx| {
 diff --git a/src/go/transport.rs b/src/go/transport.rs
 new file mode 100644
-index 0000000..2cbe3f8
+index 0000000..f5aaa48
 --- /dev/null
 +++ b/src/go/transport.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,202 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
 +//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
@@ -1221,7 +1308,7 @@ index 0000000..2cbe3f8
 +pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
 +    match shared() {
 +        Some(transport) => (transport.spawn)(Box::pin(future)),
-+        None => drop(tokio::spawn(future)),
++        None => drop(crate::go::spawn(future)),
 +    }
 +}
 +
@@ -1283,21 +1370,26 @@ index 0000000..2cbe3f8
 +    }
 +}
 +
++/// The embedder's timer for the caller: the shared transport's, else the
++/// spawner's when the caller runs on one of the embedder's goroutines. A
++/// goroutine's waits never need a tokio runtime to be current.
++fn embedder_sleep() -> Option<fn(Duration) -> Job> {
++    shared().map(|transport| transport.sleep).or_else(|| super::spawner().map(|spawner| spawner.sleep))
++}
++
 +/// The standalone client continues to use Tokio's clock, including in
 +/// tests with paused time.
 +pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
-+    match shared() {
-+        Some(transport) => {
-+            (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
-+        }
++    match embedder_sleep() {
++        Some(sleep) => sleep(at.saturating_duration_since(tokio::time::Instant::now())),
 +        None => Box::pin(tokio::time::sleep_until(at)),
 +    }
 +}
 +
 +/// `tokio::time::sleep` on the embedder's timers when there are any.
 +pub(crate) fn sleep(duration: Duration) -> Job {
-+    match shared() {
-+        Some(transport) => (transport.sleep)(duration),
++    match embedder_sleep() {
++        Some(sleep) => sleep(duration),
 +        None => Box::pin(tokio::time::sleep(duration)),
 +    }
 +}
@@ -1307,7 +1399,7 @@ index 0000000..2cbe3f8
 +    deadline: tokio::time::Instant,
 +    future: F,
 +) -> Result<F::Output, ()> {
-+    match shared() {
++    match embedder_sleep() {
 +        Some(_) => timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), future).await,
 +        None => tokio::time::timeout_at(deadline, future).await.map_err(|_| ()),
 +    }
@@ -1317,11 +1409,11 @@ index 0000000..2cbe3f8
 +    duration: Duration,
 +    future: F,
 +) -> Result<F::Output, ()> {
-+    match shared() {
-+        Some(transport) => tokio::select! {
++    match embedder_sleep() {
++        Some(sleep) => tokio::select! {
 +            biased;
 +            output = future => Ok(output),
-+            () = (transport.sleep)(duration) => Err(()),
++            () = sleep(duration) => Err(()),
 +        },
 +        None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
 +    }
@@ -1832,11 +1924,113 @@ index 767c361..1d67f7d 100644
      }
  
      async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
+diff --git a/src/oracle/oracles.rs b/src/oracle/oracles.rs
+index dd7a0d1..7fbdef8 100644
+--- a/src/oracle/oracles.rs
++++ b/src/oracle/oracles.rs
+@@ -354,7 +354,7 @@ impl PdOracle {
+             let source_option = option.clone();
+             let flight_key = flight_key.clone();
+             let flight_id = flight.id;
+-            tokio::spawn(async move {
++            crate::go::spawn(async move {
+                 crate::stats::increment_validate_read_ts_from_pd();
+                 let result = oracle
+                     .get_timestamp(&source_option)
+@@ -416,7 +416,7 @@ impl PdOracle {
+ 
+     fn start_update_loop(&self, mut shrink_receiver: mpsc::Receiver<Duration>) {
+         let oracle = self.clone();
+-        let task = tokio::spawn(async move {
++        let task = crate::go::spawn(async move {
+             let mut interval = oracle.adaptive_update_interval();
+             let mut deadline = tokio::time::Instant::now() + interval;
+             loop {
+@@ -424,7 +424,7 @@ impl PdOracle {
+                     return;
+                 }
+                 tokio::select! {
+-                    _ = tokio::time::sleep_until(deadline) => {
++                    _ = crate::go::transport::sleep_until(deadline) => {
+                         let now = SystemTime::now();
+                         let next_interval = oracle.next_update_interval(now, None);
+                         oracle.refresh_timestamps(now).await;
+diff --git a/src/pd/backoff.rs b/src/pd/backoff.rs
+index 346c5c2..62c74bf 100644
+--- a/src/pd/backoff.rs
++++ b/src/pd/backoff.rs
+@@ -109,9 +109,6 @@ impl Backoffer {
+         let bo = &mut *reset.0;
+         tokio::pin!(context_done);
+         // Go creates no timer on immediate success or a non-retryable error.
+-        // Pin its optional storage once, then reuse it after the first failure.
+-        let timer = None::<tokio::time::Sleep>;
+-        tokio::pin!(timer);
+         loop {
+             let result = f().await;
+             bo.attempt = bo.attempt.wrapping_add(1);
+@@ -143,14 +140,10 @@ impl Backoffer {
+             }
+             // Go Timer treats non-positive durations as immediately ready.
+             let deadline = Instant::now() + Duration::from_nanos(interval.max(0) as u64);
+-            if let Some(timer) = timer.as_mut().as_pin_mut() {
+-                timer.reset(deadline);
+-            } else {
+-                timer.set(Some(tokio::time::sleep_until(deadline)));
+-            }
++            let mut timer = crate::go::transport::sleep_until(deadline);
+             tokio::select! {
+                 error = &mut context_done => return Err(error),
+-                _ = timer.as_mut().as_pin_mut().expect("retry timer initialized") => {
++                _ = &mut timer => {
+                     let _ = fail::eval("backOffExecute", |_| {
+                         BACKOFF_EXECUTED.store(true, Ordering::SeqCst);
+                     });
+@@ -258,8 +251,8 @@ where
+     assert!(interval > 0, "non-positive interval for ticker");
+     let interval = Duration::from_nanos(interval as u64);
+     let mut next_tick = Instant::now() + interval;
+-    let ticker = tokio::time::sleep_until(next_tick);
+-    tokio::pin!(ticker, context_done);
++    let mut ticker = crate::go::transport::sleep_until(next_tick);
++    tokio::pin!(context_done);
+     let mut last_error = None;
+     for _ in 0..max_times {
+         let error = match f().await {
+@@ -276,7 +269,7 @@ where
+         let now = Instant::now();
+         let overdue = now.saturating_duration_since(next_tick);
+         next_tick = now + interval - duration_remainder(overdue, interval);
+-        ticker.as_mut().reset(next_tick);
++        ticker = crate::go::transport::sleep_until(next_tick);
+         last_error = Some(error);
+     }
+     last_error.map_or(Ok(()), Err)
 diff --git a/src/pd/batch.rs b/src/pd/batch.rs
-index e9a1e50..ba0fe24 100644
+index e9a1e50..51be0c4 100644
 --- a/src/pd/batch.rs
 +++ b/src/pd/batch.rs
-@@ -278,7 +278,7 @@ impl<T> Fetching<'_, T> {
+@@ -10,7 +10,9 @@ use std::time::Duration;
+ 
+ use prometheus::Histogram;
+ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+-use tokio::time::{Instant, Sleep};
++use tokio::time::Instant;
++#[cfg(test)]
++use tokio::time::Sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::{Error, Result};
+@@ -111,7 +113,7 @@ impl<T> Controller<T> {
+         &mut self,
+         ctx: &Cancellation,
+         requests: &mut impl RequestReceiver<T>,
+-        mut timer: Pin<&mut Sleep>,
++        mut timer: Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+     ) -> Result<()> {
+         while self.requests.len() < self.max_batch_size {
+             tokio::select! {
+@@ -278,7 +280,7 @@ impl<T> Fetching<'_, T> {
              return Ok(());
          }
          if controller.requests.len() < controller.best_batch_size {
@@ -1846,7 +2040,7 @@ index e9a1e50..ba0fe24 100644
              while controller.requests.len() < controller.best_batch_size {
                  tokio::select! {
 diff --git a/src/pd/client.rs b/src/pd/client.rs
-index cbdcb4e..36d7809 100644
+index cbdcb4e..a86d02e 100644
 --- a/src/pd/client.rs
 +++ b/src/pd/client.rs
 @@ -74,14 +74,18 @@ pub trait PdClient: Send + Sync + 'static {
@@ -1963,6 +2157,15 @@ index cbdcb4e..36d7809 100644
          Ok(liveness) => liveness,
          Err(_) => {
              log::info!(
+@@ -1383,7 +1398,7 @@ where
+             let (sender, receiver) = watch::channel(None);
+             flights.insert(target.clone(), receiver.clone());
+             let flight_target = target.clone();
+-            tokio::spawn(async move {
++            crate::go::spawn(async move {
+                 let liveness = probe().await;
+                 let _ = sender.send(Some(liveness));
+                 STORE_LIVENESS_FLIGHTS.lock().await.remove(&flight_target);
 @@ -1448,19 +1463,152 @@ where
          if self.kv_client_closed.load(Ordering::Acquire) {
              return Err(crate::Error::StringError("rpc client is closed".to_owned()));
@@ -2341,9 +2544,27 @@ index 01d1cc3..6ea150e 100644
          let _third_done = third.await.unwrap();
          second.complete();
 diff --git a/src/pd/home.rs b/src/pd/home.rs
-index c1064af..8e03bc0 100644
+index c1064af..ee80b78 100644
 --- a/src/pd/home.rs
 +++ b/src/pd/home.rs
+@@ -84,7 +84,7 @@ where
+     match (local_home(), HOME.get()) {
+         (Some(local), _) => spawn_local_home(&local, Box::pin(job)),
+         (None, Some(home)) => home(Box::pin(job)),
+-        (None, None) => drop(tokio::spawn(job)),
++        (None, None) => drop(crate::go::spawn(job)),
+     }
+     Task(task)
+ }
+@@ -107,7 +107,7 @@ impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for Executor
+         match (&self.0, HOME.get()) {
+             (Some(local), _) => spawn_local_home(local, future),
+             (None, Some(home)) => home(future),
+-            (None, None) => drop(tokio::spawn(future)),
++            (None, None) => drop(crate::go::spawn(future)),
+         }
+     }
+ }
 @@ -148,7 +148,7 @@ mod tests {
                  drop(tokio::spawn(job));
              },
@@ -2353,6 +2574,56 @@ index c1064af..8e03bc0 100644
          });
          let handle = tokio::runtime::Handle::current();
          let before = LOCAL_SPAWNS.load(Ordering::SeqCst);
+diff --git a/src/pd/http/client.rs b/src/pd/http/client.rs
+index 560c95b..2d9474d 100644
+--- a/src/pd/http/client.rs
++++ b/src/pd/http/client.rs
+@@ -119,24 +119,29 @@ impl HttpClient {
+     pub async fn do_request(&self, req: HttpRequest) -> Result<HttpResponse> {
+         match &self.transport {
+             Transport::Custom(transport) => transport.round_trip(req).await,
++            // `reqwest` needs tokio's reactor: inside a runtime whatever the
++            // caller runs on.
+             Transport::Reqwest(client) => {
+-                let mut builder = client
+-                    .request(req.method.clone(), req.url.as_str())
+-                    .headers(req.headers.clone());
+-                if !req.body.is_empty() {
+-                    builder = builder.body(req.body.clone());
+-                }
+-                let resp = builder.send().await.map_err(transport_error)?;
+-                let status = resp.status();
+-                let headers = resp.headers().clone();
+-                let body = resp.bytes().await.map_err(transport_error)?.to_vec();
+-                Ok(HttpResponse {
+-                    status_code: status.as_u16(),
+-                    status: status.to_string(),
+-                    headers,
+-                    body,
+-                    request: req,
++                crate::go::in_task_runtime(async {
++                    let mut builder = client
++                        .request(req.method.clone(), req.url.as_str())
++                        .headers(req.headers.clone());
++                    if !req.body.is_empty() {
++                        builder = builder.body(req.body.clone());
++                    }
++                    let resp = builder.send().await.map_err(transport_error)?;
++                    let status = resp.status();
++                    let headers = resp.headers().clone();
++                    let body = resp.bytes().await.map_err(transport_error)?.to_vec();
++                    Ok(HttpResponse {
++                        status_code: status.as_u16(),
++                        status: status.to_string(),
++                        headers,
++                        body,
++                        request: req,
++                    })
+                 })
++                .await
+             }
+         }
+     }
 diff --git a/src/pd/region_service.rs b/src/pd/region_service.rs
 index 33ef433..6dcdd44 100644
 --- a/src/pd/region_service.rs
@@ -2380,7 +2651,7 @@ index 99c6ecb..4d94852 100644
                  None => std::future::pending::<()>().await,
              }
 diff --git a/src/pd/resource_group/controller/global_controller.rs b/src/pd/resource_group/controller/global_controller.rs
-index 6c452be..b252ca0 100644
+index 6c452be..458349a 100644
 --- a/src/pd/resource_group/controller/global_controller.rs
 +++ b/src/pd/resource_group/controller/global_controller.rs
 @@ -320,7 +320,7 @@ fn new_ticker(period: Duration) -> tokio::time::Interval {
@@ -2392,6 +2663,24 @@ index 6c452be..b252ca0 100644
          None => std::future::pending::<()>().await,
      }
  }
+@@ -445,7 +445,7 @@ impl ResourceGroupsController {
+         let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
+         *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
+         let this = self.clone();
+-        let handle = tokio::spawn(async move { this.main_loop(loop_ctx, receivers).await });
++        let handle = crate::go::spawn(async move { this.main_loop(loop_ctx, receivers).await });
+         if let Ok(mut wg) = self.wg.try_lock() {
+             *wg = Some(handle);
+         }
+@@ -655,7 +655,7 @@ impl ResourceGroupsController {
+                 LoopEvent::TokenBucketUpdate(gc) => {
+                     if let Some(gc) = gc {
+                         let ctx = ctx.clone();
+-                        tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
++                        crate::go::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
+                     }
+                 }
+             }
 @@ -843,6 +843,24 @@ impl ResourceGroupsController {
          })
      }
@@ -2417,6 +2706,15 @@ index 6c452be..b252ca0 100644
      /// Go `sync.Map.LoadOrStore`: the stored controller and whether it was
      /// already present.
      pub(crate) fn load_or_store_group_controller(
+@@ -1150,7 +1168,7 @@ impl ResourceGroupsController {
+         let provider = self.provider.clone();
+         let token_response_chan = self.token_response_chan.clone();
+         let ctx = ctx.clone();
+-        tokio::spawn(async move {
++        crate::go::spawn(async move {
+             log_controller_trace!(
+                 now:% = crate::logutil::zap_time(sent_at),
+                 req:% = crate::logutil::go_json_protobuf_slice(Some(req.requests.as_slice())),
 @@ -1293,31 +1311,40 @@ impl ResourceGroupsController {
          resource_group_name: &str,
          request_resource: &str,
@@ -2633,9 +2931,18 @@ index 444d617..be93b81 100644
      }
  }
 diff --git a/src/pd/resource_manager_discovery.rs b/src/pd/resource_manager_discovery.rs
-index b79d25c..bc05d50 100644
+index b79d25c..17f1cb6 100644
 --- a/src/pd/resource_manager_discovery.rs
 +++ b/src/pd/resource_manager_discovery.rs
+@@ -88,7 +88,7 @@ impl ResourceManagerDiscovery {
+         {
+             return;
+         }
+-        *self.worker.lock().await = Some(tokio::spawn(Arc::clone(self).init_and_update_loop()));
++        *self.worker.lock().await = Some(crate::go::spawn(Arc::clone(self).init_and_update_loop()));
+     }
+ 
+     /// Go `initAndUpdateLoop`.
 @@ -247,7 +247,7 @@ impl ResourceManagerDiscovery {
                                      log::info!("[resource-manager] exit update service URL loop due to context canceled");
                                      return;
@@ -2655,9 +2962,45 @@ index b79d25c..bc05d50 100644
          assert_eq!(discovery.get_service_url(), "http://127.0.0.1:3");
          assert!(discovery.get_conn().is_some());
 diff --git a/src/pd/retry.rs b/src/pd/retry.rs
-index 249cee2..5f5bae9 100644
+index 249cee2..b4e5eaa 100644
 --- a/src/pd/retry.rs
 +++ b/src/pd/retry.rs
+@@ -10,7 +10,7 @@ use std::time::Instant;
+ use async_trait::async_trait;
+ use futures::FutureExt;
+ use tokio::sync::RwLock;
+-use tokio::time::sleep;
++use crate::go::transport::sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::pd::Cluster;
+@@ -850,7 +850,7 @@ impl RetryClient<Cluster> {
+                 // The refresh may replace and close the very TSO client that
+                 // asked for it, which joins the asking task; run it in its own
+                 // task so the asker can be abandoned meanwhile.
+-                let refresh_task = tokio::spawn(async move {
++                let refresh_task = crate::go::spawn(async move {
+                     let (Some(cluster), Some(refresh)) = (cluster.upgrade(), refresh.upgrade())
+                     else {
+                         return Err(Error::ContextCanceled);
+@@ -885,7 +885,7 @@ impl RetryClient<Cluster> {
+         let rm_connection = self.connection.clone();
+         let rm_cancellation = self.cancellation.clone();
+         let rm_mode = mode.clone();
+-        let worker = tokio::spawn(async move {
++        let worker = crate::go::spawn(async move {
+             let mut mode_changes = mode.subscribe();
+             // pd-client `setServiceMode`: each new service mode resets the
+             // resource manager discovery (`resetResourceManagerDiscoveryLocked`).
+@@ -2242,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
+     cancellation: Cancellation,
+ ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
+     let (events, receiver) = tokio::sync::mpsc::channel(100);
+-    tokio::spawn(async move {
++    crate::go::spawn(async move {
+         let opened = tokio::select! {
+             biased;
+             _ = cancellation.cancelled() => return,
 @@ -2347,7 +2347,7 @@ mod test {
              cancellation.clone(),
          );
@@ -2689,6 +3032,21 @@ index a1afac8..e24c4e1 100644
                  tonic::Status::deadline_exceeded("context deadline exceeded"),
              )),
              _ = client_ctx.cancelled() => Err(Error::ContextCanceled),
+diff --git a/src/pd/router_service_discovery.rs b/src/pd/router_service_discovery.rs
+index 33bf9ce..db77fc2 100644
+--- a/src/pd/router_service_discovery.rs
++++ b/src/pd/router_service_discovery.rs
+@@ -161,8 +161,8 @@ impl RouterServiceDiscovery {
+             );
+         }
+         let mut workers = self.workers.lock().await;
+-        workers.push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
+-        workers.push(tokio::spawn(Arc::clone(self).node_health_check_loop()));
++        workers.push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
++        workers.push(crate::go::spawn(Arc::clone(self).node_health_check_loop()));
+     }
+ 
+     /// Go `GetServiceURLs`.
 diff --git a/src/pd/service_discovery.rs b/src/pd/service_discovery.rs
 index e4410c1..a245a18 100644
 --- a/src/pd/service_discovery.rs
@@ -2781,7 +3139,7 @@ index 2f4f668..8bedca9 100644
                  }
              }
 diff --git a/src/pd/tso/dispatcher.rs b/src/pd/tso/dispatcher.rs
-index 053e6bd..07658fb 100644
+index 053e6bd..e9ea5ee 100644
 --- a/src/pd/tso/dispatcher.rs
 +++ b/src/pd/tso/dispatcher.rs
 @@ -256,14 +256,14 @@ impl TsoDispatcher {
@@ -2801,6 +3159,15 @@ index 053e6bd..07658fb 100644
                      }
                  };
                  if connection.ctx.is_cancelled() {
+@@ -299,7 +299,7 @@ impl TsoDispatcher {
+                 let remaining_batch_time =
+                     goal_batch_time.saturating_sub(current_batch_start_time.elapsed());
+                 if !remaining_batch_time.is_zero() {
+-                    let timer = tokio::time::sleep(remaining_batch_time);
++                    let timer = crate::go::transport::sleep(remaining_batch_time);
+                     tokio::pin!(timer);
+                     if let Err(error) = controller
+                         .fetch_requests_with_timer(&ctx, &mut *request_rx, timer)
 diff --git a/src/pd/tso/local.rs b/src/pd/tso/local.rs
 index 140391f..8fc74e4 100644
 --- a/src/pd/tso/local.rs
@@ -2841,9 +3208,18 @@ index 06b61c9..38968b8 100644
          if retry_count == max_retries {
              break;
 diff --git a/src/pd/tso_service_discovery.rs b/src/pd/tso_service_discovery.rs
-index 3facc23..8197ea4 100644
+index 3facc23..d8cac71 100644
 --- a/src/pd/tso_service_discovery.rs
 +++ b/src/pd/tso_service_discovery.rs
+@@ -172,7 +172,7 @@ impl TsoServiceDiscovery {
+         self.workers
+             .lock()
+             .unwrap()
+-            .push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
++            .push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
+         Ok(())
+     }
+ 
 @@ -621,7 +621,7 @@ impl TsoServiceDiscovery {
          request.set_timeout(timeout);
          let mut client = tsopb::tso_client::TsoClient::new(channel);
@@ -2876,7 +3252,7 @@ index 69c7616..5df5c8e 100644
  const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
  const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 43efb82..9cbc654 100644
+index 43efb82..bd6f339 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
 @@ -187,12 +187,22 @@ impl CachedRegion {
@@ -2903,6 +3279,79 @@ index 43efb82..9cbc654 100644
          self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
      }
  
+@@ -1205,11 +1215,11 @@ impl<C: Send + Sync> RegionCache<C> {
+         }
+         let cache = Arc::downgrade(self);
+         let cancellation = self.background_cancellation.child();
+-        let task = tokio::spawn(async move {
++        let task = crate::go::spawn(async move {
+             loop {
+                 tokio::select! {
+                     _ = cancellation.cancelled() => return,
+-                    _ = tokio::time::sleep(CLEAN_CACHE_INTERVAL) => {}
++                    _ = crate::go::transport::sleep(CLEAN_CACHE_INTERVAL) => {}
+                 }
+                 let Some(cache) = cache.upgrade() else {
+                     return;
+@@ -1256,7 +1266,7 @@ impl<C: Send + Sync> RegionCache<C> {
+             return false;
+         }
+         tasks.retain(|task| !task.is_finished());
+-        tasks.push(tokio::spawn(build(cancellation)));
++        tasks.push(crate::go::spawn(build(cancellation)));
+         true
+     }
+ 
+@@ -1422,11 +1432,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+         }
+         let cache = Arc::downgrade(self);
+         let cancellation = self.background_cancellation.child();
+-        let task = tokio::spawn(async move {
++        let task = crate::go::spawn(async move {
+             loop {
+                 tokio::select! {
+                     _ = cancellation.cancelled() => return,
+-                    _ = tokio::time::sleep(interval) => {}
++                    _ = crate::go::transport::sleep(interval) => {}
+                 }
+                 let Some(cache) = cache.upgrade() else {
+                     return;
+@@ -1472,7 +1482,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+             if !check_interval.is_zero() {
+                 let cache = Arc::downgrade(self);
+                 let cancellation = self.background_cancellation.child();
+-                tasks.push(tokio::spawn(async move {
++                tasks.push(crate::go::spawn(async move {
+                     let mut tick = tokio::time::interval(check_interval);
+                     tick.tick().await;
+                     loop {
+@@ -1505,7 +1515,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+ 
+                 let cache = Arc::downgrade(self);
+                 let cancellation = self.background_cancellation.child();
+-                tasks.push(tokio::spawn(async move {
++                tasks.push(crate::go::spawn(async move {
+                     let mut tick = tokio::time::interval(check_interval);
+                     tick.tick().await;
+                     loop {
+@@ -1531,7 +1541,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+             if !flow_interval.is_zero() {
+                 let cache = Arc::downgrade(self);
+                 let cancellation = self.background_cancellation.child();
+-                tasks.push(tokio::spawn(async move {
++                tasks.push(crate::go::spawn(async move {
+                     let mut tick = tokio::time::interval(flow_interval);
+                     tick.tick().await;
+                     loop {
+@@ -1550,7 +1560,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+ 
+         let cache = Arc::downgrade(self);
+         let cancellation = self.background_cancellation.child();
+-        tasks.push(tokio::spawn(async move {
++        tasks.push(crate::go::spawn(async move {
+             let mut tick = tokio::time::interval(REFRESH_STORE_LIST_INTERVAL);
+             tick.tick().await;
+             loop {
 @@ -1823,8 +1833,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  None
              }
@@ -2941,6 +3390,15 @@ index 43efb82..9cbc654 100644
              .await?
              .ok_or_else(|| store_tombstone_error(id))
      }
+@@ -3223,7 +3251,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+             return;
+         }
+         tasks.retain(|task| !task.is_finished());
+-        tasks.push(tokio::spawn(async move {
++        tasks.push(crate::go::spawn(async move {
+             let _refresh_guard = refresh_guard;
+             let needs_refresh = {
+                 let regions = cache.read_regions();
 @@ -3576,12 +3604,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          ver_id: &RegionVerId,
          store_id: StoreId,
@@ -3196,9 +3654,18 @@ index d224ce0..905ebfd 100644
  
              async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
 diff --git a/src/request/plan.rs b/src/request/plan.rs
-index 82da706..6803693 100644
+index 82da706..847def1 100644
 --- a/src/request/plan.rs
 +++ b/src/request/plan.rs
+@@ -13,7 +13,7 @@ use async_trait::async_trait;
+ use futures::prelude::*;
+ use tokio::sync::{Mutex, Semaphore};
+ use crate::go::GoSet;
+-use tokio::time::sleep;
++use crate::go::transport::sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::backoff::Backoff;
 @@ -45,7 +45,6 @@ use crate::retry::{
      BO_STALE_CMD, BO_TIFLASH_RPC, BO_TIFLASH_SERVER_BUSY, BO_TIKV_DISK_FULL, BO_TIKV_RPC,
      BO_TIKV_SERVER_BUSY, BO_TXN_LOCK_FAST,
@@ -3911,15 +4378,18 @@ index 82da706..6803693 100644
              )));
          }
  
-@@ -3565,7 +3738,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
+@@ -3565,9 +3738,9 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
              let timeout = self.timeout;
              let (store_id, store_addr) = (store.id, store.target.clone());
              join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
 -                crate::trace::inherit_client_spans(async move {
 +                crate::trace::inherit_client_spans(Box::pin(async move {
                      let _permit = permits.acquire_owned().await;
-                     let result = match tokio::time::timeout(timeout, plan.execute()).await {
+-                    let result = match tokio::time::timeout(timeout, plan.execute()).await {
++                    let result = match crate::go::transport::timeout(timeout, plan.execute()).await {
                          Ok(result) => result,
+                         Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                             "context deadline exceeded",
 @@ -3581,7 +3754,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
                              result,
                          },
@@ -4335,6 +4805,19 @@ index 0ec909e..69e1f6f 100644
          controller: controller.as_ref(),
          request: request_info,
      })
+diff --git a/src/retry.rs b/src/retry.rs
+index 4223801..45d4207 100644
+--- a/src/retry.rs
++++ b/src/retry.rs
+@@ -639,7 +639,7 @@ impl RetryBackoffer {
+             true
+         } else {
+             tokio::select! {
+-                _ = tokio::time::sleep(wait.duration()) => true,
++                _ = crate::go::transport::sleep(wait.duration()) => true,
+                 _ = self.cancellation.cancelled() => false,
+             }
+         };
 diff --git a/src/stats.rs b/src/stats.rs
 index 1a48555..5088d25 100644
 --- a/src/stats.rs
@@ -4541,7 +5024,7 @@ index 1a48555..5088d25 100644
      #[test]
      fn pd_batch_adapter_uses_go_collector_and_exact_buckets() {
 diff --git a/src/store/batch.rs b/src/store/batch.rs
-index e39d368..d33db13 100644
+index e39d368..793f5f1 100644
 --- a/src/store/batch.rs
 +++ b/src/store/batch.rs
 @@ -27,7 +27,9 @@ use super::command::{
@@ -4793,15 +5276,18 @@ index e39d368..d33db13 100644
  >;
  
  impl BatchCommandsStream {
-@@ -1920,7 +2045,7 @@ impl BatchCommandsStream {
+@@ -1920,9 +2045,9 @@ impl BatchCommandsStream {
              event_listener,
              responses,
          );
 -        let supervisor = match crate::go::go_local(supervise) {
 +        let supervisor = match crate::go::go_transport(supervise) {
              Ok(task) => LoopTask::Go(task),
-             Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
+-            Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
++            Err(supervise) => LoopTask::Tokio(crate::go::spawn(supervise)),
          };
+         let stream_labels = Arc::new(BatchStreamMetricLabels {
+             connection_index,
 @@ -1951,20 +2076,51 @@ impl BatchCommandsStream {
          connection_index: usize,
          forwarded_host: &str,
@@ -4923,7 +5409,7 @@ index e39d368..d33db13 100644
                                          continue;
                                      }
                                      idle = true;
-@@ -2411,8 +2585,8 @@ impl BatchCommandsDispatcher {
+@@ -2411,13 +2585,13 @@ impl BatchCommandsDispatcher {
                  crate::stats::increment_batch_send_loop_panic();
              }
          };
@@ -4932,8 +5418,15 @@ index e39d368..d33db13 100644
 +        let task = if local || crate::go::transport::shared().is_some() {
 +            match crate::go::go_transport(send_loop) {
                  Ok(task) => LoopTask::Go(task),
-                 Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
+-                Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
++                Err(send_loop) => LoopTask::Tokio(crate::go::spawn(send_loop)),
              }
+         } else {
+-            LoopTask::Tokio(tokio::spawn(send_loop))
++            LoopTask::Tokio(crate::go::spawn(send_loop))
+         };
+         BatchCommandsWorker {
+             sender,
 @@ -2485,7 +2659,7 @@ impl BatchCommandsDispatcher {
  
      pub(crate) fn enqueue(
@@ -6522,9 +7015,38 @@ index f61fb82..2b1d677 100644
              .map_err(|_| {
                  Error::GrpcAPI(tonic::Status::deadline_exceeded(
 diff --git a/src/tikv.rs b/src/tikv.rs
-index 4f61474..22b99a6 100644
+index 4f61474..75123e0 100644
 --- a/src/tikv.rs
 +++ b/src/tikv.rs
+@@ -675,12 +675,12 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
+     async fn start_workers(self: &Arc<Self>) {
+         let weak = Arc::downgrade(self);
+         let cancellation = self.cancellation.clone();
+-        let safe_point_task = tokio::spawn(async move {
++        let safe_point_task = crate::go::spawn(async move {
+             let mut delay = POLL_TXN_SAFE_POINT_INTERVAL;
+             loop {
+                 tokio::select! {
+                     _ = cancellation.cancelled() => return,
+-                    _ = tokio::time::sleep(delay) => {}
++                    _ = crate::go::transport::sleep(delay) => {}
+                 }
+                 let Some(runtime) = Weak::upgrade(&weak) else {
+                     return;
+@@ -698,11 +698,11 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
+ 
+         let weak = Arc::downgrade(self);
+         let cancellation = self.cancellation.clone();
+-        let safe_ts_task = tokio::spawn(async move {
++        let safe_ts_task = crate::go::spawn(async move {
+             loop {
+                 tokio::select! {
+                     _ = cancellation.cancelled() => return,
+-                    _ = tokio::time::sleep(SAFE_TS_UPDATE_INTERVAL) => {}
++                    _ = crate::go::transport::sleep(SAFE_TS_UPDATE_INTERVAL) => {}
+                 }
+                 let Some(runtime) = Weak::upgrade(&weak) else {
+                     return;
 @@ -1532,6 +1532,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                  crate::kv::AccessLocationType::Unknown,
                  0,
@@ -6533,6 +7055,24 @@ index 4f61474..22b99a6 100644
          });
          if let Some(selected) = &selected {
              let admitted = match selected
+@@ -1871,7 +1872,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+                 ))
+                 .into());
+             }
+-            tokio::time::sleep(delay).await;
++            crate::go::transport::sleep(delay).await;
+         }
+     }
+ 
+@@ -2021,7 +2022,7 @@ impl Pool for Spool {
+         // can accept the task. Its size and duration tune only idle-worker
+         // retention; neither limits active work nor delays execution. Tokio
+         // owns worker reuse, so a detached task is the equivalent boundary.
+-        tokio::spawn(async move { task() });
++        crate::go::spawn(async move { task() });
+     }
+ }
+ 
 diff --git a/src/trace.rs b/src/trace.rs
 index cb287c3..9d02398 100644
 --- a/src/trace.rs
@@ -6665,11 +7205,51 @@ index 9bc56ed..3bbe586 100644
      }
  
      // fetch from TiKV
+diff --git a/src/transaction/client.rs b/src/transaction/client.rs
+index f224e3f..129fea2 100644
+--- a/src/transaction/client.rs
++++ b/src/transaction/client.rs
+@@ -703,7 +703,7 @@ impl<PdC: PdClient> Client<PdC> {
+             match backoff.next_delay_duration() {
+                 None => return Ok(live_locks),
+                 Some(delay_duration) => {
+-                    tokio::time::sleep(delay_duration).await;
++                    crate::go::transport::sleep(delay_duration).await;
+                 }
+             }
+         }
+diff --git a/src/transaction/gc.rs b/src/transaction/gc.rs
+index ff3cdb5..502f50f 100644
+--- a/src/transaction/gc.rs
++++ b/src/transaction/gc.rs
+@@ -127,7 +127,7 @@ impl<PdC: PdClient> BaseRegionLockResolver<PdC> {
+ async fn backoff_or(backoff: &mut Backoff, error: Error) -> Result<()> {
+     match backoff.next_delay_duration() {
+         Some(delay) => {
+-            tokio::time::sleep(delay).await;
++            crate::go::transport::sleep(delay).await;
+             Ok(())
+         }
+         None => Err(error),
 diff --git a/src/transaction/range_task.rs b/src/transaction/range_task.rs
-index fe86c87..26f0795 100644
+index fe86c87..80cac0a 100644
 --- a/src/transaction/range_task.rs
 +++ b/src/transaction/range_task.rs
-@@ -452,8 +452,11 @@ mod tests {
+@@ -122,7 +122,13 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
+         self.failed_regions.load(Ordering::Acquire)
+     }
+ 
++    /// Runs the task's workers (a `JoinSet` and a progress interval) inside
++    /// a runtime, whatever the caller runs on.
+     pub async fn run_on_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Result<()> {
++        crate::go::in_task_runtime(self.run_on_range_in_runtime(start_key, end_key)).await
++    }
++
++    async fn run_on_range_in_runtime(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Result<()> {
+         crate::stats::reset_range_task_completed(&self.name);
+         let _metric_reset = RangeTaskMetricReset {
+             name: self.name.clone(),
+@@ -452,8 +458,11 @@ mod tests {
              self.inner.map_region_to_store(region).await
          }
  
@@ -6727,7 +7307,7 @@ index 1226c19..bc5801d 100644
          }
      }
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 31fe043..010cb0e 100644
+index 31fe043..89d6543 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -686,7 +686,7 @@ type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
@@ -6866,6 +7446,42 @@ index 31fe043..010cb0e 100644
      }
  
      fn apply_broadcast_request(
+@@ -1000,7 +1002,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: region retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1019,7 +1021,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: region retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1038,7 +1040,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: RPC retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1054,7 +1056,7 @@ impl TxnFileRetryBackoff {
+                 .await
+                 .map_err(Error::from),
+             Self::Legacy(_) => {
+-                tokio::time::sleep(Duration::from_millis(max_sleep_ms)).await;
++                crate::go::transport::sleep(Duration::from_millis(max_sleep_ms)).await;
+                 Ok(())
+             }
+         }
 @@ -1258,12 +1260,16 @@ enum FirstLock {
  async fn send_pessimistic_lock_first<PdC: PdClient>(
      rpc: &Arc<PdC>,
@@ -7148,6 +7764,24 @@ index 31fe043..010cb0e 100644
      }
  
      fn spawn_pessimistic_initialization_rollback(&self, mutations: Vec<kvrpcpb::Mutation>) {
+@@ -5315,7 +5379,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 &committer.settings.variables,
+             )
+         });
+-        tokio::spawn(crate::async_util::inherit_background_rpc_context(
++        crate::go::spawn(crate::async_util::inherit_background_rpc_context(
+             async move {
+                 if let Err(error) = committer
+                     .rollback_with_retry_owner(false, retry_owner)
+@@ -5424,7 +5488,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+             let hooks = self.commit_settings.lifecycle_hooks.clone();
+             let committer = committer.detached();
+             let cancellation = committer.lock_resolver_context.background_cancellation();
+-            tokio::spawn(async move {
++            crate::go::spawn(async move {
+                 if let Some(pre) = hooks.pre {
+                     pre();
+                 }
 @@ -5526,7 +5590,7 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
@@ -7513,6 +8147,15 @@ index 31fe043..010cb0e 100644
          let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
              return result;
          };
+@@ -6407,7 +6562,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 if let Some(actions) = value.as_string() {
+                     for action in actions.split(',') {
+                         match action {
+-                            "delay" => Box::pin(tokio::time::sleep(Duration::from_nanos(rand::random::<u64>() % 5_000_000_000))).await,
++                            "delay" => Box::pin(crate::go::transport::sleep(Duration::from_nanos(rand::random::<u64>() % 5_000_000_000))).await,
+                             "fail" => return Err(Error::StringError("injected failure at pessimistic lock".into())),
+                             _ => {},
+                         }
 @@ -6445,7 +6600,9 @@ impl<PdC: PdClient> Transaction<PdC> {
              existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
          let for_update_ts = match context.as_deref() {
@@ -7524,6 +8167,15 @@ index 31fe043..010cb0e 100644
          };
          let requested_wait_timeout = match context.as_deref_mut() {
              Some(context) => context.lock_wait_time(),
+@@ -6471,7 +6628,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         };
+         // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
+         if crate::util::eval_failpoint_async("PessimisticLockErrWriteConflict", crate::util::FailpointValue).await.ok().flatten().is_some() {
+-            Box::pin(tokio::time::sleep(Duration::from_millis(300))).await;
++            Box::pin(crate::go::transport::sleep(Duration::from_millis(300))).await;
+             return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
+         }
+         let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
 @@ -6528,17 +6685,21 @@ impl<PdC: PdClient> Transaction<PdC> {
          // region resolution up front (hitting RegionCache in-memory when warm)
          // so a pre-send PD error never sets `region_num = 1`, `primary_key`, or
@@ -7611,7 +8263,16 @@ index 31fe043..010cb0e 100644
                  timing,
                  lock_resource_group_tag,
                  lock_resource_group_tagger,
-@@ -6728,13 +6892,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6691,7 +6855,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+                     || (max_execution_limits_wait && crate::error::is_lock_wait_timeout(error))
+                 {
+                     if let Ok(remaining) = deadline.duration_since(now) {
+-                        Box::pin(tokio::time::sleep(remaining)).await;
++                        Box::pin(crate::go::transport::sleep(remaining)).await;
+                     }
+                     return Err(crate::error::QueryInterruptedWithSignalError {
+                         signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
+@@ -6728,19 +6892,20 @@ impl<PdC: PdClient> Transaction<PdC> {
              let definitive_single_key_failure = locks.len() == 1
                  && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
              if !is_shared_lock_upgrade && !definitive_single_key_failure {
@@ -7633,6 +8294,22 @@ index 31fe043..010cb0e 100644
                  {
                      log::warn!(error:% = rollback_error; "[kv] pessimisticRollback failed.");
                  }
+             }
+             if deadlock_is_retryable {
+-                Box::pin(tokio::time::sleep(Duration::from_millis(5))).await;
++                Box::pin(crate::go::transport::sleep(Duration::from_millis(5))).await;
+             }
+             if let Some(deadlock) = deadlock {
+                 Err(crate::error::DeadlockError {
+@@ -6924,7 +7089,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         if let Some(value) = crate::util::eval_failpoint_async("beforeAsyncPessimisticRollback", crate::util::FailpointValue).await.ok().flatten() {
+             match value.as_string() {
+                 Some("skip") => return Ok(()),
+-                Some("delay") => Box::pin(tokio::time::sleep(Duration::from_millis(rand::random::<u64>() % 2000))).await,
++                Some("delay") => Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 2000))).await,
+                 _ => {},
+             }
+         }
 @@ -7065,7 +7230,13 @@ impl<PdC: PdClient> Transaction<PdC> {
          let control_for_task = heartbeat_control.clone();
          let status_for_task = status.clone();
@@ -7989,6 +8666,24 @@ index 31fe043..010cb0e 100644
              }
          };
  
+@@ -8894,7 +9085,7 @@ impl<PdC: PdClient> Committer<PdC> {
+         let secondary = self.clone().detached();
+         let secondary_commit_timestamp = commit_timestamp.clone();
+         let hooks = self.settings.lifecycle_hooks.clone();
+-        tokio::spawn(crate::async_util::with_background_rpc_context(
++        crate::go::spawn(crate::async_util::with_background_rpc_context(
+             secondary.lock_resolver_context.background_cancellation(),
+             async move {
+                 if let Some(pre) = hooks.pre {
+@@ -8954,7 +9145,7 @@ impl<PdC: PdClient> Committer<PdC> {
+                     loop {
+                         tokio::select! {
+                             _ = cancellation.cancelled() => break,
+-                            _ = tokio::time::sleep(interval) => {}
++                            _ = crate::go::transport::sleep(interval) => {}
+                         }
+                         match committer.send_pipelined_heartbeat().await {
+                             Ok(false) => consecutive_failures = 0,
 @@ -9025,9 +9216,9 @@ impl<PdC: PdClient> Committer<PdC> {
              );
              return Ok(true);
@@ -8020,6 +8715,24 @@ index 31fe043..010cb0e 100644
                  .unwrap_or_default(),
              commit_ts: commit_version,
              rolled_back,
+@@ -9470,7 +9661,7 @@ impl<PdC: PdClient> Committer<PdC> {
+                 }
+             }
+         };
+-        tokio::spawn(crate::async_util::inherit_background_rpc_context(broadcast));
++        crate::go::spawn(crate::async_util::inherit_background_rpc_context(broadcast));
+     }
+ 
+     async fn finish_pipelined_locks(&self, commit_version: u64) -> Result<()> {
+@@ -9496,7 +9687,7 @@ impl<PdC: PdClient> Committer<PdC> {
+             session = self.settings.session_id;
+             "[pipelined dml] resolve flushed locks done"
+         );
+-        tokio::time::sleep(pipelined_broadcast_grace_period()).await;
++        crate::go::transport::sleep(pipelined_broadcast_grace_period()).await;
+         self.broadcast_pipelined_status(commit_version, true, rolled_back, false)
+             .await;
+         Ok(())
 @@ -9629,7 +9820,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let Some(controller) = self
              .resource_control
@@ -8029,6 +8742,33 @@ index 31fe043..010cb0e 100644
          else {
              return Ok(None);
          };
+@@ -9791,7 +9982,7 @@ impl<PdC: PdClient> Committer<PdC> {
+                     )
+                     .await?;
+                     if resolution.ms_before_expired > 0 {
+-                        tokio::time::sleep(Duration::from_millis(
++                        crate::go::transport::sleep(Duration::from_millis(
+                             resolution.ms_before_expired as u64,
+                         ))
+                         .await;
+@@ -9805,7 +9996,7 @@ impl<PdC: PdClient> Committer<PdC> {
+             let delay = backoff.next_delay_duration().ok_or_else(|| {
+                 Error::StringError("txn file: pre-split retry exhausted".to_owned())
+             })?;
+-            tokio::time::sleep(delay).await;
++            crate::go::transport::sleep(delay).await;
+             pending = retry_keys;
+         }
+         Ok(())
+@@ -9873,7 +10064,7 @@ impl<PdC: PdClient> Committer<PdC> {
+             let mut secondary = self.clone().detached();
+             let secondary_chunks = chunks.clone();
+             let hooks = self.settings.lifecycle_hooks.clone();
+-            tokio::spawn(crate::async_util::with_background_rpc_context(
++            crate::go::spawn(crate::async_util::with_background_rpc_context(
+                 secondary.lock_resolver_context.background_cancellation(),
+                 async move {
+                     let mut retry_backoff =
 @@ -10841,95 +11032,32 @@ impl<PdC: PdClient> Committer<PdC> {
              if needs_large_txn_heartbeat {
                  if let Some(start_heartbeat) = self.auto_heartbeat_starter.clone() {
@@ -8235,6 +8975,18 @@ index 31fe043..010cb0e 100644
      async fn prepare_primary_commit_timestamp(&self) -> Result<Timestamp> {
          crate::trace::client_span_event(|| "start get commit ts".to_owned());
          let started = Instant::now();
+@@ -11010,9 +11217,9 @@ impl<PdC: PdClient> Committer<PdC> {
+                         if action == "fail" && !self.options.async_commit {
+                             return Err(Error::StringError("injected failure before commit".to_owned()));
+                         } else if action == "delay" {
+-                            Box::pin(tokio::time::sleep(Duration::from_millis(rand::random::<u64>() % 5000))).await;
++                            Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 5000))).await;
+                         } else if let Some(millis) = action.strip_prefix("delay(").and_then(|value| value.strip_suffix(')')) {
+-                            Box::pin(tokio::time::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))).await;
++                            Box::pin(crate::go::transport::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))).await;
+                         }
+                     }
+                 }
 @@ -11123,6 +11330,29 @@ impl<PdC: PdClient> Committer<PdC> {
          if let Some(existing) = self.rpc_interceptor.clone() {
              rpc_interceptor.link(Arc::new(existing));
@@ -8351,7 +9103,7 @@ index 31fe043..010cb0e 100644
 +                if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
 +                    match value.as_string() {
 +                        Some("skip") => return Ok(()),
-+                        None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
++                        None => Box::pin(crate::go::transport::sleep(Duration::from_secs(2))).await,
 +                        _ => {},
 +                    }
                  }
@@ -8627,6 +9379,24 @@ index 31fe043..010cb0e 100644
      #[tokio::test]
      async fn global_resource_control_requires_enable_and_uses_source_group_name() {
          let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
+diff --git a/src/transaction/txn_file.rs b/src/transaction/txn_file.rs
+index 142ad3d..42395f2 100644
+--- a/src/transaction/txn_file.rs
++++ b/src/transaction/txn_file.rs
+@@ -382,7 +382,12 @@ impl ChunkWriterClient {
+         })
+     }
+ 
+-    async fn build_chunk(&self, mut payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
++    /// [`Self::build_chunk_in_runtime`] where `reqwest` finds tokio's reactor.
++    async fn build_chunk(&self, payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
++        crate::go::in_task_runtime(self.build_chunk_in_runtime(payload, cancellation)).await
++    }
++
++    async fn build_chunk_in_runtime(&self, mut payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
+         let checksum = crc32fast::hash(&payload);
+         payload.extend_from_slice(&checksum.to_le_bytes());
+         let mut backoffer = RetryBackoffer::new(cancellation, build_txn_file_max_backoff_ms());
 diff --git a/src/transaction/union_store.rs b/src/transaction/union_store.rs
 index 275849f..0392689 100644
 --- a/src/transaction/union_store.rs
@@ -8739,6 +9509,81 @@ index 275849f..0392689 100644
              snapshot.scan_physical(range, limit, key_only, reverse)
          })
          .await?;
+diff --git a/src/txnkv/txnlock/lock_resolver.rs b/src/txnkv/txnlock/lock_resolver.rs
+index e1d5ac0..6bf0cb3 100644
+--- a/src/txnkv/txnlock/lock_resolver.rs
++++ b/src/txnkv/txnlock/lock_resolver.rs
+@@ -17,7 +17,7 @@ use std::time::Duration;
+ use fail::fail_point;
+ use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
+ use tokio::task::JoinHandle;
+-use tokio::time::sleep;
++use crate::go::transport::sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::backoff::Backoff;
+@@ -236,7 +236,7 @@ impl AsyncResolveTaskPool {
+         }
+ 
+         let inner = self.inner.clone();
+-        Ok(tokio::spawn(async move {
++        Ok(crate::go::spawn(async move {
+             let cancellation = inner.cancellation.clone();
+             stats::add_lock_resolver_async_running_tasks(task_kind, 1);
+             let _completion = AsyncResolveTaskCompletion { inner, task_kind };
+diff --git a/src/util/collectors.rs b/src/util/collectors.rs
+index 6eb5ab9..7e633bb 100644
+--- a/src/util/collectors.rs
++++ b/src/util/collectors.rs
+@@ -470,7 +470,7 @@ impl RpcWorker {
+                                 reply,
+                             } => {
+                                 let mut client = client.clone();
+-                                tokio::spawn(async move {
++                                crate::go::spawn(async move {
+                                     let result = Walker::new(filter, settings, fetch_errors)
+                                         .walk(&mut client)
+                                         .await;
+diff --git a/src/util/dns.rs b/src/util/dns.rs
+index dacf206..d0d71f8 100644
+--- a/src/util/dns.rs
++++ b/src/util/dns.rs
+@@ -7,7 +7,7 @@ use std::time::Duration;
+ 
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::{TcpStream, UdpSocket};
+-use tokio::time::timeout;
++use crate::go::transport::timeout;
+ 
+ static NEXT_QUERY_ID: AtomicU16 = AtomicU16::new(1);
+ const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+@@ -42,7 +42,13 @@ impl CustomDnsDialer {
+         }
+     }
+ 
++    /// Dials `target` inside a runtime (tokio sockets need its reactor),
++    /// whatever the caller runs on.
+     pub async fn connect(&self, target: &str) -> io::Result<TcpStream> {
++        crate::go::in_task_runtime(self.connect_in_runtime(target)).await
++    }
++
++    async fn connect_in_runtime(&self, target: &str) -> io::Result<TcpStream> {
+         let target = wrap_with_domain(target, &self.dns_domain)?;
+         let (host, port) = split_host_port(&target)?;
+         let port = port.parse::<u16>().map_err(|error| {
+diff --git a/src/util/failpoint.rs b/src/util/failpoint.rs
+index 6be90d5..a07a9f8 100644
+--- a/src/util/failpoint.rs
++++ b/src/util/failpoint.rs
+@@ -43,7 +43,7 @@ pub async fn eval_failpoint_async<R>(
+     }
+     let name = format!("{FAILPOINT_PREFIX}{name}");
+     while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
+-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
++        crate::go::transport::sleep(std::time::Duration::from_millis(1)).await;
+     }
+     Ok(fail::eval(&name, action))
+ }
 diff --git a/src/util/pd_interceptor.rs b/src/util/pd_interceptor.rs
 index 3e6032f..85cec93 100644
 --- a/src/util/pd_interceptor.rs

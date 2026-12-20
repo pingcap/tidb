@@ -88,7 +88,7 @@ impl ResourceManagerDiscovery {
         {
             return;
         }
-        *self.worker.lock().await = Some(tokio::spawn(Arc::clone(self).init_and_update_loop()));
+        *self.worker.lock().await = Some(crate::go::spawn(Arc::clone(self).init_and_update_loop()));
     }
 
     /// Go `initAndUpdateLoop`.

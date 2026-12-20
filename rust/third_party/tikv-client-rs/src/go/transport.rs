@@ -90,7 +90,7 @@ impl Service<http::Uri> for Dial {
 pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
     match shared() {
         Some(transport) => (transport.spawn)(Box::pin(future)),
-        None => drop(tokio::spawn(future)),
+        None => drop(crate::go::spawn(future)),
     }
 }
 
@@ -152,21 +152,26 @@ impl Service<http::Request<Body>> for Channel {
     }
 }
 
+/// The embedder's timer for the caller: the shared transport's, else the
+/// spawner's when the caller runs on one of the embedder's goroutines. A
+/// goroutine's waits never need a tokio runtime to be current.
+fn embedder_sleep() -> Option<fn(Duration) -> Job> {
+    shared().map(|transport| transport.sleep).or_else(|| super::spawner().map(|spawner| spawner.sleep))
+}
+
 /// The standalone client continues to use Tokio's clock, including in
 /// tests with paused time.
 pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
-    match shared() {
-        Some(transport) => {
-            (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
-        }
+    match embedder_sleep() {
+        Some(sleep) => sleep(at.saturating_duration_since(tokio::time::Instant::now())),
         None => Box::pin(tokio::time::sleep_until(at)),
     }
 }
 
 /// `tokio::time::sleep` on the embedder's timers when there are any.
 pub(crate) fn sleep(duration: Duration) -> Job {
-    match shared() {
-        Some(transport) => (transport.sleep)(duration),
+    match embedder_sleep() {
+        Some(sleep) => sleep(duration),
         None => Box::pin(tokio::time::sleep(duration)),
     }
 }
@@ -176,7 +181,7 @@ pub(crate) async fn timeout_at<F: std::future::Future>(
     deadline: tokio::time::Instant,
     future: F,
 ) -> Result<F::Output, ()> {
-    match shared() {
+    match embedder_sleep() {
         Some(_) => timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), future).await,
         None => tokio::time::timeout_at(deadline, future).await.map_err(|_| ()),
     }
@@ -186,11 +191,11 @@ pub(crate) async fn timeout<F: std::future::Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, ()> {
-    match shared() {
-        Some(transport) => tokio::select! {
+    match embedder_sleep() {
+        Some(sleep) => tokio::select! {
             biased;
             output = future => Ok(output),
-            () = (transport.sleep)(duration) => Err(()),
+            () = sleep(duration) => Err(()),
         },
         None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
     }

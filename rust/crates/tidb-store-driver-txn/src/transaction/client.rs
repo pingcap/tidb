@@ -322,7 +322,7 @@ impl<S: PdClient> TikvTxn<S> {
             None => options,
         };
         let mut transaction = store
-            .block_on(store.store().begin_with_options(options))
+            .block_on_client(store.store().begin_with_options(options))
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.

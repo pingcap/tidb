@@ -10,7 +10,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::FutureExt;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::pd::Cluster;
@@ -850,7 +850,7 @@ impl RetryClient<Cluster> {
                 // The refresh may replace and close the very TSO client that
                 // asked for it, which joins the asking task; run it in its own
                 // task so the asker can be abandoned meanwhile.
-                let refresh_task = tokio::spawn(async move {
+                let refresh_task = crate::go::spawn(async move {
                     let (Some(cluster), Some(refresh)) = (cluster.upgrade(), refresh.upgrade())
                     else {
                         return Err(Error::ContextCanceled);
@@ -885,7 +885,7 @@ impl RetryClient<Cluster> {
         let rm_connection = self.connection.clone();
         let rm_cancellation = self.cancellation.clone();
         let rm_mode = mode.clone();
-        let worker = tokio::spawn(async move {
+        let worker = crate::go::spawn(async move {
             let mut mode_changes = mode.subscribe();
             // pd-client `setServiceMode`: each new service mode resets the
             // resource manager discovery (`resetResourceManagerDiscoveryLocked`).
@@ -2242,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
     cancellation: Cancellation,
 ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
     let (events, receiver) = tokio::sync::mpsc::channel(100);
-    tokio::spawn(async move {
+    crate::go::spawn(async move {
         let opened = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return,

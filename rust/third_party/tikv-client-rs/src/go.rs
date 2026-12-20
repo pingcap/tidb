@@ -54,6 +54,59 @@ pub(crate) fn spawner() -> Option<&'static Spawner> {
     SPAWNER.get().filter(|spawner| (spawner.applies)())
 }
 
+static TASK_RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// Names the runtime that hosts what the client starts or drives for a
+/// caller with no current runtime (an embedder's goroutine, which polls the
+/// client's futures in place): its spawned tasks, and the few operations
+/// that need tokio's reactor ([`in_task_runtime`]). The first call wins.
+pub fn set_task_runtime(handle: tokio::runtime::Handle) {
+    let _ = TASK_RUNTIME.set(handle);
+}
+
+fn task_runtime() -> &'static tokio::runtime::Handle {
+    TASK_RUNTIME
+        .get()
+        .expect("a client task outside a runtime needs go::set_task_runtime")
+}
+
+/// `tokio::spawn` that needs no current runtime: the caller's runtime when
+/// it is in one, else the task runtime ([`set_task_runtime`]).
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.spawn(future),
+        Err(_) => task_runtime().spawn(future),
+    }
+}
+
+/// `future`, polled inside a runtime: the caller's when it is in one, else
+/// the task runtime, entered for each poll. For the operations that need
+/// tokio's reactor or its ambient spawner (sockets, `reqwest`, `JoinSet`,
+/// intervals); everything else the client awaits needs no runtime.
+pub(crate) fn in_task_runtime<F: Future>(future: F) -> InTaskRuntime<F> {
+    InTaskRuntime(Box::pin(future))
+}
+
+/// See [`in_task_runtime`].
+pub(crate) struct InTaskRuntime<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for InTaskRuntime<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return self.0.as_mut().poll(cx);
+        }
+        let _entered = task_runtime().enter();
+        self.0.as_mut().poll(cx)
+    }
+}
+
 /// Go `go f()` for a goroutine nobody waits for.
 pub(crate) fn go_detached<F>(future: F)
 where
@@ -61,7 +114,7 @@ where
 {
     match spawner() {
         Some(spawner) => (spawner.spawn)(Box::pin(future)),
-        None => drop(tokio::spawn(future)),
+        None => drop(spawn(future)),
     }
 }
 
@@ -142,7 +195,7 @@ pub(crate) struct LocalExecutor;
 impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
     fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
         if let Err(future) = go_local(future) {
-            drop(tokio::spawn(future));
+            drop(crate::go::spawn(future));
         }
     }
 }
