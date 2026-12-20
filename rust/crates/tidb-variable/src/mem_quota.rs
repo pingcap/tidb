@@ -153,25 +153,50 @@ fn install_oom_action(
     session: &Arc<Tracker>,
     oom_action: OomAction,
     connection_id: u64,
-    log_hook: Option<&OomLogHook>,
+    config: &mut SessionMemoryConfig,
 ) -> Arc<SqlKiller> {
     let killer = Arc::clone(&session.killer);
     killer.reset();
     killer.conn_id.store(connection_id, SeqCst);
     match oom_action {
         OomAction::Cancel => {
-            session.set_action_on_exceed(Some(Arc::new(CancelOnExceed {
-                base: BaseOomAction::default(),
-                killer: Arc::clone(&killer),
-                conn_id: connection_id,
-                log_hook: log_hook.cloned(),
-                acted: AtomicBool::new(false),
-            })));
+            // The statement end's detach unbinds the session root's actions
+            // (Go `Detach`); the action is reinstalled only when nothing
+            // else holds it (no slot, no other action's fallback chain).
+            let reusable = config.cancel_action.as_ref().filter(|action| {
+                Arc::strong_count(action) == 1
+                    && action.conn_id == connection_id
+                    && Arc::ptr_eq(&action.killer, &killer)
+                    && match (&action.log_hook, &config.log_hook) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && !action.acted.load(SeqCst)
+                    && !action.base.is_finished()
+                    && action.base.get_fallback().is_none()
+            });
+            let action = match reusable {
+                Some(action) => Arc::clone(action),
+                None => {
+                    let action = Arc::new(CancelOnExceed {
+                        base: BaseOomAction::default(),
+                        killer: Arc::clone(&killer),
+                        conn_id: connection_id,
+                        log_hook: config.log_hook.clone(),
+                        acted: AtomicBool::new(false),
+                    });
+                    config.cancel_action = Some(Arc::clone(&action));
+                    action
+                }
+            };
+            session.set_action_on_exceed(Some(action as tidb_memory::ArcAction));
         }
         OomAction::Log => {
+            config.cancel_action = None;
             let mut action = LogOnExceed::default();
             action.conn_id = connection_id;
-            if let Some(hook) = log_hook {
+            if let Some(hook) = &config.log_hook {
                 let hook = Arc::clone(hook);
                 action.set_log_hook(Box::new(move |conn_id| hook(conn_id)));
             }
@@ -216,6 +241,11 @@ struct SessionMemoryConfig {
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
+    /// The `CANCEL` action the last statement installed on the session
+    /// tracker, reused while it is still installed, has not fired and is
+    /// built from the same inputs: Go allocates one per statement, and an
+    /// unfired one with no fallback behaves as a new one.
+    cancel_action: Option<Arc<CancelOnExceed>>,
 }
 
 pub struct StatementLifetime {
@@ -264,6 +294,7 @@ impl SessionMemory {
                 arbitrator: None,
                 tmp_storage_on_oom: true,
                 oom_action,
+                cancel_action: None,
             })),
             query_cancellation: tidb_sqlkiller::QueryCancellation::default(),
         }
@@ -422,22 +453,16 @@ impl SessionMemory {
         digest_key: &str,
     ) -> StatementMemory {
         let connection_id = self.session.session_id.load(SeqCst);
-        let (oom_action, tmp_storage_on_oom, log_hook, spill_storage, arbitrator) = {
-            let config = self.config.lock().unwrap();
+        let (tmp_storage_on_oom, spill_storage, arbitrator, killer) = {
+            let mut config = self.config.lock().unwrap();
+            let killer = install_oom_action(&self.session, config.oom_action, connection_id, &mut config);
             (
-                config.oom_action,
                 config.tmp_storage_on_oom,
-                config.log_hook.clone(),
                 config.spill_storage.clone(),
                 wait_averse.and_then(|_| config.arbitrator.clone()),
+                killer,
             )
         };
-        let killer = install_oom_action(
-            &self.session,
-            oom_action,
-            connection_id,
-            log_hook.as_ref(),
-        );
         if self.query_cancellation.requested() {
             killer.send_kill_signal(KillSignal::QueryInterrupted);
         }
@@ -448,10 +473,12 @@ impl SessionMemory {
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
-        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator.as_ref(), wait_averse) {
+        // The configuration's handle moves into the registration: the
+        // arbitrator's count is shared by every connection.
+        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator, wait_averse) {
             if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
                 let _ = stmt.init_mem_arbitrator(
-                    Arc::clone(arbitrator),
+                    arbitrator,
                     Arc::clone(&self.session.killer),
                     tidb_memory::ArbitrationPriority::Medium,
                     wait_averse,
@@ -900,6 +927,44 @@ impl WriteMemory {
 #[cfg(test)]
 mod kill_stop_tests {
     use super::*;
+
+    fn installed(memory: &SessionMemory) -> usize {
+        let action = memory.session_tracker().get_fallback_for_test(false).expect("an installed action");
+        Arc::as_ptr(&action).cast::<()>() as usize
+    }
+
+    /// Go installs a new `PanicOnExceed` per statement, and the statement's
+    /// detach unbinds it. One that has not fired, has no fallback and that
+    /// nothing else holds behaves as a new one and is reinstalled; one that
+    /// fired or is still held elsewhere is not.
+    #[test]
+    fn an_unfired_cancel_action_serves_the_next_statement() {
+        let memory = SessionMemory::new(1 << 30, OomAction::Cancel, 9);
+        drop(memory.statement());
+        let _second = memory.statement();
+        let kept = installed(&memory);
+        drop(_second);
+        let third = memory.statement();
+        assert_eq!(installed(&memory), kept, "an unfired action is reinstalled");
+
+        let action = memory.session_tracker().get_fallback_for_test(false).unwrap();
+        action.action(memory.session_tracker());
+        drop(action);
+        drop(third);
+        let fourth = memory.statement();
+        let fresh = installed(&memory);
+        assert_ne!(fresh, kept, "a fired action is replaced");
+        assert_eq!(fourth.check(), Ok(()), "the new statement starts unkilled");
+
+        let held = memory.session_tracker().get_fallback_for_test(false).unwrap();
+        drop(fourth);
+        let fifth = memory.statement();
+        assert_ne!(installed(&memory), fresh, "an action held elsewhere is not reused");
+        drop(held);
+
+        fifth.session_tracker().get_fallback_for_test(false).unwrap().action(memory.session_tracker());
+        assert!(fifth.check().is_err(), "the installed action cancels the statement");
+    }
 
     #[test]
     fn a_memory_kill_reports_the_killers_connection() {
