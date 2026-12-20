@@ -255,7 +255,7 @@ impl Detector {
         let relay_parent = Arc::clone(&canceled);
         let relay_group = Arc::clone(&group_canceled);
         let relay_finished = Arc::clone(&finished);
-        let cancellation_relay = std::thread::spawn(move || {
+        let cancellation_relay = tidb_goruntime::go::spawn_os_thread(move || {
             while !relay_group.load(AtomicOrdering::Relaxed)
                 && !relay_finished.load(AtomicOrdering::Relaxed)
             {
@@ -278,7 +278,7 @@ impl Detector {
             let sender = task_sender.clone();
             let counter = Arc::clone(&task_counter);
             let duplicate_count = Arc::clone(&duplicate_count);
-            handles.push(std::thread::spawn(move || {
+            handles.push(tidb_goruntime::go::spawn_os_thread(move || {
                 let result = (|| {
                     let handler = constructor(&group_canceled)?;
                     let mut worker = Worker {
@@ -307,7 +307,7 @@ impl Detector {
         drop(task_receiver);
 
         let drain_tasks = task_counter.clone();
-        let coordinator = std::thread::spawn(move || {
+        let coordinator = tidb_goruntime::go::spawn_os_thread(move || {
             let mut worker_panic = None;
             for handle in handles {
                 if let Err(payload) = handle.join() {

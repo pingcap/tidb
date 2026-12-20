@@ -402,7 +402,7 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
         // Go's keeper panics the process when the GC safe point passes the
         // backup; here the task is cancelled with that error.
         let cancel = cancel.clone();
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             if let Ok(Some(err)) = keeper.join() {
                 cancel.cancel(Some(err));
             }

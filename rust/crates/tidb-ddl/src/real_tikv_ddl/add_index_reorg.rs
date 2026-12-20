@@ -624,7 +624,7 @@ impl ReorgSlot {
                 let rows = Arc::new(AtomicI64::new(row_count));
                 let reorg_warnings = Arc::new(Mutex::new(Vec::new()));
                 let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
-                std::thread::spawn(tidb_cpuprofile::labels::inherit(move || {
+                tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(move || {
                     let _ = done_tx.send(reorg_fn(thread_rows, thread_warnings));
                 }));
                 ReorgCtx { step_cancelled: Arc::clone(step_cancelled), done, row_count: rows, warnings: reorg_warnings }

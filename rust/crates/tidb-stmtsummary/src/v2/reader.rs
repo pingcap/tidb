@@ -1253,7 +1253,7 @@ impl MemReader {
 /// Go `HistoryReader`: reads data that has been persisted to files.
 pub struct HistoryReader {
     token: CancelToken,
-    supervisor: Option<std::thread::JoinHandle<()>>,
+    supervisor: Option<tidb_goruntime::proc::JoinHandle<()>>,
     rows_rx: Receiver<Vec<Vec<Datum>>>,
     err_rx: Receiver<String>,
 }
@@ -1336,9 +1336,8 @@ impl HistoryReader {
             None
         } else {
             let supervisor_parent = token.clone();
-            let handle = std::thread::Builder::new()
-                .name("stmt-history-reader".to_owned())
-                .spawn(move || {
+            let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+                .name("stmt-history-reader".to_owned()), move || {
                     schedule_tasks(
                         supervisor_parent,
                         files,
@@ -1463,7 +1462,7 @@ fn schedule_tasks(
         let rows_tx = rows_tx.clone();
         let scan_worker = Arc::clone(&scan_worker);
         let parse_worker = Arc::clone(&parse_worker);
-        workers.push(std::thread::spawn(move || {
+        workers.push(tidb_goruntime::go::spawn_os_thread(move || {
             scan_worker.run(&files_rx, &lines_tx, &inner_err_tx);
             // Rust closes a channel by dropping its senders (Go just calls
             // `close(linesCh)`); the worker must release its send side before
@@ -1478,7 +1477,7 @@ fn schedule_tasks(
         let inner_err_tx = inner_err_tx.clone();
         let rows_tx = rows_tx.clone();
         let parse_worker = Arc::clone(&parse_worker);
-        workers.push(std::thread::spawn(move || {
+        workers.push(tidb_goruntime::go::spawn_os_thread(move || {
             parse_worker.run(&lines_rx, &rows_tx);
             drop(inner_err_tx);
         }));
@@ -1542,9 +1541,8 @@ fn schedule_tasks(
         dispatch();
         None
     } else {
-        std::thread::Builder::new()
-            .name("stmt-history-manager".to_owned())
-            .spawn(dispatch)
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("stmt-history-manager".to_owned()), dispatch)
             .ok()
     };
 

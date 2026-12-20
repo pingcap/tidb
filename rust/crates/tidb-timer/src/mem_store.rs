@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 
 use tidb_goruntime::chan::{Sender, TrySendError, bounded};
 use tidb_goruntime::select_biased;
@@ -265,7 +265,7 @@ impl TimerWatchEventNotifier for MemTimerWatchEventNotifier {
         });
         let closed = self.ctx.done();
         let done = ctx.done();
-        state.pending.push(std::thread::spawn(move || loop {
+        state.pending.push(tidb_goruntime::go::spawn_os_thread(move || loop {
             let response = select_biased! {
                 recv(closed) -> _ => return,
                 recv(done) -> _ => return,
@@ -315,7 +315,7 @@ impl TimerWatchEventNotifier for MemTimerWatchEventNotifier {
                     let sender = watcher.sender.clone();
                     let done = watcher.ctx.done();
                     let closed = self.ctx.done();
-                    spawned.push(std::thread::spawn(move || {
+                    spawned.push(tidb_goruntime::go::spawn_os_thread(move || {
                         select_biased! {
                             recv(closed) -> _ => {},
                             recv(done) -> _ => {},

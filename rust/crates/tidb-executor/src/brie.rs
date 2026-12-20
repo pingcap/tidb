@@ -857,7 +857,7 @@ pub fn brie_next(
     }
     {
         let (task_ctx, killer) = (task_ctx.clone(), Arc::clone(&killer));
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             cancel_brie_on_kill(&task_ctx, &killer, &tidb_goruntime::chan::tick(Duration::from_secs(3)), || {
                 GLOBAL_BRIE_QUEUE.cancel_task(task_id);
             });

@@ -314,7 +314,7 @@ impl Manager {
                     next_gc += gc_interval;
                 }
                 let manager = Arc::clone(self);
-                std::thread::spawn(move || manager.delete_expired_rows(RUNAWAY_RECORD_EXPIRED_DURATION));
+                tidb_goruntime::go::spawn_os_thread(move || manager.delete_expired_rows(RUNAWAY_RECORD_EXPIRED_DURATION));
                 continue;
             }
             let deadline = [

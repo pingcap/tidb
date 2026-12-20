@@ -1249,7 +1249,7 @@ where
             .clamp(1, REORG_WORKER_CNT);
         let reorg_worker_pool = WorkerPool::new(reorg_cnt);
         let general_ddl_worker_pool = WorkerPool::new(GENERAL_WORKER_CNT);
-        let mut job_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let mut job_workers: Vec<tidb_goruntime::proc::JoinHandle<()>> = Vec::new();
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
@@ -1351,10 +1351,9 @@ where
                         let job_id = job.id;
                         // A job runs backfill and ingest, whose TiKV import client still blocks
                         // on tokio: an OS thread until those clients run on goroutines.
-                        let worker = std::thread::Builder::new()
+                        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
                             .name("ddl-job-worker".to_owned())
-                            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-                            .spawn({
+                            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES), {
                             let opener = Arc::clone(&opener);
                             let notifier = notifier.clone();
                             let schema_sync = Arc::clone(&schema_sync);

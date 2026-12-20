@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_globalconn::Allocator;
@@ -1080,9 +1080,8 @@ impl Acceptors {
     ) -> Result<JoinHandle<()>, SqlNodeError> {
         let stop = Arc::clone(stop);
         let sender = sender.clone();
-        std::thread::Builder::new()
-            .name("tidb-sql-accept".to_owned())
-            .spawn(move || loop {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("tidb-sql-accept".to_owned()), move || loop {
                 let accepted = accept();
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -1631,15 +1630,15 @@ mod tests {
         let workers = vec![
             WorkerHandle {
                 index: 0,
-                join: std::thread::spawn(|| panic!("first worker panic")).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| panic!("first worker panic")).into(),
             },
             WorkerHandle {
                 index: 1,
-                join: std::thread::spawn(|| {}).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| {}).into(),
             },
             WorkerHandle {
                 index: 2,
-                join: std::thread::spawn(|| panic!("last worker panic")).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| panic!("last worker panic")).into(),
             },
         ];
 

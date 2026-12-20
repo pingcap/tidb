@@ -455,7 +455,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
         Err(error) => return http_error(400, &format!("validate config failed: {error}")),
     };
     let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
-    std::thread::spawn(move || {
+    tidb_goruntime::go::spawn_os_thread(move || {
         let _release = release;
         loop {
             match events_rx.recv_timeout(std::time::Duration::from_millis(200)) {

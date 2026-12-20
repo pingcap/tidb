@@ -214,10 +214,10 @@ pub fn read_kv_files_async(
     ctx: &Context,
     store: Arc<dyn Storage>,
     files: Vec<String>,
-) -> (tidb_goruntime::chan::Receiver<KVPair>, std::thread::JoinHandle<Result<()>>) {
+) -> (tidb_goruntime::chan::Receiver<KVPair>, tidb_goruntime::proc::JoinHandle<Result<()>>) {
     let (tx, rx) = tidb_goruntime::chan::bounded(0);
     let ctx = ctx.clone();
-    let handle = std::thread::spawn(move || {
+    let handle = tidb_goruntime::go::spawn_os_thread(move || {
         for file in &files {
             // Go `readOneKVFile2Ch`.
             let mut reader = KVReader::new(&ctx, file, store.as_ref(), 0, 3 * DEFAULT_READ_BUFFER_SIZE).map_err(crate::sst)?;

@@ -158,7 +158,7 @@ pub struct CheckpointRunner<K, V> {
     checksum_tx: Sender<ChecksumItem>,
     done_tx: Sender<bool>,
     err: Arc<RunnerError>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
     storage: Arc<dyn CheckpointStorage>,
 }
 
@@ -333,9 +333,8 @@ where
         };
         let ctx = ctx.clone();
         let loop_err = Arc::clone(&err);
-        let worker = std::thread::Builder::new()
-            .name("br-checkpoint".into())
-            .spawn(move || {
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("br-checkpoint".into()), move || {
                 let (cctx, cancel) = Context::with_cancel(&ctx);
                 let (flush_tx, flush_rx) = bounded::<FlushMsg<K, V>>(0);
                 let (ferr_tx, ferr_rx) = bounded::<errors::Error>(1);
@@ -348,7 +347,7 @@ where
                         cipher: state.cipher.clone(),
                     };
                     let cctx = cctx.clone();
-                    std::thread::spawn(move || flush_loop(&cctx, &state, &flush_rx, &ferr_tx, retry))
+                    tidb_goruntime::go::spawn_os_thread(move || flush_loop(&cctx, &state, &flush_rx, &ferr_tx, retry))
                 };
                 let flush_tick = tidb_goruntime::chan::tick(flush);
                 let checksum_tick = tidb_goruntime::chan::tick(checksum);

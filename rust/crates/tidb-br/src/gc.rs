@@ -268,7 +268,7 @@ pub fn start_service_safe_point_keeper(
     ctx: &Context,
     sp: BrServiceSafePoint,
     mgr: Arc<dyn Manager>,
-) -> Result<std::thread::JoinHandle<Option<errors::Error>>> {
+) -> Result<tidb_goruntime::proc::JoinHandle<Option<errors::Error>>> {
     if sp.id.is_empty() || sp.ttl <= 0 {
         return Err(errors::annotatef(&ERR_INVALID_ARGUMENT, format!("invalid service safe point {sp}")));
     }
@@ -276,9 +276,8 @@ pub fn start_service_safe_point_keeper(
     mgr.set_service_safe_point(ctx, &sp)?;
     let update_gap = Duration::from_secs(sp.ttl as u64) / PRE_UPDATE_SERVICE_SAFE_POINT_FACTOR as u32;
     let ctx = ctx.clone();
-    std::thread::Builder::new()
-        .name("br-gc-keeper".into())
-        .spawn(move || {
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("br-gc-keeper".into()), move || {
             let update_tick = tidb_goruntime::chan::tick(update_gap);
             let check_tick = tidb_goruntime::chan::tick(CHECK_GC_SAFE_POINT_GAP_TIME);
             loop {

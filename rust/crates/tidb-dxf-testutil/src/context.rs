@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::{NodeResource, Step, Subtask};
@@ -364,7 +364,7 @@ impl TestDxfContext {
     }
 
     fn run_with_log(&self, f: impl FnOnce() + Send + 'static) {
-        let handle = std::thread::spawn(move || {
+        let handle = tidb_goruntime::go::spawn_os_thread(move || {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
                 tidb_logutil::log_recovered_panic("dxf test context", panic.as_ref());
             }

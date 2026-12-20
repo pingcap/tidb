@@ -742,7 +742,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
 
 pub(crate) struct SamplingCancellation {
     done: tidb_goruntime::chan::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl SamplingCancellation {
@@ -752,9 +752,8 @@ impl SamplingCancellation {
     ) -> Result<Self, AnalyzeError> {
         let killed = killer.get_kill_event_chan();
         let (done, finished) = tidb_goruntime::chan::bounded(1);
-        let worker = std::thread::Builder::new()
-            .name("analyze-cancel".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || {
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("analyze-cancel".to_owned()), tidb_cpuprofile::labels::inherit(move || {
                 tidb_goruntime::select! {
                     recv(killed) -> _ => cancellation.cancel(),
                     recv(finished) -> _ => {},

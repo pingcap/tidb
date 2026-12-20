@@ -36,7 +36,7 @@ const DEL_BACK_LOG: usize = 128;
 /// (Go `delRange.wait`).
 pub struct DelRangeEmulator {
     wake: tidb_goruntime::sync::Mutex<Option<Sender<()>>>,
-    worker: tidb_goruntime::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: tidb_goruntime::sync::Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
 }
 
 impl DelRangeEmulator {
@@ -73,9 +73,8 @@ where
     S: StoreClient,
 {
     let (wake, woken) = bounded(DEL_BACK_LOG);
-    let worker = std::thread::Builder::new()
-        .name("ddl-del-range-emulator".to_owned())
-        .spawn(move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
+    let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("ddl-del-range-emulator".to_owned()), move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
         .map_err(|error| error.to_string())?;
     Ok(DelRangeEmulator {
         wake: tidb_goruntime::sync::Mutex::new(Some(wake)),

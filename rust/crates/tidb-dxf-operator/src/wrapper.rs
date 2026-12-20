@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 
 #[cfg(test)]
 use tidb_goruntime::select;
@@ -70,7 +70,7 @@ impl<T: TaskMayPanic<OperatorError>> Operator for SimpleDataSource<T> {
             .clone()
             .expect("SimpleDataSource sink is required");
         let cancelled = self.context.cancelled();
-        let handle = std::thread::spawn(move || {
+        let handle = tidb_goruntime::go::spawn_os_thread(move || {
             for input in inputs {
                 if !target.send_or_cancel(input, &cancelled) {
                     target.try_finish();
@@ -150,7 +150,7 @@ impl<R: Send + 'static> Operator for SimpleSink<R> {
         let cancelled = self.context.cancelled();
         let receiver = source.receiver();
         let drainer = Arc::clone(&self.drainer);
-        let handle = std::thread::spawn(move || loop {
+        let handle = tidb_goruntime::go::spawn_os_thread(move || loop {
             select! {
                 recv(cancelled) -> _ => return Err(OperatorError::canceled()),
                 recv(receiver) -> value => match value {

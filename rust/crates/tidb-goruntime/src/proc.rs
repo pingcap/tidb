@@ -3194,6 +3194,21 @@ where
     spawn_on(Arc::clone(place(workers())), stack_bytes, f)
 }
 
+/// An OS thread whose handle is a goroutine's [`JoinHandle`]: a goroutine
+/// that joins it suspends instead of blocking its worker thread, so a thread
+/// that needs that worker (a session goroutine pinned to it) still finishes.
+/// For work that must keep its own thread (it blocks in the OS), started from
+/// or joined by goroutines.
+pub fn spawn_thread<F, T>(builder: std::thread::Builder, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (job, handle) = with_result(f);
+    builder.spawn(job)?;
+    Ok(handle)
+}
+
 #[track_caller]
 fn spawn_on<F, T>(shared: Arc<Shared>, stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
 where

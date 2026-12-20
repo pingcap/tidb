@@ -55,7 +55,7 @@ const READER_STACK_BYTES: usize = 2 << 20;
 /// thread.
 enum Reader {
     Goroutine(tidb_goruntime::proc::JoinHandle<()>),
-    Thread(std::thread::JoinHandle<()>),
+    Thread(tidb_goruntime::proc::JoinHandle<()>),
 }
 
 impl Reader {
@@ -115,7 +115,7 @@ impl PacketIo {
         let thread = if tidb_goruntime::proc::is_goroutine() {
             Reader::Goroutine(tidb_goruntime::proc::spawn_local(READER_STACK_BYTES, reader)?)
         } else {
-            Reader::Thread(std::thread::Builder::new().name("packet-reader".to_owned()).spawn(reader)?)
+            Reader::Thread(tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("packet-reader".to_owned()), reader)?)
         };
         Ok(Self {
             decoder,

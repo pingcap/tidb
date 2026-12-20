@@ -84,3 +84,41 @@ where
 {
     Builder::new().spawn(f).expect("failed to start a goroutine")
 }
+
+/// `std::thread::spawn` for work that keeps an OS thread, with a
+/// goroutine-aware handle ([`proc::spawn_thread`]).
+///
+/// # Panics
+///
+/// When the thread cannot be started, as `std::thread::spawn` panics.
+pub fn spawn_os_thread<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    proc::spawn_thread(std::thread::Builder::new(), f).expect("failed to spawn thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{chan, proc};
+
+    /// A goroutine joins an OS thread that finishes only after a goroutine
+    /// pinned to the joiner's worker runs (a DXF manager joining a task
+    /// thread that waits on a session goroutine). The join must suspend the
+    /// goroutine, not block its worker.
+    #[test]
+    fn a_goroutine_joining_a_thread_leaves_its_worker_to_others() {
+        let (done_tx, done_rx) = chan::bounded(1);
+        proc::spawn(1 << 20, move || {
+            let (tx, rx) = chan::bounded::<u32>(0);
+            let thread = proc::spawn_thread(std::thread::Builder::new(), move || rx.recv().unwrap()).unwrap();
+            proc::spawn_local(1 << 20, move || tx.send(7).unwrap()).unwrap();
+            let _ = done_tx.send(thread.join().unwrap());
+        })
+        .unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(7), "the joiner blocked the worker the sender needed");
+    }
+}

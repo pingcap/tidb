@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use prost::Message as _;
@@ -147,9 +147,8 @@ impl ParallelCpuProfiler {
             }
             state.started = true;
         }
-        let worker = std::thread::Builder::new()
-            .name("cpu-profiler".to_owned())
-            .spawn(move || self.profiling_loop())
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("cpu-profiler".to_owned()), move || self.profiling_loop())
             .map_err(|error| error.to_string())?;
         *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
         tidb_logutil::bg_logger().info("parallel cpu profiler started", &[]);

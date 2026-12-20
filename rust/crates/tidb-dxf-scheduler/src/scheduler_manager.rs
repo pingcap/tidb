@@ -68,7 +68,7 @@ pub struct Manager {
     store: Option<Arc<dyn crate::daemon::DaemonStore>>,
     task_mgr: Arc<dyn TaskManager>,
     wg: Mutex<Vec<JoinHandle<()>>>,
-    scheduler_wg: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    scheduler_wg: Mutex<Vec<JoinHandle<()>>>,
     slot_mgr: Arc<SlotManager>,
     node_mgr: Arc<NodeManager>,
     balancer: Balancer,
@@ -485,10 +485,11 @@ impl Manager {
         let reserved_exec_id = reserved_exec_id.to_owned();
         // A job runs backfill and ingest, whose TiKV import client still blocks
         // on tokio: an OS thread until those clients run on goroutines.
-        let handle = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-            .name(format!("dxf-scheduler-task-{task_id}"))
-            .spawn(move || {
+            .name(format!("dxf-scheduler-task-{task_id}"));
+        // Joined by the manager's goroutine: the handle is goroutine-aware.
+        let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
                 scheduler.schedule_task();
                 let _ = manager.finish_ch.0.try_send(());
                 scheduler.close();

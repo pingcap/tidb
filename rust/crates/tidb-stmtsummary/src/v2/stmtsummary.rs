@@ -92,7 +92,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -446,7 +446,7 @@ impl StmtSummary {
 
     fn spawn_evicted_log_loop(self: &Arc<Self>, rx: Receiver<StmtRecord>) {
         let summary = Arc::clone(self);
-        let handle = std::thread::spawn(move || summary.evicted_log_loop(&rx));
+        let handle = tidb_goruntime::go::spawn_os_thread(move || summary.evicted_log_loop(&rx));
         self.threads
             .lock()
             .expect("threads lock poisoned")
@@ -455,7 +455,7 @@ impl StmtSummary {
 
     fn spawn_rotate_loop(self: &Arc<Self>) {
         let summary = Arc::clone(self);
-        let handle = std::thread::spawn(move || summary.rotate_loop());
+        let handle = tidb_goruntime::go::spawn_os_thread(move || summary.rotate_loop());
         self.threads
             .lock()
             .expect("threads lock poisoned")
@@ -821,7 +821,7 @@ impl StmtSummary {
         if size > 0 {
             // Persist window asynchronously.
             let storage = self.storage();
-            let handle = std::thread::spawn(move || storage.persist(&w, now));
+            let handle = tidb_goruntime::go::spawn_os_thread(move || storage.persist(&w, now));
             self.threads
                 .lock()
                 .expect("threads lock poisoned")

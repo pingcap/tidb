@@ -332,7 +332,7 @@ impl RpcClient {
             task_handler: Arc::clone(&handler),
         });
         let rpc = self.clone();
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tidb_unistore_cophandler::handle_mpp_dag_req(&db_reader, &cop_req, mpp_ctx)
             }))

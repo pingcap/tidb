@@ -272,7 +272,7 @@ fn data_for_remote_profile(
             continue;
         }
         let uri = uri.to_owned();
-        handles.push(std::thread::spawn(move || {
+        handles.push(tidb_goruntime::go::spawn_os_thread(move || {
             let url = format!("{}://{status_addr}{uri}", internal_http_schema());
             let fetched = (|| {
                 let resp = internal_http_client()?

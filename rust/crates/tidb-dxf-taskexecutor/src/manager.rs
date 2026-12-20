@@ -57,7 +57,7 @@ pub struct Manager {
     /// The node's ID, the server ID now, i.e. host:port.
     id: String,
     wg: Mutex<Vec<JoinHandle<()>>>,
-    executor_wg: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    executor_wg: Mutex<Vec<JoinHandle<()>>>,
     ctx: Context,
     cancel: CancelFunc,
     logger: tidb_logutil::Logger,
@@ -154,9 +154,7 @@ impl Manager {
     /// Go `Stop`.
     pub fn stop(&self) {
         self.cancel.cancel();
-        for handle in std::mem::take(&mut *self.executor_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
-            let _ = handle.join();
-        }
+        Self::wait(&self.executor_wg);
         Self::wait(&self.wg);
     }
 
@@ -470,10 +468,11 @@ impl Manager {
         let manager = Arc::clone(self);
         // A job runs backfill and ingest, whose TiKV import client still blocks
         // on tokio: an OS thread until those clients run on goroutines.
-        let handle = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-            .name(format!("dxf-task-executor-{task_id}"))
-            .spawn(move || {
+            .name(format!("dxf-task-executor-{task_id}"));
+        // Joined by the manager's goroutine: the handle is goroutine-aware.
+        let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
                 run_with_log(|| executor.run());
                 executor.close();
                 release_fn();

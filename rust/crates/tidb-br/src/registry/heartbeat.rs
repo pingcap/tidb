@@ -66,7 +66,7 @@ pub fn update_heartbeat(ctx: &Context, se: &SharedSession, restore_id: u64) -> R
 /// stopped or the context ends.
 pub struct HeartbeatManager {
     stop: tidb_goruntime::chan::Sender<()>,
-    done: std::thread::JoinHandle<()>,
+    done: tidb_goruntime::proc::JoinHandle<()>,
 }
 
 impl HeartbeatManager {
@@ -84,7 +84,7 @@ impl HeartbeatManager {
     ) -> Self {
         let (stop, stop_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let ctx = ctx.clone();
-        let done = std::thread::spawn(move || {
+        let done = tidb_goruntime::go::spawn_os_thread(move || {
             let warn = |msg: &str, err: &errors::Error| {
                 tidb_log::warn(
                     msg,

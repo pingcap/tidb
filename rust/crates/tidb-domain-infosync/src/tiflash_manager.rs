@@ -305,7 +305,7 @@ pub struct MockTiFlash {
 struct MockTiFlashStatusServer {
     addr: std::net::SocketAddr,
     closed: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl MockTiFlashStatusServer {
@@ -366,9 +366,8 @@ impl MockTiFlash {
         let state = Arc::clone(&self.state);
         let stop = Arc::clone(&closed);
         let status_port = addr.port();
-        let thread = std::thread::Builder::new()
-            .name("mock-tiflash-status".to_owned())
-            .spawn(move || {
+        let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("mock-tiflash-status".to_owned()), move || {
                 for stream in listener.incoming() {
                     if stop.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
@@ -430,7 +429,7 @@ impl MockTiFlash {
         let delay = state.tiflash_delay;
         if delay > std::time::Duration::ZERO {
             let state = Arc::clone(&self.state);
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn_os_thread(move || {
                 tidb_goruntime::proc::sleep(delay);
                 info(
                     "TiFlash replica is available after delay",

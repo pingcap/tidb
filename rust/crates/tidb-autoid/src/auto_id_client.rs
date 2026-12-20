@@ -74,7 +74,7 @@ pub struct AutoIdClient {
 
 enum Worker {
     NotStarted(Arc<dyn AutoIdLeader>, ClusterSecurity, tokio::sync::mpsc::UnboundedReceiver<Command>),
-    Started(std::thread::JoinHandle<()>),
+    Started(tidb_goruntime::proc::JoinHandle<()>),
     Stopped,
 }
 impl std::fmt::Debug for AutoIdClient {
@@ -257,9 +257,8 @@ impl AutoIdClient {
             .enable_all()
             .build()
             .map_err(|e| Error::Other(e.to_string()))?;
-        let handle = std::thread::Builder::new()
-            .name("tidb-autoid".into())
-            .spawn(move || run_worker(&runtime, leader, security, receiver))
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("tidb-autoid".into()), move || run_worker(&runtime, leader, security, receiver))
             .map_err(|e| Error::Other(e.to_string()))?;
         *worker = Worker::Started(handle);
         Ok(())

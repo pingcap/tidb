@@ -539,7 +539,7 @@ impl LoadKeyspaceController {
         );
         let (done, finished) = tidb_goruntime::chan::bounded(1);
         let waiting = Arc::clone(svr);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             waiting.wait_zero_conn();
             let _ = done.send(());
         });

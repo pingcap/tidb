@@ -110,9 +110,9 @@ pub fn switch_mode_periodically(
     client: Arc<dyn ImportClient>,
     range: sst::Range,
     interval: Duration,
-) -> std::thread::JoinHandle<()> {
+) -> tidb_goruntime::proc::JoinHandle<()> {
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    tidb_goruntime::go::spawn_os_thread(move || {
         let switcher = new_tikv_mode_switcher(client);
         let ranges = [range];
         switcher.to_import_mode(&ctx, &ranges);

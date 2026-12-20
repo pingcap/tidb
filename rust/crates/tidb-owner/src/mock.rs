@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use crate::{lock, Context, Listener, Manager, OpType};
@@ -215,9 +215,8 @@ impl Manager for MockManager {
         let (resign, resign_done) = tidb_goruntime::chan::bounded(0);
         let worker_stop = Arc::clone(&stop);
         let manager = self.clone();
-        let worker = std::thread::Builder::new()
-            .name("mock-owner".to_owned())
-            .spawn(move || {
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("mock-owner".to_owned()), move || {
                 while !worker_stop.is_stopped() && !manager.inner.context.is_done() {
                     if resign_done.try_recv().is_ok() {
                         manager.retire_owner();

@@ -463,7 +463,7 @@ impl tidb_sessmgr::TlsManager for MysqlTlsManager {
 /// interrupts the wait and joins the worker on every shutdown/drop path.
 pub(crate) struct TlsRotation {
     exit: tidb_goruntime::chan::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl TlsRotation {
@@ -475,7 +475,7 @@ impl TlsRotation {
 
     fn with_interval(manager: Arc<MysqlTlsManager>, interval: Duration) -> Self {
         let (exit, receive) = tidb_goruntime::chan::unbounded();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             while matches!(
                 receive.recv_timeout(interval),
                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout)

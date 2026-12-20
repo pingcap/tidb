@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{BackupMeta, CipherInfo, File, MetaFile, Schema};
 
@@ -292,7 +292,7 @@ impl MetaWriter {
             state.error = None;
             state.flushed_item_num = 0;
         }
-        self.worker = Some(std::thread::spawn(move || {
+        self.worker = Some(tidb_goruntime::go::spawn_os_thread(move || {
             loop {
                 if ctx.err().is_some() {
                     break;

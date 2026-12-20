@@ -2,7 +2,7 @@
 //! Go `pkg/ddl/testutil/operator.go`: a source and a sink for operator tests.
 
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 
 use operator::{Operator, OperatorError, SimpleDataChannel, WithSink, WithSource};
 
@@ -31,7 +31,7 @@ impl<T: Send + 'static> Operator for OperatorTestSource<T> {
     fn open(&self) -> Result<(), OperatorError> {
         let ch = self.ch.lock().unwrap().clone().expect("OperatorTestSource sink is required");
         let data = self.to_be_sent.lock().unwrap().take().unwrap_or_default();
-        *self.err_group.lock().unwrap() = Some(std::thread::spawn(move || {
+        *self.err_group.lock().unwrap() = Some(tidb_goruntime::go::spawn_os_thread(move || {
             for value in data {
                 if ch.send(value).is_err() {
                     break;
@@ -89,7 +89,7 @@ impl<T: Send + 'static> WithSource<T> for OperatorTestSink<T> {
 impl<T: Send + 'static> Operator for OperatorTestSink<T> {
     fn open(&self) -> Result<(), OperatorError> {
         let receiver = self.ch.lock().unwrap().clone().expect("OperatorTestSink source is required").receiver();
-        *self.err_group.lock().unwrap() = Some(std::thread::spawn(move || receiver.iter().collect()));
+        *self.err_group.lock().unwrap() = Some(tidb_goruntime::go::spawn_os_thread(move || receiver.iter().collect()));
         Ok(())
     }
 

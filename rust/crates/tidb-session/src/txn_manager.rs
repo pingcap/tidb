@@ -1345,7 +1345,7 @@ impl CachedTableRenewLease {
             let lease = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let (exit, exit_rx) = tidb_goruntime::chan::unbounded();
             let (thread_lease, thread_wg) = (std::sync::Arc::clone(&lease), wg.clone());
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn_os_thread(move || {
                 table.write_lock_and_keep_alive(&exit_rx, &thread_lease, &thread_wg);
             });
             renew.leases.push(lease);

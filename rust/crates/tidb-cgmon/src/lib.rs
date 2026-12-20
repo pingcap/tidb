@@ -29,7 +29,7 @@ use tidb_goruntime::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -125,7 +125,7 @@ pub fn start_cgroup_monitor() {
             return;
         }
         let (exit, receiver) = mpsc::unbounded();
-        let thread = std::thread::spawn(move || run(receiver));
+        let thread = tidb_goruntime::go::spawn_os_thread(move || run(receiver));
         *monitor = Some(MonitorThread { exit, thread });
         tracing::info!("cgroup monitor started");
     }

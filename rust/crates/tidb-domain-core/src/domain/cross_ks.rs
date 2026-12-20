@@ -17,7 +17,7 @@ pub(super) struct CrossKsRuntimes {
     manager: Arc<Manager<dyn SessionContext>>,
     factory: SessionManagerFactory,
     cancel: CancelFunc,
-    gc: Mutex<Option<std::thread::JoinHandle<()>>>,
+    gc: Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
 }
 impl CrossKsRuntimes {
     /// Go `Domain.Init` and `Domain.Start`: install the manager and SYSTEM GC loop.
@@ -27,9 +27,8 @@ impl CrossKsRuntimes {
         let gc = if tidb_config_kerneltype::is_next_gen() && keyspace == "SYSTEM" {
             let owner = manager.clone();
             Some(
-                std::thread::Builder::new()
-                    .name("cross-ks-runtime-gc".into())
-                    .spawn(move || owner.run_system_ks_gc_loop(&ctx))
+                tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+                    .name("cross-ks-runtime-gc".into()), move || owner.run_system_ks_gc_loop(&ctx))
                     .map_err(|error| error.to_string())?,
             )
         } else {

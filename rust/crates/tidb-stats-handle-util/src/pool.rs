@@ -138,9 +138,8 @@ impl StatsWorkerPool {
         };
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let inner = Arc::clone(&self.inner);
-        std::thread::Builder::new()
-            .name("stats-worker".to_owned())
-            .spawn(move || Self::worker(inner, id, job))
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("stats-worker".to_owned()), move || Self::worker(inner, id, job))
             .expect("create statistics worker");
     }
 

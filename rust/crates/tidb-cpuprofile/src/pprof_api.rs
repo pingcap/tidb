@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_goruntime::chan::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use prost::Message as _;
@@ -96,9 +96,8 @@ impl Collector {
         let collected = Arc::clone(&self.collected);
         let cancel = Arc::clone(&self.cancel);
         self.reader = Some(
-            std::thread::Builder::new()
-                .name("cpu-profile-collector".to_owned())
-                .spawn(move || read_profile_data(&data_ch, &receiver, &collected, &cancel))
+            tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+                .name("cpu-profile-collector".to_owned()), move || read_profile_data(&data_ch, &receiver, &collected, &cancel))
                 .map_err(|error| error.to_string())?,
         );
         Ok(())
