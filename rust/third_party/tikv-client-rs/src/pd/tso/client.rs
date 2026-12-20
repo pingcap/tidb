@@ -376,7 +376,7 @@ impl CliCore {
     }
 
     /// Go `getTSOLeaderClientConn`.
-    async fn get_tso_leader_client_conn(&self) -> (Option<tonic::transport::Channel>, String) {
+    async fn get_tso_leader_client_conn(&self) -> (Option<crate::go::transport::Channel>, String) {
         let url = self.leader_url();
         if url.is_empty() {
             log::error!("[tso] the tso leader should exist");
@@ -395,14 +395,14 @@ impl CliCore {
         }
     }
 
-    async fn health_serving(&self, channel: tonic::transport::Channel) -> bool {
+    async fn health_serving(&self, channel: crate::go::transport::Channel) -> bool {
         crate::pd::service_discovery::health_check(channel, self.timeout)
             .await
             .is_ok_and(|status| status == HEALTH_SERVING)
     }
 
     /// Go `backupClientConn`: a random healthy backup endpoint.
-    async fn backup_client_conn(&self) -> Option<(tonic::transport::Channel, String)> {
+    async fn backup_client_conn(&self) -> Option<(crate::go::transport::Channel, String)> {
         let urls = self.svc_discovery.get_backup_urls();
         if urls.is_empty() {
             return None;

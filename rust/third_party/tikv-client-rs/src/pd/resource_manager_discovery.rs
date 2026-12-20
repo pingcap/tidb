@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use prost::Message;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::errs;
 use super::router_service_discovery::GetOrCreateConn;
@@ -335,7 +335,7 @@ mod tests {
             Box::pin(async move { Ok(response) })
         });
         let connect: GetOrCreateConn = Arc::new(|url| {
-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
+            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
         });
         let leader_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let changes = leader_changes.clone();

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::dup_error;
 use crate::async_util::Cancellation;

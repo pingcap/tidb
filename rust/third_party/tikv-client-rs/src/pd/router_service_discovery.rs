@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::errs;
 use crate::async_util::Cancellation;
@@ -518,7 +518,7 @@ mod tests {
             })
         };
         let connect: GetOrCreateConn = Arc::new(|url| {
-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
+            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
         });
         let removed = Arc::new(Mutex::new(Vec::new()));
         let remove: RemoveConn = {

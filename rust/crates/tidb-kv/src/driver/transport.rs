@@ -39,7 +39,7 @@ use tonic::{body::Body, Status};
 pub(super) fn install() {
     transport::install(Transport {
         connect: |settings| Box::pin(connect(settings)),
-        dial: |origin| Box::pin(dial(origin)),
+        connect_lazy,
         spawn: proc::spawn_io,
         background: || {
             proc::background_runtime()
@@ -48,17 +48,6 @@ pub(super) fn install() {
         },
         sleep: proc::sleep_on_worker,
     });
-}
-
-/// A socket of this runtime's poller to `origin`'s host and port, for the
-/// channels tonic drives itself (the PD client's).
-async fn dial(origin: Uri) -> std::io::Result<Box<dyn transport::Io>> {
-    let host = origin
-        .host()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing host"))?
-        .trim_matches(['[', ']']);
-    let port = origin.port_u16().unwrap_or(if origin.scheme_str() == Some("https") { 443 } else { 80 });
-    Ok(Box::new(open_socket(host, port).await?))
 }
 
 /// Connects to `host:port`; only name resolution uses the background
@@ -92,7 +81,7 @@ fn tls_connector(tls: Tls) -> Result<TlsConnector, Status> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(unavailable)?;
     if roots.add_parsable_certificates(ca).0 == 0 {
-        return Err(Status::unavailable("no valid TiKV CA certificates"));
+        return Err(Status::unavailable("no valid CA certificates"));
     }
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
@@ -108,7 +97,7 @@ fn tls_connector(tls: Tls) -> Result<TlsConnector, Status> {
                 .map_err(unavailable)?;
             let key = rustls_pemfile::private_key(&mut key.as_slice())
                 .map_err(unavailable)?
-                .ok_or_else(|| Status::unavailable("missing TiKV client key"))?;
+                .ok_or_else(|| Status::unavailable("missing client key"))?;
             builder
                 .with_client_auth_cert(cert, key)
                 .map_err(unavailable)?
@@ -143,7 +132,7 @@ impl Dialer {
         tokio::select! {
             biased;
             result = self.handshake() => result,
-            () = WorkerSleep::new(self.timeout) => Err(Status::deadline_exceeded("TiKV dial timed out")),
+            () = WorkerSleep::new(self.timeout) => Err(Status::deadline_exceeded("dial timed out")),
         }
     }
 
@@ -151,7 +140,7 @@ impl Dialer {
         let host = self
             .origin
             .host()
-            .ok_or_else(|| Status::invalid_argument("missing TiKV host"))?
+            .ok_or_else(|| Status::invalid_argument("missing host"))?
             .trim_matches(['[', ']']);
         let port = self
             .origin
@@ -162,7 +151,7 @@ impl Dialer {
             let name = ServerName::try_from(host.to_owned()).map_err(unavailable)?;
             let stream = tls.connect(name, socket).await.map_err(unavailable)?;
             if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                return Err(Status::unavailable("TiKV did not negotiate h2"));
+                return Err(Status::unavailable("peer did not negotiate h2"));
             }
             self.start(stream).await
         } else {
@@ -294,17 +283,20 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
 
 struct Slot {
     dialer: Dialer,
-    connection: Mutex<Connection>,
+    /// None until a lazy slot's first call dials it.
+    connection: Mutex<Option<Connection>>,
 }
 
 impl Slot {
-    /// The open connection's request half, redialing once it has ended.
+    /// The open connection's request half, dialing when there is none yet or
+    /// the last one has ended.
     async fn sender(&self) -> Result<h2::client::SendRequest<Bytes>, Status> {
         let sender = {
             let mut connection = self.connection.lock().await;
-            if connection.ended.load(Ordering::Acquire) {
-                *connection = self.dialer.dial().await?;
-            }
+            let connection = match &mut *connection {
+                Some(open) if !open.ended.load(Ordering::Acquire) => open,
+                slot => slot.insert(self.dialer.dial().await?),
+            };
             connection.sender.clone()
         };
         sender.ready().await.map_err(unavailable)
@@ -385,8 +377,30 @@ fn grpc_timeout(req: &Request<Body>) -> Option<Duration> {
     })
 }
 
+/// A connection dialed now: TiKV's (client-go `NewRPCClient`).
 async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
-    let dialer = Dialer {
+    let dialer = dialer(settings)?;
+    let connection = Mutex::new(Some(dialer.dial().await?));
+    Ok(channel(Slot { dialer, connection }))
+}
+
+/// A connection its first call dials (grpc-go's non-blocking dial): the PD
+/// client's. Bad TLS material fails each call, as a dial would.
+fn connect_lazy(settings: Settings) -> Channel {
+    match dialer(settings) {
+        Ok(dialer) => channel(Slot { dialer, connection: Mutex::new(None) }),
+        Err(error) => {
+            let status = Status::unavailable(error.to_string());
+            Channel::Shared(Arc::new(move |_| {
+                let status = status.clone();
+                Box::pin(async move { Err(status.into()) })
+            }))
+        }
+    }
+}
+
+fn dialer(settings: Settings) -> Result<Dialer, Status> {
+    Ok(Dialer {
         origin: settings.origin,
         tls: settings.tls.map(tls_connector).transpose()?,
         stream_window: settings.stream_window,
@@ -394,11 +408,13 @@ async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
         keepalive: settings.keepalive,
         keepalive_timeout: settings.keepalive_timeout,
         timeout: settings.dial_timeout,
-    };
-    let connection = Mutex::new(dialer.dial().await?);
-    let slot = Arc::new(Slot { dialer, connection });
+    })
+}
+
+fn channel(slot: Slot) -> Channel {
+    let slot = Arc::new(slot);
     let calls = Arc::clone(&slot);
-    Ok(Channel::Streams {
+    Channel::Streams {
         call: Arc::new(move |req| {
             let slot = Arc::clone(&calls);
             Box::pin(async move {
@@ -407,7 +423,7 @@ async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
                     Some(timeout) => tokio::select! {
                         biased;
                         result = slot.send(req) => result,
-                        () = WorkerSleep::new(timeout) => Err(Status::deadline_exceeded("TiKV RPC timed out")),
+                        () = WorkerSleep::new(timeout) => Err(Status::deadline_exceeded("RPC timed out")),
                     },
                 };
                 response.map_err(Into::into)
@@ -417,7 +433,7 @@ async fn connect(settings: Settings) -> tikv_client::Result<Channel> {
             let slot = Arc::clone(&slot);
             Box::pin(async move { slot.open(req).await })
         }),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -574,42 +590,63 @@ mod tests {
         (addr, peer)
     }
 
-    /// The PD client's setup: a channel tonic drives itself, on a socket of
-    /// this runtime's poller ([`dial`]) with its connection task on the
-    /// workers, from a thread with no tokio runtime entered. Its readiness
-    /// then comes from the workers' selectors, not from a reactor thread.
+    /// A lazy channel (the PD client's) dials nothing until its first call,
+    /// and the first call after the server drops the connection dials again.
     #[test]
-    fn a_tonic_channel_runs_on_this_runtimes_sockets() {
-        #[derive(Clone)]
-        struct Dial;
-        impl tonic::codegen::Service<Uri> for Dial {
-            type Response = hyper_util::rt::TokioIo<Box<dyn transport::Io>>;
-            type Error = std::io::Error;
-            type Future = futures::future::BoxFuture<'static, std::io::Result<Self::Response>>;
-            fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn call(&mut self, origin: Uri) -> Self::Future {
-                Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
-            }
-        }
-        #[derive(Clone)]
-        struct OnWorkers;
-        impl hyper::rt::Executor<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> for OnWorkers {
-            fn execute(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-                proc::spawn_io_shared(future);
-            }
-        }
-        let (addr, peer) = peer(None);
+    fn a_lazy_channel_dials_on_its_first_call_and_again_after_a_drop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let channel = connect_lazy(settings(addr));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a lazy channel dialed before its first call"
+        );
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    for lifetime in [Duration::from_millis(300), Duration::from_secs(5)] {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        let _ = tokio::time::timeout(lifetime, serve(socket, false)).await;
+                    }
+                });
+        });
         proc::block_on_until(
             async {
-                let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
-                    .unwrap()
-                    .executor(OnWorkers)
-                    .connect_with_connector(Dial)
-                    .await
-                    .unwrap();
-                let mut client = TikvClient::new(Channel::from(channel));
+                let mut client = TikvClient::new(channel);
+                let get = |key: &[u8]| GetRequest { key: key.to_vec(), ..Default::default() };
+                assert_eq!(client.kv_get(get(b"first")).await.unwrap().into_inner().value, b"first");
+                WorkerSleep::new(Duration::from_millis(600)).await;
+                assert_eq!(client.kv_get(get(b"again")).await.unwrap().into_inner().value, b"again");
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("the lazy channel stalled");
+        drop(peer);
+    }
+
+    /// The client's own connections besides TiKV's (the safe-point etcd
+    /// client's, the store health probes', and PD's through the same
+    /// settings) carry gRPC keepalive. Opened and used on a goroutine with no
+    /// tokio runtime entered, they run on this transport: tonic's channels
+    /// time keepalive with tokio's timer and panicked there ("there is no
+    /// reactor running", the g28 startup panic).
+    #[test]
+    fn client_connections_with_keepalive_run_on_a_goroutine_without_tokio() {
+        install();
+        let (addr, peer) = peer(None);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        proc::block_on_until(
+            async {
+                let security = tikv_client::SecurityManager::default();
+                let channel = security.connect(&addr.to_string(), |channel| channel).await.unwrap();
+                let mut client = TikvClient::new(channel);
                 for key in [b"one".as_slice(), b"two"] {
                     let get = GetRequest { key: key.to_vec(), ..Default::default() };
                     assert_eq!(client.kv_get(get).await.unwrap().into_inner().value, key);
@@ -617,7 +654,7 @@ mod tests {
             },
             Instant::now() + Duration::from_secs(8),
         )
-        .expect("the call over a dialed socket stalled");
+        .expect("the client connection stalled");
         drop(peer);
     }
 

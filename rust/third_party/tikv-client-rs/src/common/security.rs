@@ -7,13 +7,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use regex::Regex;
-use tonic::transport::Channel;
+use tonic::transport::Channel as TonicChannel;
 use tonic::transport::ClientTlsConfig;
 use tonic::transport::Identity;
 use tonic::transport::{Certificate, Endpoint};
 
+use crate::go::transport::Channel;
 use crate::internal_err;
 use crate::Result;
+
+/// grpc-go's `minConnectTimeout`: how long one dial may take when the caller
+/// sets no deadline of its own.
+pub(crate) const GRPC_MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 lazy_static::lazy_static! {
     static ref SCHEME_REG: Regex = Regex::new(r"^\s*(https?://)").unwrap();
@@ -193,6 +198,19 @@ impl SecurityManager {
     where
         Factory: FnOnce(Channel) -> Client,
     {
+        if let Some(transport) = crate::go::transport::shared() {
+            let settings = self
+                .transport_settings(
+                    addr,
+                    keepalive_time,
+                    keepalive_timeout,
+                    initial_stream_window_size,
+                    initial_connection_window_size,
+                    connect_timeout.unwrap_or(GRPC_MIN_CONNECT_TIMEOUT),
+                )
+                .await?;
+            return Ok(factory((transport.connect)(settings).await?));
+        }
         let mut channel = self
             .channel_endpoint(
                 addr,
@@ -205,12 +223,31 @@ impl SecurityManager {
         if let Some(connect_timeout) = connect_timeout {
             channel = channel.connect_timeout(connect_timeout);
         }
-        let channel = channel.executor(crate::go::LocalExecutor);
-        let channel = match crate::go::transport::dial() {
-            Some(dial) => channel.connect_with_connector(dial).await?,
-            None => channel.connect().await?,
-        };
-        Ok(factory(channel))
+        let channel = channel.executor(crate::go::LocalExecutor).connect().await?;
+        Ok(factory(channel.into()))
+    }
+
+    /// The embedder's settings for a connection to `addr`: its origin and
+    /// TLS material, keepalive, flow-control windows and dial deadline.
+    pub(crate) async fn transport_settings(
+        &self,
+        addr: &str,
+        keepalive_time: Duration,
+        keepalive_timeout: Duration,
+        initial_stream_window_size: Option<u32>,
+        initial_connection_window_size: Option<u32>,
+        dial_timeout: Duration,
+    ) -> Result<crate::go::transport::Settings> {
+        let (origin, tls) = self.store_origin(addr).await?;
+        Ok(crate::go::transport::Settings {
+            origin,
+            tls,
+            keepalive: keepalive_time,
+            keepalive_timeout,
+            stream_window: initial_stream_window_size,
+            connection_window: initial_connection_window_size,
+            dial_timeout,
+        })
     }
 
     /// Build the same verified transport settings without initiating I/O.
@@ -326,7 +363,7 @@ impl SecurityManager {
         initial_stream_window_size: Option<u32>,
         initial_connection_window_size: Option<u32>,
     ) -> Result<Endpoint> {
-        let endpoint = Channel::from_shared(addr)?
+        let endpoint = TonicChannel::from_shared(addr)?
             .tcp_nodelay(true)
             .http2_keep_alive_interval(keepalive_time)
             .keep_alive_timeout(keepalive_timeout)

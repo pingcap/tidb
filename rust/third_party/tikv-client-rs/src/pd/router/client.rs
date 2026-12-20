@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::request::Request;
 use super::stream::{QueryRegionStream, StreamKind};

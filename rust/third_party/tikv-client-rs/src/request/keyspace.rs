@@ -2184,7 +2184,7 @@ mod tests {
             "tenant"
         );
         let _namespace_client = std::any::type_name::<
-            keyspacepb::namespace_client::NamespaceClient<tonic::transport::Channel>,
+            keyspacepb::namespace_client::NamespaceClient<crate::go::transport::Channel>,
         >();
 
         let compact = kvrpcpb::CompactRequest {

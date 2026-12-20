@@ -18,7 +18,7 @@ use futures::StreamExt;
 use prost::Message;
 use tokio::sync::Mutex as AsyncMutex;
 use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::Request as TonicRequest;
 use tonic_prost::ProstCodec;
 

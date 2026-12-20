@@ -1,8 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
+//! The client's HTTP service boundary. Tonic still owns the gRPC codec,
 //! metadata, compression, framing and streaming. A server embedding this
-//! client can supply a different HTTP/2 connection driver.
+//! client supplies its own HTTP/2 connection driver, which then carries every
+//! connection the client opens: TiKV's, PD's, etcd's and the store health
+//! probes' (grpc-go's `ClientConn` for all of them in client-go and the PD
+//! client).
 
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -31,21 +34,14 @@ pub struct Tls {
     pub identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A connected byte stream of the embedder's.
-pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
-
-/// Opens a TCP connection to an origin's host and port.
-pub type DialFn = fn(http::Uri) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
-
 pub struct Transport {
+    /// A connection dialed now (grpc-go `DialContext` with `WithBlock`):
+    /// TiKV's, whose `NewRPCClient` connects before the first request.
     pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
-    /// The embedder's sockets for the channels tonic still drives itself
-    /// (the PD client's): their readiness comes from the embedder's poller,
-    /// on the threads that run the client, not from a tokio reactor on
-    /// threads of its own. tonic adds TLS over the stream when the endpoint
-    /// asks for it.
-    pub dial: DialFn,
+    /// A connection dialed by its first call and redialed by the first call
+    /// after it ends (grpc-go's non-blocking `DialContext`): the PD client's
+    /// (`grpcutil.GetClientConn`).
+    pub connect_lazy: fn(Settings) -> Channel,
     pub spawn: fn(Job),
     /// Only for blocking file reads when loading a TLS identity.
     pub background: fn() -> crate::Result<tokio::runtime::Handle>,
@@ -61,30 +57,6 @@ pub fn install(transport: Transport) {
 
 pub(crate) fn shared() -> Option<&'static Transport> {
     TRANSPORT.get()
-}
-
-/// tonic's connector over the embedder's [`Transport::dial`].
-#[derive(Clone, Copy)]
-pub(crate) struct Dial(DialFn);
-
-/// The connector for a tonic channel, when an embedder supplies sockets.
-pub(crate) fn dial() -> Option<Dial> {
-    shared().map(|transport| Dial(transport.dial))
-}
-
-impl Service<http::Uri> for Dial {
-    type Response = hyper_util::rt::TokioIo<Box<dyn Io>>;
-    type Error = std::io::Error;
-    type Future = BoxFuture<'static, std::io::Result<Self::Response>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, origin: http::Uri) -> Self::Future {
-        let dial = self.0;
-        Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
-    }
 }
 
 pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -109,6 +81,16 @@ pub enum Channel {
         call: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
         open: Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>,
     },
+}
+
+impl std::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tonic(channel) => channel.fmt(f),
+            Self::Shared(_) => f.write_str("Channel::Shared"),
+            Self::Streams { .. } => f.write_str("Channel::Streams"),
+        }
+    }
 }
 
 impl Channel {

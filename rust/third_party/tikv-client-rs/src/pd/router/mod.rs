@@ -7,7 +7,7 @@
 //! consumes.
 
 use async_trait::async_trait;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use crate::proto::{metapb, pdpb};
 use crate::Result;

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use prost::Message;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
 use super::errs;

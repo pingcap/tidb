@@ -1235,7 +1235,7 @@ impl super::router::ServiceDiscovery for PdServiceDiscovery {
         self.connection.membership.leader_url()
     }
 
-    fn get_client_conns(&self) -> Vec<(String, tonic::transport::Channel)> {
+    fn get_client_conns(&self) -> Vec<(String, crate::go::transport::Channel)> {
         self.connection
             .membership
             .member_urls()

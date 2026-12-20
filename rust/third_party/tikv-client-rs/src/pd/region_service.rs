@@ -11,7 +11,8 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::time::Instant;
-use tonic::{transport::Channel, Request, Status};
+use crate::go::transport::Channel;
+use tonic::{Request, Status};
 
 /// Go servicediscovery.MemberHealthCheckInterval.
 pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);

@@ -27,6 +27,23 @@ index edb09c0..0cd68c1 100644
  [dev-dependencies]
  libc = "0.2"
  tikv-jemallocator = "0.7"
+diff --git a/playground.log b/playground.log
+new file mode 100644
+index 0000000..c7f2eeb
+--- /dev/null
++++ b/playground.log
+@@ -0,0 +1,10 @@
++]0;TiUP Playground: data[90mStart pd instance: /Users/qiliu/.tiup/components/pd/v9.0.0-beta.2.pre-nightly/pd-server[0m
++[0m[90mStart tikv instance: /Users/qiliu/.tiup/components/tikv/v9.0.0-beta.2.pre-nightly/tikv-server[0m
++[0mPD Endpoints:   127.0.0.1:24891
++
++[31m[1mPlayground receive signal: terminated[0m
++[0m[90mWait tikv(66548) to quit...
++[0mpd quit
++tikv quit
++[90mWait pd(66547) to quit...
++[0m
+\ No newline at end of file
 diff --git a/src/async_util.rs b/src/async_util.rs
 index e75d2c7..c2e096d 100644
 --- a/src/async_util.rs
@@ -433,10 +450,31 @@ index e75d2c7..c2e096d 100644
      use std::sync::atomic::{AtomicU32, Ordering};
      use std::time::Duration;
 diff --git a/src/common/security.rs b/src/common/security.rs
-index 9c053f1..370fc07 100644
+index 9c053f1..1a83719 100644
 --- a/src/common/security.rs
 +++ b/src/common/security.rs
-@@ -95,6 +95,22 @@ impl SecurityManager {
+@@ -7,14 +7,19 @@ use std::path::PathBuf;
+ use std::time::Duration;
+ 
+ use regex::Regex;
+-use tonic::transport::Channel;
++use tonic::transport::Channel as TonicChannel;
+ use tonic::transport::ClientTlsConfig;
+ use tonic::transport::Identity;
+ use tonic::transport::{Certificate, Endpoint};
+ 
++use crate::go::transport::Channel;
+ use crate::internal_err;
+ use crate::Result;
+ 
++/// grpc-go's `minConnectTimeout`: how long one dial may take when the caller
++/// sets no deadline of its own.
++pub(crate) const GRPC_MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
++
+ lazy_static::lazy_static! {
+     static ref SCHEME_REG: Regex = Regex::new(r"^\s*(https?://)").unwrap();
+ }
+@@ -95,6 +100,22 @@ impl SecurityManager {
          )
      }
  
@@ -459,20 +497,61 @@ index 9c053f1..370fc07 100644
      /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
      pub async fn connect<Factory, Client>(
          &self,
-@@ -190,7 +206,11 @@ impl SecurityManager {
+@@ -177,6 +198,19 @@ impl SecurityManager {
+     where
+         Factory: FnOnce(Channel) -> Client,
+     {
++        if let Some(transport) = crate::go::transport::shared() {
++            let settings = self
++                .transport_settings(
++                    addr,
++                    keepalive_time,
++                    keepalive_timeout,
++                    initial_stream_window_size,
++                    initial_connection_window_size,
++                    connect_timeout.unwrap_or(GRPC_MIN_CONNECT_TIMEOUT),
++                )
++                .await?;
++            return Ok(factory((transport.connect)(settings).await?));
++        }
+         let mut channel = self
+             .channel_endpoint(
+                 addr,
+@@ -189,8 +223,31 @@ impl SecurityManager {
+         if let Some(connect_timeout) = connect_timeout {
              channel = channel.connect_timeout(connect_timeout);
          }
-         let channel = channel.executor(crate::go::LocalExecutor);
+-        let channel = channel.executor(crate::go::LocalExecutor);
 -        Ok(factory(channel.connect().await?))
-+        let channel = match crate::go::transport::dial() {
-+            Some(dial) => channel.connect_with_connector(dial).await?,
-+            None => channel.connect().await?,
-+        };
-+        Ok(factory(channel))
++        let channel = channel.executor(crate::go::LocalExecutor).connect().await?;
++        Ok(factory(channel.into()))
++    }
++
++    /// The embedder's settings for a connection to `addr`: its origin and
++    /// TLS material, keepalive, flow-control windows and dial deadline.
++    pub(crate) async fn transport_settings(
++        &self,
++        addr: &str,
++        keepalive_time: Duration,
++        keepalive_timeout: Duration,
++        initial_stream_window_size: Option<u32>,
++        initial_connection_window_size: Option<u32>,
++        dial_timeout: Duration,
++    ) -> Result<crate::go::transport::Settings> {
++        let (origin, tls) = self.store_origin(addr).await?;
++        Ok(crate::go::transport::Settings {
++            origin,
++            tls,
++            keepalive: keepalive_time,
++            keepalive_timeout,
++            stream_window: initial_stream_window_size,
++            connection_window: initial_connection_window_size,
++            dial_timeout,
++        })
      }
  
      /// Build the same verified transport settings without initiating I/O.
-@@ -262,7 +282,11 @@ impl SecurityManager {
+@@ -262,7 +319,11 @@ impl SecurityManager {
          let cert_path = self.cert_path.clone();
          let key_path = self.key_path.clone();
  
@@ -485,6 +564,15 @@ index 9c053f1..370fc07 100644
              let identity = match (cert_path, key_path) {
                  (Some(cert), Some(key)) => Some((
                      load_pem_file("certificate", &cert)?,
+@@ -302,7 +363,7 @@ impl SecurityManager {
+         initial_stream_window_size: Option<u32>,
+         initial_connection_window_size: Option<u32>,
+     ) -> Result<Endpoint> {
+-        let endpoint = Channel::from_shared(addr)?
++        let endpoint = TonicChannel::from_shared(addr)?
+             .tcp_nodelay(true)
+             .http2_keep_alive_interval(keepalive_time)
+             .keep_alive_timeout(keepalive_timeout)
 diff --git a/src/go.rs b/src/go.rs
 index 5be9b58..2a0841b 100644
 --- a/src/go.rs
@@ -1522,15 +1610,18 @@ index 9d090ee..3002d4b 100644
      std::future::poll_fn(|cx| {
 diff --git a/src/go/transport.rs b/src/go/transport.rs
 new file mode 100644
-index 0000000..f5aaa48
+index 0000000..58f3474
 --- /dev/null
 +++ b/src/go/transport.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,184 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
-+//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
++//! The client's HTTP service boundary. Tonic still owns the gRPC codec,
 +//! metadata, compression, framing and streaming. A server embedding this
-+//! client can supply a different HTTP/2 connection driver.
++//! client supplies its own HTTP/2 connection driver, which then carries every
++//! connection the client opens: TiKV's, PD's, etcd's and the store health
++//! probes' (grpc-go's `ClientConn` for all of them in client-go and the PD
++//! client).
 +
 +use std::sync::{Arc, OnceLock};
 +use std::task::{Context, Poll};
@@ -1559,21 +1650,14 @@ index 0000000..f5aaa48
 +    pub identity: Option<(Vec<u8>, Vec<u8>)>,
 +}
 +
-+/// A connected byte stream of the embedder's.
-+pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
-+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
-+
-+/// Opens a TCP connection to an origin's host and port.
-+pub type DialFn = fn(http::Uri) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
-+
 +pub struct Transport {
++    /// A connection dialed now (grpc-go `DialContext` with `WithBlock`):
++    /// TiKV's, whose `NewRPCClient` connects before the first request.
 +    pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
-+    /// The embedder's sockets for the channels tonic still drives itself
-+    /// (the PD client's): their readiness comes from the embedder's poller,
-+    /// on the threads that run the client, not from a tokio reactor on
-+    /// threads of its own. tonic adds TLS over the stream when the endpoint
-+    /// asks for it.
-+    pub dial: DialFn,
++    /// A connection dialed by its first call and redialed by the first call
++    /// after it ends (grpc-go's non-blocking `DialContext`): the PD client's
++    /// (`grpcutil.GetClientConn`).
++    pub connect_lazy: fn(Settings) -> Channel,
 +    pub spawn: fn(Job),
 +    /// Only for blocking file reads when loading a TLS identity.
 +    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
@@ -1589,30 +1673,6 @@ index 0000000..f5aaa48
 +
 +pub(crate) fn shared() -> Option<&'static Transport> {
 +    TRANSPORT.get()
-+}
-+
-+/// tonic's connector over the embedder's [`Transport::dial`].
-+#[derive(Clone, Copy)]
-+pub(crate) struct Dial(DialFn);
-+
-+/// The connector for a tonic channel, when an embedder supplies sockets.
-+pub(crate) fn dial() -> Option<Dial> {
-+    shared().map(|transport| Dial(transport.dial))
-+}
-+
-+impl Service<http::Uri> for Dial {
-+    type Response = hyper_util::rt::TokioIo<Box<dyn Io>>;
-+    type Error = std::io::Error;
-+    type Future = BoxFuture<'static, std::io::Result<Self::Response>>;
-+
-+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-+        Poll::Ready(Ok(()))
-+    }
-+
-+    fn call(&mut self, origin: http::Uri) -> Self::Future {
-+        let dial = self.0;
-+        Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
-+    }
 +}
 +
 +pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -1637,6 +1697,16 @@ index 0000000..f5aaa48
 +        call: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
 +        open: Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>,
 +    },
++}
++
++impl std::fmt::Debug for Channel {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Tonic(channel) => channel.fmt(f),
++            Self::Shared(_) => f.write_str("Channel::Shared"),
++            Self::Streams { .. } => f.write_str("Channel::Streams"),
++        }
++    }
 +}
 +
 +impl Channel {
@@ -2818,9 +2888,18 @@ index cbdcb4e..649cc89 100644
                  client.addr = address.to_owned();
                  Ok(client)
 diff --git a/src/pd/cluster.rs b/src/pd/cluster.rs
-index a4f425a..2d04491 100644
+index a4f425a..9ccb84d 100644
 --- a/src/pd/cluster.rs
 +++ b/src/pd/cluster.rs
+@@ -6,7 +6,7 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ use tonic::IntoRequest;
+ use tonic::Request;
+ 
 @@ -506,7 +506,7 @@ impl Cluster {
                      Ok(response)
                  }
@@ -2830,7 +2909,45 @@ index a4f425a..2d04491 100644
                  .await
                  .map_err(|_| {
                      Error::GrpcAPI(tonic::Status::deadline_exceeded(
-@@ -2210,7 +2210,7 @@ impl Connection {
+@@ -2133,14 +2133,30 @@ impl Connection {
+         &self,
+         endpoint: &str,
+     ) -> std::result::Result<Channel, tonic::Status> {
++        let (keepalive, keepalive_timeout) = (Duration::from_secs(10), Duration::from_secs(3));
++        // On the embedder's HTTP/2 driver when it supplies one: its timers and
++        // sockets are the goroutine runtime's, like the TiKV connections'.
++        // Dial options configure a tonic endpoint, so a client given any keeps
++        // tonic's own connection.
++        if let Some(transport) = crate::go::transport::shared()
++            .filter(|_| self.options.grpc_dial_options.is_empty())
++        {
++            return self
++                .security_mgr
++                .transport_settings(
++                    endpoint,
++                    keepalive,
++                    keepalive_timeout,
++                    None,
++                    None,
++                    crate::common::security::GRPC_MIN_CONNECT_TIMEOUT,
++                )
++                .await
++                .map(transport.connect_lazy)
++                .map_err(|error| tonic::Status::invalid_argument(error.to_string()));
++        }
+         self.security_mgr
+-            .channel_endpoint(
+-                endpoint,
+-                Duration::from_secs(10),
+-                Duration::from_secs(3),
+-                None,
+-                None,
+-            )
++            .channel_endpoint(endpoint, keepalive, keepalive_timeout, None, None)
+             .await
+             .map(|endpoint| super::service_discovery::lazy_channel(endpoint, &self.options))
+             .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+@@ -2210,7 +2226,7 @@ impl Connection {
          // Go's membership RPC context bounds dialing and the response. A
          // stalled probe must return so the retry owner can make progress.
          let deadline = tokio::time::Instant::now() + timeout;
@@ -2997,10 +3114,20 @@ index 560c95b..2d9474d 100644
          }
      }
 diff --git a/src/pd/region_service.rs b/src/pd/region_service.rs
-index 33ef433..6dcdd44 100644
+index 33ef433..858d198 100644
 --- a/src/pd/region_service.rs
 +++ b/src/pd/region_service.rs
-@@ -289,7 +289,7 @@ impl RegionService {
+@@ -11,7 +11,8 @@ use std::sync::{
+ };
+ use std::time::Duration;
+ use tokio::time::Instant;
+-use tonic::{transport::Channel, Request, Status};
++use crate::go::transport::Channel;
++use tonic::{Request, Status};
+ 
+ /// Go servicediscovery.MemberHealthCheckInterval.
+ pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+@@ -289,7 +290,7 @@ impl RegionService {
              } else {
                  timeout
              };
@@ -3396,18 +3523,33 @@ index 444d617..be93b81 100644
 +        crate::go::transport::sleep(tick).await;
      }
  }
+diff --git a/src/pd/resource_manager_client.rs b/src/pd/resource_manager_client.rs
+index 8bb8887..cac0ca9 100644
+--- a/src/pd/resource_manager_client.rs
++++ b/src/pd/resource_manager_client.rs
+@@ -16,7 +16,7 @@ use std::sync::Arc;
+ use async_trait::async_trait;
+ use futures::future::BoxFuture;
+ use tokio::sync::{mpsc, oneshot};
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use super::client::PdRpcClient;
+ use super::metastorage;
 diff --git a/src/pd/resource_manager_discovery.rs b/src/pd/resource_manager_discovery.rs
-index b79d25c..02ab1bc 100644
+index b79d25c..71d940f 100644
 --- a/src/pd/resource_manager_discovery.rs
 +++ b/src/pd/resource_manager_discovery.rs
-@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
+@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
  
  use futures::future::BoxFuture;
  use prost::Message;
 -use tokio::task::JoinHandle;
- use tonic::transport::Channel;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
  
  use super::errs;
+ use super::router_service_discovery::GetOrCreateConn;
 @@ -48,7 +47,7 @@ pub(crate) struct ResourceManagerDiscovery {
      on_leader_changed: Arc<dyn Fn() + Send + Sync>,
      update_service_url: tokio::sync::Notify,
@@ -3449,6 +3591,15 @@ index b79d25c..02ab1bc 100644
                              }
                          }
                      }
+@@ -336,7 +335,7 @@ mod tests {
+             Box::pin(async move { Ok(response) })
+         });
+         let connect: GetOrCreateConn = Arc::new(|url| {
+-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
++            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
+         });
+         let leader_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+         let changes = leader_changes.clone();
 @@ -355,7 +354,7 @@ mod tests {
              if !discovery.get_service_url().is_empty() {
                  break;
@@ -3459,7 +3610,7 @@ index b79d25c..02ab1bc 100644
          assert_eq!(discovery.get_service_url(), "http://127.0.0.1:3");
          assert!(discovery.get_conn().is_some());
 diff --git a/src/pd/retry.rs b/src/pd/retry.rs
-index 249cee2..21304ac 100644
+index 249cee2..e7ff598 100644
 --- a/src/pd/retry.rs
 +++ b/src/pd/retry.rs
 @@ -10,7 +10,7 @@ use std::time::Instant;
@@ -3543,6 +3694,15 @@ index 249cee2..21304ac 100644
                  loop {
                      ticks.tick().await;
                      let Some(cluster) = cluster.upgrade() else {
+@@ -1235,7 +1235,7 @@ impl super::router::ServiceDiscovery for PdServiceDiscovery {
+         self.connection.membership.leader_url()
+     }
+ 
+-    fn get_client_conns(&self) -> Vec<(String, tonic::transport::Channel)> {
++    fn get_client_conns(&self) -> Vec<(String, crate::go::transport::Channel)> {
+         self.connection
+             .membership
+             .member_urls()
 @@ -2242,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
      cancellation: Cancellation,
  ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
@@ -3571,9 +3731,18 @@ index 249cee2..21304ac 100644
                  .expect("cancellation ends the watch")
                  .is_none()
 diff --git a/src/pd/router/client.rs b/src/pd/router/client.rs
-index adde5b9..dab9c59 100644
+index adde5b9..31cab27 100644
 --- a/src/pd/router/client.rs
 +++ b/src/pd/router/client.rs
+@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
+ 
+ use futures::FutureExt;
+ use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use super::request::Request;
+ use super::stream::{QueryRegionStream, StreamKind};
 @@ -382,11 +382,11 @@ impl Inner {
      /// Go `connectionDaemon`.
      async fn connection_daemon(self: Arc<Self>) {
@@ -3588,6 +3757,19 @@ index adde5b9..dab9c59 100644
          log::info!("[router] connection daemon is started");
          loop {
              self.update_connection(&updater_ctx).await;
+diff --git a/src/pd/router/mod.rs b/src/pd/router/mod.rs
+index bd3cd01..c7625c7 100644
+--- a/src/pd/router/mod.rs
++++ b/src/pd/router/mod.rs
+@@ -7,7 +7,7 @@
+ //! consumes.
+ 
+ use async_trait::async_trait;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use crate::proto::{metapb, pdpb};
+ use crate::Result;
 diff --git a/src/pd/router/request.rs b/src/pd/router/request.rs
 index a1afac8..e24c4e1 100644
 --- a/src/pd/router/request.rs
@@ -3601,18 +3783,58 @@ index a1afac8..e24c4e1 100644
                  tonic::Status::deadline_exceeded("context deadline exceeded"),
              )),
              _ = client_ctx.cancelled() => Err(Error::ContextCanceled),
+diff --git a/src/pd/router/stream.rs b/src/pd/router/stream.rs
+index 8ab11f3..dc3cba9 100644
+--- a/src/pd/router/stream.rs
++++ b/src/pd/router/stream.rs
+@@ -9,7 +9,7 @@ use std::time::Duration;
+ use futures::future::BoxFuture;
+ use futures::FutureExt;
+ use tokio::sync::{mpsc, Mutex};
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use crate::async_util::Cancellation;
+ use crate::proto::{pdpb, routerpb};
+diff --git a/src/pd/router/tests.rs b/src/pd/router/tests.rs
+index a6d91b5..d4d8b1c 100644
+--- a/src/pd/router/tests.rs
++++ b/src/pd/router/tests.rs
+@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt};
+ use tokio::net::TcpListener;
+ use tokio_stream::wrappers::TcpListenerStream;
+ use tonic::codegen::{http, Body, BoxFuture, Service, StdError};
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use super::*;
+ use crate::async_util::Cancellation;
+@@ -220,9 +220,9 @@ impl Server {
+     }
+ 
+     fn channel(&self) -> Channel {
+-        Channel::from_shared(self.url.clone())
++        tonic::transport::Channel::from_shared(self.url.clone())
+             .unwrap()
+-            .connect_lazy()
++            .connect_lazy().into()
+     }
+ }
+ 
 diff --git a/src/pd/router_service_discovery.rs b/src/pd/router_service_discovery.rs
-index 33bf9ce..0637768 100644
+index 33bf9ce..c6350c6 100644
 --- a/src/pd/router_service_discovery.rs
 +++ b/src/pd/router_service_discovery.rs
-@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, RwLock};
+@@ -11,8 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
  use std::time::Duration;
  
  use futures::future::BoxFuture;
 -use tokio::task::JoinHandle;
- use tonic::transport::Channel;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
  
  use super::errs;
+ use crate::async_util::Cancellation;
 @@ -105,7 +104,7 @@ pub(crate) struct RouterServiceDiscovery {
      callbacks: super::service_discovery::ServiceCallbacks,
      /// Go `ctx`; Go `parentCtx` is the owner's.
@@ -3658,11 +3880,30 @@ index 33bf9ce..0637768 100644
          loop {
              tokio::select! {
                  _ = self.ctx.cancelled() => {
+@@ -519,7 +518,7 @@ mod tests {
+             })
+         };
+         let connect: GetOrCreateConn = Arc::new(|url| {
+-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
++            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
+         });
+         let removed = Arc::new(Mutex::new(Vec::new()));
+         let remove: RemoveConn = {
 diff --git a/src/pd/service_discovery.rs b/src/pd/service_discovery.rs
-index e4410c1..a245a18 100644
+index e4410c1..cbe1416 100644
 --- a/src/pd/service_discovery.rs
 +++ b/src/pd/service_discovery.rs
-@@ -24,9 +24,9 @@ struct HealthCheckResponse {
+@@ -7,7 +7,8 @@ pub use super::service_mode::ServiceModeDiscovery;
+ use crate::proto::{keyspacepb, pdpb};
+ use std::sync::{Arc, Mutex};
+ use std::{future::Future, time::Duration};
+-use tonic::{transport::Channel, Request, Status};
++use crate::go::transport::Channel;
++use tonic::{Request, Status};
+ 
+ #[derive(Clone, PartialEq, prost::Message)]
+ struct HealthCheckRequest {
+@@ -24,9 +25,9 @@ struct HealthCheckResponse {
  /// Shared wire exchange for PD and TiKV health. Callers retain their distinct
  /// status policy: PD accepts only SERVING; TiKV also models UNKNOWN separately.
  /// Readiness, response and server metadata all consume the same caller budget.
@@ -3675,28 +3916,26 @@ index e4410c1..a245a18 100644
          client
              .ready()
              .await
-@@ -76,12 +76,17 @@ pub fn lazy_channel(
+@@ -71,7 +72,9 @@ pub fn pick_service_url(urls: &[String], tls: bool) -> Option<String> {
+ /// Go grpcutil creates nonblocking connections and applies caller dial options.
+ /// Invoke this inside the discovery cache's factory so all consumers reuse the
+ /// resulting configured channel; its connection runs as a PD client
+-/// goroutine ([`super::home`]).
++/// goroutine ([`super::home`]). This is tonic's own connection, for a client
++/// with no embedder transport or with dial options, which configure a tonic
++/// endpoint ([`super::cluster::Connection::new_channel`]).
+ pub fn lazy_channel(
      endpoint: tonic::transport::Endpoint,
      options: &super::opt::Options,
- ) -> Channel {
--    options
-+    let endpoint = options
-         .grpc_dial_options
-         .iter()
+@@ -82,6 +85,7 @@ pub fn lazy_channel(
          .fold(endpoint, |endpoint, configure| configure(endpoint))
--        .executor(super::home::Executor::current())
--        .connect_lazy()
-+        .executor(super::home::Executor::current());
-+    // On an embedder's sockets when it supplies them: the connection then
-+    // lives on the threads that run the PD client's goroutines.
-+    match crate::go::transport::dial() {
-+        Some(dial) => endpoint.connect_with_connector_lazy(dial),
-+        None => endpoint.connect_lazy(),
-+    }
+         .executor(super::home::Executor::current())
+         .connect_lazy()
++        .into()
  }
  
  /// Cached connections belong to discovery and are shared by all PD consumers.
-@@ -138,7 +143,7 @@ impl ChannelCache {
+@@ -138,7 +142,7 @@ impl ChannelCache {
                  return Ok(channel.clone());
              }
          }
@@ -3706,10 +3945,20 @@ index e4410c1..a245a18 100644
              .map_err(|_| Status::deadline_exceeded("PD channel dial timed out"))??;
          // Recheck close and concurrent publication after dialing.
 diff --git a/src/pd/service_mode.rs b/src/pd/service_mode.rs
-index 5c18184..0f7f21c 100644
+index 5c18184..efaa132 100644
 --- a/src/pd/service_mode.rs
 +++ b/src/pd/service_mode.rs
-@@ -47,7 +47,7 @@ impl ServiceModeDiscovery {
+@@ -5,7 +5,8 @@
+ use crate::proto::pdpb;
+ use std::{future::Future, sync::Arc, time::Duration};
+ use tokio::sync::{watch, Mutex};
+-use tonic::{transport::Channel, Request, Status};
++use crate::go::transport::Channel;
++use tonic::{Request, Status};
+ 
+ /// Accepted mode facts and serialized observations for one PD client lifetime.
+ /// Group lookups borrow snapshots and never hold the observation lock.
+@@ -47,7 +48,7 @@ impl ServiceModeDiscovery {
          F: Fn(String) -> Fut,
          Fut: Future<Output = Result<Channel, Status>>,
      {
@@ -3719,7 +3968,7 @@ index 5c18184..0f7f21c 100644
              let channel = dial(leader.to_owned()).await?;
              let mut request = Request::new(pdpb::GetClusterInfoRequest::default());
 diff --git a/src/pd/tso/client.rs b/src/pd/tso/client.rs
-index 2f4f668..81748e4 100644
+index 2f4f668..17de683 100644
 --- a/src/pd/tso/client.rs
 +++ b/src/pd/tso/client.rs
 @@ -286,7 +286,7 @@ where
@@ -3731,6 +3980,32 @@ index 2f4f668..81748e4 100644
              }
              // The client may be created or switched meanwhile.
              let Some(client) = current() else {
+@@ -376,7 +376,7 @@ impl CliCore {
+     }
+ 
+     /// Go `getTSOLeaderClientConn`.
+-    async fn get_tso_leader_client_conn(&self) -> (Option<tonic::transport::Channel>, String) {
++    async fn get_tso_leader_client_conn(&self) -> (Option<crate::go::transport::Channel>, String) {
+         let url = self.leader_url();
+         if url.is_empty() {
+             log::error!("[tso] the tso leader should exist");
+@@ -395,14 +395,14 @@ impl CliCore {
+         }
+     }
+ 
+-    async fn health_serving(&self, channel: tonic::transport::Channel) -> bool {
++    async fn health_serving(&self, channel: crate::go::transport::Channel) -> bool {
+         crate::pd::service_discovery::health_check(channel, self.timeout)
+             .await
+             .is_ok_and(|status| status == HEALTH_SERVING)
+     }
+ 
+     /// Go `backupClientConn`: a random healthy backup endpoint.
+-    async fn backup_client_conn(&self) -> Option<(tonic::transport::Channel, String)> {
++    async fn backup_client_conn(&self) -> Option<(crate::go::transport::Channel, String)> {
+         let urls = self.svc_discovery.get_backup_urls();
+         if urls.is_empty() {
+             return None;
 @@ -437,13 +437,13 @@ impl CliCore {
      async fn connection_ctxs_updater(self: Arc<Self>) {
          log::info!("[tso] start tso connection contexts updater");
@@ -3809,10 +4084,32 @@ index 140391f..8fc74e4 100644
          return fail();
      };
      if super::dispatcher::check_batch(&result).is_err() || !monotonic {
+diff --git a/src/pd/tso/mod.rs b/src/pd/tso/mod.rs
+index 3563e6b..42d67e5 100644
+--- a/src/pd/tso/mod.rs
++++ b/src/pd/tso/mod.rs
+@@ -8,7 +8,7 @@
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use crate::{Error, Result};
+ 
 diff --git a/src/pd/tso/stream.rs b/src/pd/tso/stream.rs
-index ae086e5..b1eb4b0 100644
+index ae086e5..81a4454 100644
 --- a/src/pd/tso/stream.rs
 +++ b/src/pd/tso/stream.rs
+@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
+ 
+ use futures::StreamExt;
+ use tokio::sync::mpsc;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use super::dup_error;
+ use crate::async_util::Cancellation;
 @@ -121,7 +121,7 @@ impl TsoStreamBuilder {
          };
          let cancelled = tonic::Status::cancelled("context canceled");
@@ -3822,6 +4119,102 @@ index ae086e5..b1eb4b0 100644
                  Ok(Ok(())) => {}
                  Ok(Err(Some(status))) => return Err(Error::GrpcAPI(status)),
                  Ok(Err(None)) | Err(_) => {
+diff --git a/src/pd/tso/tests.rs b/src/pd/tso/tests.rs
+index 68a73e5..9240c70 100644
+--- a/src/pd/tso/tests.rs
++++ b/src/pd/tso/tests.rs
+@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
+ use std::time::Instant;
+ 
+ use futures::prelude::*;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
+ 
+ use super::dispatcher::DISPATCHER_CHECK_RPC_CONCURRENCY_INTERVAL;
+ use super::*;
+@@ -725,9 +725,9 @@ impl ServiceDiscovery for FixedDiscovery {
+ fn fixed_discovery(server: &Server) -> Arc<FixedDiscovery> {
+     Arc::new(FixedDiscovery {
+         url: server.service.endpoint.clone(),
+-        channel: Channel::from_shared(server.service.endpoint.clone())
++        channel: tonic::transport::Channel::from_shared(server.service.endpoint.clone())
+             .unwrap()
+-            .connect_lazy(),
++            .connect_lazy().into(),
+         schedules: AtomicUsize::new(0),
+     })
+ }
+@@ -850,7 +850,7 @@ fn concurrency_dispatcher() -> (
+         options: options.clone(),
+         discovery: Arc::new(FixedDiscovery {
+             url: "http://127.0.0.1:1".to_owned(),
+-            channel: Channel::from_static("http://127.0.0.1:1").connect_lazy(),
++            channel: tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
+             schedules: AtomicUsize::new(0),
+         }),
+         manager: crate::pd::connectionctx::Manager::new(),
+@@ -901,9 +901,9 @@ impl PairDiscovery {
+             leader_url: leader.service.endpoint.clone(),
+             follower_url: follower.service.endpoint.clone(),
+             leader_channel: StdMutex::new(leader_channel),
+-            follower_channel: Channel::from_shared(follower.service.endpoint.clone())
++            follower_channel: tonic::transport::Channel::from_shared(follower.service.endpoint.clone())
+                 .unwrap()
+-                .connect_lazy(),
++                .connect_lazy().into(),
+         })
+     }
+ 
+@@ -949,7 +949,7 @@ impl ServiceDiscovery for PairDiscovery {
+ /// A channel to a port nothing listens on: building a stream fails with
+ /// `Unavailable`.
+ fn dead_channel() -> Channel {
+-    Channel::from_static("http://127.0.0.1:1").connect_lazy()
++    tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy().into()
+ }
+ 
+ async fn pair_cli(discovery: Arc<PairDiscovery>, forwarding: bool, timeout: Duration) -> Arc<Cli> {
+@@ -2682,7 +2682,7 @@ async fn source_channel_batch_close_rejects_inflight_publication() {
+             Ok(
+                 tonic::transport::Channel::from_shared(pd.service.endpoint.clone())
+                     .unwrap()
+-                    .connect_lazy(),
++                    .connect_lazy().into(),
+             )
+         })
+         .await;
+@@ -2710,6 +2710,7 @@ async fn source_channel_batch_concurrent_dials_publish_one_winner() {
+                 .unwrap()
+                 .connect()
+                 .await
++                .map(Channel::from)
+                 .map_err(|e| tonic::Status::unavailable(e.to_string()))
+         }
+     };
+@@ -3392,9 +3393,9 @@ async fn tso_failure_batch_forwards_after_network_failures_and_recovers() {
+     wait_for_streams(&cli, &[follower.service.endpoint.clone()]).await;
+     // The leader becomes reachable again: checkLeader switches back.
+     discovery.set_leader_channel(
+-        Channel::from_shared(leader.service.endpoint.clone())
++        tonic::transport::Channel::from_shared(leader.service.endpoint.clone())
+             .unwrap()
+-            .connect_lazy(),
++            .connect_lazy().into(),
+     );
+     wait_for_streams(&cli, &[leader.service.endpoint.clone()]).await;
+     let recovered = format!(
+@@ -3436,9 +3437,9 @@ async fn tso_failure_batch_error_codes_and_disabled_policy() {
+         (
+             true,
+             "silent",
+-            Channel::from_shared(silent_url.clone())
++            tonic::transport::Channel::from_shared(silent_url.clone())
+                 .unwrap()
+-                .connect_lazy(),
++                .connect_lazy().into(),
+             true,
+         ),
+         (false, "dead", dead_channel(), false),
 diff --git a/src/pd/tso_retry.rs b/src/pd/tso_retry.rs
 index 06b61c9..38968b8 100644
 --- a/src/pd/tso_retry.rs
@@ -3836,17 +4229,19 @@ index 06b61c9..38968b8 100644
          if retry_count == max_retries {
              break;
 diff --git a/src/pd/tso_service_discovery.rs b/src/pd/tso_service_discovery.rs
-index 3facc23..94ad64a 100644
+index 3facc23..94d598c 100644
 --- a/src/pd/tso_service_discovery.rs
 +++ b/src/pd/tso_service_discovery.rs
-@@ -13,7 +13,6 @@ use std::time::Duration;
+@@ -13,8 +13,7 @@ use std::time::Duration;
  
  use async_trait::async_trait;
  use prost::Message;
 -use tokio::task::JoinHandle;
- use tonic::transport::Channel;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
  
  use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
+ use super::errs;
 @@ -88,7 +87,7 @@ pub(crate) struct TsoServiceDiscovery {
      check_membership: tokio::sync::Notify,
      ctx: Cancellation,
@@ -4278,6 +4673,19 @@ index 43efb82..9caf50e 100644
      /// One autocommit point Get (fresh snapshot at MaxTS) through the real
      /// `PdRpcClient` (its region and store caches, connection cache, routing)
      /// over an injected PD and in-process stores, on `BENCH_THREADS` threads
+diff --git a/src/request/keyspace.rs b/src/request/keyspace.rs
+index 37ac3d4..3cd6831 100644
+--- a/src/request/keyspace.rs
++++ b/src/request/keyspace.rs
+@@ -2184,7 +2184,7 @@ mod tests {
+             "tenant"
+         );
+         let _namespace_client = std::any::type_name::<
+-            keyspacepb::namespace_client::NamespaceClient<tonic::transport::Channel>,
++            keyspacepb::namespace_client::NamespaceClient<crate::go::transport::Channel>,
+         >();
+ 
+         let compact = kvrpcpb::CompactRequest {
 diff --git a/src/request/mod.rs b/src/request/mod.rs
 index d224ce0..905ebfd 100644
 --- a/src/request/mod.rs
@@ -6583,7 +6991,7 @@ index e39d368..9db1699 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 5fe4d45..31eea7e 100644
+index 5fe4d45..fde90af 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -6603,19 +7011,19 @@ index 5fe4d45..31eea7e 100644
  use super::Request;
  use super::ResourceControlPatch;
  use crate::proto::debugpb::debug_client::DebugClient;
-@@ -197,45 +196,58 @@ impl TikvConnect {
+@@ -197,7 +196,7 @@ impl TikvConnect {
          let mut debug_clients = Vec::with_capacity(connection_count);
          let mut channels = Vec::with_capacity(connection_count);
          for _ in 0..connection_count {
 -            let (client, debug_client, channel) = self
--                .security_mgr
--                .connect_with_http2_settings_and_timeout(
--                    address,
--                    self.grpc_keepalive_time,
--                    self.grpc_keepalive_timeout,
--                    self.grpc_initial_stream_window_size,
--                    self.grpc_initial_connection_window_size,
--                    Some(self.dial_timeout),
++            let channel = self
+                 .security_mgr
+                 .connect_with_http2_settings_and_timeout(
+                     address,
+@@ -206,36 +205,37 @@ impl TikvConnect {
+                     self.grpc_initial_stream_window_size,
+                     self.grpc_initial_connection_window_size,
+                     Some(self.dial_timeout),
 -                    |channel| {
 -                        let debug_client = DebugClient::new(channel.clone())
 -                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
@@ -6635,32 +7043,9 @@ index 5fe4d45..31eea7e 100644
 -                        };
 -                        (client, debug_client, channel)
 -                    },
--                )
--                .await?;
-+            let channel = if let Some(transport) = crate::go::transport::shared() {
-+                let (origin, tls) = self.security_mgr.store_origin(address).await?;
-+                (transport.connect)(crate::go::transport::Settings {
-+                    origin,
-+                    tls,
-+                    keepalive: self.grpc_keepalive_time,
-+                    keepalive_timeout: self.grpc_keepalive_timeout,
-+                    stream_window: self.grpc_initial_stream_window_size,
-+                    connection_window: self.grpc_initial_connection_window_size,
-+                    dial_timeout: self.dial_timeout,
-+                }).await?
-+            } else {
-+                self.security_mgr
-+                    .connect_with_http2_settings_and_timeout(
-+                        address,
-+                        self.grpc_keepalive_time,
-+                        self.grpc_keepalive_timeout,
-+                        self.grpc_initial_stream_window_size,
-+                        self.grpc_initial_connection_window_size,
-+                        Some(self.dial_timeout),
-+                        Channel::from,
-+                    )
-+                    .await?
-+            };
++                    |channel| channel,
+                 )
+                 .await?;
 +            let debug_client = DebugClient::new(channel.clone())
 +                .max_decoding_message_size(self.grpc_max_decoding_message_size)
 +                .accept_compressed(CompressionEncoding::Gzip);
@@ -6697,7 +7082,7 @@ index 5fe4d45..31eea7e 100644
      }
  
      /// client-go `NewRPCClient` with the options `config` carries: timeouts,
-@@ -365,6 +377,11 @@ impl KvConnect for TikvConnect {
+@@ -365,6 +365,11 @@ impl KvConnect for TikvConnect {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -6709,7 +7094,7 @@ index 5fe4d45..31eea7e 100644
      use serial_test::serial;
      use std::convert::Infallible;
      use std::sync::atomic::AtomicUsize;
-@@ -509,7 +526,7 @@ mod tests {
+@@ -509,7 +514,7 @@ mod tests {
      async fn a_pool_resolves_a_stores_metrics_once() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -6718,7 +7103,7 @@ index 5fe4d45..31eea7e 100644
              )],
              Duration::from_secs(1),
          );
-@@ -524,14 +541,23 @@ mod tests {
+@@ -524,14 +529,23 @@ mod tests {
              ..Default::default()
          };
          let first = client.store_metrics(&request(7));
@@ -6748,7 +7133,7 @@ index 5fe4d45..31eea7e 100644
      }
  
      #[tokio::test]
-@@ -554,7 +580,7 @@ mod tests {
+@@ -554,7 +568,7 @@ mod tests {
              .connect()
              .await
              .unwrap();
@@ -6757,7 +7142,7 @@ index 5fe4d45..31eea7e 100644
              .with_open_tracing(true);
  
          client
-@@ -691,9 +717,7 @@ mod tests {
+@@ -691,9 +705,7 @@ mod tests {
              Ok(())
          })));
          let rpc = KvRpcClient::new(
@@ -6768,7 +7153,7 @@ index 5fe4d45..31eea7e 100644
              Duration::from_secs(1),
          );
          rpc.dispatch_with_forwarded_host(
-@@ -731,9 +755,7 @@ mod tests {
+@@ -731,9 +743,7 @@ mod tests {
          })));
          let client = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -6779,7 +7164,7 @@ index 5fe4d45..31eea7e 100644
                  Duration::from_secs(1),
              ),
              "store-stream".to_owned(),
-@@ -813,9 +835,7 @@ mod tests {
+@@ -813,9 +823,7 @@ mod tests {
          })));
          let rpc = KvClient::with_connection_info(
              KvRpcClient::new(
@@ -6790,7 +7175,7 @@ index 5fe4d45..31eea7e 100644
                  Duration::from_secs(1),
              ),
              "store-a".to_owned(),
-@@ -871,7 +891,7 @@ mod tests {
+@@ -871,7 +879,7 @@ mod tests {
      async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -6799,7 +7184,7 @@ index 5fe4d45..31eea7e 100644
              )],
              Duration::from_secs(1),
          );
-@@ -900,7 +920,7 @@ mod tests {
+@@ -900,7 +908,7 @@ mod tests {
          for batch in [false, true] {
              let client = KvRpcClient::new(
                  vec![TikvClient::new(
@@ -6808,7 +7193,7 @@ index 5fe4d45..31eea7e 100644
                  )],
                  Duration::from_secs(1),
              );
-@@ -961,9 +981,7 @@ mod tests {
+@@ -961,9 +969,7 @@ mod tests {
          })));
          let client = KvRpcClient::new(
              vec![
@@ -6819,7 +7204,7 @@ index 5fe4d45..31eea7e 100644
              ],
              Duration::from_secs(5),
          )
-@@ -994,7 +1012,7 @@ mod tests {
+@@ -994,7 +1000,7 @@ mod tests {
      #[tokio::test]
      async fn source_test_conn() {
          let clients = (0..3)
@@ -6828,7 +7213,7 @@ index 5fe4d45..31eea7e 100644
              .collect();
          let client = KvRpcClient::new(clients, Duration::from_secs(2));
          assert_eq!(
-@@ -1037,16 +1055,12 @@ mod tests {
+@@ -1037,16 +1043,12 @@ mod tests {
          let mut config = crate::config::TiKvClient::default();
          config.max_batch_size = 8;
          let client = KvRpcClient::new(
@@ -6847,7 +7232,7 @@ index 5fe4d45..31eea7e 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&config);
-@@ -1181,9 +1195,7 @@ mod tests {
+@@ -1181,9 +1183,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -6858,7 +7243,7 @@ index 5fe4d45..31eea7e 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1247,9 +1259,7 @@ mod tests {
+@@ -1247,9 +1247,7 @@ mod tests {
          })));
          let address = server.addr().unwrap();
          let client = KvRpcClient::new(
@@ -6869,7 +7254,7 @@ index 5fe4d45..31eea7e 100644
              Duration::from_secs(1),
          )
          .with_batch_worker(&crate::config::TiKvClient::default());
-@@ -1367,8 +1377,8 @@ mod tests {
+@@ -1367,8 +1365,8 @@ mod tests {
              .await
              .unwrap();
          let client = KvRpcClient::new_with_debug_clients(
@@ -6880,7 +7265,7 @@ index 5fe4d45..31eea7e 100644
              Duration::from_secs(1),
          );
  
-@@ -1534,6 +1544,12 @@ pub trait KvClient {
+@@ -1534,6 +1532,12 @@ pub trait KvClient {
      fn is_idle(&self) -> bool {
          false
      }
@@ -6893,7 +7278,7 @@ index 5fe4d45..31eea7e 100644
  }
  
  /// Receives store health information attached to BatchCommands responses.
-@@ -1545,6 +1561,26 @@ pub trait ClientEventListener: Send + Sync {
+@@ -1545,6 +1549,26 @@ pub trait ClientEventListener: Send + Sync {
  
  /// This client handles requests for a single TiKV node. It converts the data
  /// types and abstractions of the client program into the grpc data types.
@@ -6920,7 +7305,7 @@ index 5fe4d45..31eea7e 100644
  #[derive(Clone)]
  pub struct KvRpcClient {
      read_connector: Option<Arc<TikvConnect>>,
-@@ -1552,6 +1588,10 @@ pub struct KvRpcClient {
+@@ -1552,6 +1576,10 @@ pub struct KvRpcClient {
      /// The pool's channels, for client-go's `waitConnReady`; absent for a
      /// pool built from clients alone.
      channels: Option<Arc<[Channel]>>,
@@ -6931,7 +7316,7 @@ index 5fe4d45..31eea7e 100644
      debug_clients: Option<Arc<[DebugClient<Channel>]>>,
      connection_states: Arc<[AtomicU8]>,
      next_client: Arc<AtomicUsize>,
-@@ -1560,11 +1600,33 @@ pub struct KvRpcClient {
+@@ -1560,11 +1588,33 @@ pub struct KvRpcClient {
      event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
      connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
      open_tracing_enable: bool,
@@ -6967,7 +7352,7 @@ index 5fe4d45..31eea7e 100644
  /// client-go `storeMetrics`: one store's send-request and BatchCommands
  /// request-stage observers, resolved once for the store.
  struct StoreMetrics {
-@@ -1672,6 +1734,7 @@ impl KvRpcClient {
+@@ -1672,6 +1722,7 @@ impl KvRpcClient {
              read_connector: None,
              rpc_clients: rpc_clients.into(),
              channels: None,
@@ -6975,7 +7360,7 @@ index 5fe4d45..31eea7e 100644
              debug_clients,
              connection_states,
              next_client: Arc::new(AtomicUsize::new(0)),
-@@ -1679,6 +1742,7 @@ impl KvRpcClient {
+@@ -1679,6 +1730,7 @@ impl KvRpcClient {
              batch_worker: None,
              event_listener: Arc::new(RwLock::new(None)),
              connection: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -6983,7 +7368,7 @@ index 5fe4d45..31eea7e 100644
              store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
              open_tracing_enable: false,
          }
-@@ -1745,19 +1809,31 @@ impl KvRpcClient {
+@@ -1745,19 +1797,31 @@ impl KvRpcClient {
      /// `request` names. The pool is selected by address, so a request may
      /// name another store than the last one; its observers then replace the
      /// cached ones.
@@ -7018,7 +7403,7 @@ index 5fe4d45..31eea7e 100644
      }
  
      pub(crate) fn batch_metric_target(&self) -> String {
-@@ -1904,6 +1980,130 @@ impl KvRpcClient {
+@@ -1904,6 +1968,130 @@ impl KvRpcClient {
          result
      }
  
@@ -7149,7 +7534,7 @@ index 5fe4d45..31eea7e 100644
      /// Dispatches a source request through a forwarding store. This is the
      /// transport counterpart to client-go's `Request.ForwardedHost`; callers
      /// that own a request wrapper can select a forwarded target without
-@@ -1935,21 +2135,21 @@ impl KvRpcClient {
+@@ -1935,21 +2123,21 @@ impl KvRpcClient {
          timeout: Option<Duration>,
          forwarded_host: &str,
      ) -> Result<Box<dyn Any>> {
@@ -7185,7 +7570,7 @@ index 5fe4d45..31eea7e 100644
      }
  
      async fn dispatch_without_bg_cancel(
-@@ -2025,7 +2225,7 @@ impl KvRpcClient {
+@@ -2025,7 +2213,7 @@ impl KvRpcClient {
              let forwarded_host = forwarded_host.to_owned();
              let collapser = RESOLVE_LOCK_COLLAPSER.clone();
              let spawned_flight = flight.clone();
@@ -7194,7 +7579,7 @@ index 5fe4d45..31eea7e 100644
                  let result = client
                      .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                      .await
-@@ -2052,7 +2252,7 @@ impl KvRpcClient {
+@@ -2052,7 +2240,7 @@ impl KvRpcClient {
              });
          }
  
@@ -7203,7 +7588,7 @@ index 5fe4d45..31eea7e 100644
              .await
              .map_err(|_| {
                  crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-@@ -2099,7 +2299,7 @@ impl KvRpcClient {
+@@ -2099,7 +2287,7 @@ impl KvRpcClient {
          &self,
          request: &crate::proto::debugpb::GetRegionPropertiesRequest,
          timeout: Option<Duration>,
@@ -7212,7 +7597,7 @@ index 5fe4d45..31eea7e 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2153,7 +2353,7 @@ impl KvRpcClient {
+@@ -2153,7 +2341,7 @@ impl KvRpcClient {
          request: &dyn Request,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -7221,7 +7606,7 @@ index 5fe4d45..31eea7e 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let index = self.next_client_index();
-@@ -2211,12 +2411,12 @@ impl KvRpcClient {
+@@ -2211,12 +2399,12 @@ impl KvRpcClient {
              return Box::pin(self.send_debug_region_properties_request(
                  request,
                  timeout,
@@ -7236,7 +7621,7 @@ index 5fe4d45..31eea7e 100644
          // never captured inside `send_request`'s async Future state machine.
          let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
              return Box::pin(self.send_unpatched_unary_request(
-@@ -2224,7 +2424,7 @@ impl KvRpcClient {
+@@ -2224,7 +2412,7 @@ impl KvRpcClient {
                  patch,
                  timeout,
                  forwarded_host,
@@ -7245,7 +7630,7 @@ index 5fe4d45..31eea7e 100644
                  started_at,
              ))
              .await;
-@@ -2263,7 +2463,7 @@ impl KvRpcClient {
+@@ -2263,7 +2451,7 @@ impl KvRpcClient {
          &self,
          request: &dyn Request,
          timeout: Option<Duration>,
@@ -7254,7 +7639,7 @@ index 5fe4d45..31eea7e 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let debug_req = request
-@@ -2283,10 +2483,10 @@ impl KvRpcClient {
+@@ -2283,10 +2471,10 @@ impl KvRpcClient {
          request: &dyn Request,
          patch: Option<&ResourceControlPatch>,
          forwarded_host: &str,
@@ -7267,7 +7652,7 @@ index 5fe4d45..31eea7e 100644
          Some(worker.try_submit_with_stage_metrics(
              batch_request,
              request.batch_priority(),
-@@ -2389,7 +2589,7 @@ impl KvRpcClient {
+@@ -2389,7 +2577,7 @@ impl KvRpcClient {
          patch: Option<&ResourceControlPatch>,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -7276,7 +7661,7 @@ index 5fe4d45..31eea7e 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let patched = patch.and_then(|patch| {
-@@ -2530,6 +2730,15 @@ impl KvClient for KvRpcClient {
+@@ -2530,6 +2718,15 @@ impl KvClient for KvRpcClient {
              .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
      }
  
@@ -7817,17 +8202,20 @@ index f61fb82..2b1d677 100644
              .map_err(|_| {
                  Error::GrpcAPI(tonic::Status::deadline_exceeded(
 diff --git a/src/tikv.rs b/src/tikv.rs
-index 4f61474..85b8d0e 100644
+index 4f61474..557f8d8 100644
 --- a/src/tikv.rs
 +++ b/src/tikv.rs
-@@ -17,7 +17,6 @@ use async_trait::async_trait;
+@@ -17,9 +17,8 @@ use async_trait::async_trait;
  use futures::StreamExt;
  use prost::Message;
  use tokio::sync::Mutex as AsyncMutex;
 -use tokio::task::JoinHandle;
  use tonic::codegen::http::uri::PathAndQuery;
- use tonic::transport::Channel;
+-use tonic::transport::Channel;
++use crate::go::transport::Channel;
  use tonic::Request as TonicRequest;
+ use tonic_prost::ProstCodec;
+ 
 @@ -590,7 +589,7 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
      compatible_loader: AsyncMutex<Option<Arc<dyn SafePointKv>>>,
      compatible_mode: AtomicBool,
