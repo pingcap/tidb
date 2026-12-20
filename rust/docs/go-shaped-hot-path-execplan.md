@@ -741,7 +741,26 @@ scheduling applies to every KV wait.
   measure on a goroutine. Still async under one wait: the request plans
   (`RetryableMultiRegion` and its inner plans), region-error handling, lock
   resolution, TSO.
-- [ ] F7 next: the request plans synchronous: `Plan::execute_attempt_blocking`
+- [x] F7 first part (2026-12-21, 4941a768b2, b2b12e61df, 9b61558c9d): request
+  plans run synchronously: `Plan::execute_attempt_blocking` (Dispatch,
+  ResolveLock, PreserveShard), `PlanOnce::execute_once_blocking`,
+  `RetryableMultiRegion::execute_once(_with_target)_blocking` (twins of the
+  shard loop: each shard goroutine runs its first send synchronously);
+  prewrite and the primary commit build and run their plans so;
+  interceptors have a synchronous form (`wrap_blocking`,
+  `supports_blocking`, pass-through members skipped; the primary commit's
+  ambiguity tracker supports it); client-go's `SendReqCtx` is synchronous
+  (`send_req_ctx_with_stats_blocking`) and TiDB's coprocessor send takes it.
+  Stack on a goroutine: autocommit update 76 KB, write transaction 90 KB.
+- [ ] Remaining Part F work, by value: BatchGet synchronous (BatchPointGet,
+  uniqueness checks); TiDB's statement ctx in `Context` (deadline,
+  cancellation, TopSQL's interceptor) so statements with
+  `max_execution_time` or TopSQL keep the synchronous attempt (today their
+  call interceptor is active and not synchronous-capable); the rollback and
+  cleanup paths; region-error handling and lock resolution synchronous (cold
+  paths, waiting on the async code today); deleting the async plans TiDB no
+  longer uses; F8 measurement.
+- [ ] F7 (superseded by the entry above) the request plans synchronous: `Plan::execute_attempt_blocking`
   (default waits for the async attempt; `Dispatch`, `ResolveLock`,
   `PrewriteLockConflict` and the source-retry-owner wrapper override it),
   `RetryableMultiRegion`'s shard loop as twins (each shard goroutine runs
