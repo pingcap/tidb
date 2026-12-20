@@ -45,10 +45,23 @@ index 0000000..c7f2eeb
 +[0m
 \ No newline at end of file
 diff --git a/src/async_util.rs b/src/async_util.rs
-index e75d2c7..c2e096d 100644
+index e75d2c7..312e209 100644
 --- a/src/async_util.rs
 +++ b/src/async_util.rs
-@@ -29,6 +29,22 @@ pub(crate) fn with_rpc_cancellation<T>(
+@@ -9,10 +9,8 @@ use std::sync::{Arc, Mutex, RwLock};
+ use thiserror::Error;
+ use tokio::sync::Notify;
+ 
+-tokio::task_local! {
+-    static BACKGROUND_RPC_CANCELLATION: Cancellation;
+-    static RPC_CANCELLATION: Cancellation;
+-}
++static BACKGROUND_RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
++static RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
+ 
+ /// client-go `Client.SendRequest`'s `ctx`: the sending request's scope (its
+ /// Backoffer's context, with the caller's deadline), for a transport that
+@@ -29,6 +27,22 @@ pub(crate) fn with_rpc_cancellation<T>(
      RPC_CANCELLATION.scope(cancellation, future)
  }
  
@@ -71,7 +84,7 @@ index e75d2c7..c2e096d 100644
  /// The operation-owned cancellation scope of the current background RPC.
  /// Injected transports use this instead of inheriting a foreground statement.
  pub fn background_rpc_cancellation() -> Option<Cancellation> {
-@@ -207,6 +223,129 @@ pub enum RunLoopError {
+@@ -207,6 +221,129 @@ pub enum RunLoopError {
      Cancelled,
  }
  
@@ -201,7 +214,7 @@ index e75d2c7..c2e096d 100644
  /// One scope of a cancellation tree: a single shared allocation that also
  /// holds its parent, so a child costs one allocation and a clone one
  /// reference.
-@@ -215,42 +354,84 @@ pub struct Cancellation {
+@@ -215,42 +352,84 @@ pub struct Cancellation {
      inner: Arc<CancellationInner>,
  }
  
@@ -300,7 +313,7 @@ index e75d2c7..c2e096d 100644
      }
  
      /// Go `ctx.Deadline()`: the earliest deadline of this scope and its
-@@ -261,8 +442,7 @@ impl Cancellation {
+@@ -261,8 +440,7 @@ impl Cancellation {
  
      /// Cancels current and future waits.
      pub fn cancel(&self) {
@@ -310,7 +323,7 @@ index e75d2c7..c2e096d 100644
      }
  
      /// Returns whether the scope ended: cancelled, or past its deadline.
-@@ -305,7 +485,7 @@ impl Cancellation {
+@@ -305,7 +483,7 @@ impl Cancellation {
              Some(deadline) => {
                  tokio::select! {
                      _ = self.cancel_requested() => {}
@@ -319,7 +332,7 @@ index e75d2c7..c2e096d 100644
                  }
              }
              None => self.cancel_requested().await,
-@@ -317,9 +497,10 @@ impl Cancellation {
+@@ -317,9 +495,10 @@ impl Cancellation {
              // notify_waiters does not retain a permit for a future waiter.
              // Register before checking state so cancellation cannot fall into
              // the gap between the check and suspending this task.
@@ -331,7 +344,7 @@ index e75d2c7..c2e096d 100644
              if self.is_cancel_requested() {
                  return;
              }
-@@ -330,15 +511,8 @@ impl Cancellation {
+@@ -330,15 +509,8 @@ impl Cancellation {
                      before_wait();
                  }
              }
@@ -349,7 +362,7 @@ index e75d2c7..c2e096d 100644
          }
      }
  }
-@@ -494,6 +668,99 @@ impl Executor for RunLoop {
+@@ -494,6 +666,99 @@ impl Executor for RunLoop {
  
  #[cfg(test)]
  mod tests {
@@ -706,7 +719,7 @@ index 0000000..3af9ad4
 +    }
 +}
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..0112a9d 100644
+index 5be9b58..c9bc779 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -728,7 +741,7 @@ index 5be9b58..0112a9d 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -54,14 +54,476 @@ fn spawner() -> Option<&'static Spawner> {
+@@ -54,14 +54,606 @@ fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
  
@@ -775,39 +788,21 @@ index 5be9b58..0112a9d 100644
 +    let _ = GOROUTINE_LOCAL.set(slot);
 +}
 +
-+/// The values the synchronous stack's scopes hold on a goroutine.
-+#[derive(Default)]
-+pub(crate) struct SyncScopes {
-+    /// [`crate::trace::with_trace_context_blocking`]'s context.
-+    pub(crate) trace: Option<crate::trace::TraceContext>,
-+    /// [`with_rpc_deadline_blocking`]'s deadline.
-+    pub(crate) rpc_deadline: Option<std::time::Instant>,
-+}
-+
 +/// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
 +/// on this goroutine (a batch reply, a bridged transport) ends with
 +/// [`Error::ContextDeadlineExceeded`] once `deadline` passes. Nested scopes
 +/// keep the earlier deadline.
 +pub fn with_rpc_deadline_blocking<R>(deadline: std::time::Instant, run: impl FnOnce() -> R) -> R {
-+    struct Restore(Option<std::time::Instant>);
-+    impl Drop for Restore {
-+        fn drop(&mut self) {
-+            let previous = self.0.take();
-+            with_sync_scopes(|scopes| scopes.rpc_deadline = previous);
-+        }
-+    }
-+    let _restore = Restore(with_sync_scopes(|scopes| {
-+        let previous = scopes.rpc_deadline;
-+        scopes.rpc_deadline = Some(previous.map_or(deadline, |previous| previous.min(deadline)));
-+        previous
-+    }));
-+    run()
++    let deadline = rpc_deadline().map_or(deadline, |previous| previous.min(deadline));
++    RPC_DEADLINE.sync_scope(deadline, run)
 +}
 +
 +/// The goroutine's [`with_rpc_deadline_blocking`] deadline, if any.
 +pub fn rpc_deadline() -> Option<std::time::Instant> {
-+    with_sync_scopes(|scopes| scopes.rpc_deadline)
++    RPC_DEADLINE.try_with(|deadline| *deadline).ok()
 +}
++
++static RPC_DEADLINE: TaskLocal<std::time::Instant> = TaskLocal::new();
 +
 +/// Waits for `future` on the goroutine, ending it with
 +/// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
@@ -826,25 +821,173 @@ index 5be9b58..0112a9d 100644
 +    }
 +}
 +
-+std::thread_local! {
-+    static THREAD_SCOPES: std::cell::RefCell<SyncScopes> = std::cell::RefCell::new(SyncScopes::default());
++/// Go's `ctx` values as the client keeps them (its trace context, its
++/// cancellations, its span scopes): `tokio::task_local!`'s API, with the
++/// value stored where the code runs, on the calling goroutine
++/// ([`GoroutineLocalSlot`]) or else on the thread. A tokio task-local lives
++/// in a thread-local for the length of a poll or a `sync_scope`; a
++/// goroutine that parks inside one (the synchronous client-go stack under a
++/// scoped future) left its value to the next goroutine the worker ran, and
++/// took that goroutine's back with it when it resumed, maybe on another
++/// thread. A goroutine's values here park with it.
++pub(crate) struct TaskLocal<T: 'static> {
++    index: OnceLock<usize>,
++    _value: std::marker::PhantomData<fn() -> T>,
 +}
 +
-+/// Runs `f` on the calling goroutine's [`SyncScopes`]. `f` must not re-enter.
-+pub(crate) fn with_sync_scopes<R>(f: impl FnOnce(&mut SyncScopes) -> R) -> R {
-+    let Some(slot) = GOROUTINE_LOCAL.get() else {
-+        return THREAD_SCOPES.with(|scopes| f(&mut scopes.borrow_mut()));
-+    };
-+    let mut f = Some(f);
-+    let mut out = None;
-+    (slot.with)(&mut |boxed| {
-+        let scopes = boxed
-+            .get_or_insert_with(|| Box::new(SyncScopes::default()))
-+            .downcast_mut::<SyncScopes>()
-+            .expect("the client's goroutine slot holds its scopes");
-+        out = Some((f.take().expect("the slot runs the closure once"))(scopes));
-+    });
-+    out.expect("the embedder's slot ran the closure")
++/// [`TaskLocal::try_with`] outside any scope of the value.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct AccessError;
++
++static NEXT_TASK_LOCAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// The client's [`TaskLocal`] cells of one goroutine (or thread), each boxed
++/// so it stays in place for the goroutine's life.
++#[derive(Default)]
++struct TaskLocalCells(Vec<Option<Box<dyn std::any::Any>>>);
++
++std::thread_local! {
++    static THREAD_CELLS: std::cell::RefCell<TaskLocalCells> = std::cell::RefCell::new(TaskLocalCells::default());
++}
++
++impl<T: 'static> TaskLocal<T> {
++    pub(crate) const fn new() -> Self {
++        Self { index: OnceLock::new(), _value: std::marker::PhantomData }
++    }
++
++    /// Runs `f` on the calling goroutine's (else thread's) cell of this value.
++    fn with_cell<R>(&'static self, f: impl FnOnce(&std::cell::RefCell<Option<T>>) -> R) -> R {
++        let index = *self
++            .index
++            .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
++        let mut cell: *const std::cell::RefCell<Option<T>> = std::ptr::null();
++        let mut find = |cells: &mut TaskLocalCells| {
++            if cells.0.len() <= index {
++                cells.0.resize_with(index + 1, || None);
++            }
++            let boxed = cells.0[index].get_or_insert_with(|| Box::new(std::cell::RefCell::new(None::<T>)));
++            cell = boxed
++                .downcast_ref::<std::cell::RefCell<Option<T>>>()
++                .expect("a task-local's cell holds its type");
++        };
++        match GOROUTINE_LOCAL.get() {
++            Some(slot) => (slot.with)(&mut |boxed| {
++                find(
++                    boxed
++                        .get_or_insert_with(|| Box::new(TaskLocalCells::default()))
++                        .downcast_mut::<TaskLocalCells>()
++                        .expect("the client's goroutine slot holds its task-locals"),
++                )
++            }),
++            None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
++        }
++        // SAFETY: the cell is boxed in the calling goroutine's (or thread's)
++        // cells, which only grow and live as long as it does; `f` runs on
++        // that goroutine (a park keeps its cells), and the slot's own borrow
++        // ended above, so `f` may reach other task-locals.
++        f(unsafe { &*cell })
++    }
++
++    /// `tokio::task::LocalKey::try_with`.
++    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
++        self.with_cell(|cell| match cell.try_borrow() {
++            Ok(value) => value.as_ref().map(f).ok_or(AccessError),
++            Err(_) => Err(AccessError),
++        })
++    }
++
++    /// `tokio::task::LocalKey::sync_scope`: `run` sees `value`, also while
++    /// its goroutine parks.
++    pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
++        self.with_cell(|cell| {
++            let previous = enter(cell, Some(value));
++            let _restore = Restore { cell, previous };
++            run()
++        })
++    }
++
++    /// `tokio::task::LocalKey::scope`: `future` sees `value` on each poll.
++    pub(crate) fn scope<F: Future>(&'static self, value: T, future: F) -> TaskLocalFuture<T, F> {
++        TaskLocalFuture { key: self, slot: Some(value), future: Some(future) }
++    }
++}
++
++fn enter<T>(cell: &std::cell::RefCell<Option<T>>, value: Option<T>) -> Option<T> {
++    std::mem::replace(
++        &mut *cell
++            .try_borrow_mut()
++            .expect("cannot enter a task-local scope while the task-local storage is borrowed"),
++        value,
++    )
++}
++
++/// Puts a scope's previous value back, also when the scoped code panics.
++struct Restore<'a, T> {
++    cell: &'a std::cell::RefCell<Option<T>>,
++    previous: Option<T>,
++}
++
++impl<T> Drop for Restore<'_, T> {
++    fn drop(&mut self) {
++        *self.cell.borrow_mut() = self.previous.take();
++    }
++}
++
++/// [`TaskLocal::scope`]'s future: the value is the goroutine's (or
++/// thread's) while `future` is polled, and while it is dropped.
++#[pin_project::pin_project(PinnedDrop)]
++pub(crate) struct TaskLocalFuture<T: 'static, F> {
++    key: &'static TaskLocal<T>,
++    slot: Option<T>,
++    #[pin]
++    future: Option<F>,
++}
++
++impl<T: 'static, F: Future> Future for TaskLocalFuture<T, F> {
++    type Output = F::Output;
++
++    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
++        let this = self.project();
++        let (key, slot, mut future) = (*this.key, this.slot, this.future);
++        key.with_cell(|cell| {
++            let previous = enter(cell, slot.take());
++            let mut restore = Restore { cell, previous };
++            let poll = future
++                .as_mut()
++                .as_pin_mut()
++                .expect("`TaskLocalFuture` polled after completion")
++                .poll(cx);
++            if poll.is_ready() {
++                future.set(None);
++            }
++            // Leave the scope: the value goes back to the future.
++            *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
++            std::mem::forget(restore);
++            poll
++        })
++    }
++}
++
++#[pin_project::pinned_drop]
++impl<T: 'static, F> PinnedDrop for TaskLocalFuture<T, F> {
++    fn drop(self: Pin<&mut Self>) {
++        let this = self.project();
++        if this.future.is_none() {
++            return;
++        }
++        let (key, slot, mut future) = (*this.key, this.slot, this.future);
++        // tokio drops an unfinished future inside its scope.
++        key.with_cell(|cell| {
++            let Ok(mut current) = cell.try_borrow_mut() else {
++                future.set(None);
++                return;
++            };
++            let previous = std::mem::replace(&mut *current, slot.take());
++            drop(current);
++            let _restore = Restore { cell, previous };
++            future.set(None);
++        });
++    }
 +}
 +
 +/// Go's blocking wait on a leaf future (a batch reply, a timer, a PD load)
@@ -1207,7 +1350,7 @@ index 5be9b58..0112a9d 100644
      }
  }
  
-@@ -72,13 +534,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +664,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -1242,7 +1385,7 @@ index 5be9b58..0112a9d 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +581,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +711,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -1252,7 +1395,7 @@ index 5be9b58..0112a9d 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -122,7 +604,7 @@ pub(crate) struct LocalExecutor;
+@@ -122,7 +734,7 @@ pub(crate) struct LocalExecutor;
  impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
      fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
          if let Err(future) = go_local(future) {
@@ -1261,7 +1404,7 @@ index 5be9b58..0112a9d 100644
          }
      }
  }
-@@ -143,33 +625,111 @@ impl LocalGoroutine {
+@@ -143,33 +755,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -1285,8 +1428,10 @@ index 5be9b58..0112a9d 100644
 +    shared: std::sync::Arc<GroupShared<T>>,
 +    /// Goroutines started and not yet collected.
 +    pending: usize,
-+}
-+
+ }
+ 
+-impl<T> Future for Goroutine<T> {
+-    type Output = Option<T>;
 +struct GroupShared<T> {
 +    aborted: std::sync::atomic::AtomicBool,
 +    state: std::sync::Mutex<GroupState<T>>,
@@ -1300,17 +1445,15 @@ index 5be9b58..0112a9d 100644
 +    /// Each running goroutine's waker, by its index, for an abort to wake it
 +    /// (it then ends at once, dropping its work, as `Abortable` did).
 +    running: Vec<Option<std::task::Waker>>,
- }
++}
  
--impl<T> Future for Goroutine<T> {
--    type Output = Option<T>;
+-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+-        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
 +impl<T> GroupShared<T> {
 +    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
 +        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
- 
--    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
--        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
++
 +    fn is_aborted(&self) -> bool {
 +        self.aborted.load(std::sync::atomic::Ordering::Acquire)
 +    }
@@ -1388,7 +1531,7 @@ index 5be9b58..0112a9d 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +740,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +870,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -1439,7 +1582,7 @@ index 5be9b58..0112a9d 100644
              }
          }
      }
-@@ -198,9 +786,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +916,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -1474,7 +1617,7 @@ index 5be9b58..0112a9d 100644
          }
      }
  
-@@ -208,11 +818,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +948,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -1489,7 +1632,7 @@ index 5be9b58..0112a9d 100644
              }
          }
      }
-@@ -220,9 +828,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +958,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -1502,7 +1645,7 @@ index 5be9b58..0112a9d 100644
              }
          }
      }
-@@ -233,6 +841,8 @@ mod tests {
+@@ -233,6 +971,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -9837,38 +9980,77 @@ index 4f61474..83c21f5 100644
  }
  
 diff --git a/src/trace.rs b/src/trace.rs
-index cb287c3..38512e4 100644
+index cb287c3..7f8a0a3 100644
 --- a/src/trace.rs
 +++ b/src/trace.rs
-@@ -1214,15 +1214,43 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
+@@ -162,9 +162,7 @@ pub struct ExecutionDetailTiming {
+ /// the physical RPC start instant; the tree supplies source-exact offsets.
+ pub type ExecutionDetailsTraceHandler = Arc<dyn Fn(Instant, &ExecutionDetailSpan) + Send + Sync>;
+ 
+-tokio::task_local! {
+-    static EXECUTION_DETAILS_TRACE_HANDLER: ExecutionDetailsTraceHandler;
+-}
++static EXECUTION_DETAILS_TRACE_HANDLER: crate::go::TaskLocal<ExecutionDetailsTraceHandler> = crate::go::TaskLocal::new();
+ 
+ /// Enable TiKV execution-detail tracing for one asynchronous operation.
+ ///
+@@ -356,12 +354,10 @@ impl ClientSpanScope {
+     }
+ }
+ 
+-tokio::task_local! {
+-    static CLIENT_SPAN_SCOPE: ClientSpanScope;
+-    static SEND_REQ_SPAN: SendReqSpan;
+-    static ASYNC_FIRST_SEND: Arc<AtomicBool>;
+-    static RPC_SEND_ASYNC: bool;
+-}
++static CLIENT_SPAN_SCOPE: crate::go::TaskLocal<ClientSpanScope> = crate::go::TaskLocal::new();
++static SEND_REQ_SPAN: crate::go::TaskLocal<SendReqSpan> = crate::go::TaskLocal::new();
++static ASYNC_FIRST_SEND: crate::go::TaskLocal<Arc<AtomicBool>> = crate::go::TaskLocal::new();
++static RPC_SEND_ASYNC: crate::go::TaskLocal<bool> = crate::go::TaskLocal::new();
+ 
+ /// Span ids are unique per process; zero is never allocated.
+ static NEXT_CLIENT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
+@@ -662,7 +658,7 @@ struct Traced<F, S, T: 'static, G> {
+     // Dropped first, as the awaited future of the wrapper's `async fn` was.
+     #[pin]
+     future: Option<F>,
+-    key: &'static tokio::task::LocalKey<T>,
++    key: &'static crate::go::TaskLocal<T>,
+     setup: Option<S>,
+     scope: Option<T>,
+     guard: Option<G>,
+@@ -675,7 +671,7 @@ where
+     T: Clone + 'static,
+     G: TracedGuard,
+ {
+-    fn new(key: &'static tokio::task::LocalKey<T>, setup: S, future: F) -> Self {
++    fn new(key: &'static crate::go::TaskLocal<T>, setup: S, future: F) -> Self {
+         Self {
+             future: Some(future),
+             key,
+@@ -1190,10 +1186,8 @@ lazy_static! {
+         arc_swap::ArcSwap::from_pointee(Arc::new(no_op_grpc_trace_injector));
+ }
+ 
+-tokio::task_local! {
+-    static GRPC_OPEN_TRACING_ENABLED: bool;
+-    static ACTIVE_TRACE_CONTEXT: TraceContext;
+-}
++static GRPC_OPEN_TRACING_ENABLED: crate::go::TaskLocal<bool> = crate::go::TaskLocal::new();
++static ACTIVE_TRACE_CONTEXT: crate::go::TaskLocal<TraceContext> = crate::go::TaskLocal::new();
+ 
+ /// Run an asynchronous client operation with an active trace context.
+ ///
+@@ -1214,21 +1208,29 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
      ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
  }
  
 +/// [`with_trace_context`] for the synchronous client-go stack: `run` and
 +/// everything it calls see `context`, also while the goroutine parks on a
-+/// future, as Go's `ctx` travels with the call. The value is the goroutine's
-+/// ([`crate::go::GoroutineLocalSlot`]), so the worker's other goroutines never
-+/// see it; an async scope inside (a future `run` waits for) takes
-+/// precedence. Inside an async scope, where that scope would win, it is the
-+/// thread-scoped [`with_trace_context_sync`].
++/// future, as Go's `ctx` travels with the call ([`crate::go::TaskLocal`]).
 +pub fn with_trace_context_blocking<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
-+    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
-+        return ACTIVE_TRACE_CONTEXT.sync_scope(context, run);
-+    }
-+    struct Restore(Option<TraceContext>);
-+    impl Drop for Restore {
-+        fn drop(&mut self) {
-+            let previous = self.0.take();
-+            crate::go::with_sync_scopes(|scopes| scopes.trace = previous);
-+        }
-+    }
-+    let _restore = Restore(crate::go::with_sync_scopes(|scopes| scopes.trace.replace(context)));
-+    run()
-+}
-+
-+/// The goroutine's [`with_trace_context_blocking`] context, if any.
-+fn blocking_trace_context() -> Option<TraceContext> {
-+    crate::go::with_sync_scopes(|scopes| scopes.trace.clone())
++    ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
 +}
 +
  /// Scope a future spawned for one shard of a request to the spawning task's
@@ -9887,40 +10069,36 @@ index cb287c3..38512e4 100644
  }
  
  #[pin_project::pin_project(project = InheritedShardProj)]
-@@ -1304,16 +1332,19 @@ where
- 
- /// Look at the active trace context without cloning it.
- pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
--    ACTIVE_TRACE_CONTEXT.try_with(read).ok()
-+    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
-+        return ACTIVE_TRACE_CONTEXT.try_with(read).ok();
-+    }
-+    blocking_trace_context().map(|context| read(&context))
+ pub(crate) enum InheritedShardFuture<F: Future> {
+     Direct(#[pin] F),
+-    TraceOnly(#[pin] tokio::task::futures::TaskLocalFuture<TraceContext, F>),
++    TraceOnly(#[pin] crate::go::TaskLocalFuture<TraceContext, F>),
+     Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
  }
  
- /// The active non-empty trace context scoped to the running task, or `None`.
- #[inline]
- pub fn current_active_trace_context() -> Option<TraceContext> {
--    ACTIVE_TRACE_CONTEXT
--        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
--        .ok()
--        .flatten()
-+    match ACTIVE_TRACE_CONTEXT.try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone())) {
-+        Ok(context) => context,
-+        Err(_) => blocking_trace_context().filter(|context| !context.is_empty()),
-+    }
- }
- 
- /// The trace context the running task is scoped to (client-go's `ctx`), or an
-@@ -1321,6 +1352,8 @@ pub fn current_active_trace_context() -> Option<TraceContext> {
+@@ -1321,6 +1323,7 @@ pub fn current_active_trace_context() -> Option<TraceContext> {
  pub fn current_trace_context() -> TraceContext {
      ACTIVE_TRACE_CONTEXT
          .try_with(TraceContext::clone)
 +        .ok()
-+        .or_else(blocking_trace_context)
          .unwrap_or_default()
  }
  
+diff --git a/src/traffic.rs b/src/traffic.rs
+index ad672e1..527afeb 100644
+--- a/src/traffic.rs
++++ b/src/traffic.rs
+@@ -76,9 +76,7 @@ impl NetworkTrafficDetails {
+     }
+ }
+ 
+-tokio::task_local! {
+-    static NETWORK_TRAFFIC_DETAILS: Arc<NetworkTrafficDetails>;
+-}
++static NETWORK_TRAFFIC_DETAILS: crate::go::TaskLocal<Arc<NetworkTrafficDetails>> = crate::go::TaskLocal::new();
+ 
+ /// Collect network details from all physical RPCs awaited by `future`.
+ pub async fn with_network_traffic_details<F>(
 diff --git a/src/transaction/buffer.rs b/src/transaction/buffer.rs
 index 9bc56ed..3bbe586 100644
 --- a/src/transaction/buffer.rs
@@ -17718,6 +17896,21 @@ index dacf206..d0d71f8 100644
          let target = wrap_with_domain(target, &self.dns_domain)?;
          let (host, port) = split_host_port(&target)?;
          let port = port.parse::<u16>().map_err(|error| {
+diff --git a/src/util/execdetails.rs b/src/util/execdetails.rs
+index e155710..e5df9d4 100644
+--- a/src/util/execdetails.rs
++++ b/src/util/execdetails.rs
+@@ -134,9 +134,7 @@ impl ExecDetails {
+     }
+ }
+ 
+-tokio::task_local! {
+-    static CURRENT_EXEC_DETAILS: Arc<ExecDetails>;
+-}
++static CURRENT_EXEC_DETAILS: crate::go::TaskLocal<Arc<ExecDetails>> = crate::go::TaskLocal::new();
+ 
+ pub async fn with_exec_details<F>(details: Arc<ExecDetails>, future: F) -> F::Output
+ where
 diff --git a/src/util/failpoint.rs b/src/util/failpoint.rs
 index 6be90d5..a07a9f8 100644
 --- a/src/util/failpoint.rs
