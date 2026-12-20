@@ -207,7 +207,7 @@ impl ClientSocket {
     pub(crate) fn wait_readable(
         &self,
         deadline: Option<std::time::Instant>,
-        interrupt: &tokio::sync::Notify,
+        interrupt: &tidb_goruntime::notify::Notify,
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {

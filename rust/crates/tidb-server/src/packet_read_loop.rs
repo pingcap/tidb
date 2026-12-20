@@ -24,8 +24,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tidb_goruntime::proc::block_on;
-use tokio::sync::mpsc::{self, error::TryRecvError};
+use tidb_goruntime::chan::{self, Receiver, Sender, TryRecvError};
 
 use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader};
 
@@ -70,8 +69,8 @@ impl Reader {
 
 /// Go `packetReadLoop`.
 struct PacketReadLoop {
-    requests: mpsc::Sender<()>,
-    results: mpsc::Receiver<PacketReadResult>,
+    requests: Sender<()>,
+    results: Receiver<PacketReadResult>,
     /// Go `wakeMu`: orders a requester's wakeup before decoding starts.
     wake: Arc<Mutex<()>>,
     thread: Option<Reader>,
@@ -98,8 +97,8 @@ impl PacketIo {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let decoder = Arc::new(Mutex::new(decoder));
         let read_timeout = Arc::new(Mutex::new(None));
-        let (requests, mut request_rx) = mpsc::channel(1);
-        let (result_tx, results) = mpsc::channel(1);
+        let (requests, request_rx) = chan::bounded(1);
+        let (result_tx, results) = chan::bounded(1);
         let wake = Arc::new(Mutex::new(()));
         state.mark_started();
         let reader = {
@@ -108,7 +107,7 @@ impl PacketIo {
             let state = Arc::clone(&state);
             let wake = Arc::clone(&wake);
             move || {
-                run_read_loop(&conn, &decoder, &read_timeout, &mut request_rx, &result_tx, &wake, &state);
+                run_read_loop(&conn, &decoder, &read_timeout, &request_rx, &result_tx, &wake, &state);
                 // Go `defer conn.alive.Store(0)`.
                 state.mark_gone();
             }
@@ -152,7 +151,7 @@ impl PacketIo {
             // already holds the next packet.
             let _ = self.state.set_read_deadline(Some(Instant::now()));
         }
-        block_on(read_loop.results.recv()).unwrap_or_else(|| Err(closed()))
+        read_loop.results.recv().unwrap_or_else(|_| Err(closed()))
     }
 
     /// Go `SetReadTimeout`: every packet read waits at most `timeout`.
@@ -199,8 +198,8 @@ fn run_read_loop(
     conn: &Mutex<BufferedReadConn>,
     decoder: &Mutex<PacketIoReader<SharedReadConn>>,
     read_timeout: &Mutex<Option<Duration>>,
-    requests: &mut mpsc::Receiver<()>,
-    results: &mpsc::Sender<PacketReadResult>,
+    requests: &Receiver<()>,
+    results: &Sender<PacketReadResult>,
     wake: &Mutex<()>,
     state: &ReadConnState,
 ) {
@@ -208,14 +207,14 @@ fn run_read_loop(
     let _ = state.set_read_deadline(None);
     while wait_for_read_request(conn, requests, state) {
         let result = handle_read_request(decoder, read_timeout, wake, state);
-        if block_on(results.send(result)).is_err() {
+        if results.send(result).is_err() {
             return;
         }
     }
 }
 
 /// Go `waitForReadRequest`: reads ahead while no request is queued.
-fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mut mpsc::Receiver<()>, state: &ReadConnState) -> bool {
+fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &Receiver<()>, state: &ReadConnState) -> bool {
     let mut prefetch_stopped = false;
     loop {
         // Prioritize queued requests over idle prefetch and shutdown.
@@ -238,7 +237,7 @@ fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mut mpsc::Re
                 continue;
             }
         }
-        return block_on(requests.recv()).is_some();
+        return requests.recv().is_ok();
     }
 }
 

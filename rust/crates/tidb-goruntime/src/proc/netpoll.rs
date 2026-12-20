@@ -403,7 +403,7 @@ impl Fd {
         &self,
         interest: Interest,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
+        interrupt: Option<&crate::notify::Notify>,
         io: impl FnMut() -> io::Result<R>,
     ) -> io::Result<R> {
         self.wait(interest, deadline, interrupt, io, |_| false)
@@ -413,7 +413,7 @@ impl Fd {
     pub fn wait_read(
         &self,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
+        interrupt: Option<&crate::notify::Notify>,
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {
@@ -426,7 +426,7 @@ impl Fd {
         &self,
         interest: Interest,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
+        interrupt: Option<&crate::notify::Notify>,
         mut io: impl FnMut() -> io::Result<R>,
         drained: impl Fn(&R) -> bool,
     ) -> io::Result<R> {

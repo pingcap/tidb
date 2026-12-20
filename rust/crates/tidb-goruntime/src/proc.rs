@@ -3900,7 +3900,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
-        let interrupt = Arc::new(tokio::sync::Notify::new());
+        let interrupt = Arc::new(crate::notify::Notify::new());
         let notify = Arc::clone(&interrupt);
         let waiter = spawn(STACK, move || {
             let fd = Fd::new(server.as_raw_fd());

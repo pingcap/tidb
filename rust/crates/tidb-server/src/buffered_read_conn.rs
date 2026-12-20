@@ -58,7 +58,7 @@ pub(crate) struct ReadConnState {
     /// The reader is a goroutine: it waits on its worker's reactor and is
     /// woken through `interrupt`, not the wake socket.
     goroutine: bool,
-    interrupt: tokio::sync::Notify,
+    interrupt: tidb_goruntime::notify::Notify,
 }
 
 /// Go `deadline`, and the deadline a reader blocked in `poll` waits for.
@@ -243,7 +243,7 @@ impl BufferedReadConn {
                 deadline: Mutex::new(Deadline::default()),
                 wake: poke,
                 goroutine,
-                interrupt: tokio::sync::Notify::new(),
+                interrupt: tidb_goruntime::notify::Notify::new(),
             }),
         })
     }
