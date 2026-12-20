@@ -16,6 +16,7 @@ tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-metaservice = { path = "../tidb-metaservice" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-go-http = { path = "../tidb-go-http" }
 tidb-grpc-transport = { path = "../tidb-grpc-transport" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }

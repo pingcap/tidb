@@ -66,28 +66,24 @@ blocks its OS thread) is in the Decision Log and gated by
 3. No tokio runtime in a SQL server (Go has one runtime). Measured
    2026-12-20 on a fresh playground (1 PD, 1 TiKV) with `sample <pid>`,
    counting threads with a `tokio::runtime` frame: 40 at idle before this
-   milestone, 17 after the etcd step. Done: hot-path tokio mpsc/Notify
+   milestone, 17 after the etcd step, 2 after the HTTP step (the
+   goroutine runtime's own `tidb-background` runtime; idle server on a
+   fresh playground, 2026-12-20). Done: hot-path tokio mpsc/Notify
    (7ce87d9961), the HTTP/2 driver as `tidb-grpc-transport` (078257c83f),
    etcd on goroutines over generated stubs (5d9bed9117), TopSQL sink on
    goroutines, autoid and diagnostics runtimes started on first use
-   (1ea7920d8d). Remaining at idle:
-   - `reqwest-internal-sync-runtime` (2): the cached internal HTTP client
-     (`tidb-store-driver-txn/src/cluster_http.rs`, Go
-     `util.InternalHTTPClient`), used at idle (PD HTTP API: TiFlash replica
-     poll and others; 13 call sites). Needs a goroutine HTTP/1.1 client
-     (hyper client conn over `proc::TcpStream`, goroutine timers, Go's
-     `ProxyFromEnvironment`) with the subset of reqwest's blocking API the
-     callers use (get/post/delete, header, body/json, timeout, send; status,
-     headers, text, bytes).
-   - `tidb-status` (1): the status listener (hyper server + tonic routes,
-     `tidb-server/src/status_transport.rs`) needs a goroutine listener,
-     hyper executor and timer.
-   - `tidb-background` (2): DNS and TLS-file reads at dial time and the
-     tikv-client task runtime (`go::set_task_runtime`).
-   - two default-named `tokio-rt-worker` threads from a dependency; lldb
-     could not resolve symbols in the gate binary to find the builder.
-   Done when `sample` of an idle server on a playground shows no thread with
-   a `tokio::runtime` frame.
+   (1ea7920d8d); then `tidb-go-http` (Go's net/http client on goroutines)
+   for the internal HTTP client, PD's HTTP API and the endpoint check; the
+   status listener (HTTP + gRPC) on goroutines with hyper hooks
+   (`tidb_go_http::rt`); host lookup (`proc::lookup_host`) and TLS file
+   reads without the background runtime; the client's task runtime started
+   on first use.
+   Remaining: `tidb-background` (2 threads) is the store runtime that
+   `TikvStore::runtime()` hands to every synchronous transaction
+   (`SyncTransaction`), the GC worker, log backup, resource-group control
+   and batch coprocessor tasks, for plain-thread callers. It goes once
+   those callers are goroutines (milestone 4) and the plumbing passes no
+   runtime.
 4. The other ~167 OS threads at idle are background loops (`etcd-watch`
    callers, `mvservice-task`, `stats-sync-load`, `ttl-worker`, owner
    campaign and lease, dxf scheduler loops, ...) that Go runs as goroutines.

@@ -224,20 +224,21 @@ use tidb_go_net::join_host_port_str;
 ///
 /// # Errors
 /// The TLS files cannot be read.
-pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<reqwest::blocking::Client> {
-    let mut builder = reqwest::blocking::Client::builder().no_proxy();
+pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<tidb_go_http::Client> {
+    let mut builder = tidb_go_http::ClientBuilder::new();
     if security.is_tls_enabled() {
         let ca = std::fs::read(security.ca_path()).map_err(|e| errors::errorf(e.to_string()))?;
-        let cert = reqwest::Certificate::from_pem(&ca).map_err(|e| errors::errorf(e.to_string()))?;
-        builder = builder.add_root_certificate(cert);
-        if !security.cert_path().is_empty() {
-            let mut pem = std::fs::read(security.cert_path()).map_err(|e| errors::errorf(e.to_string()))?;
-            pem.extend(std::fs::read(security.key_path()).map_err(|e| errors::errorf(e.to_string()))?);
-            let identity = reqwest::Identity::from_pem(&pem).map_err(|e| errors::errorf(e.to_string()))?;
-            builder = builder.identity(identity);
-        }
+        let identity = if security.cert_path().is_empty() {
+            None
+        } else {
+            Some((
+                std::fs::read(security.cert_path()).map_err(|e| errors::errorf(e.to_string()))?,
+                std::fs::read(security.key_path()).map_err(|e| errors::errorf(e.to_string()))?,
+            ))
+        };
+        builder = builder.cluster_tls(ca, identity);
     }
-    builder.build().map_err(|e| errors::errorf(e.to_string()))
+    builder.build().map_err(errors::errorf)
 }
 
 /// Go `util.GetConfigFromTiKVStores`: `f` over each up store's `/config`
@@ -248,9 +249,9 @@ pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<req
 pub fn get_config_from_tikv_stores(
     ctx: &Context,
     stores: &[metapb::Store],
-    cli: &reqwest::blocking::Client,
+    cli: &tidb_go_http::Client,
     http_prefix: &str,
-    f: &mut dyn FnMut(reqwest::blocking::Response) -> Result<()>,
+    f: &mut dyn FnMut(tidb_go_http::Response) -> Result<()>,
 ) -> Result<()> {
     for store in stores {
         if store.state != metapb::StoreState::Up as i32 {
@@ -277,12 +278,12 @@ pub fn get_config_from_tikv_stores(
 pub fn get_config_bytes_from_tikv_stores(
     ctx: &Context,
     stores: &[metapb::Store],
-    cli: &reqwest::blocking::Client,
+    cli: &tidb_go_http::Client,
     http_prefix: &str,
     collect: &mut dyn FnMut(Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     get_config_from_tikv_stores(ctx, stores, cli, http_prefix, &mut |resp| {
-        if resp.status() != reqwest::StatusCode::OK {
+        if resp.status() != tidb_go_http::StatusCode::OK {
             return Err(errors::errorf(format!(
                 "request {} failed: {}",
                 resp.url(),
@@ -295,7 +296,7 @@ pub fn get_config_bytes_from_tikv_stores(
 }
 
 /// Go `http.Response.Status`: `"404 Not Found"`.
-fn go_http_status(s: reqwest::StatusCode) -> String {
+fn go_http_status(s: tidb_go_http::StatusCode) -> String {
     format!("{} {}", s.as_u16(), s.canonical_reason().unwrap_or(""))
 }
 
@@ -472,7 +473,7 @@ impl Mgr {
 
     /// Go `ProcessTiKVConfigs`: the region merge size and import threads
     /// from TiKV's config, for the settings the user did not set.
-    pub fn process_tikv_configs(&self, ctx: &Context, cfg: &mut KvConfig, client: &reqwest::blocking::Client) {
+    pub fn process_tikv_configs(&self, ctx: &Context, cfg: &mut KvConfig, client: &tidb_go_http::Client) {
         let mut merge_size = cfg.merge_region_size;
         let mut merge_keys = cfg.merge_region_key_count;
         let mut import = cfg.import_goroutines;
@@ -515,7 +516,7 @@ impl Mgr {
     ///
     /// # Errors
     /// A request or parse error.
-    pub fn is_log_backup_enabled(&self, ctx: &Context, client: &reqwest::blocking::Client) -> Result<bool> {
+    pub fn is_log_backup_enabled(&self, ctx: &Context, client: &tidb_go_http::Client) -> Result<bool> {
         let mut enabled = true;
         self.get_config_from_tikv(ctx, client, &mut |resp| {
             let bytes = resp.bytes().map_err(|e| errors::errorf(e.to_string()))?;
@@ -536,8 +537,8 @@ impl Mgr {
     pub fn get_config_from_tikv(
         &self,
         ctx: &Context,
-        client: &reqwest::blocking::Client,
-        f: &mut dyn FnMut(reqwest::blocking::Response) -> Result<()>,
+        client: &tidb_go_http::Client,
+        f: &mut dyn FnMut(tidb_go_http::Response) -> Result<()>,
     ) -> Result<()> {
         let stores = get_all_tikv_stores_with_retry(ctx, self.get_pd_client().as_ref(), StoreBehavior::SkipTiFlash)?;
         get_config_from_tikv_stores(ctx, &stores, client, self.http_prefix(), f)
@@ -550,7 +551,7 @@ impl Mgr {
     pub fn get_config_bytes_from_tikv(
         &self,
         ctx: &Context,
-        client: &reqwest::blocking::Client,
+        client: &tidb_go_http::Client,
         collect: &mut dyn FnMut(Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let stores = get_all_tikv_stores_with_retry(ctx, self.get_pd_client().as_ref(), StoreBehavior::SkipTiFlash)?;

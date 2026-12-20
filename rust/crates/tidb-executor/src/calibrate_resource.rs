@@ -475,7 +475,7 @@ fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
         .get(url)
         .send()
         .map_err(|error| error.to_string())?;
-    if response.status() != reqwest::StatusCode::OK {
+    if response.status() != tidb_go_http::StatusCode::OK {
         return Ok(MetricsResponse::Status(response.status().to_string()));
     }
     response.text().map(MetricsResponse::Ok).map_err(|error| error.to_string())

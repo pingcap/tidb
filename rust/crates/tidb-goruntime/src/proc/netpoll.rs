@@ -460,6 +460,26 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
+    /// An accepted (or otherwise connected) socket, made nonblocking and
+    /// registered with the shared poller (Go `netFD` after `accept`).
+    pub fn from_std(socket: std::net::TcpStream) -> io::Result<Self> {
+        super::workers();
+        socket.set_nonblocking(true)?;
+        let registration = Registration::new(socket.as_raw_fd())?;
+        socket.set_nodelay(true)?;
+        Ok(Self {
+            registration,
+            socket,
+            reader: None,
+            writer: None,
+        })
+    }
+
+    /// The peer's address.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.peer_addr()
+    }
+
     /// Start a nonblocking connection and wait for completion on this worker's selector.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
         // The first dial can come from outside the goroutine scheduler.

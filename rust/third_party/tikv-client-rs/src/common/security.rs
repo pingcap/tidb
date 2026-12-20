@@ -86,13 +86,13 @@ impl SecurityManager {
         })
     }
 
-    pub(crate) fn tls_configured(&self) -> bool {
+    pub fn tls_configured(&self) -> bool {
         self.ca_path.is_some()
     }
 
     /// The CA, certificate and private-key PEM paths, for HTTP clients that
     /// build their own TLS connector from the same configuration.
-    pub(crate) fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
+    pub fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
         (
             self.ca_path.as_deref(),
             self.cert_path.as_deref(),
@@ -319,11 +319,7 @@ impl SecurityManager {
         let cert_path = self.cert_path.clone();
         let key_path = self.key_path.clone();
 
-        let runtime = match crate::go::transport::shared() {
-            Some(transport) => (transport.background)()?,
-            None => tokio::runtime::Handle::current(),
-        };
-        let materials = runtime.spawn_blocking(move || -> Result<_> {
+        let read = move || -> Result<_> {
             let identity = match (cert_path, key_path) {
                 (Some(cert), Some(key)) => Some((
                     load_pem_file("certificate", &cert)?,
@@ -332,9 +328,14 @@ impl SecurityManager {
                 _ => None,
             };
             Ok((load_pem_file("ca", &ca_path)?, identity))
-        })
-        .await??;
-        Ok(materials)
+        };
+        // An embedder's goroutine reads the files in place, as Go's
+        // `ToTLSConfig` does; the standalone client keeps them off its
+        // runtime's workers.
+        if crate::go::transport::shared().is_some() {
+            return read();
+        }
+        tokio::runtime::Handle::current().spawn_blocking(read).await?
     }
 
     async fn default_channel(

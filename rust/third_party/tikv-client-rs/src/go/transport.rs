@@ -43,8 +43,6 @@ pub struct Transport {
     /// (`grpcutil.GetClientConn`).
     pub connect_lazy: fn(Settings) -> Channel,
     pub spawn: fn(Job),
-    /// Only for blocking file reads when loading a TLS identity.
-    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
     pub sleep: fn(Duration) -> Job,
 }
 

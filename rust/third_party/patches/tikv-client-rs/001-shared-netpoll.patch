@@ -450,7 +450,7 @@ index e75d2c7..c2e096d 100644
      use std::sync::atomic::{AtomicU32, Ordering};
      use std::time::Duration;
 diff --git a/src/common/security.rs b/src/common/security.rs
-index 9c053f1..1a83719 100644
+index 9c053f1..0502478 100644
 --- a/src/common/security.rs
 +++ b/src/common/security.rs
 @@ -7,14 +7,19 @@ use std::path::PathBuf;
@@ -474,6 +474,22 @@ index 9c053f1..1a83719 100644
  lazy_static::lazy_static! {
      static ref SCHEME_REG: Regex = Regex::new(r"^\s*(https?://)").unwrap();
  }
+@@ -81,13 +86,13 @@ impl SecurityManager {
+         })
+     }
+ 
+-    pub(crate) fn tls_configured(&self) -> bool {
++    pub fn tls_configured(&self) -> bool {
+         self.ca_path.is_some()
+     }
+ 
+     /// The CA, certificate and private-key PEM paths, for HTTP clients that
+     /// build their own TLS connector from the same configuration.
+-    pub(crate) fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
++    pub fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
+         (
+             self.ca_path.as_deref(),
+             self.cert_path.as_deref(),
 @@ -95,6 +100,22 @@ impl SecurityManager {
          )
      }
@@ -551,20 +567,34 @@ index 9c053f1..1a83719 100644
      }
  
      /// Build the same verified transport settings without initiating I/O.
-@@ -262,7 +319,11 @@ impl SecurityManager {
+@@ -262,7 +319,7 @@ impl SecurityManager {
          let cert_path = self.cert_path.clone();
          let key_path = self.key_path.clone();
  
 -        let materials = tokio::task::spawn_blocking(move || -> Result<_> {
-+        let runtime = match crate::go::transport::shared() {
-+            Some(transport) => (transport.background)()?,
-+            None => tokio::runtime::Handle::current(),
-+        };
-+        let materials = runtime.spawn_blocking(move || -> Result<_> {
++        let read = move || -> Result<_> {
              let identity = match (cert_path, key_path) {
                  (Some(cert), Some(key)) => Some((
                      load_pem_file("certificate", &cert)?,
-@@ -302,7 +363,7 @@ impl SecurityManager {
+@@ -271,9 +328,14 @@ impl SecurityManager {
+                 _ => None,
+             };
+             Ok((load_pem_file("ca", &ca_path)?, identity))
+-        })
+-        .await??;
+-        Ok(materials)
++        };
++        // An embedder's goroutine reads the files in place, as Go's
++        // `ToTLSConfig` does; the standalone client keeps them off its
++        // runtime's workers.
++        if crate::go::transport::shared().is_some() {
++            return read();
++        }
++        tokio::runtime::Handle::current().spawn_blocking(read).await?
+     }
+ 
+     async fn default_channel(
+@@ -302,7 +364,7 @@ impl SecurityManager {
          initial_stream_window_size: Option<u32>,
          initial_connection_window_size: Option<u32>,
      ) -> Result<Endpoint> {
@@ -574,7 +604,7 @@ index 9c053f1..1a83719 100644
              .http2_keep_alive_interval(keepalive_time)
              .keep_alive_timeout(keepalive_timeout)
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..2a0841b 100644
+index 5be9b58..b6e647a 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -596,29 +626,33 @@ index 5be9b58..2a0841b 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -54,14 +54,376 @@ fn spawner() -> Option<&'static Spawner> {
+@@ -54,14 +54,380 @@ fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
  
++static TASK_RUNTIME_SOURCE: OnceLock<fn() -> tokio::runtime::Handle> = OnceLock::new();
 +static TASK_RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 +
 +/// Names the runtime that hosts what the client starts or drives for a
-+/// caller with no current runtime (an embedder's goroutine, which polls the
-+/// client's futures in place): its spawned tasks, and the few operations
-+/// that need tokio's reactor ([`in_task_runtime`]). The first call wins.
-+pub fn set_task_runtime(handle: tokio::runtime::Handle) {
-+    let _ = TASK_RUNTIME.set(handle);
++/// caller with no current runtime and no goroutine (a plain thread): its
++/// spawned tasks, and the few operations that need tokio's reactor
++/// ([`in_task_runtime`]). `source` runs on the first such use, so an
++/// embedder whose callers never need it never starts it. The first call
++/// wins.
++pub fn set_task_runtime(source: fn() -> tokio::runtime::Handle) {
++    let _ = TASK_RUNTIME_SOURCE.set(source);
 +}
 +
 +/// Whether [`set_task_runtime`] named one: [`spawn`] works from anywhere.
 +pub(crate) fn has_task_runtime() -> bool {
-+    TASK_RUNTIME.get().is_some()
++    TASK_RUNTIME_SOURCE.get().is_some()
 +}
 +
 +fn task_runtime() -> &'static tokio::runtime::Handle {
-+    TASK_RUNTIME
-+        .get()
-+        .expect("a client task outside a runtime needs go::set_task_runtime")
++    TASK_RUNTIME.get_or_init(|| {
++        let source = TASK_RUNTIME_SOURCE.get().expect("a client task outside a runtime needs go::set_task_runtime");
++        source()
++    })
 +}
 +
 +/// Go `go f()` for a task the client may stop or wait for: a goroutine of
@@ -975,7 +1009,7 @@ index 5be9b58..2a0841b 100644
      }
  }
  
-@@ -72,13 +434,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +438,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -1010,7 +1044,7 @@ index 5be9b58..2a0841b 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +481,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +485,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -1020,7 +1054,7 @@ index 5be9b58..2a0841b 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -122,7 +504,7 @@ pub(crate) struct LocalExecutor;
+@@ -122,7 +508,7 @@ pub(crate) struct LocalExecutor;
  impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
      fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
          if let Err(future) = go_local(future) {
@@ -1029,7 +1063,7 @@ index 5be9b58..2a0841b 100644
          }
      }
  }
-@@ -143,33 +525,111 @@ impl LocalGoroutine {
+@@ -143,33 +529,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -1156,7 +1190,7 @@ index 5be9b58..2a0841b 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +640,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +644,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -1207,7 +1241,7 @@ index 5be9b58..2a0841b 100644
              }
          }
      }
-@@ -198,9 +686,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +690,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -1242,7 +1276,7 @@ index 5be9b58..2a0841b 100644
          }
      }
  
-@@ -208,11 +718,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +722,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -1257,7 +1291,7 @@ index 5be9b58..2a0841b 100644
              }
          }
      }
-@@ -220,9 +728,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +732,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -1270,7 +1304,7 @@ index 5be9b58..2a0841b 100644
              }
          }
      }
-@@ -233,6 +741,8 @@ mod tests {
+@@ -233,6 +745,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -1610,10 +1644,10 @@ index 9d090ee..3002d4b 100644
      std::future::poll_fn(|cx| {
 diff --git a/src/go/transport.rs b/src/go/transport.rs
 new file mode 100644
-index 0000000..58f3474
+index 0000000..b1971c3
 --- /dev/null
 +++ b/src/go/transport.rs
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,182 @@
 +// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 +
 +//! The client's HTTP service boundary. Tonic still owns the gRPC codec,
@@ -1659,8 +1693,6 @@ index 0000000..58f3474
 +    /// (`grpcutil.GetClientConn`).
 +    pub connect_lazy: fn(Settings) -> Channel,
 +    pub spawn: fn(Job),
-+    /// Only for blocking file reads when loading a TLS identity.
-+    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
 +    pub sleep: fn(Duration) -> Job,
 +}
 +

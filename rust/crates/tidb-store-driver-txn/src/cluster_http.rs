@@ -28,8 +28,8 @@ use tidb_goruntime::sync::Mutex;
 /// client is kept per configuration.
 pub fn internal_http_client(
     security: &tidb_pd_client::ClusterSecurity,
-) -> Result<reqwest::blocking::Client, String> {
-    static CLIENTS: OnceLock<Mutex<HashMap<(String, String, String), reqwest::blocking::Client>>> =
+) -> Result<tidb_go_http::Client, String> {
+    static CLIENTS: OnceLock<Mutex<HashMap<(String, String, String), tidb_go_http::Client>>> =
         OnceLock::new();
     let key = (
         security.ca_path().to_owned(),
@@ -69,17 +69,50 @@ fn proxy_from_environment(
 }
 
 /// Go `initInternalClient`: `http.DefaultTransport` without cluster TLS, a
-/// bare `http.Transport` (no proxy at all) with it.
+/// bare `http.Transport` (no proxy at all) with it. It is a goroutine
+/// client ([`tidb_go_http`]): no tokio runtime of its own.
 fn init_internal_client(
     security: &tidb_pd_client::ClusterSecurity,
-) -> Result<reqwest::blocking::Client, String> {
+) -> Result<tidb_go_http::Client, String> {
+    internal_client_from(security, |key| std::env::var(key).ok())
+}
+
+/// [`init_internal_client`] over the environment `getenv` reads.
+fn internal_client_from(
+    security: &tidb_pd_client::ClusterSecurity,
+    getenv: impl Fn(&str) -> Option<String>,
+) -> Result<tidb_go_http::Client, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(std::time::Duration::from_secs(5 * 60));
     let builder = if security.is_tls_enabled() {
-        reqwest::blocking::Client::builder().no_proxy()
+        with_cluster_tls_go(builder, security)?
     } else {
-        default_transport_client_builder()?
+        builder.proxy_from(getenv)?
     };
-    let builder = builder.timeout(std::time::Duration::from_secs(5 * 60));
-    with_cluster_tls(builder, security)?.build().map_err(|error| error.to_string())
+    builder.build()
+}
+
+/// [`with_cluster_tls`] for a goroutine client ([`tidb_go_http`]).
+///
+/// # Errors
+///
+/// A configured file could not be read.
+pub fn with_cluster_tls_go(
+    builder: tidb_go_http::ClientBuilder,
+    security: &tidb_pd_client::ClusterSecurity,
+) -> Result<tidb_go_http::ClientBuilder, String> {
+    if !security.is_tls_enabled() {
+        return Ok(builder);
+    }
+    let ca = std::fs::read(security.ca_path()).map_err(|error| error.to_string())?;
+    let identity = if !security.cert_path().is_empty() && !security.key_path().is_empty() {
+        Some((
+            std::fs::read(security.cert_path()).map_err(|error| error.to_string())?,
+            std::fs::read(security.key_path()).map_err(|error| error.to_string())?,
+        ))
+    } else {
+        None
+    };
+    Ok(builder.cluster_tls(ca, identity))
 }
 
 /// Go `Security.ToTLSConfig` on an HTTP client: the cluster CA as its only
@@ -150,10 +183,10 @@ mod tests {
         let proxy = serve("proxy");
         let target = serve("direct");
         let proxy_url = format!("http://127.0.0.1:{proxy}");
-        let client = super::proxy_from_environment(|key| (key == "HTTP_PROXY").then(|| proxy_url.clone()))
-            .unwrap()
-            .build()
-            .unwrap();
+        let client = super::internal_client_from(&tidb_pd_client::ClusterSecurity::plaintext(), |key| {
+            (key == "HTTP_PROXY").then(|| proxy_url.clone())
+        })
+        .unwrap();
         let direct = client.get(format!("http://127.0.0.1:{target}/status")).send().unwrap().text().unwrap();
         assert_eq!(direct, "direct GET /status HTTP/1.1");
         let proxied = client.get("http://10.255.255.1:20180/config").send().unwrap().text().unwrap();
@@ -180,13 +213,11 @@ mod tests {
             }
         });
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
-        let client = super::proxy_from_environment(|key| match key {
+        let client = super::internal_client_from(&tidb_pd_client::ClusterSecurity::plaintext(), |key| match key {
             "HTTP_PROXY" => Some(proxy_url.clone()),
             "NO_PROXY" => Some(".internal.invalid,pd.example.invalid:2379".to_owned()),
             _ => None,
         })
-        .unwrap()
-        .build()
         .unwrap();
         let _ = client.get("http://pd.example.invalid:2379/status").send();
         assert!(!proxy_hit.load(Ordering::SeqCst), "matching port must bypass HTTP_PROXY");

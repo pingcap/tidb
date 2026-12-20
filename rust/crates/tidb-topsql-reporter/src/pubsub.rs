@@ -79,7 +79,13 @@ impl TopSqlPubSub for TopSqlPubSubService {
         let sink: Arc<dyn DataSink> = ds.clone();
         self.data_sink_registerer.register(sink).map_err(tonic::Status::unknown)?;
         let (status, ended) = oneshot::channel();
-        tokio::spawn(ds.run(send_task_ch, stream, status));
+        // Go's handler goroutine running `ds.run()`.
+        let started = tidb_goruntime::proc::go(SUBSCRIBER_STACK, move || {
+            tidb_goruntime::proc::block_on(ds.run(send_task_ch, stream, status));
+        });
+        if let Err(error) = started {
+            return Err(tonic::Status::unknown(error.to_string()));
+        }
         // The handler's error is the stream's trailing status, sent after the
         // buffered responses however full they are.
         let ended = futures::stream::once(ended).filter_map(|status| async move { status.ok().map(Err) });
@@ -88,6 +94,9 @@ impl TopSqlPubSub for TopSqlPubSubService {
         )))
     }
 }
+
+/// A subscriber's goroutine stack (reserved, committed as touched).
+const SUBSCRIBER_STACK: usize = 2 << 20;
 
 /// Go `pubSubDataSink`.
 pub struct PubSubDataSink {
@@ -239,9 +248,9 @@ impl PubSubDataSink {
                 task = send_task_ch.recv() => {
                     let Some(task) = task else { return Err(tonic::Status::cancelled(Context::err())) };
                     let start = Instant::now();
-                    let deadline = tokio::time::Instant::from_std(task.deadline);
                     let sent = tokio::select! {
-                        result = tokio::time::timeout_at(deadline, self.do_send(stream, &task.data)) => result,
+                        result = self.do_send(stream, &task.data) => Ok(result),
+                        () = tidb_goruntime::proc::WorkerSleep::until(task.deadline) => Err(()),
                         () = self.ctx.cancelled() => Ok(Err(SendError::Canceled)),
                     };
                     match sent {

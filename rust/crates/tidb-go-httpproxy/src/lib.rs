@@ -27,29 +27,47 @@ use url::Host;
 pub fn from_environment(
     getenv: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Proxy>, &'static str> {
-    let env = |upper: &str, lower: &str| {
-        getenv(upper)
-            .filter(|v| !v.is_empty())
-            .or_else(|| getenv(lower).filter(|v| !v.is_empty()))
-    };
-    let http = env("HTTP_PROXY", "http_proxy")
-        .map(parse_proxy)
-        .transpose()?;
-    let https = env("HTTPS_PROXY", "https_proxy")
-        .map(parse_proxy)
-        .transpose()?;
-    if http.is_none() && https.is_none() {
+    let Some(selector) = Selector::from_environment(getenv)? else {
         return Ok(None);
+    };
+    Ok(Some(Proxy::custom(move |url| selector.proxy_for(url).cloned())))
+}
+
+/// Go `http.ProxyFromEnvironment` as a function of the request URL: the
+/// proxy for it, or `None` to dial it directly.
+pub struct Selector {
+    http: Option<Url>,
+    https: Option<Url>,
+    exclusions: Exclusions,
+}
+
+impl Selector {
+    /// The environment's proxies (`HTTP_PROXY` / `HTTPS_PROXY`, upper case
+    /// first, minus `NO_PROXY`), or `None` when neither is set.
+    pub fn from_environment(getenv: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, &'static str> {
+        let env = |upper: &str, lower: &str| {
+            getenv(upper)
+                .filter(|v| !v.is_empty())
+                .or_else(|| getenv(lower).filter(|v| !v.is_empty()))
+        };
+        let http = env("HTTP_PROXY", "http_proxy").map(parse_proxy).transpose()?;
+        let https = env("HTTPS_PROXY", "https_proxy").map(parse_proxy).transpose()?;
+        if http.is_none() && https.is_none() {
+            return Ok(None);
+        }
+        let exclusions = Exclusions::new(&env("NO_PROXY", "no_proxy").unwrap_or_default());
+        Ok(Some(Self { http, https, exclusions }))
     }
-    let exclusions = Exclusions::new(&env("NO_PROXY", "no_proxy").unwrap_or_default());
-    Ok(Some(Proxy::custom(move |url| {
+
+    /// The proxy a request to `url` goes through, if any.
+    pub fn proxy_for(&self, url: &Url) -> Option<&Url> {
         let proxy = match url.scheme() {
-            "http" => http.as_ref()?,
-            "https" => https.as_ref()?,
+            "http" => self.http.as_ref()?,
+            "https" => self.https.as_ref()?,
             _ => return None,
         };
-        (!exclusions.matches(url)).then(|| proxy.clone())
-    })))
+        (!self.exclusions.matches(url)).then_some(proxy)
+    }
 }
 
 fn parse_proxy(raw: String) -> Result<Url, &'static str> {

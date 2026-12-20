@@ -963,6 +963,31 @@ mod netpoll;
 
 pub use netpoll::{Fd, TcpStream};
 
+/// Resolves `host:port` (Go's `net.DefaultResolver.LookupHost` as a dial
+/// uses it): an IP literal at once, a name with the system resolver on a
+/// thread of its own (Go's cgo resolver runs on OS threads too), so the
+/// waiting goroutine or task is suspended, not its worker.
+pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let slot = Arc::new((crate::sync::Mutex::new(None), crate::notify::Notify::new()));
+    let answer = Arc::clone(&slot);
+    let name = host.to_owned();
+    std::thread::Builder::new().name("dns-lookup".to_owned()).spawn(move || {
+        use std::net::ToSocketAddrs;
+        let result = (name.as_str(), port).to_socket_addrs().map(Iterator::collect);
+        *answer.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        answer.1.notify_one();
+    })?;
+    loop {
+        if let Some(result) = slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return result;
+        }
+        slot.1.notified().await;
+    }
+}
+
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
 pub struct JoinHandle<T> {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Go's shared status HTTP/gRPC listener, with one joined shutdown owner.
+#[cfg(test)]
 use tidb_goruntime::proc::GoBlockOn as _;
 use crate::sql_node::ConnectionTracker;
 #[cfg(test)]
@@ -23,9 +24,14 @@ use std::sync::Arc;
 /// Owns the status socket, connections and runtime until node shutdown.
 pub struct StatusServer {
     local_addr: std::net::SocketAddr,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    interrupt: Arc<tidb_goruntime::notify::Notify>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
+
+/// The accept goroutine's stack (reserved, committed as touched).
+const STATUS_ACCEPT_STACK: usize = 1 << 20;
+
 impl StatusServer {
     /// The address actually bound by this server.
     #[must_use]
@@ -62,9 +68,8 @@ pub fn init_mpp_coordinator_server_addr(status_host: &str, status_port: u16) {
 
 impl Drop for StatusServer {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        let _ = self.stop.send(true);
+        self.interrupt.notify_one();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -257,23 +262,16 @@ pub fn start_status_listener_with_routes(
     let listener = TcpListener::bind((host, port))?;
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let listener = {
-        let _entered = runtime.enter();
-        tokio::net::TcpListener::from_std(listener)?
-    };
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let interrupt = Arc::new(tidb_goruntime::notify::Notify::new());
+    let accept_interrupt = Arc::clone(&interrupt);
     let global = tidb_config::config_tree::config::get_global_config();
     let config = global.status.clone();
     // Go `NewRPCServer`: the diagnostics service searches the configured log file.
     let diagnostics = tidb_sysutil::DiagnosticsServer::new(global.log.file.filename.clone());
-    let worker = std::thread::Builder::new()
-        .name("tidb-status".into())
-        .spawn(move || {
-            runtime.go_block_on(async move {
+    // Go `go s.startHTTPServer()`: the accept loop is a goroutine.
+    let worker = tidb_goruntime::proc::go(STATUS_ACCEPT_STACK, move || {
+            {
                 let max_send = config.grpc_max_send_msg_size.max(0) as usize;
                 let mut grpc = tonic::service::Routes::new(
                     tidb_proto::diagnosticspb::diagnostics_server::DiagnosticsServer::new(
@@ -310,19 +308,17 @@ pub fn start_status_listener_with_routes(
                     );
                     async move { http_response(request, tracker, version, git_hash, routes).await }
                 });
-                // Go closes HTTP and stops gRPC immediately. The transport owns
-                // every connection and incomplete TLS handshake until shutdown.
-                tokio::select! {
-                result = crate::status_transport::serve(listener, tls, router, config) => {
-                    if let Err(error) = result { eprintln!("status listener failed: {error}"); }
+                // Go closes HTTP and stops gRPC immediately. The transport ends
+                // every connection and incomplete TLS handshake on stop.
+                if let Err(error) = crate::status_transport::serve(listener, tls, router, config, stopped, &accept_interrupt) {
+                    eprintln!("status listener failed: {error}");
                 }
-                _ = stopped => {}
-                }
-            });
+            }
         })?;
     Ok(StatusServer {
         local_addr,
-        stop: Some(stop),
+        stop,
+        interrupt,
         worker: Some(worker),
     })
 }
@@ -1001,7 +997,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
                 continue;
             }
         };
-        if response.status() != reqwest::StatusCode::OK {
+        if response.status() != tidb_go_http::StatusCode::OK {
             log(
                 "can't find file in remote server",
                 vec![

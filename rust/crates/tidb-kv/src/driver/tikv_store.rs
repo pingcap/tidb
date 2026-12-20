@@ -240,10 +240,58 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // spawn are goroutines.
             tikv_client::pd_home::set_home(|job| tidb_goruntime::proc::spawn_io_shared(job));
             let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
-            tikv_client::go::set_task_runtime(runtime.handle().clone());
+            tikv_client::go::set_task_runtime(|| {
+                tidb_goruntime::proc::background_runtime().expect("the store runtime").handle().clone()
+            });
             Ok(runtime)
         })
         .clone()
+}
+
+/// Go pdhttp's `defaultTimeout`.
+const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// PD's HTTP API over [`tidb_go_http`] (Go pdhttp's default client).
+struct GoHttpTransport(tidb_go_http::Client);
+
+fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT);
+    let builder = match tls.filter(|tls| tls.tls_configured()) {
+        Some(tls) => {
+            let (ca, cert, key) = tls.tls_paths();
+            let ca = std::fs::read(ca.ok_or("TLS is not configured")?).map_err(|error| error.to_string())?;
+            let identity = match (cert, key) {
+                (Some(cert), Some(key)) => Some((
+                    std::fs::read(cert).map_err(|error| error.to_string())?,
+                    std::fs::read(key).map_err(|error| error.to_string())?,
+                )),
+                _ => None,
+            };
+            builder.cluster_tls(ca, identity)
+        }
+        None => builder.proxy_from_environment()?,
+    };
+    builder.build().map(GoHttpTransport)
+}
+
+#[async_trait::async_trait]
+impl pd_http::RoundTripper for GoHttpTransport {
+    async fn round_trip(&self, request: pd_http::HttpRequest) -> tikv_client::Result<pd_http::HttpResponse> {
+        let response = self
+            .0
+            .execute(request.method.clone(), &request.url, request.headers.clone(), request.body.clone().into(), None)
+            .await
+            .map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = response.bytes().map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        Ok(pd_http::HttpResponse {
+            status_code: status.as_u16(),
+            status: status.to_string(),
+            headers,
+            body: body.to_vec(),
+            request,
+        })
+    }
 }
 
 impl TikvStore {
@@ -289,10 +337,11 @@ impl TikvStore {
         .map_err(|error| error.to_string())?;
         let store = runtime.go_block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
             .map_err(|error| error.to_string())?;
-        let mut opts = Vec::new();
-        if let Some(tls_config) = tls_config {
-            opts.push(pd_http::with_tls_config(Arc::new(tls_config)));
-        }
+        // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
+        // TLS transport with the cluster CA, else `DefaultTransport`), as a
+        // goroutine client: no tokio runtime behind PD's HTTP API.
+        let http = pd_http_transport(tls_config.as_ref())?;
+        let opts = vec![pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http)))];
         let pd_http_client = pd_http::new_client_with_service_discovery(
             "tikv-driver",
             store.pd_client().get_service_discovery(),

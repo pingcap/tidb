@@ -54,25 +54,29 @@ pub(crate) fn spawner() -> Option<&'static Spawner> {
     SPAWNER.get().filter(|spawner| (spawner.applies)())
 }
 
+static TASK_RUNTIME_SOURCE: OnceLock<fn() -> tokio::runtime::Handle> = OnceLock::new();
 static TASK_RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 /// Names the runtime that hosts what the client starts or drives for a
-/// caller with no current runtime (an embedder's goroutine, which polls the
-/// client's futures in place): its spawned tasks, and the few operations
-/// that need tokio's reactor ([`in_task_runtime`]). The first call wins.
-pub fn set_task_runtime(handle: tokio::runtime::Handle) {
-    let _ = TASK_RUNTIME.set(handle);
+/// caller with no current runtime and no goroutine (a plain thread): its
+/// spawned tasks, and the few operations that need tokio's reactor
+/// ([`in_task_runtime`]). `source` runs on the first such use, so an
+/// embedder whose callers never need it never starts it. The first call
+/// wins.
+pub fn set_task_runtime(source: fn() -> tokio::runtime::Handle) {
+    let _ = TASK_RUNTIME_SOURCE.set(source);
 }
 
 /// Whether [`set_task_runtime`] named one: [`spawn`] works from anywhere.
 pub(crate) fn has_task_runtime() -> bool {
-    TASK_RUNTIME.get().is_some()
+    TASK_RUNTIME_SOURCE.get().is_some()
 }
 
 fn task_runtime() -> &'static tokio::runtime::Handle {
-    TASK_RUNTIME
-        .get()
-        .expect("a client task outside a runtime needs go::set_task_runtime")
+    TASK_RUNTIME.get_or_init(|| {
+        let source = TASK_RUNTIME_SOURCE.get().expect("a client task outside a runtime needs go::set_task_runtime");
+        source()
+    })
 }
 
 /// Go `go f()` for a task the client may stop or wait for: a goroutine of

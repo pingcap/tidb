@@ -22,7 +22,6 @@
 //! through it, so none needs a tokio runtime.
 
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -46,26 +45,14 @@ pub fn install() {
         connect: |settings| Box::pin(connect(settings)),
         connect_lazy,
         spawn: proc::spawn_io,
-        background: || {
-            proc::background_runtime()
-                .map(|runtime| runtime.handle().clone())
-                .map_err(|err| tikv_client::Error::StringError(err.to_string()))
-        },
         sleep: proc::sleep_on_worker,
     });
 }
 
-/// Connects to `host:port`; only name resolution uses the background
-/// blocking pool.
+/// Connects to `host:port`, trying each address it resolves to
+/// ([`proc::lookup_host`]).
 async fn open_socket(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return TcpStream::connect(SocketAddr::new(ip, port)).await;
-    }
-    let name = host.to_owned();
-    let addrs = proc::background_runtime()?
-        .spawn_blocking(move || (name, port).to_socket_addrs())
-        .await
-        .map_err(std::io::Error::other)??;
+    let addrs = proc::lookup_host(host, port).await?;
     let mut result = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses for host"));
     for addr in addrs {
         result = TcpStream::connect(addr).await;

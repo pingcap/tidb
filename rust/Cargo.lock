@@ -4967,6 +4967,7 @@ dependencies = [
  "tidb-errno",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-go-semver",
  "tidb-go-strconv",
@@ -6879,6 +6880,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fixcontrol",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -8370,6 +8372,7 @@ dependencies = [
  "tidb-fixcontrol",
  "tidb-format",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-strconv",
  "tidb-go-url",
  "tidb-gocontext",
@@ -9802,6 +9805,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-go-http"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "tidb-dev-unify",
+ "tidb-go-httpproxy",
+ "tidb-goruntime",
+ "tidb-jemalloc",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "tidb-go-httpproxy"
 version = "0.0.0"
 dependencies = [
@@ -10209,6 +10236,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
@@ -10605,6 +10633,7 @@ dependencies = [
  "tidb-errno",
  "tidb-exeerrors",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-grpc-transport",
@@ -13856,6 +13885,7 @@ dependencies = [
  "tidb-format-textrow",
  "tidb-gcworker",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-go-strconv",
  "tidb-go-url",
@@ -16048,6 +16078,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-go-httpproxy",
  "tidb-gocontext",
  "tidb-goruntime",
