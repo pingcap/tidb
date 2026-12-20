@@ -209,7 +209,10 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 applies: tidb_goruntime::proc::is_goroutine,
                 spawn: |job| {
                     let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                        tidb_goruntime::proc::block_on(job);
+                        // Client goroutines run PD loops over tonic channels, whose timers
+                        // are tokio's: they are polled inside the store runtime.
+                        let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
+                        tidb_goruntime::proc::block_on_in(runtime.handle(), job);
                     });
                     if let Err(error) = started {
                         panic!("start a client goroutine: {error}");
@@ -218,7 +221,10 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 spawn_local: |job| {
                     if let Err(error) =
                         tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                            tidb_goruntime::proc::block_on(job);
+                            // Client goroutines run PD loops over tonic channels, whose timers
+                            // are tokio's: they are polled inside the store runtime.
+                            let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
+                            tidb_goruntime::proc::block_on_in(runtime.handle(), job);
                         })
                     {
                         panic!("start a client goroutine: {error}");
@@ -235,14 +241,34 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // tokio's threads each request and each reply woke a sleeping
             // thread (3-5 of a write transaction's voluntary context
             // switches came from those two threads).
-            // They need no tokio runtime: their timers are the workers'
-            // (the shared transport's) and what they spawn are goroutines.
-            tikv_client::pd_home::set_home(|job| tidb_goruntime::proc::spawn_io_shared(job));
+            // They are polled inside the store runtime: PD's gRPC connections
+            // are tonic's, whose HTTP/2 timers are tokio's.
+            tikv_client::pd_home::set_home(|job| {
+                let handle = tidb_goruntime::proc::background_runtime().expect("PD runtime").handle().clone();
+                tidb_goruntime::proc::spawn_io_shared(InRuntime { handle, job });
+            });
             let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
             tikv_client::go::set_task_runtime(runtime.handle().clone());
             Ok(runtime)
         })
         .clone()
+}
+
+/// A PD client goroutine polled in the store runtime's context, where its
+/// connections' timers register.
+struct InRuntime {
+    handle: tokio::runtime::Handle,
+    job: tikv_client::pd_home::Job,
+}
+
+impl std::future::Future for InRuntime {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let this = &mut *self;
+        let _context = this.handle.enter();
+        this.job.as_mut().poll(cx)
+    }
 }
 
 impl TikvStore {
