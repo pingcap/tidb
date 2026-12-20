@@ -744,10 +744,13 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.execution_details_trace_handler.is_none()
             && crate::trace::current_execution_details_trace_handler().is_none()
             && crate::trace::current_client_span_context().is_none()
-            && self.interceptor.as_ref().is_none_or(RpcInterceptorChain::is_passthrough)
+            && self
+                .interceptor
+                .as_ref()
+                .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
             && crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context)
                 .as_ref()
-                .is_none_or(RpcInterceptorChain::is_passthrough)
+                .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
     }
 
     /// [`Self::send_physical`] on the caller's goroutine.
@@ -799,16 +802,46 @@ impl<Req: KvRequest> Dispatch<Req> {
             .as_ref()
             .expect("Unreachable: kv_client has not been initialised in Dispatch");
         let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        // client-go `interceptedClient.SendRequest`: the ctx's interceptor
+        // around the send, the transaction's own chained after it.
+        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context)
+            .filter(|chain| !chain.is_passthrough());
+        let own_interceptor = self.interceptor.as_ref().filter(|chain| !chain.is_passthrough());
+        let send = || {
+            let started = snapshot_read.and_then(|hook| hook.start(request));
+            let result = client.send_request_blocking(ctx, request, None, self.request_timeout, &self.forwarded_host);
+            if let Some(hook) = snapshot_read {
+                hook.finish(request, started, &result);
+            }
+            result
+        };
         let result = match admission_result {
-            Ok(()) => {
+            Ok(()) if ctx_interceptor.is_none() && own_interceptor.is_none() => {
                 if let Some(slot) = dispatched_target {
                     *slot = Some(self.target.clone());
                 }
-                let started = snapshot_read.and_then(|hook| hook.start(request));
-                let result =
-                    client.send_request_blocking(ctx, request, None, self.request_timeout, &self.forwarded_host);
-                if let Some(hook) = snapshot_read {
-                    hook.finish(request, started, &result);
+                send()
+            }
+            Ok(()) => {
+                let interceptor = match (ctx_interceptor, own_interceptor) {
+                    (Some(mut chain), Some(own)) => {
+                        chain.link(Arc::new(own.clone()));
+                        chain
+                    }
+                    (Some(chain), None) => chain,
+                    (None, Some(own)) => own.clone(),
+                    (None, None) => unreachable!("an active interceptor was checked above"),
+                };
+                let reached_transport = std::sync::atomic::AtomicBool::new(false);
+                let next = || {
+                    reached_transport.store(true, std::sync::atomic::Ordering::Relaxed);
+                    send()
+                };
+                let result = interceptor.dispatch_blocking(&self.target, request, &next);
+                if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(slot) = dispatched_target {
+                        *slot = Some(self.target.clone());
+                    }
                 }
                 result
             }

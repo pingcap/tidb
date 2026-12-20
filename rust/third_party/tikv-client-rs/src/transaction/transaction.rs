@@ -1372,6 +1372,75 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     }
 }
 
+/// The primary commit's outcome tracking: a transport error or an
+/// undetermined region error leaves it unknown, a response TiKV evaluated
+/// (even with a key error such as CommitTsExpired) makes it definitive.
+/// Both interceptor forms observe the same result.
+struct PrimaryCommitAmbiguity {
+    tracked_undetermined: Arc<atomic::AtomicBool>,
+}
+
+impl PrimaryCommitAmbiguity {
+    fn observe(&self, request: &dyn crate::store::Request, result: &crate::interceptor::RpcDispatchResult) {
+        if request.as_any().downcast_ref::<kvrpcpb::CommitRequest>().is_none() {
+            return;
+        }
+        match result {
+            Err(error) if is_transaction_transport_error(error) => {
+                self.tracked_undetermined.store(true, atomic::Ordering::SeqCst);
+            }
+            Ok(response) => {
+                if let Some(response) = response.downcast_ref::<kvrpcpb::CommitResponse>() {
+                    if response
+                        .region_error
+                        .as_ref()
+                        .is_some_and(|error| error.undetermined_result.is_some())
+                    {
+                        self.tracked_undetermined.store(true, atomic::Ordering::SeqCst);
+                    } else if response.region_error.is_none() {
+                        self.tracked_undetermined.store(false, atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+impl crate::interceptor::RpcInterceptor for PrimaryCommitAmbiguity {
+    fn name(&self) -> &str {
+        "tikv-client-transaction-primary-ambiguity"
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        _target: &'a str,
+        request: &'a dyn crate::store::Request,
+        next: crate::interceptor::RpcNext<'a>,
+    ) -> futures::future::BoxFuture<'a, crate::interceptor::RpcDispatchResult> {
+        Box::pin(async move {
+            let result = next().await;
+            self.observe(request, &result);
+            result
+        })
+    }
+
+    fn supports_blocking(&self) -> bool {
+        true
+    }
+
+    fn wrap_blocking(
+        &self,
+        _target: &str,
+        request: &dyn crate::store::Request,
+        next: crate::interceptor::RpcNextBlocking<'_>,
+    ) -> crate::interceptor::RpcDispatchResult {
+        let result = next();
+        self.observe(request, &result);
+        result
+    }
+}
+
 /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
 /// reads it before its send: the query's kill flag, or its
 /// `KillSignalHandler` reporting a kill. A handler that reports none (every
@@ -13792,46 +13861,8 @@ impl<PdC: PdClient> Committer<PdC> {
         *retained_request = Some(req.clone());
         let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
         let tracked_undetermined = Arc::clone(&primary_undetermined);
-        let ambiguity_interceptor = crate::interceptor::new_rpc_interceptor(
-            "tikv-client-transaction-primary-ambiguity",
-            move |_, request, next| {
-                let tracks_primary = request
-                    .as_any()
-                    .downcast_ref::<kvrpcpb::CommitRequest>()
-                    .is_some();
-                let tracked_undetermined = Arc::clone(&tracked_undetermined);
-                Box::pin(async move {
-                    let result = next().await;
-                    if tracks_primary {
-                        match &result {
-                            Err(error) if is_transaction_transport_error(error) => {
-                                tracked_undetermined.store(true, atomic::Ordering::SeqCst);
-                            }
-                            Ok(response) => {
-                                if let Some(response) =
-                                    response.downcast_ref::<kvrpcpb::CommitResponse>()
-                                {
-                                    if response
-                                        .region_error
-                                        .as_ref()
-                                        .is_some_and(|error| error.undetermined_result.is_some())
-                                    {
-                                        tracked_undetermined.store(true, atomic::Ordering::SeqCst);
-                                    } else if response.region_error.is_none() {
-                                        // A response evaluated by TiKV is definitive even
-                                        // when it carries a key error such as CommitTsExpired.
-                                        tracked_undetermined.store(false, atomic::Ordering::SeqCst);
-                                    }
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    result
-                })
-                    as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-            },
-        );
+        let ambiguity_interceptor: crate::interceptor::RpcInterceptorHandle =
+            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined });
         let mut rpc_interceptor = RpcInterceptorChain::new();
         rpc_interceptor.link(ambiguity_interceptor);
         if let Some(existing) = self.rpc_interceptor.clone() {
@@ -13893,46 +13924,8 @@ impl<PdC: PdClient> Committer<PdC> {
         *retained_request = Some(req.clone());
         let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
         let tracked_undetermined = Arc::clone(&primary_undetermined);
-        let ambiguity_interceptor = crate::interceptor::new_rpc_interceptor(
-            "tikv-client-transaction-primary-ambiguity",
-            move |_, request, next| {
-                let tracks_primary = request
-                    .as_any()
-                    .downcast_ref::<kvrpcpb::CommitRequest>()
-                    .is_some();
-                let tracked_undetermined = Arc::clone(&tracked_undetermined);
-                Box::pin(async move {
-                    let result = next().await;
-                    if tracks_primary {
-                        match &result {
-                            Err(error) if is_transaction_transport_error(error) => {
-                                tracked_undetermined.store(true, atomic::Ordering::SeqCst);
-                            }
-                            Ok(response) => {
-                                if let Some(response) =
-                                    response.downcast_ref::<kvrpcpb::CommitResponse>()
-                                {
-                                    if response
-                                        .region_error
-                                        .as_ref()
-                                        .is_some_and(|error| error.undetermined_result.is_some())
-                                    {
-                                        tracked_undetermined.store(true, atomic::Ordering::SeqCst);
-                                    } else if response.region_error.is_none() {
-                                        // A response evaluated by TiKV is definitive even
-                                        // when it carries a key error such as CommitTsExpired.
-                                        tracked_undetermined.store(false, atomic::Ordering::SeqCst);
-                                    }
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    result
-                })
-                    as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-            },
-        );
+        let ambiguity_interceptor: crate::interceptor::RpcInterceptorHandle =
+            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined });
         let mut rpc_interceptor = RpcInterceptorChain::new();
         rpc_interceptor.link(ambiguity_interceptor);
         if let Some(existing) = self.rpc_interceptor.clone() {
