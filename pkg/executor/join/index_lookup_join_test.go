@@ -238,8 +238,9 @@ func TestIndexJoinHelperShouldFallback(t *testing.T) {
 		{"few matches", 500, 1000000, 0, 0, 2000, true},
 		// 500 of 40,000 matches needs about 12,500 outer entries; 40,000 lookups cost more.
 		{"many matches", 500, 1000000, 0, 0, 40000, false},
-		// Nothing more is needed.
-		{"limit already reached", 500, 1000000, 100000, 500, 600, false},
+		// The expected count is reached, so the estimate above this join was too low: as many
+		// rows again are assumed, and only 100 matches are left for 900,000 outer entries.
+		{"limit already reached", 500, 1000000, 100000, 500, 600, true},
 		// The ordered scan is nearly done, so finishing it is cheaper than the lookups.
 		{"outer almost consumed", 500, 1000000, 999000, 10, 100, false},
 		// A small page out of a moderate number of matches: keep walking.
