@@ -329,14 +329,29 @@ impl Session {
         } else {
             self.active_resource_group.as_str()
         };
-        let priority = self.lock_catalog().ok().and_then(|catalog| {
-            catalog.resource_group(group).and_then(|info| info.settings.as_ref()).map(|settings| settings.priority)
-        });
-        match priority {
+        // The group's `PRIORITY` changes only with the schema: every
+        // statement asks, so the answer is kept per (schema version, group).
+        let Ok(catalog) = self.lock_catalog() else {
+            return Priority::Normal;
+        };
+        let version = catalog.schema_meta_version();
+        let mut memo = self.statement_handles.goroutine_priority.borrow_mut();
+        if let Some((kept_version, kept_group, priority)) = memo.as_ref() {
+            if *kept_version == version && kept_group == group {
+                return *priority;
+            }
+        }
+        let priority = match catalog
+            .resource_group(group)
+            .and_then(|info| info.settings.as_ref())
+            .map(|settings| settings.priority)
+        {
             Some(1) => Priority::Low,
             Some(16) => Priority::High,
             _ => Priority::Normal,
-        }
+        };
+        *memo = Some((version, group.to_owned(), priority));
+        priority
     }
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {

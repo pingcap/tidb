@@ -4520,6 +4520,9 @@ pub(crate) struct StatementHandles {
     deferred_plans: tidb_stmtctx::process_plan::EvictedPlans,
     /// The statement taggers last published to the KV context, before and
     /// after planning: the next statement with the same digest reuses one.
+    /// [`Session::statement_goroutine_priority`]'s answer for a schema
+    /// version and resource group.
+    pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
     pub(crate) statement_taggers: std::cell::RefCell<[Option<Arc<crate::observation::SessionStatementTagger>>; 2]>,
     /// The statement contexts' callbacks over session-lifetime cells, built
     /// on a statement's first use and dropped when the session replaces an
@@ -4570,6 +4573,7 @@ impl Default for StatementHandles {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
             deferred_plans: Default::default(),
+            goroutine_priority: Default::default(),
             statement_taggers: Default::default(),
             builtin_function_usage_inc: std::sync::OnceLock::new(),
             column_stats_usage: std::sync::OnceLock::new(),
