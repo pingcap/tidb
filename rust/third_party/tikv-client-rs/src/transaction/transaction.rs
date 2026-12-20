@@ -2468,6 +2468,90 @@ impl<PdC: PdClient> BatchGet<PdC> {
         Ok(entries)
     }
 
+    /// [`Self::run_entries`] on the caller's goroutine (Part F).
+    pub(crate) fn run_entries_blocking(
+        self,
+        keys: Vec<Key>,
+        need_commit_ts: bool,
+    ) -> Result<BTreeMap<Key, ValueEntry>> {
+        let _timer = crate::stats::snapshot_command_timer("batch_get", self.internal);
+        let settings = self.settings;
+        let snapshot_version = settings.timestamp.version();
+        let keyspace = settings.keyspace;
+        let stale_read = settings.replica_read_config.stale_read;
+        let mut request = new_batch_get_request(keys.into_iter(), settings.timestamp.clone());
+        request.need_commit_ts = need_commit_ts;
+        let resource_group_tag = apply_snapshot_resource_group_tag(
+            &mut request,
+            settings.resource_group_tag.as_ref(),
+            settings.transaction_resource_group_tagger.as_ref(),
+            settings.resource_group_tagger.as_ref(),
+            SnapshotRequestType::BatchGet,
+        );
+        let plan = plan_with_keyspace_name(
+            settings.rpc,
+            keyspace,
+            settings.keyspace_name.as_deref(),
+            settings.rpc_interceptor,
+            settings.resource_group_name.as_deref(),
+            settings.resource_control,
+            settings.ru_details,
+            settings.replica_read_config,
+            request,
+        )
+        .snapshot_replica_read_adjuster(self.replica_read_adjuster)
+        .request_source(settings.request_source)
+        .priority(settings.priority)
+        .not_fill_cache(settings.not_fill_cache)
+        .isolation_level(settings.isolation_level)
+        .task_id(settings.task_id)
+        .resource_group_tag(resource_group_tag)
+        .snapshot_read_timeout(settings.read_timeout, SNAPSHOT_READ_TIMEOUT_MEDIUM)
+        .validate_read_timestamp(
+            settings.read_timestamp_validator,
+            snapshot_version,
+            stale_read,
+            settings.read_replica_scope,
+        )
+        .resolve_lock_for_read(
+            settings.timestamp,
+            settings.lock_backoff,
+            keyspace,
+            settings.read_lock_context,
+            settings.lock_resolver_context,
+            settings.runtime_stats.clone(),
+            settings.variables.clone(),
+        )
+        .retry_multi_region_with_snapshot_stats(
+            self.region_backoff,
+            settings.runtime_stats.clone(),
+            settings.variables,
+        )
+        .observe_snapshot_regions(self.internal)
+        .async_batch_get_metrics(self.enable_async_batch_get)
+        .plan();
+        let responses = plan.execute_once_blocking()?;
+        if let Some(validator) = settings.visibility_validator {
+            crate::go::block_on(validator.check_visibility(snapshot_version))?;
+        }
+        let responses = responses.into_iter().collect::<Result<Vec<_>>>()?;
+        let entries: BTreeMap<_, _> = responses
+            .into_iter()
+            .flat_map(|response| response.pairs)
+            .filter(|pair| !pair.value.is_empty())
+            .map(|pair| {
+                (
+                    Key::from(pair.key).encode_keyspace(keyspace, KeyMode::Txn),
+                    ValueEntry::new(pair.value, pair.commit_ts),
+                )
+            })
+            .collect();
+        for entry in entries.values() {
+            ensure_snapshot_commit_ts(need_commit_ts, Some(entry))?;
+        }
+        Ok(entries)
+    }
+
     /// Sends the BatchGet for the physical `keys` and returns the pairs that
     /// exist, with physical keys.
     pub(crate) async fn run(self, keys: Vec<Key>) -> Result<Vec<KvPair>> {

@@ -259,6 +259,18 @@ impl<S: PdClient> TikvSnapshot<S> {
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.prepare_read(call);
+        // client-go's `BatchGet` on the statement's goroutine: without a
+        // trace span to carry into the client, the BatchGet runs synchronously.
+        if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+            return Ok(self
+                .union
+                .inner()
+                .batch_get_with_options_blocking(keys.iter().cloned(), &[])
+                .map_err(TikvTxn::<S>::client_read_error)?
+                .into_iter()
+                .map(|(key, entry)| (Vec::from(key), entry.value))
+                .collect());
+        }
         Ok(self
             .read(|store| store.batch_get(keys.iter().cloned()))
             .map_err(TikvTxn::<S>::client_read_error)?

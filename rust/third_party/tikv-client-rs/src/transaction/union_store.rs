@@ -179,6 +179,42 @@ impl<PdC: PdClient> UnionStore<PdC> {
         Ok(entries)
     }
 
+    /// client-go `KVUnionStore.BatchGet` on the caller's goroutine.
+    pub fn batch_get_with_options_blocking(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: &[GetOption],
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
+        let mut entries = BTreeMap::new();
+        // A snapshot reader (no MemDB) asks the snapshot for every key.
+        let missing = match &self.memdb {
+            None => keys,
+            Some(memdb) => {
+                let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
+                let buffered = memdb.batch_get(&raw_keys)?;
+                let mut missing = Vec::new();
+                for key in keys {
+                    match buffered.get(<&[u8]>::from(&key)) {
+                        Some(value) if value.is_empty() => {}
+                        Some(value) => {
+                            entries.insert(key, ValueEntry::new(value.clone(), 0));
+                        }
+                        None => missing.push(key),
+                    }
+                }
+                missing
+            }
+        };
+        if !missing.is_empty() {
+            entries.extend(self.snapshot.batch_get_with_options_blocking(missing, options)?);
+        }
+        Ok(entries)
+    }
+
     /// client-go `KVUnionStore.Iter` / `IterReverse` drained to `limit`.
     pub async fn scan(
         &self,

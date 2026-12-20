@@ -846,6 +846,67 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             .collect())
     }
 
+    /// client-go `KVSnapshot.BatchGet` on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the snapshot cache, then the BatchGet plan run
+    /// synchronously, each region's batch on a goroutine of its own.
+    pub fn batch_get_with_options_blocking(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: &[crate::GetOption],
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let mut get_options = crate::kv::GetOptions::default();
+        get_options.apply(options);
+        let return_commit_ts = get_options.return_commit_ts();
+        let keyspace = self.keyspace;
+        let keys = keys
+            .into_iter()
+            .map(|key| key.into().encode_keyspace(keyspace, KeyMode::Txn));
+        let (mut entries, missing, batch, trace) = {
+            let mu = self.read_mu();
+            let mut entries = BTreeMap::new();
+            let mut missing = Vec::new();
+            for key in keys {
+                match mu.cache.get(&key, return_commit_ts) {
+                    Some(Some(entry)) => {
+                        entries.insert(key, entry);
+                    }
+                    Some(None) => {}
+                    None => missing.push(key),
+                }
+            }
+            let trace = snapshot_read_trace_context_of(
+                mu.exec_details.as_ref(),
+                mu.caller_context.as_ref(),
+                mu.timestamp.version(),
+            );
+            (entries, missing, self.batch_get_request_in(&mu), trace)
+        };
+        if !missing.is_empty() {
+            let cache_read = batch.settings.timestamp.version() != u64::MAX;
+            let read = || batch.run_entries_blocking(missing.clone(), return_commit_ts);
+            let fetched = match trace {
+                Some(statement) => crate::trace::with_trace_context_blocking(statement, read)?,
+                None => read()?,
+            };
+            if cache_read {
+                self.write_mu().cache.update(&missing, &fetched);
+            }
+            entries.extend(fetched.into_iter().map(|(key, mut entry)| {
+                if !return_commit_ts {
+                    entry.commit_ts = 0;
+                }
+                (key, entry)
+            }));
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(key, entry)| (key.truncate_keyspace(keyspace), entry))
+            .collect())
+    }
+
     /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`: the
     /// pairs of `range` at the snapshot's version, in key order (descending
     /// when `reverse`). A scan never fills the read cache.
