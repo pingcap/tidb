@@ -752,8 +752,9 @@ scheduling applies to every KV wait.
   ambiguity tracker supports it); client-go's `SendReqCtx` is synchronous
   (`send_req_ctx_with_stats_blocking`) and TiDB's coprocessor send takes it.
   Stack on a goroutine: autocommit update 76 KB, write transaction 90 KB.
-- [ ] Remaining Part F work, by value: BatchGet synchronous (BatchPointGet,
-  uniqueness checks); TiDB's statement ctx in `Context` (deadline,
+- [x] BatchGet synchronous (2026-12-21): the snapshot's BatchGet and the union
+  store's.
+- [ ] Remaining Part F work, by value: TiDB's statement ctx in `Context` (deadline,
   cancellation, TopSQL's interceptor) so statements with
   `max_execution_time` or TopSQL keep the synchronous attempt (today their
   call interceptor is active and not synchronous-capable); the rollback and
