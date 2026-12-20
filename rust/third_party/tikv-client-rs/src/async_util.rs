@@ -9,10 +9,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-tokio::task_local! {
-    static BACKGROUND_RPC_CANCELLATION: Cancellation;
-    static RPC_CANCELLATION: Cancellation;
-}
+static BACKGROUND_RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
+static RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
 
 /// client-go `Client.SendRequest`'s `ctx`: the sending request's scope (its
 /// Backoffer's context, with the caller's deadline), for a transport that

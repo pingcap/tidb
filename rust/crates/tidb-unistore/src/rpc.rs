@@ -598,9 +598,7 @@ impl RpcClient {
                 return Ok(Box::new(response));
             };
             let waiter = Arc::clone(wait.waiter());
-            let result = tokio::task::spawn_blocking(move || waiter.wait())
-                .await
-                .map_err(|error| Error::StringError(error.to_string()))?;
+            let result = off_the_caller(move || waiter.wait()).await?;
             return Ok(Box::new(
                 self.handler
                     .kv_pessimistic_lock_finish(request, response, wait, result),
@@ -726,12 +724,11 @@ impl RpcClient {
             // collected while it runs, answer as an already-received stream.
             let rpc = self.clone();
             let request = request.0.clone();
-            let packets = tokio::task::spawn_blocking({
+            let packets = off_the_caller({
                 let request = request.clone();
                 move || rpc.establish_mpp_connection_with_store_id(&request, store_id)
             })
-            .await
-            .map_err(|error| Error::StringError(error.to_string()))?
+            .await?
             .map_err(Error::StringError)?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {
                 return Err(Error::StringError("rpc error".to_owned()));
@@ -808,6 +805,26 @@ fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
         }
         _ => serve(),
     }
+}
+
+/// A blocking wait the server runs while the caller's goroutine parks (Go's
+/// server blocks the caller's goroutine, not its thread): a tokio blocking
+/// task under a runtime, else a thread of its own, as on the synchronous
+/// client stack, which has no runtime.
+async fn off_the_caller<T: Send + 'static>(wait: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return tokio::task::spawn_blocking(wait)
+            .await
+            .map_err(|error| Error::StringError(error.to_string()));
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("unistore-wait".to_owned())
+        .spawn(move || {
+            let _ = sender.send(wait());
+        })
+        .map_err(|error| Error::StringError(error.to_string()))?;
+    receiver.await.map_err(|error| Error::StringError(error.to_string()))
 }
 
 #[cfg(test)]

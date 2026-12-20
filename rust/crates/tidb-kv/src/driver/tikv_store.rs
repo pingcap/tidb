@@ -893,6 +893,39 @@ mod goroutine_wait_tests {
 }
 
 #[cfg(test)]
+mod goroutine_scope_tests {
+    use std::time::Duration;
+
+    /// Go's `ctx` is the call's: a goroutine that parks inside a scoped
+    /// client future (the synchronous client-go stack under a shard's or a
+    /// commit's trace scope) keeps that scope to itself. A tokio task-local
+    /// left it in the worker thread's slot, where the next goroutine on that
+    /// worker read it as its own and every commit wrapped another layer
+    /// around it.
+    #[test]
+    fn a_parked_goroutine_keeps_its_client_scope_from_the_workers_other_goroutines() {
+        super::store_runtime().unwrap();
+        let seen = tidb_goruntime::proc::spawn(1 << 20, || {
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, || {
+                tidb_goruntime::proc::sleep(Duration::from_millis(20));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            })
+            .unwrap();
+            let scoped = tikv_client::trace::TraceContext::new().with_trace_id(b"scoped".to_vec());
+            let inside = tidb_goruntime::proc::block_on(tikv_client::trace::with_trace_context(scoped, async {
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            }));
+            (reader.join().unwrap(), inside)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(seen, (None, Some(b"scoped".to_vec())));
+    }
+}
+
+#[cfg(test)]
 mod gc_state_tests {
     use super::*;
     use tikv_client::proto::pdpb;

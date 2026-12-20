@@ -97,39 +97,21 @@ pub fn set_goroutine_local_slot(slot: GoroutineLocalSlot) {
     let _ = GOROUTINE_LOCAL.set(slot);
 }
 
-/// The values the synchronous stack's scopes hold on a goroutine.
-#[derive(Default)]
-pub(crate) struct SyncScopes {
-    /// [`crate::trace::with_trace_context_blocking`]'s context.
-    pub(crate) trace: Option<crate::trace::TraceContext>,
-    /// [`with_rpc_deadline_blocking`]'s deadline.
-    pub(crate) rpc_deadline: Option<std::time::Instant>,
-}
-
 /// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
 /// on this goroutine (a batch reply, a bridged transport) ends with
 /// [`Error::ContextDeadlineExceeded`] once `deadline` passes. Nested scopes
 /// keep the earlier deadline.
 pub fn with_rpc_deadline_blocking<R>(deadline: std::time::Instant, run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<std::time::Instant>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            with_sync_scopes(|scopes| scopes.rpc_deadline = previous);
-        }
-    }
-    let _restore = Restore(with_sync_scopes(|scopes| {
-        let previous = scopes.rpc_deadline;
-        scopes.rpc_deadline = Some(previous.map_or(deadline, |previous| previous.min(deadline)));
-        previous
-    }));
-    run()
+    let deadline = rpc_deadline().map_or(deadline, |previous| previous.min(deadline));
+    RPC_DEADLINE.sync_scope(deadline, run)
 }
 
 /// The goroutine's [`with_rpc_deadline_blocking`] deadline, if any.
 pub fn rpc_deadline() -> Option<std::time::Instant> {
-    with_sync_scopes(|scopes| scopes.rpc_deadline)
+    RPC_DEADLINE.try_with(|deadline| *deadline).ok()
 }
+
+static RPC_DEADLINE: TaskLocal<std::time::Instant> = TaskLocal::new();
 
 /// Waits for `future` on the goroutine, ending it with
 /// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
@@ -148,25 +130,173 @@ pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>
     }
 }
 
-std::thread_local! {
-    static THREAD_SCOPES: std::cell::RefCell<SyncScopes> = std::cell::RefCell::new(SyncScopes::default());
+/// Go's `ctx` values as the client keeps them (its trace context, its
+/// cancellations, its span scopes): `tokio::task_local!`'s API, with the
+/// value stored where the code runs, on the calling goroutine
+/// ([`GoroutineLocalSlot`]) or else on the thread. A tokio task-local lives
+/// in a thread-local for the length of a poll or a `sync_scope`; a
+/// goroutine that parks inside one (the synchronous client-go stack under a
+/// scoped future) left its value to the next goroutine the worker ran, and
+/// took that goroutine's back with it when it resumed, maybe on another
+/// thread. A goroutine's values here park with it.
+pub(crate) struct TaskLocal<T: 'static> {
+    index: OnceLock<usize>,
+    _value: std::marker::PhantomData<fn() -> T>,
 }
 
-/// Runs `f` on the calling goroutine's [`SyncScopes`]. `f` must not re-enter.
-pub(crate) fn with_sync_scopes<R>(f: impl FnOnce(&mut SyncScopes) -> R) -> R {
-    let Some(slot) = GOROUTINE_LOCAL.get() else {
-        return THREAD_SCOPES.with(|scopes| f(&mut scopes.borrow_mut()));
-    };
-    let mut f = Some(f);
-    let mut out = None;
-    (slot.with)(&mut |boxed| {
-        let scopes = boxed
-            .get_or_insert_with(|| Box::new(SyncScopes::default()))
-            .downcast_mut::<SyncScopes>()
-            .expect("the client's goroutine slot holds its scopes");
-        out = Some((f.take().expect("the slot runs the closure once"))(scopes));
-    });
-    out.expect("the embedder's slot ran the closure")
+/// [`TaskLocal::try_with`] outside any scope of the value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AccessError;
+
+static NEXT_TASK_LOCAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The client's [`TaskLocal`] cells of one goroutine (or thread), each boxed
+/// so it stays in place for the goroutine's life.
+#[derive(Default)]
+struct TaskLocalCells(Vec<Option<Box<dyn std::any::Any>>>);
+
+std::thread_local! {
+    static THREAD_CELLS: std::cell::RefCell<TaskLocalCells> = std::cell::RefCell::new(TaskLocalCells::default());
+}
+
+impl<T: 'static> TaskLocal<T> {
+    pub(crate) const fn new() -> Self {
+        Self { index: OnceLock::new(), _value: std::marker::PhantomData }
+    }
+
+    /// Runs `f` on the calling goroutine's (else thread's) cell of this value.
+    fn with_cell<R>(&'static self, f: impl FnOnce(&std::cell::RefCell<Option<T>>) -> R) -> R {
+        let index = *self
+            .index
+            .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let mut cell: *const std::cell::RefCell<Option<T>> = std::ptr::null();
+        let mut find = |cells: &mut TaskLocalCells| {
+            if cells.0.len() <= index {
+                cells.0.resize_with(index + 1, || None);
+            }
+            let boxed = cells.0[index].get_or_insert_with(|| Box::new(std::cell::RefCell::new(None::<T>)));
+            cell = boxed
+                .downcast_ref::<std::cell::RefCell<Option<T>>>()
+                .expect("a task-local's cell holds its type");
+        };
+        match GOROUTINE_LOCAL.get() {
+            Some(slot) => (slot.with)(&mut |boxed| {
+                find(
+                    boxed
+                        .get_or_insert_with(|| Box::new(TaskLocalCells::default()))
+                        .downcast_mut::<TaskLocalCells>()
+                        .expect("the client's goroutine slot holds its task-locals"),
+                )
+            }),
+            None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
+        }
+        // SAFETY: the cell is boxed in the calling goroutine's (or thread's)
+        // cells, which only grow and live as long as it does; `f` runs on
+        // that goroutine (a park keeps its cells), and the slot's own borrow
+        // ended above, so `f` may reach other task-locals.
+        f(unsafe { &*cell })
+    }
+
+    /// `tokio::task::LocalKey::try_with`.
+    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
+        self.with_cell(|cell| match cell.try_borrow() {
+            Ok(value) => value.as_ref().map(f).ok_or(AccessError),
+            Err(_) => Err(AccessError),
+        })
+    }
+
+    /// `tokio::task::LocalKey::sync_scope`: `run` sees `value`, also while
+    /// its goroutine parks.
+    pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
+        self.with_cell(|cell| {
+            let previous = enter(cell, Some(value));
+            let _restore = Restore { cell, previous };
+            run()
+        })
+    }
+
+    /// `tokio::task::LocalKey::scope`: `future` sees `value` on each poll.
+    pub(crate) fn scope<F: Future>(&'static self, value: T, future: F) -> TaskLocalFuture<T, F> {
+        TaskLocalFuture { key: self, slot: Some(value), future: Some(future) }
+    }
+}
+
+fn enter<T>(cell: &std::cell::RefCell<Option<T>>, value: Option<T>) -> Option<T> {
+    std::mem::replace(
+        &mut *cell
+            .try_borrow_mut()
+            .expect("cannot enter a task-local scope while the task-local storage is borrowed"),
+        value,
+    )
+}
+
+/// Puts a scope's previous value back, also when the scoped code panics.
+struct Restore<'a, T> {
+    cell: &'a std::cell::RefCell<Option<T>>,
+    previous: Option<T>,
+}
+
+impl<T> Drop for Restore<'_, T> {
+    fn drop(&mut self) {
+        *self.cell.borrow_mut() = self.previous.take();
+    }
+}
+
+/// [`TaskLocal::scope`]'s future: the value is the goroutine's (or
+/// thread's) while `future` is polled, and while it is dropped.
+#[pin_project::pin_project(PinnedDrop)]
+pub(crate) struct TaskLocalFuture<T: 'static, F> {
+    key: &'static TaskLocal<T>,
+    slot: Option<T>,
+    #[pin]
+    future: Option<F>,
+}
+
+impl<T: 'static, F: Future> Future for TaskLocalFuture<T, F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        let this = self.project();
+        let (key, slot, mut future) = (*this.key, this.slot, this.future);
+        key.with_cell(|cell| {
+            let previous = enter(cell, slot.take());
+            let mut restore = Restore { cell, previous };
+            let poll = future
+                .as_mut()
+                .as_pin_mut()
+                .expect("`TaskLocalFuture` polled after completion")
+                .poll(cx);
+            if poll.is_ready() {
+                future.set(None);
+            }
+            // Leave the scope: the value goes back to the future.
+            *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
+            std::mem::forget(restore);
+            poll
+        })
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<T: 'static, F> PinnedDrop for TaskLocalFuture<T, F> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if this.future.is_none() {
+            return;
+        }
+        let (key, slot, mut future) = (*this.key, this.slot, this.future);
+        // tokio drops an unfinished future inside its scope.
+        key.with_cell(|cell| {
+            let Ok(mut current) = cell.try_borrow_mut() else {
+                future.set(None);
+                return;
+            };
+            let previous = std::mem::replace(&mut *current, slot.take());
+            drop(current);
+            let _restore = Restore { cell, previous };
+            future.set(None);
+        });
+    }
 }
 
 /// Go's blocking wait on a leaf future (a batch reply, a timer, a PD load)

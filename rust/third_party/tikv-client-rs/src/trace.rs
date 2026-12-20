@@ -162,9 +162,7 @@ pub struct ExecutionDetailTiming {
 /// the physical RPC start instant; the tree supplies source-exact offsets.
 pub type ExecutionDetailsTraceHandler = Arc<dyn Fn(Instant, &ExecutionDetailSpan) + Send + Sync>;
 
-tokio::task_local! {
-    static EXECUTION_DETAILS_TRACE_HANDLER: ExecutionDetailsTraceHandler;
-}
+static EXECUTION_DETAILS_TRACE_HANDLER: crate::go::TaskLocal<ExecutionDetailsTraceHandler> = crate::go::TaskLocal::new();
 
 /// Enable TiKV execution-detail tracing for one asynchronous operation.
 ///
@@ -356,12 +354,10 @@ impl ClientSpanScope {
     }
 }
 
-tokio::task_local! {
-    static CLIENT_SPAN_SCOPE: ClientSpanScope;
-    static SEND_REQ_SPAN: SendReqSpan;
-    static ASYNC_FIRST_SEND: Arc<AtomicBool>;
-    static RPC_SEND_ASYNC: bool;
-}
+static CLIENT_SPAN_SCOPE: crate::go::TaskLocal<ClientSpanScope> = crate::go::TaskLocal::new();
+static SEND_REQ_SPAN: crate::go::TaskLocal<SendReqSpan> = crate::go::TaskLocal::new();
+static ASYNC_FIRST_SEND: crate::go::TaskLocal<Arc<AtomicBool>> = crate::go::TaskLocal::new();
+static RPC_SEND_ASYNC: crate::go::TaskLocal<bool> = crate::go::TaskLocal::new();
 
 /// Span ids are unique per process; zero is never allocated.
 static NEXT_CLIENT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
@@ -662,7 +658,7 @@ struct Traced<F, S, T: 'static, G> {
     // Dropped first, as the awaited future of the wrapper's `async fn` was.
     #[pin]
     future: Option<F>,
-    key: &'static tokio::task::LocalKey<T>,
+    key: &'static crate::go::TaskLocal<T>,
     setup: Option<S>,
     scope: Option<T>,
     guard: Option<G>,
@@ -675,7 +671,7 @@ where
     T: Clone + 'static,
     G: TracedGuard,
 {
-    fn new(key: &'static tokio::task::LocalKey<T>, setup: S, future: F) -> Self {
+    fn new(key: &'static crate::go::TaskLocal<T>, setup: S, future: F) -> Self {
         Self {
             future: Some(future),
             key,
@@ -1190,10 +1186,8 @@ lazy_static! {
         arc_swap::ArcSwap::from_pointee(Arc::new(no_op_grpc_trace_injector));
 }
 
-tokio::task_local! {
-    static GRPC_OPEN_TRACING_ENABLED: bool;
-    static ACTIVE_TRACE_CONTEXT: TraceContext;
-}
+static GRPC_OPEN_TRACING_ENABLED: crate::go::TaskLocal<bool> = crate::go::TaskLocal::new();
+static ACTIVE_TRACE_CONTEXT: crate::go::TaskLocal<TraceContext> = crate::go::TaskLocal::new();
 
 /// Run an asynchronous client operation with an active trace context.
 ///
@@ -1216,29 +1210,9 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
 
 /// [`with_trace_context`] for the synchronous client-go stack: `run` and
 /// everything it calls see `context`, also while the goroutine parks on a
-/// future, as Go's `ctx` travels with the call. The value is the goroutine's
-/// ([`crate::go::GoroutineLocalSlot`]), so the worker's other goroutines never
-/// see it; an async scope inside (a future `run` waits for) takes
-/// precedence. Inside an async scope, where that scope would win, it is the
-/// thread-scoped [`with_trace_context_sync`].
+/// future, as Go's `ctx` travels with the call ([`crate::go::TaskLocal`]).
 pub fn with_trace_context_blocking<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
-    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
-        return ACTIVE_TRACE_CONTEXT.sync_scope(context, run);
-    }
-    struct Restore(Option<TraceContext>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            crate::go::with_sync_scopes(|scopes| scopes.trace = previous);
-        }
-    }
-    let _restore = Restore(crate::go::with_sync_scopes(|scopes| scopes.trace.replace(context)));
-    run()
-}
-
-/// The goroutine's [`with_trace_context_blocking`] context, if any.
-fn blocking_trace_context() -> Option<TraceContext> {
-    crate::go::with_sync_scopes(|scopes| scopes.trace.clone())
+    ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
 }
 
 /// Scope a future spawned for one shard of a request to the spawning task's
@@ -1256,7 +1230,7 @@ where
 #[pin_project::pin_project(project = InheritedShardProj)]
 pub(crate) enum InheritedShardFuture<F: Future> {
     Direct(#[pin] F),
-    TraceOnly(#[pin] tokio::task::futures::TaskLocalFuture<TraceContext, F>),
+    TraceOnly(#[pin] crate::go::TaskLocalFuture<TraceContext, F>),
     Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
 }
 
@@ -1332,19 +1306,16 @@ where
 
 /// Look at the active trace context without cloning it.
 pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
-    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
-        return ACTIVE_TRACE_CONTEXT.try_with(read).ok();
-    }
-    blocking_trace_context().map(|context| read(&context))
+    ACTIVE_TRACE_CONTEXT.try_with(read).ok()
 }
 
 /// The active non-empty trace context scoped to the running task, or `None`.
 #[inline]
 pub fn current_active_trace_context() -> Option<TraceContext> {
-    match ACTIVE_TRACE_CONTEXT.try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone())) {
-        Ok(context) => context,
-        Err(_) => blocking_trace_context().filter(|context| !context.is_empty()),
-    }
+    ACTIVE_TRACE_CONTEXT
+        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
+        .ok()
+        .flatten()
 }
 
 /// The trace context the running task is scoped to (client-go's `ctx`), or an
@@ -1353,7 +1324,6 @@ pub fn current_trace_context() -> TraceContext {
     ACTIVE_TRACE_CONTEXT
         .try_with(TraceContext::clone)
         .ok()
-        .or_else(blocking_trace_context)
         .unwrap_or_default()
 }
 
