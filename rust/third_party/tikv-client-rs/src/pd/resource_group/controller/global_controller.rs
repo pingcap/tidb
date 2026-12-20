@@ -843,6 +843,24 @@ impl ResourceGroupsController {
         })
     }
 
+    /// client-go `GetResourceGroup` when the group is in the local cache
+    /// (`tryGetResourceGroupController`'s first branch), with its meta read
+    /// in place: no count is taken on the controller or its meta, which
+    /// every connection shares. `None` when the cache has no such group and
+    /// the resource manager must be asked ([`Self::get_resource_group`]).
+    pub fn cached_resource_group<R>(
+        &self,
+        resource_group_name: &str,
+        f: impl FnOnce(&ResourceGroup) -> R,
+    ) -> Option<crate::Result<R>> {
+        self.with_group_controller(resource_group_name, |gc| {
+            if gc.tombstone.load(Ordering::SeqCst) {
+                return Err(new_resource_group_not_exist_err(resource_group_name));
+            }
+            Ok(f(&gc.meta.load()))
+        })
+    }
+
     /// Go `sync.Map.LoadOrStore`: the stored controller and whether it was
     /// already present.
     pub(crate) fn load_or_store_group_controller(

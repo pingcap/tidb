@@ -116,3 +116,61 @@ fn test_resource_groups_controller_keyspace() {
         assert_eq!(version, expected_version, "keyspace {name}");
     }
 }
+
+/// A statement's runaway settings come from the controller's cache when the
+/// group is cached (Go `GetResourceGroup`'s first branch) and are the ones
+/// the blocking lookup returns; a group the cache lacks takes that lookup.
+#[test]
+fn runaway_settings_read_the_cached_group_in_place() {
+    use tidb_kv::driver::tikv_store::{TikvStore, store_runtime};
+    use tidb_resourcegroup_runaway::ResourceGroupsController as _;
+    let runtime = store_runtime().unwrap();
+    let pd = Arc::new(tikv_client::mock::MockPdClient::default());
+    let inner = runtime
+        .go_block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            pd,
+            Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+            tikv_client::Config::default(),
+        ))
+        .unwrap();
+    let store = TikvStore::new(Arc::clone(&runtime), inner);
+    let provider = Arc::new(PolicyProvider::default());
+    let settings = tikv_client::proto::resource_manager::RunawaySettings::default();
+    for (name, runaway) in [("limited", Some(settings.clone())), ("plain", None)] {
+        runtime
+            .go_block_on(ResourceGroupProvider::add_resource_group(
+                &*provider,
+                ResourceGroup {
+                    name: name.into(),
+                    mode: tikv_client::proto::resource_manager::GroupMode::RuMode as i32,
+                    r_u_settings: Some(tikv_client::proto::resource_manager::GroupRequestUnitSettings {
+                        r_u: Some(tikv_client::proto::resource_manager::TokenBucket {
+                            settings: Some(tikv_client::proto::resource_manager::TokenLimitSettings {
+                                fill_rate: 1000,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    }),
+                    runaway_settings: runaway,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+    }
+    let controller = start_resource_groups_controller_over(&store, 1, provider).unwrap();
+    let groups = RunawayResourceGroups { store: store.clone(), controller: Arc::clone(&controller) };
+    let through_lookup =
+        |name: &str| groups.get_resource_group(name).map(|group| group.map(|group| group.runaway_settings.clone()));
+
+    assert!(controller.cached_resource_group("limited", |_| ()).is_none(), "nothing is cached yet");
+    assert_eq!(groups.runaway_settings("limited"), Ok(Some(Some(settings.clone()))));
+    assert!(controller.cached_resource_group("limited", |_| ()).is_some(), "the lookup cached the group");
+    for name in ["limited", "plain", "missing"] {
+        assert_eq!(groups.runaway_settings(name), through_lookup(name), "group {name}");
+    }
+    assert_eq!(groups.runaway_settings("plain"), Ok(Some(None)));
+
+    stop_resource_groups_controller(&store, &controller);
+    runtime.go_block_on(store.store().clone().close()).unwrap();
+}

@@ -620,8 +620,8 @@ impl Manager {
         plan_digest: &str,
         start_time: impl FnOnce() -> DateTime<Local>,
     ) -> Option<Arc<Checker>> {
-        let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
-            Ok(Some(group)) => group,
+        let runaway_settings = match self.resource_group_ctl.runaway_settings(resource_group_name) {
+            Ok(Some(settings)) => settings,
             Ok(None) => {
                 tidb_logutil::bg_logger().warn("cannot setup up runaway checker", &[]);
                 return None;
@@ -638,14 +638,14 @@ impl Manager {
         if plan_digest.is_empty() {
             return None;
         }
-        if group.runaway_settings.is_none() && self.get_active_watch_count(resource_group_name) == 0 {
+        if runaway_settings.is_none() && self.get_active_watch_count(resource_group_name) == 0 {
             return None;
         }
         tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK.with_label_values(&[resource_group_name, "hit", ""]).inc();
         Some(Arc::new(Checker::new(
             Arc::clone(self),
             resource_group_name,
-            group.runaway_settings.clone(),
+            runaway_settings,
             original_sql,
             sql_digest,
             plan_digest,
