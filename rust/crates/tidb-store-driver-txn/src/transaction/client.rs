@@ -1098,12 +1098,19 @@ impl<S: PdClient> TikvTxn<S> {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Vec<u8>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.run(|transaction| {
-            let lock_ctx = &mut *lock_ctx;
-            let keys = keys.to_vec();
-            async move { transaction.lock_keys_with_context(lock_ctx, keys).await }
-        })
-        .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
+        // client-go's `LockKeys` runs on the statement's goroutine: without
+        // a trace span to carry into the client, the lock chain runs
+        // synchronously and parks the goroutine on its sends.
+        let result = if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+            self.kv_txn.inner_mut().lock_keys_with_context_blocking(lock_ctx, keys.to_vec())
+        } else {
+            self.run(|transaction| {
+                let lock_ctx = &mut *lock_ctx;
+                let keys = keys.to_vec();
+                async move { transaction.lock_keys_with_context(lock_ctx, keys).await }
+            })
+        };
+        result.map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
     }
     /// Cancels the active statement, then [`Self::rollback`].

@@ -79,6 +79,52 @@ fn task_runtime() -> &'static tokio::runtime::Handle {
     })
 }
 
+/// The embedder's per-goroutine slot for the client's synchronous scopes:
+/// Go's `ctx` values travel with the call on its goroutine, so a value the
+/// synchronous client-go stack installs must stay the goroutine's while it
+/// parks, never become visible to the worker's other goroutines (as a
+/// thread-local would). Outside a goroutine the slot is the thread's.
+#[derive(Clone, Copy)]
+pub struct GoroutineLocalSlot {
+    /// Runs the closure on the calling goroutine's slot (initially `None`).
+    pub with: fn(&mut dyn FnMut(&mut Option<Box<dyn std::any::Any>>)),
+}
+
+static GOROUTINE_LOCAL: OnceLock<GoroutineLocalSlot> = OnceLock::new();
+
+/// Installs the process's [`GoroutineLocalSlot`]; the first installation wins.
+pub fn set_goroutine_local_slot(slot: GoroutineLocalSlot) {
+    let _ = GOROUTINE_LOCAL.set(slot);
+}
+
+/// The values the synchronous stack's scopes hold on a goroutine.
+#[derive(Default)]
+pub(crate) struct SyncScopes {
+    /// [`crate::trace::with_trace_context_blocking`]'s context.
+    pub(crate) trace: Option<crate::trace::TraceContext>,
+}
+
+std::thread_local! {
+    static THREAD_SCOPES: std::cell::RefCell<SyncScopes> = std::cell::RefCell::new(SyncScopes::default());
+}
+
+/// Runs `f` on the calling goroutine's [`SyncScopes`]. `f` must not re-enter.
+pub(crate) fn with_sync_scopes<R>(f: impl FnOnce(&mut SyncScopes) -> R) -> R {
+    let Some(slot) = GOROUTINE_LOCAL.get() else {
+        return THREAD_SCOPES.with(|scopes| f(&mut scopes.borrow_mut()));
+    };
+    let mut f = Some(f);
+    let mut out = None;
+    (slot.with)(&mut |boxed| {
+        let scopes = boxed
+            .get_or_insert_with(|| Box::new(SyncScopes::default()))
+            .downcast_mut::<SyncScopes>()
+            .expect("the client's goroutine slot holds its scopes");
+        out = Some((f.take().expect("the slot runs the closure once"))(scopes));
+    });
+    out.expect("the embedder's slot ran the closure")
+}
+
 /// Go's blocking wait on a leaf future (a batch reply, a timer, a PD load)
 /// from the synchronous client-go stack: the calling goroutine parks.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {

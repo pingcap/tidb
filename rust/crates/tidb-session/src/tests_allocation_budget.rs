@@ -229,6 +229,45 @@ fn a_point_select_on_a_goroutine_reads_through_the_synchronous_get() {
     );
 }
 
+/// client-go's `LockKeys` runs on the statement's goroutine (Part F of the
+/// go-shaped hot path plan): a pessimistic transaction's UPDATE a
+/// connection's goroutine runs takes its row lock through the synchronous
+/// lock chain, allocating less than the same statement on a plain thread,
+/// which still goes through the async lock call.
+#[test]
+fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
+    tidb_logutil::set_level("info").unwrap();
+    fn allocations_per_locking_update() -> u64 {
+        let mut session = Session::new();
+        session.run("create table t (id int primary key, c1 int)").unwrap();
+        for id in 1..=30 {
+            session.run(&format!("insert into t values ({id}, {id})")).unwrap();
+        }
+        session.run("begin pessimistic").unwrap();
+        let prepared = session.prepare_stmt("update t set c1 = c1 + 1 where id = ?").unwrap();
+        // Each execution locks a row the transaction has not locked yet, so
+        // each sends its lock request.
+        let mut id = 0;
+        let mut update = |session: &mut Session| {
+            id += 1;
+            let values = [tidb_param::PreparedValue::SignedLongLong(id)];
+            drop(session.execute_prepared_stmt(&prepared, &values).unwrap());
+        };
+        for _ in 0..3 {
+            update(&mut session);
+        }
+        let (count, _) = measure(20, || update(&mut session));
+        session.run("rollback").unwrap();
+        count
+    }
+    let on_thread = allocations_per_locking_update();
+    let on_goroutine = tidb_goruntime::go::spawn(allocations_per_locking_update).join().unwrap();
+    assert!(
+        on_goroutine < on_thread,
+        "a goroutine's locking update allocates {on_goroutine} times, a thread's {on_thread}"
+    );
+}
+
 /// Locks per statement shape, in the order
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.

@@ -1316,6 +1316,62 @@ async fn send_pessimistic_lock_first<PdC: PdClient>(
     }
 }
 
+/// [`send_pessimistic_lock_first`] on the caller's goroutine: the region's
+/// store from the cache, one synchronous attempt
+/// ([`Dispatch::execute_attempt_blocking`]).
+fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
+    rpc: &Arc<PdC>,
+    plan: &mut PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+    region: crate::region::RegionWithLeader,
+) -> FirstLock {
+    use crate::request::Shardable;
+    let dispatch = plan.plan_mut();
+    let shard = (
+        std::mem::take(&mut dispatch.request.mutations),
+        dispatch.request.wake_up_mode,
+    );
+    dispatch.apply_shard(shard.clone());
+    let Ok(store) = crate::go::block_on(rpc.map_region_to_store_with_replica(
+        region,
+        dispatch.replica_read_config(),
+        dispatch.replica_selector_state(),
+        dispatch.is_read_request(),
+    )) else {
+        return FirstLock::NotSent;
+    };
+    if dispatch.apply_store(&store).is_err() {
+        return FirstLock::NotSent;
+    }
+    let started_at = crate::util::monotonic::Instant::now();
+    // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
+    let result = dispatch.execute_attempt_blocking(
+        &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::default()),
+    );
+    match result {
+        Ok(response) if response.region_error.is_none() && response.errors.is_empty() => {
+            // client-go `replicaSelector.onSendSuccess`.
+            if !store.forwarded_host.is_empty() {
+                if let Some(proxy_store_id) = store.physical_store_id {
+                    crate::go::block_on(
+                        rpc.record_forwarding_proxy(store.region_with_leader.ver_id(), proxy_store_id),
+                    );
+                }
+            }
+            if let Some(leader) = store.successful_forced_leader_peer() {
+                let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
+            }
+            FirstLock::Clean(response, shard)
+        }
+        result => {
+            let result = result.map(|response| ResponseWithShard(response, shard.clone()));
+            FirstLock::Answered(
+                crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at },
+                shard,
+            )
+        }
+    }
+}
+
 /// client-go `Backoffer.CheckKilled`, as `KVSnapshot.get`'s first pass
 /// reads it before its send: the query's kill flag, or its
 /// `KillSignalHandler` reporting a kill. A handler that reports none (every
@@ -4443,6 +4499,25 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.lock_keys_with_context_and_callback(context, keys, || {})
     }
 
+    /// client-go `KVTxn.LockKeys` on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the statement's trace context is the
+    /// goroutine's for the call ([`crate::trace::with_trace_context_blocking`]),
+    /// the lock chain runs synchronously, and its first send parks the
+    /// goroutine on the reply.
+    pub fn lock_keys_with_context_blocking(
+        &mut self,
+        context: &mut LockContext,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+    ) -> Result<()> {
+        let keys = keys.into_iter().map(Into::into).collect();
+        match self.statement_trace_context() {
+            Some(statement) => crate::trace::with_trace_context_blocking(statement, || {
+                self.lock_keys_with_context_inner_blocking(context, keys, || {})
+            }),
+            None => self.lock_keys_with_context_inner_blocking(context, keys, || {}),
+        }
+    }
+
     /// Lock keys and invoke `callback` after the source aggressive-lock
     /// applicability preflight, including any later error.
     pub fn lock_keys_with_context_and_callback<'a, F: FnOnce() + 'a>(
@@ -4532,6 +4607,67 @@ impl<PdC: PdClient> Transaction<PdC> {
             .await
         } else {
             self.lock_keys_checked(context, keys).await
+        };
+        // client-go `LockKeys`' deferred `lockCtx.Stats.TotalTime`.
+        if let Some(stats) = context.stats.as_mut() {
+            stats.total_time = started.elapsed();
+        }
+        result
+    }
+
+    /// [`Self::lock_keys_with_context_inner`] on the caller's goroutine (Part F): the same steps,
+    /// with the lock chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn lock_keys_with_context_inner_blocking<F: FnOnce()>(
+        &mut self,
+        context: &mut LockContext,
+        keys: Vec<Key>,
+        callback: F,
+    ) -> Result<()> {
+        crate::go::block_on(self.check_allow_operation())?;
+        if let Some(error) = self.shared_lock_abort_error() {
+            return Err(error);
+        }
+        // client-go decides whether aggressive locking is applicable from the
+        // caller's original key list, before deduplication or exclusion of
+        // locks already acquired in this stage.
+        if self.aggressive_locking.is_some() {
+            if context.in_share_mode {
+                return Err(Error::StringError(
+                    "shared lock is not supported in aggressive/fair locking mode".to_owned(),
+                ));
+            }
+            if keys.len() > 1 && !self.try_done_aggressive_locking_sync() {
+                crate::go::block_on(Box::pin(self.done_aggressive_locking()))?;
+            }
+        }
+        // client-go registers LockKeysFunc's defer only after
+        // exitAggressiveLockingIfInapplicable. Keep the callback alive across
+        // every later return (and future cancellation), but do not invoke it
+        // when that source preflight rejects shared aggressive locking.
+        let _callback = LockKeysCallbackGuard::new(callback);
+        if self.aggressive_locking.is_some() && !self.is_pessimistic() {
+            return Err(Error::StringError(
+                "trying to perform aggressive locking in optimistic transaction".to_owned(),
+            ));
+        }
+        if context.in_share_mode && self.is_pipelined() {
+            return Err(Error::StringError(
+                "shared lock is not supported in pipelined transaction".to_owned(),
+            ));
+        }
+        // client-go `KVTxn.LockKeys` opens a "Shared Lock" span for a shared
+        // lock and runs the rest of the call under it.
+        let started = std::time::Instant::now();
+        let result = if context.in_share_mode {
+            // A client span is an async scope: the shared lock runs under it
+            // as the async call, waited for on the goroutine.
+            crate::go::block_on(crate::trace::client_span(
+                "Shared Lock",
+                Box::pin(self.lock_keys_checked(context, keys)),
+            ))
+        } else {
+            self.lock_keys_checked_blocking(context, keys)
         };
         // client-go `LockKeys`' deferred `lockCtx.Stats.TotalTime`.
         if let Some(stats) = context.stats.as_mut() {
@@ -4871,6 +5007,313 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         if self.is_pipelined() {
             Box::pin(self.maybe_flush_pipelined(false)).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::lock_keys_checked`] on the caller's goroutine (Part F): the same steps,
+    /// with the lock chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn lock_keys_checked_blocking(&mut self, context: &mut LockContext, keys: Vec<Key>) -> Result<()> {
+        let keyspace = self.keyspace;
+        let mut keys: Vec<Key> = keys
+            .into_iter()
+            .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let mut pending = Vec::with_capacity(keys.len());
+        let mut upgrade_keys = Vec::new();
+        for key in keys {
+            if let Some(entry) = self
+                .aggressive_locking
+                .as_ref()
+                .and_then(|aggressive| aggressive.current.get(&key))
+            {
+                if self.buffer.needs_check_exists(&key) && entry.value.exists {
+                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
+                }
+                if context.return_values {
+                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    context.insert_returned_value(
+                        <&[u8]>::from(&logical_key).to_vec(),
+                        ReturnedValue {
+                            already_locked: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                continue;
+            }
+            if self.buffer.is_shared_locked(&key) && !context.in_share_mode {
+                if !self.is_pessimistic() || !context.allow_shared_lock_upgrade {
+                    return Err(Error::StringError(
+                        "upgrading a shared lock to an exclusive lock is not supported".to_owned(),
+                    ));
+                }
+                if self.aggressive_locking.is_some() {
+                    return Err(Error::StringError(
+                        "shared lock upgrade is not supported in aggressive/fair locking mode"
+                            .to_owned(),
+                    ));
+                }
+                upgrade_keys.push(key);
+                continue;
+            }
+            if self.buffer.is_locked(&key) {
+                if self.is_pessimistic()
+                    && self.buffer.needs_check_exists(&key)
+                    && self.buffer.locked_value_exists(&key)
+                {
+                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
+                }
+                if context.return_values {
+                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    context.insert_returned_value(
+                        <&[u8]>::from(&logical_key).to_vec(),
+                        ReturnedValue {
+                            already_locked: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else {
+                pending.push(key);
+            }
+        }
+        if pending.is_empty() && upgrade_keys.is_empty() {
+            return Ok(());
+        }
+
+        if context.lock_only_if_exists {
+            let first_key = pending.first().or_else(|| upgrade_keys.first()).unwrap();
+            if !context.return_values {
+                return Err(crate::error::LockOnlyIfExistsNoReturnValueError {
+                    start_timestamp: self.timestamp.version(),
+                    for_update_timestamp: context.for_update_ts,
+                    lock_key: <&[u8]>::from(first_key).to_vec(),
+                }
+                .into());
+            }
+            if self.buffer.get_primary_key().is_none() && pending.len() + upgrade_keys.len() > 1 {
+                return Err(crate::error::LockOnlyIfExistsNoPrimaryKeyError {
+                    start_timestamp: self.timestamp.version(),
+                    for_update_timestamp: context.for_update_ts,
+                    lock_key: <&[u8]>::from(first_key).to_vec(),
+                }
+                .into());
+            }
+        }
+
+        if !upgrade_keys.is_empty() && context.for_update_ts == 0 {
+            return Err(Error::StringError(
+                "shared lock upgrade requires ForUpdateTS to be greater than zero".to_owned(),
+            ));
+        }
+
+        if !self.is_pessimistic() || context.for_update_ts == 0 {
+            for key in pending {
+                self.buffer.lock(key);
+            }
+            if self.is_pipelined() {
+                crate::go::block_on(Box::pin(self.maybe_flush_pipelined(false)))?;
+            }
+            return Ok(());
+        }
+        // client-go advances the transaction's for-update timestamp before
+        // filtering aggressive locks. A retry that reuses every lock still
+        // carries the newer statement timestamp into commit and rollback.
+        self.options
+            .push_for_update_ts(Timestamp::from_version(context.for_update_ts));
+
+        // client-go initializes the committer as soon as a real pessimistic
+        // lock attempt reaches this point. In particular, it remains
+        // initialized when a first shared lock is rejected for lacking an
+        // exclusive primary, which controls whether a later SetSessionID call
+        // takes effect. `newTwoPhaseCommitter(txn, sessionID)` takes the
+        // ctx's `util.SessionID`.
+        if !self.committer_initialized {
+            self.commit_settings.session_id = self.context_session_id;
+        }
+        self.committer_initialized = true;
+
+        if context.in_share_mode && self.buffer.get_primary_key().is_none() {
+            return Err(Error::StringError(
+                "pessimistic lock in share mode requires primary key to be selected".to_owned(),
+            ));
+        }
+        if !upgrade_keys.is_empty() {
+            if self.buffer.get_primary_key().is_none() && pending.is_empty() {
+                return Err(Error::StringError(
+                    "pessimistic lock in share mode requires primary key to be selected".to_owned(),
+                ));
+            }
+            // client-go `lockKeysWithSharedLockUpgrade`'s `lockCtx.Stats`.
+            context.stats = Some(crate::util::LockKeysDetails {
+                lock_keys: (pending.len() + upgrade_keys.len()) as i32,
+                ..Default::default()
+            });
+            if !pending.is_empty() {
+                self.pessimistic_lock_with_context_options_blocking(
+                    pending,
+                    kvrpcpb::Op::PessimisticLock,
+                    kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal,
+                    context,
+                )?;
+            }
+            for key in upgrade_keys {
+                if let Err(error) = crate::go::block_on(Box::pin(self.pessimistic_lock_upgrade_with_context_options(
+                    vec![key],
+                    kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal,
+                    context,
+                )))
+                {
+                    self.record_shared_lock_abort(&error);
+                    return Err(error);
+                }
+            }
+            if self.is_pipelined() {
+                crate::go::block_on(Box::pin(self.maybe_flush_pipelined(false)))?;
+            }
+            return Ok(());
+        }
+        // client-go `lockKeys`' `lockCtx.Stats`, before filtering the locks
+        // aggressive locking already holds.
+        context.stats = Some(crate::util::LockKeysDetails {
+            lock_keys: pending.len() as i32,
+            ..Default::default()
+        });
+        if self.aggressive_locking.is_some() && pending.len() == 1 {
+            let key = pending[0].clone();
+            let assigned_primary = if self.buffer.get_primary_key().is_none() {
+                let primary = self
+                    .aggressive_locking
+                    .as_ref()
+                    .and_then(|aggressive| aggressive.last_primary_key.as_ref())
+                    .filter(|previous| *previous == &key)
+                    .cloned()
+                    .unwrap_or_else(|| key.clone());
+                self.buffer.primary_key_or(&primary);
+                let aggressive = self
+                    .aggressive_locking
+                    .as_mut()
+                    .expect("aggressive locking checked above");
+                aggressive.assigned_primary_key = true;
+                aggressive.primary_key = Some(primary);
+                true
+            } else {
+                false
+            };
+            if let Some(entry) = self
+                .aggressive_locking
+                .as_ref()
+                .and_then(|aggressive| aggressive.previous.get(&key))
+            {
+                if context.for_update_ts < entry.value.locked_with_conflict_ts {
+                    return Err(Error::StringError(format!(
+                        "transaction {} retries aggressive locking with for-update timestamp {} below prior conflict timestamp {}",
+                        self.timestamp.version(),
+                        context.for_update_ts,
+                        entry.value.locked_with_conflict_ts,
+                    )));
+                }
+            }
+            let (previous_lock_is_fresh, can_try_skip, reused) = {
+                let aggressive = self
+                    .aggressive_locking
+                    .as_mut()
+                    .expect("aggressive locking checked above");
+                let previous_lock_is_fresh = aggressive.last_attempt_start.is_some_and(|started| {
+                    started.elapsed().as_millis() < managed_lock_ttl() as u128
+                });
+                let can_try_skip = !aggressive.assigned_primary_key
+                    || aggressive.last_primary_key == aggressive.primary_key;
+                let reused = aggressive.previous.remove(&key);
+                (previous_lock_is_fresh, can_try_skip, reused)
+            };
+            if let Some(mut entry) = reused {
+                if previous_lock_is_fresh
+                    && can_try_skip
+                    && entry
+                        .try_skip_locking_on_retry(context.return_values, context.check_existence)
+                {
+                    if context.return_values || context.check_existence {
+                        let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                        context.insert_returned_value(
+                            <&[u8]>::from(&logical_key).to_vec(),
+                            entry.value.clone(),
+                        );
+                    }
+                    self.aggressive_locking
+                        .as_mut()
+                        .expect("aggressive locking checked above")
+                        .current
+                        .insert(key, entry);
+                    // client-go: every key was filtered, so no RPC is sent.
+                    crate::metrics::add_shortcut_counter("AggressiveLockedKeysDerived", 1.0);
+                    crate::metrics::add_shortcut_counter("AggressiveLockedKeysNew", 0.0);
+                    Self::collect_aggressive_locking_stats(
+                        context,
+                        0,
+                        0,
+                        1,
+                        kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal,
+                    );
+                    return Ok(());
+                }
+            }
+            if assigned_primary {
+                let primary_changed = self.aggressive_locking.as_ref().is_some_and(|aggressive| {
+                    aggressive.last_primary_key != aggressive.primary_key
+                });
+                if primary_changed {
+                    self.reset_auto_heartbeat();
+                }
+                // Let pessimistic_lock_impl own this call's assignment so its
+                // failure and LockOnlyIfExists cleanup paths can reset it.
+                self.buffer.reset_primary_key();
+            }
+        }
+        if self.aggressive_locking.is_some() && pending.len() > 1 && !self.try_done_aggressive_locking_sync() {
+            crate::go::block_on(Box::pin(self.done_aggressive_locking()))?;
+        }
+        let wake_up_mode = if self.aggressive_locking.is_some() && pending.len() == 1 {
+            kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock
+        } else {
+            kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal
+        };
+        let lock_type = if context.in_share_mode {
+            kvrpcpb::Op::SharedPessimisticLock
+        } else {
+            kvrpcpb::Op::PessimisticLock
+        };
+        let aggressive_keys = self.aggressive_locking.is_some().then(|| {
+            // client-go `filterAggressiveLockedKeys` kept every key.
+            crate::metrics::add_shortcut_counter("AggressiveLockedKeysDerived", 0.0);
+            crate::metrics::add_shortcut_counter("AggressiveLockedKeysNew", pending.len() as f64);
+            pending.clone()
+        });
+        self.pessimistic_lock_with_context_options_blocking(pending, lock_type, wake_up_mode, context)?;
+        if let Some(keys) = aggressive_keys {
+            // client-go `lockKeys`: a `LockOnlyIfExists` key whose value does
+            // not exist was not locked.
+            let skipped_lock_keys = if context.lock_only_if_exists {
+                keys.iter()
+                    .filter(|key| {
+                        let logical_key = (*key).clone().truncate_keyspace(self.keyspace);
+                        context
+                            .returned_value(<&[u8]>::from(&logical_key))
+                            .is_some_and(|value| !value.exists)
+                    })
+                    .count()
+            } else {
+                0
+            };
+            Self::collect_aggressive_locking_stats(context, keys.len(), skipped_lock_keys, 0, wake_up_mode);
+        }
+        if self.is_pipelined() {
+            crate::go::block_on(Box::pin(self.maybe_flush_pipelined(false)))?;
         }
         Ok(())
     }
@@ -6341,6 +6784,22 @@ impl<PdC: PdClient> Transaction<PdC> {
         )
     }
 
+    /// [`Self::pessimistic_lock_with_context_options`] on the caller's goroutine.
+    fn pessimistic_lock_with_context_options_blocking(
+        &mut self,
+        keys: Vec<Key>,
+        lock_type: kvrpcpb::Op,
+        wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
+        context: &mut LockContext,
+    ) -> Result<Vec<KvPair>> {
+        let need_value = context.return_values;
+        let locks = keys
+            .into_iter()
+            .map(|key| (key, kvrpcpb::Assertion::None))
+            .collect();
+        self.pessimistic_lock_impl_blocking(locks, need_value, lock_type, 0, wake_up_mode, false, Some(context))
+    }
+
     async fn pessimistic_lock_upgrade_with_context_options(
         &mut self,
         keys: Vec<Key>,
@@ -6448,6 +6907,95 @@ impl<PdC: PdClient> Transaction<PdC> {
             source_retry_owner,
         ))
         .await
+    }
+
+    /// [`Self::execute_pessimistic_lock_request`] on the caller's goroutine (Part F): the same steps,
+    /// with the lock chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    fn execute_pessimistic_lock_request_blocking(
+        &self,
+        request: &mut kvrpcpb::PessimisticLockRequest,
+        mut located: Option<crate::region::RegionWithLeader>,
+        timing: PessimisticLockDispatchTiming,
+        resource_group_tag: Vec<u8>,
+        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<PessimisticLockOutput> {
+        let uses_dynamic_tagger = resource_group_tag.is_empty() && resource_group_tagger.is_some();
+        let single_mutation = request.mutations.len() == 1;
+        if !uses_dynamic_tagger && !resource_group_tag.is_empty() {
+            apply_pessimistic_lock_resource_tag(request, &resource_group_tag, None);
+        } else if uses_dynamic_tagger && single_mutation {
+            // client-go `handleSingleBatch`: `req.ResourceGroupTag =
+            // action.ResourceGroupTagger(req)` once, before its send loop. A
+            // one-key request is its own only shard, and every pass sends
+            // this request (a retry takes it back from its plan), so it is
+            // tagged here once rather than by a shard decorator per plan.
+            apply_pessimistic_lock_resource_tag(
+                request,
+                &resource_group_tag,
+                resource_group_tagger.as_ref(),
+            );
+        }
+        let decorated_requests = (uses_dynamic_tagger && !single_mutation).then(|| {
+            Arc::new(Mutex::new(BTreeMap::<
+                Vec<Vec<u8>>,
+                kvrpcpb::PessimisticLockRequest,
+            >::new()))
+        });
+        // client-go `handleSingleBatch`: the first send of a one-key lock
+        // goes out as built ([`send_pessimistic_lock_first`]).
+        let first_pass = request.mutations.len() == 1
+            && located.is_some()
+            && decorated_requests.is_none()
+            && crate::trace::current_client_span_context().is_none()
+            && !killed_before_send(&self.commit_settings.variables)
+            && source_retry_owner
+                .as_ref()
+                .is_none_or(|owner| owner.try_lock().is_ok_and(|owner| owner.total_sleep_ms() == 0));
+        // client-go `handleSingleBatch`'s loop as it runs when the first send
+        // is answered cleanly: inline. Every other pass (a retry, a lock
+        // that does not take the first send) runs behind one box, so its
+        // retry layers are not part of every lock call's future (they were
+        // three quarters of it, copied whole at each enclosing layer).
+        // `answered` is made after the send, so it takes no room beside it.
+        let answered = if first_pass {
+            let mut plan = self.pessimistic_lock_plan(
+                std::mem::take(request),
+                &timing,
+                decorated_requests.as_ref(),
+                &resource_group_tag,
+                &resource_group_tagger,
+            );
+            let region = located.take().expect("a first pass has its located region");
+            match send_pessimistic_lock_first_blocking(&self.rpc, &mut plan, region) {
+                FirstLock::Clean(response, shard) => {
+                    match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
+                        Err(Error::PessimisticLockRetry) => {
+                            *request = std::mem::take(&mut plan.plan_mut().request);
+                            None
+                        }
+                        result => return result,
+                    }
+                }
+                FirstLock::Answered(first, shard) => Some((plan, first, shard)),
+                FirstLock::NotSent => {
+                    *request = std::mem::take(&mut plan.plan_mut().request);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
+            std::mem::take(request),
+            answered,
+            timing,
+            decorated_requests,
+            resource_group_tag,
+            resource_group_tagger,
+            source_retry_owner,
+        )))
     }
 
     /// The plan one pass of [`Self::execute_pessimistic_lock_request`] sends
@@ -6666,6 +7214,104 @@ impl<PdC: PdClient> Transaction<PdC> {
                     source_retry_owner.clone(),
                 )
                 .await
+            }
+        };
+        let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
+            return result;
+        };
+        if let Some(details) = rpc_details {
+            let details = details.lock().unwrap();
+            stats.region_num = details.region_num;
+            stats.resolve_lock.merge(&details.resolve_lock);
+            stats.lock_rpc_time_ns = stats.lock_rpc_time_ns.wrapping_add(details.lock_rpc_time_ns);
+            stats.lock_rpc_count = stats.lock_rpc_count.wrapping_add(details.lock_rpc_count);
+            if stats.detail.slowest_request_total_time < details.detail.slowest_request_total_time {
+                stats.detail.slowest_request_total_time = details.detail.slowest_request_total_time;
+                stats.detail.slowest_region = details.detail.slowest_region;
+                stats.detail.slowest_store_address = details.detail.slowest_store_address.clone();
+                stats.detail.slowest_exec_details = details.detail.slowest_exec_details.clone();
+            }
+        }
+        // client-go `lockKeys`: the lock Backoffer's sleep and classes join
+        // `lockCtx.Stats`.
+        if let Some(owner) = source_retry_owner {
+            if let Ok(owner) = owner.try_lock() {
+                let sleep_ms = owner.total_sleep_ms();
+                if sleep_ms > 0 {
+                    stats.backoff_time_ns = stats.backoff_time_ns.wrapping_add(
+                        i64::try_from(sleep_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX),
+                    );
+                    stats
+                        .detail
+                        .backoff_types
+                        .extend(owner.types().into_iter().map(str::to_owned));
+                }
+            }
+        }
+        result
+    }
+
+    /// [`Self::pessimistic_lock_impl`] on the caller's goroutine (Part F): the same steps,
+    /// with the lock chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    #[allow(clippy::too_many_arguments)]
+    fn pessimistic_lock_impl_blocking(
+        &mut self,
+        locks: Vec<(Key, kvrpcpb::Assertion)>,
+        need_value: bool,
+        lock_type: kvrpcpb::Op,
+        wait_timeout: i64,
+        wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
+        is_shared_lock_upgrade: bool,
+        mut context: Option<&mut LockContext>,
+    ) -> Result<Vec<KvPair>> {
+        let source_retry_owner = self.source_retry_owner(PESSIMISTIC_LOCK_MAX_BACKOFF);
+        // client-go `actionPessimisticLock` charges `lockCtx.Stats` from each
+        // lock RPC, its region grouping and its lock resolution; the slot
+        // carries them through the request's ctx.
+        let rpc_details = context
+            .as_ref()
+            .and_then(|context| context.stats.as_ref())
+            .map(|stats| {
+                Arc::new(std::sync::Mutex::new(crate::util::LockKeysDetails {
+                    region_num: stats.region_num,
+                    ..Default::default()
+                }))
+            });
+        // The lock's future is built where it is awaited: built first and
+        // then wrapped (the trace scope, an `Either`) it was copied in whole
+        // at each step. The two arms' futures are never live together, so
+        // they share their place in this future.
+        let result = match &rpc_details {
+            Some(details) => {
+                let trace_context = crate::util::context_with_lock_keys_details(
+                    &crate::trace::current_trace_context(),
+                    Arc::clone(details),
+                );
+                crate::trace::with_trace_context_blocking(trace_context, || {
+                    self.pessimistic_lock_impl_with_retry_owner_blocking(
+                        locks,
+                        need_value,
+                        lock_type,
+                        wait_timeout,
+                        wake_up_mode,
+                        is_shared_lock_upgrade,
+                        context.as_deref_mut(),
+                        source_retry_owner.clone(),
+                    )
+                })
+            }
+            None => {
+                self.pessimistic_lock_impl_with_retry_owner_blocking(
+                    locks,
+                    need_value,
+                    lock_type,
+                    wait_timeout,
+                    wake_up_mode,
+                    is_shared_lock_upgrade,
+                    context.as_deref_mut(),
+                    source_retry_owner.clone(),
+                )
             }
         };
         let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
@@ -7159,6 +7805,541 @@ impl<PdC: PdClient> Transaction<PdC> {
                 && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
             if any_locked {
                 self.start_auto_heartbeat(context.as_deref()).await;
+            }
+            if aggressive && any_locked {
+                self.aggressive_locking_dirty = true;
+            }
+            let mut aggressive_lock_error = None;
+            for (key, assertion) in locks {
+                if lock_only_if_exists
+                    && lookup_returned_value(&key).is_some_and(|value| !value.exists)
+                {
+                    continue;
+                }
+                let inferred_value = match assertion {
+                    kvrpcpb::Assertion::NotExist => Some(ReturnedValue {
+                        exists: false,
+                        ..Default::default()
+                    }),
+                    kvrpcpb::Assertion::Exist => Some(ReturnedValue {
+                        exists: true,
+                        ..Default::default()
+                    }),
+                    _ => None,
+                };
+                let returned_value = lookup_returned_value(&key).or(inferred_value.as_ref());
+                if aggressive {
+                    let value = lookup_returned_value(&key).cloned().unwrap_or_default();
+                    if value.locked_with_conflict_ts != 0
+                        && value.locked_with_conflict_ts <= for_update_ts.version()
+                    {
+                        aggressive_lock_error.get_or_insert_with(|| {
+                            Error::StringError(format!(
+                                "pessimistic lock request to key {:?} returns LockedWithConflictTS({}) not greater than requested ForUpdateTS({})",
+                                <&[u8]>::from(&key),
+                                value.locked_with_conflict_ts,
+                                for_update_ts.version(),
+                            ))
+                        });
+                    }
+                    let actual_timestamp =
+                        for_update_ts.version().max(value.locked_with_conflict_ts);
+                    self.buffer.unlock(&key);
+                    self.aggressive_locking
+                        .as_mut()
+                        .expect("aggressive locking checked above")
+                        .current
+                        .insert(
+                            key,
+                            AggressiveLockEntry {
+                                has_return_value: context
+                                    .as_deref()
+                                    .is_some_and(|context| context.return_values),
+                                has_check_existence: context
+                                    .as_deref()
+                                    .is_some_and(|context| context.check_existence),
+                                value,
+                                actual_for_update_ts: Timestamp::from_version(actual_timestamp),
+                            },
+                        );
+                } else if lock_type == kvrpcpb::Op::SharedPessimisticLock {
+                    self.buffer
+                        .lock_with_returned_value(key, true, returned_value)
+                        .map_err(|error| Error::StringError(error.to_owned()))?;
+                } else if is_shared_lock_upgrade {
+                    self.buffer
+                        .lock_with_returned_value_for_upgrade(key, returned_value)
+                        .map_err(|error| Error::StringError(error.to_owned()))?;
+                } else {
+                    self.buffer
+                        .lock_with_returned_value(key, false, returned_value)
+                        .map_err(|error| Error::StringError(error.to_owned()))?;
+                }
+                if !is_shared_lock_upgrade {
+                    self.pessimistic_lock_count += 1;
+                }
+            }
+
+            if let Some(error) = aggressive_lock_error {
+                return Err(error);
+            }
+
+            Ok(output.pairs)
+        }
+    }
+
+    /// [`Self::pessimistic_lock_impl_with_retry_owner`] on the caller's goroutine (Part F): the same steps,
+    /// with the lock chain's own calls synchronous and every other wait
+    /// parking the goroutine.
+    #[allow(clippy::too_many_arguments)]
+    fn pessimistic_lock_impl_with_retry_owner_blocking(
+        &mut self,
+        mut locks: Vec<(Key, kvrpcpb::Assertion)>,
+        need_value: bool,
+        lock_type: kvrpcpb::Op,
+        wait_timeout: i64,
+        wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
+        is_shared_lock_upgrade: bool,
+        mut context: Option<&mut LockContext>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<Vec<KvPair>> {
+        assert!(
+            matches!(self.options.kind, TransactionKind::Pessimistic(_)),
+            "`pessimistic_lock` is only valid to use with pessimistic transactions"
+        );
+        if locks.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Go `twoPhaseCommitter.pessimisticLockMutations`.
+        if self.commit_settings.session_id > 0 {
+            if let Some(value) =
+                crate::go::block_on(crate::util::eval_failpoint_async("beforePessimisticLock", crate::util::FailpointValue)).ok().flatten()
+            {
+                if let Some(actions) = value.as_string() {
+                    for action in actions.split(',') {
+                        match action {
+                            "delay" => crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_nanos(rand::random::<u64>() % 5_000_000_000)))),
+                            "fail" => return Err(Error::StringError("injected failure at pessimistic lock".into())),
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+
+        // client-go's pessimistic-lock lowering derives Assertion_NotExist
+        // from the authoritative MemDB, including when the caller supplied a
+        // plain key. This is what makes SetPresumeKeyNotExists reject an
+        // existing snapshot value during LockKeys rather than deferring the
+        // duplicate check until prewrite.
+        for (key, assertion) in &mut locks {
+            if self.buffer.presumes_key_not_exists(key) {
+                *assertion = kvrpcpb::Assertion::NotExist;
+            }
+        }
+
+        let first_key_idx = if locks.len() == 1 {
+            0
+        } else {
+            locks
+                .iter()
+                .enumerate()
+                .min_by(|(_, (a, _)), (_, (b, _))| a.cmp(b))
+                .expect("non-empty locks checked above")
+                .0
+        };
+        let existing_primary = self.buffer.get_primary_key();
+        let primary_lock = existing_primary
+            .clone()
+            .unwrap_or_else(|| locks[first_key_idx].0.clone());
+        let assigned_primary =
+            existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
+        let for_update_ts = match context.as_deref() {
+            Some(context) => Timestamp::from_version(context.for_update_ts),
+            // Cold (TiDB passes a lock context): behind a box, off the
+            // lock call's future.
+            None => crate::go::block_on(Box::pin(self.store_timestamp()))?,
+        };
+        let requested_wait_timeout = match context.as_deref_mut() {
+            Some(context) => context.lock_wait_time(),
+            None => wait_timeout,
+        };
+        let no_wait_requested = requested_wait_timeout == LOCK_NO_WAIT;
+        self.options.push_for_update_ts(for_update_ts.clone());
+        let timing = match context.as_deref_mut() {
+            Some(context) => PessimisticLockDispatchTiming {
+                start_instant: self.start_instant,
+                killed: context.killed.clone(),
+                wait_time: Some(requested_wait_timeout),
+                wait_start_time: context.wait_start_time,
+                max_execution_deadline: context.max_execution_deadline,
+            },
+            None => PessimisticLockDispatchTiming {
+                start_instant: self.start_instant,
+                killed: None,
+                wait_time: None,
+                wait_start_time: None,
+                max_execution_deadline: None,
+            },
+        };
+        // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
+        if crate::go::block_on(crate::util::eval_failpoint_async("PessimisticLockErrWriteConflict", crate::util::FailpointValue)).ok().flatten().is_some() {
+            crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(300))));
+            return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
+        }
+        let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
+        let mut request = new_pessimistic_lock_request(
+            locks.iter().map(|(key, assertion)| (key.clone(), *assertion)),
+            primary_lock.clone(),
+            self.timestamp.clone(),
+            lock_ttl,
+            for_update_ts.clone(),
+            need_value,
+        );
+        for mutation in &mut request.mutations {
+            mutation.op = lock_type as i32;
+        }
+        request.is_first_lock = self.pessimistic_lock_count == 0 && locks.len() == 1;
+        request.min_commit_ts = for_update_ts.version().saturating_add(1);
+        if timing.wait_time.is_some() {
+            timing.prepare(&mut request)?;
+        } else {
+            request.wait_timeout = wait_timeout;
+        };
+        request.wake_up_mode = wake_up_mode as i32;
+        if let Some(context) = context.as_deref() {
+            request.return_values = context.return_values;
+            request.check_existence = context.check_existence;
+            request.lock_only_if_exists = context.lock_only_if_exists;
+        }
+        let lock_resource_group_tag = context
+            .as_deref()
+            .map(|context| context.resource_group_tag.clone())
+            .unwrap_or_default();
+        let lock_resource_group_tagger = context
+            .as_deref()
+            .and_then(|context| context.resource_group_tagger.clone());
+        self.commit_settings
+            .apply_pessimistic_lock_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+
+        // client-go routes pessimistic-lock mutations through the same
+        // groupMutations pre-split gate as prewrite. Split before locating the
+        // request shards so a large first lock operation immediately benefits
+        // from the new topology.
+        if request.mutations.len()
+            >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
+        {
+            crate::go::block_on(Box::pin(pre_split_large_mutation_regions(
+                self.rpc.clone(),
+                &request.mutations,
+                self.timestamp.version(),
+            )));
+        }
+
+        // Single-mutation requests always belong to at most 1 region: verify
+        // region resolution up front (hitting RegionCache in-memory when warm)
+        // so a pre-send PD error never sets `region_num = 1`, `primary_key`, or
+        // dispatches a spurious `PessimisticRollback` RPC.
+        // The region it finds is the one the lock's first send goes to
+        // (client-go `handleSingleBatch` sends the batch `groupMutations`
+        // located), so it is looked up once.
+        let mut located = None;
+        let primary_batch = if request.mutations.len() <= 1 {
+            if let Some(first) = request.mutations.first() {
+                let key: &Key = (&first.key).into();
+                located = Some(crate::go::block_on(self.rpc.region_for_key(key))?);
+            }
+            let region_num = request.mutations.len() as i32;
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    details.lock().unwrap().region_num = region_num;
+                }
+            });
+            None
+        } else {
+            // Locate first so the batch containing the primary can complete before
+            // any secondary batch starts. This is the ordering contract enforced by
+            // client-go's `doActionOnGroupMutations` for pessimistic locks.
+            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.rpc).collect::<Vec<_>>()))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            // client-go `doActionOnGroupMutations`: a pessimistic lock sets
+            // `Stats.RegionNum` to the number of region groups.
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    let mut regions = located_shards
+                        .iter()
+                        .map(|(_, region)| region.id())
+                        .collect::<Vec<_>>();
+                    regions.dedup();
+                    details.lock().unwrap().region_num = regions.len() as i32;
+                }
+            });
+            (located_shards.len() > 1)
+                .then(|| {
+                    located_shards.iter().find_map(|((mutations, _), _)| {
+                        mutations
+                            .iter()
+                            .any(|mutation| mutation.key == <&[u8]>::from(&primary_lock))
+                            .then(|| mutations.clone())
+                    })
+                })
+                .flatten()
+        };
+
+        if assigned_primary {
+            self.buffer.primary_key_or(&primary_lock);
+        }
+
+        let output = if let Some(primary_mutations) = primary_batch {
+            let context_ref = context.as_deref();
+            {
+                let mut primary_request = request.clone();
+                primary_request.mutations = primary_mutations.clone();
+                match self
+                    .execute_pessimistic_lock_request_blocking(
+                        &mut primary_request,
+                        None,
+                        timing.clone(),
+                        lock_resource_group_tag.clone(),
+                        lock_resource_group_tagger.clone(),
+                        source_retry_owner.clone(),
+                    )
+                {
+                    Err(error) => Err(error),
+                    Ok(mut primary_output) => {
+                        crate::go::block_on(self.start_auto_heartbeat(context_ref));
+                        let primary_keys = primary_mutations
+                            .iter()
+                            .map(|mutation| mutation.key.clone())
+                            .collect::<Vec<_>>();
+                        let mut secondary_request = request;
+                        secondary_request
+                            .mutations
+                            .retain(|mutation| !primary_keys.contains(&mutation.key));
+                        match self
+                            .execute_pessimistic_lock_request_blocking(
+                                &mut secondary_request,
+                                None,
+                                timing,
+                                lock_resource_group_tag.clone(),
+                                lock_resource_group_tagger.clone(),
+                                source_retry_owner.clone(),
+                            )
+                        {
+                            Ok(mut secondary_output) => {
+                                primary_output.pairs.append(&mut secondary_output.pairs);
+                                primary_output
+                                    .returned_values
+                                    .append(&mut secondary_output.returned_values);
+                                primary_output.max_locked_with_conflict_ts = primary_output
+                                    .max_locked_with_conflict_ts
+                                    .max(secondary_output.max_locked_with_conflict_ts);
+                                Ok(primary_output)
+                            }
+                            Err(Error::PessimisticLockError {
+                                inner,
+                                mut success_keys,
+                            }) => {
+                                success_keys.extend(primary_keys);
+                                Err(Error::PessimisticLockError {
+                                    inner,
+                                    success_keys,
+                                })
+                            }
+                            Err(error) => Err(Error::PessimisticLockError {
+                                inner: Box::new(error),
+                                success_keys: primary_keys,
+                            }),
+                        }
+                    }
+                }
+            }
+        } else {
+            self.execute_pessimistic_lock_request_blocking(
+                &mut request,
+                located,
+                timing,
+                lock_resource_group_tag,
+                lock_resource_group_tagger,
+                source_retry_owner,
+            )
+        };
+
+        if output.is_err() && assigned_primary {
+            self.reset_auto_heartbeat();
+            self.buffer.reset_primary_key();
+        }
+        if output.is_err() {
+            // A failed client-go pessimistic-lock attempt removes every
+            // provisional PresumeKeyNotExists marker in the attempted batch.
+            // Keeping it would incorrectly lower a later write to Insert.
+            for (key, _) in &locks {
+                if self.buffer.presumes_key_not_exists(key) {
+                    self.buffer.unmark_presume_key_not_exists(key);
+                }
+            }
+        }
+
+        // TiKV receives whole milliseconds, so a wait constrained by
+        // max_execution_time can return LockWaitTimeout just before the exact
+        // client-side deadline. client-go checks the deadline, loops, and then
+        // reports max execution time instead. Wait only that truncation tail
+        // when max execution is the tighter constraint; a shorter explicit
+        // lock wait must retain LockWaitTimeout.
+        if let (Err(error), Some(context)) = (&output, context.as_deref()) {
+            if let Some(deadline) = context.max_execution_deadline {
+                let now = SystemTime::now();
+                let lock_wait_deadline = (requested_wait_timeout > 0
+                    && requested_wait_timeout != LOCK_ALWAYS_WAIT)
+                    .then(|| {
+                        context.wait_start_time.and_then(|started| {
+                            started
+                                .checked_add(Duration::from_millis(requested_wait_timeout as u64))
+                        })
+                    })
+                    .flatten();
+                let max_execution_limits_wait = requested_wait_timeout == LOCK_ALWAYS_WAIT
+                    || lock_wait_deadline.is_some_and(|lock_deadline| deadline <= lock_deadline);
+                if now >= deadline
+                    || (max_execution_limits_wait && crate::error::is_lock_wait_timeout(error))
+                {
+                    if let Ok(remaining) = deadline.duration_since(now) {
+                        crate::go::block_on(Box::pin(crate::go::transport::sleep(remaining)));
+                    }
+                    return Err(crate::error::QueryInterruptedWithSignalError {
+                        signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        if let Err(err) = output {
+            let deadlock = pessimistic_deadlock(&err);
+            let deadlock_is_retryable = deadlock.as_ref().is_some_and(|deadlock| {
+                locks
+                    .iter()
+                    .any(|(key, _)| farmhash::fingerprint64(key.as_ref()) == deadlock.deadlock_key_hash)
+            });
+            if let (Some(context), Some(deadlock)) = (context.as_deref(), deadlock.as_ref()) {
+                if let Some(on_deadlock) = &context.on_deadlock {
+                    on_deadlock(&crate::kv::DeadlockError {
+                        deadlock: deadlock.clone(),
+                        is_retryable: deadlock_is_retryable,
+                    });
+                }
+            }
+            let err = match err {
+                Error::PessimisticLockError { inner, .. } => *inner,
+                err => err,
+            };
+            // The source lock path returns the selected key error directly;
+            // its region fan-out does not expose a one-element aggregate to
+            // callers. Keep the same selection rule used by prewrite so an
+            // assertion-only batch still yields its assertion failure.
+            let err = normalize_prewrite_error(err);
+            let definitive_single_key_failure = locks.len() == 1
+                && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
+            if !is_shared_lock_upgrade && !definitive_single_key_failure {
+                // The failure path's rollback: behind a box, off the lock
+                // call's future.
+                if let Err(rollback_error) = crate::go::block_on(Box::pin(self.pessimistic_lock_rollback(
+                    locks.iter().map(|(key, _)| key.clone()),
+                    self.timestamp.clone(),
+                    for_update_ts.clone(),
+                )))
+                {
+                    log::warn!(error:% = rollback_error; "[kv] pessimisticRollback failed.");
+                }
+            }
+            if deadlock_is_retryable {
+                crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(5))));
+            }
+            if let Some(deadlock) = deadlock {
+                Err(crate::error::DeadlockError {
+                    is_retryable: deadlock_is_retryable,
+                    deadlock,
+                }
+                .into())
+            } else if no_wait_requested && crate::error::is_lock_wait_timeout(&err) {
+                Err(crate::error::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.into())
+            } else {
+                Err(err)
+            }
+        } else {
+            let output = output.expect("pessimistic lock result checked above");
+            if output.max_locked_with_conflict_ts > for_update_ts.version() {
+                self.options.push_for_update_ts(Timestamp::from_version(
+                    output.max_locked_with_conflict_ts,
+                ));
+            }
+            if let Some(context) = context.as_deref_mut() {
+                context.max_locked_with_conflict_ts = context
+                    .max_locked_with_conflict_ts
+                    .max(output.max_locked_with_conflict_ts);
+                for (key, value) in &output.returned_values {
+                    let expose = value.locked_with_conflict_ts != 0
+                        || context.return_values
+                        || context.check_existence;
+                    if !expose {
+                        continue;
+                    }
+                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    let mut value = value.clone();
+                    // In ForceLock normal results, CheckExistence populates
+                    // only Exists. A conflict result always carries its value
+                    // regardless of the load-value options.
+                    if value.locked_with_conflict_ts == 0 && !context.return_values {
+                        value.value.clear();
+                    }
+                    context.insert_returned_value(<&[u8]>::from(&logical_key).to_vec(), value);
+                }
+            }
+
+            let returned_values_map: Option<BTreeMap<&Key, &ReturnedValue>> =
+                (output.returned_values.len() > 8).then(|| {
+                    output
+                        .returned_values
+                        .iter()
+                        .map(|(k, v)| (k, v))
+                        .collect()
+                });
+            let lookup_returned_value = |key: &Key| -> Option<&ReturnedValue> {
+                if let Some(map) = returned_values_map.as_ref() {
+                    map.get(key).copied()
+                } else {
+                    // Last entry wins, matching `BTreeMap::from_iter` semantics.
+                    output
+                        .returned_values
+                        .iter()
+                        .rev()
+                        .find_map(|(k, v)| (k == key).then_some(v))
+                }
+            };
+            let lock_only_if_exists = context
+                .as_deref()
+                .is_some_and(|context| context.lock_only_if_exists);
+            let any_locked = if !lock_only_if_exists {
+                !locks.is_empty()
+            } else {
+                locks
+                    .iter()
+                    .any(|(key, _)| lookup_returned_value(key).is_none_or(|value| value.exists))
+            };
+            if assigned_primary && !any_locked {
+                self.reset_auto_heartbeat();
+                self.buffer.reset_primary_key();
+            }
+            if any_locked && lock_type != kvrpcpb::Op::SharedPessimisticLock {
+                self.buffer.primary_key_or(&locks[first_key_idx].0);
+            }
+
+            let aggressive = self.aggressive_locking.is_some()
+                && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
+            if any_locked {
+                crate::go::block_on(self.start_auto_heartbeat(context.as_deref()));
             }
             if aggressive && any_locked {
                 self.aggressive_locking_dirty = true;

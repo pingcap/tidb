@@ -1214,6 +1214,33 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
     ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
 }
 
+/// [`with_trace_context`] for the synchronous client-go stack: `run` and
+/// everything it calls see `context`, also while the goroutine parks on a
+/// future, as Go's `ctx` travels with the call. The value is the goroutine's
+/// ([`crate::go::GoroutineLocalSlot`]), so the worker's other goroutines never
+/// see it; an async scope inside (a future `run` waits for) takes
+/// precedence. Inside an async scope, where that scope would win, it is the
+/// thread-scoped [`with_trace_context_sync`].
+pub fn with_trace_context_blocking<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
+    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
+        return ACTIVE_TRACE_CONTEXT.sync_scope(context, run);
+    }
+    struct Restore(Option<TraceContext>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            crate::go::with_sync_scopes(|scopes| scopes.trace = previous);
+        }
+    }
+    let _restore = Restore(crate::go::with_sync_scopes(|scopes| scopes.trace.replace(context)));
+    run()
+}
+
+/// The goroutine's [`with_trace_context_blocking`] context, if any.
+fn blocking_trace_context() -> Option<TraceContext> {
+    crate::go::with_sync_scopes(|scopes| scopes.trace.clone())
+}
+
 /// Scope a future spawned for one shard of a request to the spawning task's
 /// trace context, as client-go's batch goroutines share the request's `ctx`.
 /// A caller with a large shard future boxes it before the wrappers, so the
@@ -1305,16 +1332,19 @@ where
 
 /// Look at the active trace context without cloning it.
 pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
-    ACTIVE_TRACE_CONTEXT.try_with(read).ok()
+    if ACTIVE_TRACE_CONTEXT.try_with(|_| ()).is_ok() {
+        return ACTIVE_TRACE_CONTEXT.try_with(read).ok();
+    }
+    blocking_trace_context().map(|context| read(&context))
 }
 
 /// The active non-empty trace context scoped to the running task, or `None`.
 #[inline]
 pub fn current_active_trace_context() -> Option<TraceContext> {
-    ACTIVE_TRACE_CONTEXT
-        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
-        .ok()
-        .flatten()
+    match ACTIVE_TRACE_CONTEXT.try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone())) {
+        Ok(context) => context,
+        Err(_) => blocking_trace_context().filter(|context| !context.is_empty()),
+    }
 }
 
 /// The trace context the running task is scoped to (client-go's `ctx`), or an
@@ -1322,6 +1352,8 @@ pub fn current_active_trace_context() -> Option<TraceContext> {
 pub fn current_trace_context() -> TraceContext {
     ACTIVE_TRACE_CONTEXT
         .try_with(TraceContext::clone)
+        .ok()
+        .or_else(blocking_trace_context)
         .unwrap_or_default()
 }
 
