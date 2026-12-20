@@ -61,8 +61,35 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 struct Entry {
     vec: usize,
-    labels: Box<[Box<str>]>,
+    /// The label values in one buffer, each as its length (`u32`, little
+    /// endian) then its bytes: a lookup compares one contiguous buffer
+    /// instead of following a pointer per label.
+    labels: Box<[u8]>,
     series: Box<dyn Any>,
+}
+
+fn pack_labels(labels: &[&str]) -> Box<[u8]> {
+    let mut packed = Vec::with_capacity(labels.iter().map(|label| 4 + label.len()).sum());
+    for label in labels {
+        packed.extend_from_slice(&(label.len() as u32).to_le_bytes());
+        packed.extend_from_slice(label.as_bytes());
+    }
+    packed.into_boxed_slice()
+}
+
+fn labels_match(packed: &[u8], labels: &[&str]) -> bool {
+    let mut rest = packed;
+    for label in labels {
+        let Some((len, tail)) = rest.split_first_chunk::<4>() else {
+            return false;
+        };
+        let len = u32::from_le_bytes(*len) as usize;
+        if len != label.len() || tail.len() < len || &tail[..len] != label.as_bytes() {
+            return false;
+        }
+        rest = &tail[len..];
+    }
+    rest.is_empty()
 }
 
 #[derive(Default)]
@@ -76,15 +103,20 @@ thread_local! {
 }
 
 fn key_of(vec: usize, labels: &[&str]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    for byte in vec.to_le_bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-    }
+    // FxHash's mix, a word at a time: the key only picks a bucket, which
+    // the lookup then compares exactly.
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    let mut hash = mix(FNV_OFFSET, vec as u64);
     for label in labels {
-        for &byte in label.as_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        let bytes = label.as_bytes();
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            hash = mix(hash, u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
         }
-        hash = (hash ^ 0xff).wrapping_mul(FNV_PRIME);
+        let mut tail = [0u8; 8];
+        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        hash = mix(hash, u64::from_le_bytes(tail) ^ ((bytes.len() as u64) << 56));
     }
     hash
 }
@@ -111,7 +143,7 @@ where
         let found = series.by_key.get(&key).and_then(|bucket| {
             bucket
                 .iter()
-                .find(|entry| entry.vec == addr && entry.labels.iter().map(|label| &**label).eq(labels.iter().copied()))
+                .find(|entry| entry.vec == addr && labels_match(&entry.labels, labels))
         });
         if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<T::M>()) {
             return f(child);
@@ -124,7 +156,7 @@ where
         let out = f(&child);
         series.by_key.entry(key).or_default().push(Entry {
             vec: addr,
-            labels: labels.iter().map(|label| Box::from(*label)).collect(),
+            labels: pack_labels(labels),
             series: Box::new(child),
         });
         series.len += 1;
@@ -150,7 +182,7 @@ pub fn with_sharded_series<R>(
         let found = series.by_key.get(&key).and_then(|bucket| {
             bucket
                 .iter()
-                .find(|entry| entry.vec == addr && entry.labels.iter().map(|label| &**label).eq(labels.iter().copied()))
+                .find(|entry| entry.vec == addr && labels_match(&entry.labels, labels))
         });
         if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<tikv_client::metrics::ShardedHistogram>()) {
             return f(child);
@@ -163,7 +195,7 @@ pub fn with_sharded_series<R>(
         let out = f(&child);
         series.by_key.entry(key).or_default().push(Entry {
             vec: addr,
-            labels: labels.iter().map(|label| Box::from(*label)).collect(),
+            labels: pack_labels(labels),
             series: Box::new(child),
         });
         series.len += 1;
@@ -190,6 +222,28 @@ mod tests {
         // Another thread resolves its own copy of the same child.
         std::thread::spawn(|| super::with_series(&VEC, &["x", "y"], |counter| counter.inc())).join().unwrap();
         assert_eq!(VEC.with_label_values(&["x", "y"]).get(), 4.0);
+    }
+
+    /// Packed labels keep each value's boundary (values that concatenate to
+    /// the same text are different keys; the `prometheus` crate itself
+    /// merges such children, so that is checked on the packing), and values
+    /// that differ only past an eight-byte word resolve to their own
+    /// children.
+    #[test]
+    fn label_boundaries_and_long_values_resolve_exactly() {
+        static SPLIT: LazyLock<CounterVec> =
+            LazyLock::new(|| CounterVec::new(Opts::new("local_series_split", "test"), &["a", "b"]).unwrap());
+        super::with_series(&SPLIT, &["ab", "c"], |counter| counter.inc());
+        super::with_series(&SPLIT, &["ab", "d"], |counter| counter.inc_by(2.0));
+        super::with_series(&SPLIT, &["prefix-same-0123456789-x", ""], |counter| counter.inc_by(4.0));
+        super::with_series(&SPLIT, &["prefix-same-0123456789-y", ""], |counter| counter.inc_by(8.0));
+        assert_eq!(SPLIT.with_label_values(&["ab", "c"]).get(), 1.0);
+        assert_eq!(SPLIT.with_label_values(&["ab", "d"]).get(), 2.0);
+        assert_eq!(SPLIT.with_label_values(&["prefix-same-0123456789-x", ""]).get(), 4.0);
+        assert_eq!(SPLIT.with_label_values(&["prefix-same-0123456789-y", ""]).get(), 8.0);
+        assert!(super::labels_match(&super::pack_labels(&["ab", "c"]), &["ab", "c"]));
+        assert!(!super::labels_match(&super::pack_labels(&["ab", "c"]), &["a", "bc"]));
+        assert!(!super::labels_match(&super::pack_labels(&["ab"]), &["ab", ""]));
     }
 
     #[test]

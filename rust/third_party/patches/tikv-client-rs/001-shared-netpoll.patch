@@ -4311,7 +4311,7 @@ index 0ec909e..69e1f6f 100644
          request: request_info,
      })
 diff --git a/src/stats.rs b/src/stats.rs
-index 1a48555..6bade2d 100644
+index 1a48555..5088d25 100644
 --- a/src/stats.rs
 +++ b/src/stats.rs
 @@ -5,12 +5,10 @@ use std::sync::Arc;
@@ -4327,7 +4327,53 @@ index 1a48555..6bade2d 100644
  use prometheus::IntCounterVec;
  use prometheus::{Counter, CounterVec};
  
-@@ -118,7 +116,7 @@ thread_local! {
+@@ -56,21 +54,22 @@ impl<T> Default for ResolvedSeries<T> {
+ 
+ impl<T> ResolvedSeries<T> {
+     fn hash_key(vector: &'static str, values: &[&str]) -> u64 {
+-        // Fast FNV-1a 64-bit hash over static metric name and label values.
+-        let mut h: u64 = 0xcbf29ce484222325;
+-        for &b in vector.as_bytes() {
+-            h ^= b as u64;
+-            h = h.wrapping_mul(0x100000001b3);
+-        }
+-        h ^= 0xff;
+-        h = h.wrapping_mul(0x100000001b3);
+-        for v in values {
+-            for &b in v.as_bytes() {
+-                h ^= b as u64;
+-                h = h.wrapping_mul(0x100000001b3);
++        // The metric name is a static: its address names it, so it is mixed
++        // in (and compared) as one word. The label values are mixed a word at
++        // a time (FxHash's mix); the key only picks a bucket, which the
++        // lookup then compares exactly.
++        const K: u64 = 0x517c_c1b7_2722_0a95;
++        let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
++        let mut h = mix(0xcbf29ce484222325, vector.as_ptr() as u64 ^ ((vector.len() as u64) << 48));
++        for value in values {
++            let bytes = value.as_bytes();
++            let mut chunks = bytes.chunks_exact(8);
++            for chunk in &mut chunks {
++                h = mix(h, u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
+             }
+-            h ^= 0xfe;
+-            h = h.wrapping_mul(0x100000001b3);
++            let mut tail = [0u8; 8];
++            tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
++            h = mix(h, u64::from_le_bytes(tail) ^ ((bytes.len() as u64) << 56));
+         }
+         h
+     }
+@@ -90,7 +89,7 @@ impl<T> ResolvedSeries<T> {
+         let hash = Self::hash_key(vector, values);
+         let bucket = self.by_hash.entry(hash).or_default();
+         if let Some((_, _, series)) = bucket.iter().find(|(name, labels, _)| {
+-            *name == vector && labels.iter().map(String::as_str).eq(values.iter().copied())
++            std::ptr::eq(*name, vector) && labels.iter().map(String::as_str).eq(values.iter().copied())
+         }) {
+             return use_series(series);
+         }
+@@ -118,7 +117,7 @@ thread_local! {
          std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
      > = std::cell::RefCell::default();
      static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
@@ -4336,7 +4382,7 @@ index 1a48555..6bade2d 100644
      > = std::cell::RefCell::default();
  }
  
-@@ -426,8 +424,8 @@ static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
+@@ -426,8 +425,8 @@ static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
  
  struct ResolvedTikvCmdMetrics {
      counter: prometheus::IntCounter,
@@ -4347,7 +4393,7 @@ index 1a48555..6bade2d 100644
      failed_counter: prometheus::IntCounter,
  }
  
-@@ -474,17 +472,17 @@ pub struct RequestStats {
+@@ -474,17 +473,17 @@ pub struct RequestStats {
      start: Instant,
      cmd: &'static str,
      resolved: Option<&'static ResolvedTikvCmdMetrics>,
@@ -4369,7 +4415,7 @@ index 1a48555..6bade2d 100644
          failed_counter: &'static IntCounterVec,
      ) -> Self {
          Self::new_with_start(
-@@ -500,9 +498,9 @@ impl RequestStats {
+@@ -500,9 +499,9 @@ impl RequestStats {
      pub fn new_with_start(
          cmd: &'static str,
          start: Instant,
@@ -4381,7 +4427,7 @@ index 1a48555..6bade2d 100644
          failed_counter: &'static IntCounterVec,
      ) -> Self {
          let key = (counter as *const IntCounterVec as usize, cmd);
-@@ -539,7 +537,7 @@ impl RequestStats {
+@@ -539,7 +538,7 @@ impl RequestStats {
              return r;
          }
          if r.is_ok() {
@@ -4390,7 +4436,7 @@ index 1a48555..6bade2d 100644
              RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
                  cache
                      .borrow_mut()
-@@ -549,7 +547,7 @@ impl RequestStats {
+@@ -549,7 +548,7 @@ impl RequestStats {
              });
          } else {
              let dkey = (
@@ -4399,7 +4445,7 @@ index 1a48555..6bade2d 100644
                  self.cmd,
              );
              RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
-@@ -1724,25 +1722,31 @@ pub fn observe_tso_batch(batch_size: usize) {
+@@ -1724,25 +1723,31 @@ pub fn observe_tso_batch(batch_size: usize) {
          .observe(batch_size as f64);
  }
  
@@ -4439,7 +4485,7 @@ index 1a48555..6bade2d 100644
      static ref TIKV_FAILED_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
          "tikv_failed_request_total",
          "Total number of failed requests sent to TiKV",
-@@ -1761,6 +1765,29 @@ fn duration_to_sec(d: Duration) -> f64 {
+@@ -1761,6 +1766,29 @@ fn duration_to_sec(d: Duration) -> f64 {
  
  #[cfg(test)]
  mod tests {
