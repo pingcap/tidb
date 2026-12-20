@@ -2139,6 +2139,10 @@ github.com/mitchellh/mapstructure v1.5.0/go.mod h1:bFUtVrKA4DC2yAKiSyO/QUcy7e+RR
 github.com/mitchellh/reflectwalk v1.0.0/go.mod h1:mSTlrgnPZtwu0c4WaC2kGObEpuNDbx0jmZXqmk4esnw=
 github.com/mitchellh/reflectwalk v1.0.2 h1:G2LzWKi524PWgd3mLHV8Y5k7s6XUvT0Gef6zxSIeXaQ=
 github.com/mitchellh/reflectwalk v1.0.2/go.mod h1:mSTlrgnPZtwu0c4WaC2kGObEpuNDbx0jmZXqmk4esnw=
+github.com/mjonss/crmath v0.1.2 h1:OdcawfdCrW4UApekQg+0LdXwYWvNF3+UCrvBzactGOo=
+github.com/mjonss/crmath v0.1.2/go.mod h1:q9GO70MOgpdaDClN8gWmdlFbXo4/QHVKDxbY/nadWWo=
+github.com/mjonss/tidb-geo v0.1.4-0.20261130194627-18d5cbc2fdb0 h1:4q3cYfwz/dESFy6LJAsed/SaAH6kt1qU5fCpzM7x7oo=
+github.com/mjonss/tidb-geo v0.1.4-0.20261130194627-18d5cbc2fdb0/go.mod h1:f1J39CenPPub6YTj84awLR7lTtX08p5Hsb/ybgUZaJo=
 github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=
 github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd h1:TRLaZ9cD/w8PVh93nsPXa1VrQ6jlwL5oN8l14QlcNfg=
 github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=

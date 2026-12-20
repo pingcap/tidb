@@ -3656,6 +3656,20 @@ def go_deps():
         version = "v1.0.2",
     )
     go_repository(
+        name = "com_github_mjonss_crmath",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mjonss/crmath",
+        sum = "h1:OdcawfdCrW4UApekQg+0LdXwYWvNF3+UCrvBzactGOo=",
+        version = "v0.1.2",
+    )
+    go_repository(
+        name = "com_github_mjonss_tidb_geo",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mjonss/tidb-geo",
+        sum = "h1:4q3cYfwz/dESFy6LJAsed/SaAH6kt1qU5fCpzM7x7oo=",
+        version = "v0.1.4-0.20261130194627-18d5cbc2fdb0",
+    )
+    go_repository(
         name = "com_github_moby_docker_image_spec",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/moby/docker-image-spec",

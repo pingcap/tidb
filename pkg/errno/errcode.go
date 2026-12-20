@@ -828,6 +828,7 @@ const (
 	ErrInvalidArgumentForLogarithm                           = 3020
 	ErrMaxExecTimeExceeded                                   = 3024
 	ErrAggregateOrderNonAggQuery                             = 3029
+	ErrGISDifferentSRIDs                                     = 3033
 	ErrGISInvalidData                                        = 3037
 	ErrGISDataWrongEndianess                                 = 3055
 	ErrUserLockWrongName                                     = 3057
@@ -906,12 +907,14 @@ const (
 	ErrFieldInGroupingNotGroupBy                             = 3602
 	ErrLongitudeOutOfRange                                   = 3616
 	ErrLatitudeOutOfRange                                    = 3617
+	ErrNotImplementedForGeographicSRS                        = 3618
 	ErrIllegalPrivilegeLevel                                 = 3619
 	ErrCTEMaxRecursionDepth                                  = 3636
 	ErrNotHintUpdatable                                      = 3637
 	ErrExistsInHistoryPassword                               = 3638
 	ErrWrongSRIDForColumn                                    = 3643
 	ErrBadNullNotIgnored                                     = 3673
+	ErrNotImplementedForCartesianSRS                         = 3704
 	ErrInvalidDefaultUTF8MB4Collation                        = 3721
 	ErrSRSNotGeographic                                      = 3726
 	ErrForeignKeyCannotDropParent                            = 3730

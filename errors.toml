@@ -2216,6 +2216,11 @@ error = '''
 Invalid argument for logarithm
 '''
 
+["expression:3033"]
+error = '''
+Binary geometry function %s given two geometries of different srids: %d and %d, which should have been identical.
+'''
+
 ["expression:3037"]
 error = '''
 Invalid GIS data provided to function %s.
@@ -2269,6 +2274,16 @@ Longitude %f is out of range in function %.192s. It must be within (%f, %f].
 ["expression:3617"]
 error = '''
 Latitude %f is out of range in function %.192s. It must be within [%f, %f].
+'''
+
+["expression:3618"]
+error = '''
+%.192s(%.80s) has not been implemented for geographic spatial reference systems.
+'''
+
+["expression:3704"]
+error = '''
+%.192s(%.80s) has not been implemented for Cartesian spatial reference systems.
 '''
 
 ["expression:3726"]
