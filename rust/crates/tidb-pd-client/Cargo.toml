@@ -16,7 +16,9 @@ workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-logutil = { path = "../tidb-logutil" }
-etcd-client.workspace = true
+futures.workspace = true
+tidb-grpc-transport = { path = "../tidb-grpc-transport" }
+tidb-proto = { path = "../tidb-proto" }
 rustls.workspace = true
 tidb-log = { path = "../tidb-log" }
 tikv-client.workspace = true
@@ -24,7 +26,6 @@ tokio.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
-tidb-proto = { path = "../tidb-proto" }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 tokio-stream = { workspace = true, features = ["net"] }

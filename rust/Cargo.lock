@@ -1568,24 +1568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "etcd-client"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef5da6e9a6ae89f4a91f80ba1caae45a5a924397a19947e18f5121a43285e9bc"
-dependencies = [
- "http",
- "prost",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tonic-prost",
- "tonic-prost-build",
- "tower",
- "tower-service",
-]
-
-[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4985,6 +4967,7 @@ dependencies = [
  "tidb-errno",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-go-semver",
  "tidb-go-strconv",
@@ -5119,7 +5102,6 @@ dependencies = [
 name = "tidb-cgmon"
 version = "0.0.0"
 dependencies = [
- "prometheus",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
@@ -5129,6 +5111,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-metrics",
  "tidb-sqlkiller",
  "tidb-tracing",
  "tracing",
@@ -6496,7 +6479,6 @@ dependencies = [
  "equivalent",
  "erased-serde",
  "errno",
- "etcd-client",
  "event-listener",
  "event-listener-strategy",
  "fail",
@@ -6948,6 +6930,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fixcontrol",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -8115,6 +8098,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util-disttask",
  "tidb-vardef",
+ "tidb-worker-stack",
 ]
 
 [[package]]
@@ -8227,6 +8211,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-vardef",
+ "tidb-worker-stack",
 ]
 
 [[package]]
@@ -8445,6 +8430,7 @@ dependencies = [
  "tidb-fixcontrol",
  "tidb-format",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-strconv",
  "tidb-go-url",
  "tidb-gocontext",
@@ -9881,6 +9867,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-go-http"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "tidb-dev-unify",
+ "tidb-go-httpproxy",
+ "tidb-goruntime",
+ "tidb-jemalloc",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "tidb-go-httpproxy"
 version = "0.0.0"
 dependencies = [
@@ -10019,6 +10029,24 @@ dependencies = [
  "tidb-hack",
  "tidb-jemalloc",
  "tokio",
+]
+
+[[package]]
+name = "tidb-grpc-transport"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http-body",
+ "hyper",
+ "rustls",
+ "rustls-pemfile",
+ "tidb-dev-unify",
+ "tidb-goruntime",
+ "tikv-client",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
 ]
 
 [[package]]
@@ -10270,6 +10298,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
@@ -10666,8 +10695,10 @@ dependencies = [
  "tidb-errno",
  "tidb-exeerrors",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -11839,11 +11870,12 @@ dependencies = [
 name = "tidb-pd-client"
 version = "0.0.0"
 dependencies = [
- "etcd-client",
+ "futures",
  "rustls",
  "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -13915,6 +13947,7 @@ dependencies = [
  "tidb-format-textrow",
  "tidb-gcworker",
  "tidb-globalconn",
+ "tidb-go-http",
  "tidb-go-net",
  "tidb-go-strconv",
  "tidb-go-url",
@@ -16110,6 +16143,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-http",
  "tidb-go-httpproxy",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -16974,6 +17008,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16986,6 +17021,7 @@ dependencies = [
  "tidb-topsql-state",
  "tidb-topsql-stmtstats",
  "tidb-tracing",
+ "tikv-client",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -17767,6 +17803,7 @@ name = "tidb-worker-stack"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 

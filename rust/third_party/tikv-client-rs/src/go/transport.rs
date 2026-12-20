@@ -1,8 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! The store's HTTP service boundary. Tonic still owns the gRPC codec,
+//! The client's HTTP service boundary. Tonic still owns the gRPC codec,
 //! metadata, compression, framing and streaming. A server embedding this
-//! client can supply a different HTTP/2 connection driver.
+//! client supplies its own HTTP/2 connection driver, which then carries every
+//! connection the client opens: TiKV's, PD's, etcd's and the store health
+//! probes' (grpc-go's `ClientConn` for all of them in client-go and the PD
+//! client).
 
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -31,24 +34,15 @@ pub struct Tls {
     pub identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// A connected byte stream of the embedder's.
-pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Io for T {}
-
-/// Opens a TCP connection to an origin's host and port.
-pub type DialFn = fn(http::Uri) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
-
 pub struct Transport {
+    /// A connection dialed now (grpc-go `DialContext` with `WithBlock`):
+    /// TiKV's, whose `NewRPCClient` connects before the first request.
     pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
-    /// The embedder's sockets for the channels tonic still drives itself
-    /// (the PD client's): their readiness comes from the embedder's poller,
-    /// on the threads that run the client, not from a tokio reactor on
-    /// threads of its own. tonic adds TLS over the stream when the endpoint
-    /// asks for it.
-    pub dial: DialFn,
+    /// A connection dialed by its first call and redialed by the first call
+    /// after it ends (grpc-go's non-blocking `DialContext`): the PD client's
+    /// (`grpcutil.GetClientConn`).
+    pub connect_lazy: fn(Settings) -> Channel,
     pub spawn: fn(Job),
-    /// Only for blocking file reads when loading a TLS identity.
-    pub background: fn() -> crate::Result<tokio::runtime::Handle>,
     pub sleep: fn(Duration) -> Job,
 }
 
@@ -63,34 +57,10 @@ pub(crate) fn shared() -> Option<&'static Transport> {
     TRANSPORT.get()
 }
 
-/// tonic's connector over the embedder's [`Transport::dial`].
-#[derive(Clone, Copy)]
-pub(crate) struct Dial(DialFn);
-
-/// The connector for a tonic channel, when an embedder supplies sockets.
-pub(crate) fn dial() -> Option<Dial> {
-    shared().map(|transport| Dial(transport.dial))
-}
-
-impl Service<http::Uri> for Dial {
-    type Response = hyper_util::rt::TokioIo<Box<dyn Io>>;
-    type Error = std::io::Error;
-    type Future = BoxFuture<'static, std::io::Result<Self::Response>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, origin: http::Uri) -> Self::Future {
-        let dial = self.0;
-        Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
-    }
-}
-
 pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
     match shared() {
         Some(transport) => (transport.spawn)(Box::pin(future)),
-        None => drop(tokio::spawn(future)),
+        None => drop(crate::go::spawn(future)),
     }
 }
 
@@ -109,6 +79,16 @@ pub enum Channel {
         call: Arc<dyn Fn(http::Request<Body>) -> Response + Send + Sync>,
         open: Arc<dyn Fn(http::Request<()>) -> super::grpc_stream::RawOpen + Send + Sync>,
     },
+}
+
+impl std::fmt::Debug for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tonic(channel) => channel.fmt(f),
+            Self::Shared(_) => f.write_str("Channel::Shared"),
+            Self::Streams { .. } => f.write_str("Channel::Streams"),
+        }
+    }
 }
 
 impl Channel {
@@ -152,21 +132,26 @@ impl Service<http::Request<Body>> for Channel {
     }
 }
 
+/// The embedder's timer for the caller: the shared transport's, else the
+/// spawner's when the caller runs on one of the embedder's goroutines. A
+/// goroutine's waits never need a tokio runtime to be current.
+fn embedder_sleep() -> Option<fn(Duration) -> Job> {
+    shared().map(|transport| transport.sleep).or_else(|| super::spawner().map(|spawner| spawner.sleep))
+}
+
 /// The standalone client continues to use Tokio's clock, including in
 /// tests with paused time.
 pub(crate) fn sleep_until(at: tokio::time::Instant) -> Job {
-    match shared() {
-        Some(transport) => {
-            (transport.sleep)(at.saturating_duration_since(tokio::time::Instant::now()))
-        }
+    match embedder_sleep() {
+        Some(sleep) => sleep(at.saturating_duration_since(tokio::time::Instant::now())),
         None => Box::pin(tokio::time::sleep_until(at)),
     }
 }
 
 /// `tokio::time::sleep` on the embedder's timers when there are any.
 pub(crate) fn sleep(duration: Duration) -> Job {
-    match shared() {
-        Some(transport) => (transport.sleep)(duration),
+    match embedder_sleep() {
+        Some(sleep) => sleep(duration),
         None => Box::pin(tokio::time::sleep(duration)),
     }
 }
@@ -176,7 +161,7 @@ pub(crate) async fn timeout_at<F: std::future::Future>(
     deadline: tokio::time::Instant,
     future: F,
 ) -> Result<F::Output, ()> {
-    match shared() {
+    match embedder_sleep() {
         Some(_) => timeout(deadline.saturating_duration_since(tokio::time::Instant::now()), future).await,
         None => tokio::time::timeout_at(deadline, future).await.map_err(|_| ()),
     }
@@ -186,11 +171,11 @@ pub(crate) async fn timeout<F: std::future::Future>(
     duration: Duration,
     future: F,
 ) -> Result<F::Output, ()> {
-    match shared() {
-        Some(transport) => tokio::select! {
+    match embedder_sleep() {
+        Some(sleep) => tokio::select! {
             biased;
             output = future => Ok(output),
-            () = (transport.sleep)(duration) => Err(()),
+            () = sleep(duration) => Err(()),
         },
         None => tokio::time::timeout(duration, future).await.map_err(|_| ()),
     }

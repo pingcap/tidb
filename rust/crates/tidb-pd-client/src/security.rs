@@ -161,6 +161,24 @@ impl ClusterSecurity {
     }
 }
 
+impl ClusterSecurity {
+    /// The PEM material for the goroutine HTTP/2 transport
+    /// (`tidb-grpc-transport`), or `None` when plaintext: the CA, and the
+    /// client identity when both its certificate and key are configured.
+    pub(crate) fn transport_tls(&self) -> Result<Option<tikv_client::go::transport::Tls>, TlsConfigError> {
+        if !self.is_tls_enabled() {
+            return Ok(None);
+        }
+        let ca = read_pem(&self.ca_path)?;
+        let identity = if !self.cert_path.is_empty() && !self.key_path.is_empty() {
+            Some((read_pem(&self.cert_path)?, read_pem(&self.key_path)?))
+        } else {
+            None
+        };
+        Ok(Some(tikv_client::go::transport::Tls { ca, identity }))
+    }
+}
+
 fn read_pem(path: &str) -> Result<Vec<u8>, TlsConfigError> {
     std::fs::read(path).map_err(|error| TlsConfigError::ReadFile {
         path: path.to_owned(),

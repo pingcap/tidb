@@ -11,8 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use tokio::task::JoinHandle;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::errs;
 use crate::async_util::Cancellation;
@@ -105,7 +104,7 @@ pub(crate) struct RouterServiceDiscovery {
     callbacks: super::service_discovery::ServiceCallbacks,
     /// Go `ctx`; Go `parentCtx` is the owner's.
     ctx: Cancellation,
-    workers: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
+    workers: tokio::sync::Mutex<Vec<crate::go::Task<()>>>,
 }
 
 impl RouterServiceDiscovery {
@@ -161,8 +160,8 @@ impl RouterServiceDiscovery {
             );
         }
         let mut workers = self.workers.lock().await;
-        workers.push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
-        workers.push(tokio::spawn(Arc::clone(self).node_health_check_loop()));
+        workers.push(crate::go::spawn_background(Arc::clone(self).start_check_member_loop()));
+        workers.push(crate::go::spawn_background(Arc::clone(self).node_health_check_loop()));
     }
 
     /// Go `GetServiceURLs`.
@@ -353,11 +352,11 @@ impl RouterServiceDiscovery {
 
     /// Go `startCheckMemberLoop`.
     async fn start_check_member_loop(self: Arc<Self>) {
-        let mut ticker = tokio::time::interval_at(
+        let mut ticker = crate::go::interval_at(
             tokio::time::Instant::now() + super::service_discovery::MEMBER_UPDATE_INTERVAL,
             super::service_discovery::MEMBER_UPDATE_INTERVAL,
         );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         loop {
             tokio::select! {
                 _ = self.check_membership.notified() => {}
@@ -374,8 +373,8 @@ impl RouterServiceDiscovery {
     /// Go `nodeHealthCheckLoop`.
     async fn node_health_check_loop(self: Arc<Self>) {
         let interval = super::region_service::HEALTH_CHECK_INTERVAL;
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         loop {
             tokio::select! {
                 _ = self.ctx.cancelled() => {
@@ -519,7 +518,7 @@ mod tests {
             })
         };
         let connect: GetOrCreateConn = Arc::new(|url| {
-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
+            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
         });
         let removed = Arc::new(Mutex::new(Vec::new()));
         let remove: RemoveConn = {

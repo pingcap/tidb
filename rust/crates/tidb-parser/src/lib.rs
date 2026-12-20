@@ -1045,10 +1045,9 @@ fn ast_depth_exceeded(stmt: Stmt, large_stack: bool) -> (Option<Stmt>, bool) {
     if !large_stack {
         return visit_ast_depth(stmt);
     }
-    std::thread::Builder::new()
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
         .name("tidb-parser-ast-depth".to_owned())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || visit_ast_depth(stmt))
+        .stack_size(64 * 1024 * 1024), move || visit_ast_depth(stmt))
         .expect("failed to create AST depth checker thread")
         .join()
         .expect("AST depth checker thread panicked")

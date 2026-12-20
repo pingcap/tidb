@@ -641,7 +641,7 @@ impl MVService {
             return;
         }
         let service = Arc::clone(self);
-        std::thread::spawn(move || service.run_mv_log_accumulation_alert_scan());
+        tidb_goruntime::go::spawn_os_thread(move || service.run_mv_log_accumulation_alert_scan());
     }
 
     fn run_mv_log_accumulation_alert_scan(&self) {
@@ -669,7 +669,7 @@ impl MVService {
         self.next_mlog_analyze_scan_millis
             .store(unix_milli(&now.add(MLOG_ANALYZE_SCAN_INTERVAL)), Ordering::SeqCst);
         let service = Arc::clone(self);
-        std::thread::spawn(move || service.run_mlog_analyze_scan());
+        tidb_goruntime::go::spawn_os_thread(move || service.run_mlog_analyze_scan());
     }
 
     fn run_mlog_analyze_scan(self: Arc<Self>) {
@@ -1487,7 +1487,7 @@ impl MVService {
         }
         let service = Arc::clone(self);
         let now = now.clone();
-        std::thread::spawn(move || service.run_gc_operation_history(&now, history_gc_interval));
+        tidb_goruntime::go::spawn_os_thread(move || service.run_gc_operation_history(&now, history_gc_interval));
     }
 
     fn run_gc_operation_history(&self, now: &GoTime, history_gc_interval: i64) {

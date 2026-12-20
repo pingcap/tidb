@@ -515,7 +515,7 @@ where
         let active = Arc::clone(&self.active);
         let running = Arc::clone(&self.running_tasks);
         active.count.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let _active = ActiveGuard(active);
             let task_receiver = task_channel.receiver();
             let local_cancelled = runtime.local.receiver();

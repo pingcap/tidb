@@ -196,30 +196,18 @@ impl TikvConnect {
         let mut debug_clients = Vec::with_capacity(connection_count);
         let mut channels = Vec::with_capacity(connection_count);
         for _ in 0..connection_count {
-            let channel = if let Some(transport) = crate::go::transport::shared() {
-                let (origin, tls) = self.security_mgr.store_origin(address).await?;
-                (transport.connect)(crate::go::transport::Settings {
-                    origin,
-                    tls,
-                    keepalive: self.grpc_keepalive_time,
-                    keepalive_timeout: self.grpc_keepalive_timeout,
-                    stream_window: self.grpc_initial_stream_window_size,
-                    connection_window: self.grpc_initial_connection_window_size,
-                    dial_timeout: self.dial_timeout,
-                }).await?
-            } else {
-                self.security_mgr
-                    .connect_with_http2_settings_and_timeout(
-                        address,
-                        self.grpc_keepalive_time,
-                        self.grpc_keepalive_timeout,
-                        self.grpc_initial_stream_window_size,
-                        self.grpc_initial_connection_window_size,
-                        Some(self.dial_timeout),
-                        Channel::from,
-                    )
-                    .await?
-            };
+            let channel = self
+                .security_mgr
+                .connect_with_http2_settings_and_timeout(
+                    address,
+                    self.grpc_keepalive_time,
+                    self.grpc_keepalive_timeout,
+                    self.grpc_initial_stream_window_size,
+                    self.grpc_initial_connection_window_size,
+                    Some(self.dial_timeout),
+                    |channel| channel,
+                )
+                .await?;
             let debug_client = DebugClient::new(channel.clone())
                 .max_decoding_message_size(self.grpc_max_decoding_message_size)
                 .accept_compressed(CompressionEncoding::Gzip);
@@ -1544,6 +1532,12 @@ pub trait KvClient {
     fn is_idle(&self) -> bool {
         false
     }
+
+    /// Neither [`Self::is_idle`] nor [`Self::is_closed`]; a client may answer
+    /// from one read of its connection.
+    fn is_live(&self) -> bool {
+        !self.is_idle() && !self.is_closed()
+    }
 }
 
 /// Receives store health information attached to BatchCommands responses.
@@ -2722,6 +2716,15 @@ impl KvClient for KvRpcClient {
             .load()
             .as_deref()
             .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
+    }
+
+    /// Neither idle nor closed, from one load of the connection (every
+    /// request's homed-client and cached-client checks ask both).
+    fn is_live(&self) -> bool {
+        self.connection
+            .load()
+            .as_deref()
+            .is_none_or(|connection| !connection.idle.load(Ordering::Acquire) && !connection.is_closed())
     }
 
     fn close(&self) {

@@ -54,7 +54,7 @@ pub(crate) struct MvServiceState {
 /// `do.ctx` and waiting on `do.wg`).
 pub struct MvServiceGuard {
     cancel: CancelFunc,
-    loops: Vec<std::thread::JoinHandle<()>>,
+    loops: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Drop for MvServiceGuard {
@@ -220,8 +220,8 @@ impl MvServiceState {
 fn spawn_mv_service_loop(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
-) -> Result<std::thread::JoinHandle<()>, String> {
-    std::thread::Builder::new()
+) -> Result<tidb_goruntime::proc::JoinHandle<()>, String> {
+    tidb_goruntime::go::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {

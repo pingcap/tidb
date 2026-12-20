@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use tidb_goruntime::chan::{RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, PoisonError};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_proto::mpp::{Error as MppError, ReportTaskStatusRequest, ReportTaskStatusResponse};
@@ -106,7 +106,7 @@ impl MppCoordinatorManager {
         let (stop, stopped) = tidb_goruntime::chan::unbounded();
         let mut registry = self.registry();
         registry.max_life_time = (TIFLASH_READ_TIMEOUT_ULTRA_LONG + DETECT_FREQUENCY).as_nanos() as u64;
-        let detector = std::thread::spawn(move || {
+        let detector = tidb_goruntime::go::spawn(move || {
             while stopped.recv_timeout(DETECT_FREQUENCY) == Err(RecvTimeoutError::Timeout) {
                 self.detect_and_delete(unix_nanos());
             }

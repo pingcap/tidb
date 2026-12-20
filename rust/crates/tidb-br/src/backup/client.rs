@@ -937,7 +937,7 @@ impl Client {
                             let (tx, rx) = unbounded::<ResponseAndStore>();
                             let old_rx = std::mem::replace(&mut global_rx, rx);
                             let fwd = tx.clone();
-                            std::thread::spawn(move || for r in old_rx { if fwd.send(r).is_err() { return; } });
+                            tidb_goruntime::go::spawn_os_thread(move || for r in old_rx { if fwd.send(r).is_err() { return; } });
                             l.sender.send_async(&main_ctx, round, store_id, Arc::clone(&l.limiter), l.backup_req.clone(), l.concurrency, cli, tx, l.state_notifier.0.clone());
                         }
                     }

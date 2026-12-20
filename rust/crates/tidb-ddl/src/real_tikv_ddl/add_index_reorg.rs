@@ -626,7 +626,7 @@ impl ReorgSlot {
                 let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
                 // The reorganization reads the vardef values of the
                 // keyspace whose DDL step starts it (design §6.3).
-                std::thread::spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
+                tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                     let _ = done_tx.send(reorg_fn(thread_rows, thread_warnings));
                 })));
                 ReorgCtx { step_cancelled: Arc::clone(step_cancelled), done, row_count: rows, warnings: reorg_warnings }

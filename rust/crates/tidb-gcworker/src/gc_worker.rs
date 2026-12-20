@@ -20,7 +20,7 @@ use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
 use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -359,7 +359,7 @@ impl GcWorker {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::unbounded();
         let thread_cancelled = Arc::clone(&cancelled);
-        let thread = std::thread::Builder::new()
+        let thread = tidb_goruntime::go::Builder::new()
             .name("gc-worker".to_owned())
             .spawn(move || self.run(&thread_cancelled, ready_tx))
             .expect("spawn the GC worker thread");
@@ -541,7 +541,7 @@ impl GcWorker {
         );
         let job = Arc::clone(&self.job);
         let done = self.done_tx.clone();
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("gc-job".to_owned())
             .spawn(move || {
                 let _ = done.send(job.run_gc_job(safe_point, concurrency));
@@ -575,7 +575,7 @@ impl GcWorker {
 
         let job = Arc::clone(&self.job);
         let done = self.done_tx.clone();
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("gc-keyspace-delete-range".to_owned())
             .spawn(move || {
                 let _ = done.send(job.run_keyspace_delete_range(concurrency));

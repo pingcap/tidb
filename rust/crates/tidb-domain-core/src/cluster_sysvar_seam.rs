@@ -43,7 +43,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_pd_client::EtcdClient;

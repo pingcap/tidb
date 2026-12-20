@@ -53,13 +53,14 @@ pub fn install_as_default_thread_stack() {
 // safety net for genuinely deep plans.
 pub const SQL_WORKER_STACK_BYTES: usize = WORKER_STACK_BYTES;
 
-/// A named thread with the SQL worker's stack, for every background worker
-/// that runs a session, a transaction or a catalog reload. Go runs these on
-/// goroutines whose stacks grow; a debug build's commit path alone (the
-/// client's prewrite futures) outgrows the default 2 MB thread stack, which
-/// aborted the whole process from `tidb-binding-maintenance`'s GC commit.
-pub fn sql_worker_thread(name: impl Into<String>) -> std::thread::Builder {
-    std::thread::Builder::new()
+/// A goroutine with the SQL worker's stack, for every background worker that
+/// runs a session, a transaction or a catalog reload: Go runs these on
+/// goroutines. The stack is reserved, not committed: a debug build's commit
+/// path alone (the client's prewrite futures) outgrows 2 MB, which aborted
+/// the whole process from `tidb-binding-maintenance`'s GC commit when these
+/// were threads on the default stack.
+pub fn sql_worker_thread(name: impl Into<String>) -> tidb_goruntime::go::Builder {
+    tidb_goruntime::go::Builder::new()
         .name(name.into())
         .stack_size(SQL_WORKER_STACK_BYTES)
 }

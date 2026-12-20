@@ -40,7 +40,8 @@ use std::collections::{hash_map::RandomState, HashMap};
 use std::fmt;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 use tidb_goruntime::sync::{Mutex, RwLock, RwLockReadGuard};
-use std::thread::{self, JoinHandle};
+use std::thread::{self};
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use store::Store;
 
@@ -256,7 +257,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         let (stop_writer, writer_stop) = bounded(0);
         let (stop_reader, reader_stop) = bounded(0);
         let read_core = Arc::clone(&core);
-        let reader = thread::Builder::new().name("ristretto-reads".into()).spawn(move || loop {
+        let reader = tidb_goruntime::go::Builder::new().name("ristretto-reads".into()).spawn(move || loop {
             tidb_goruntime::select! {
                 recv(read_receiver) -> keys => if let Ok(keys) = keys { read_core.policy.lock().unwrap().admit.push(&keys); } else { break; },
                 recv(reader_stop) -> _ => break,
@@ -492,7 +493,7 @@ fn spawn_writer<V: Clone + Send + Sync + 'static>(
     stop: Receiver<()>,
     bucket_duration: Duration,
 ) -> Result<JoinHandle<()>, String> {
-    thread::Builder::new().name("ristretto-writes".into()).spawn(move || {
+    tidb_goruntime::go::Builder::new().name("ristretto-writes".into()).spawn(move || {
         let ticker = tidb_goruntime::chan::tick(bucket_duration / 2);
         let mut admitted = HashMap::<u64, Instant>::new();
         let evict = |item: &Item<V>, admitted: &mut HashMap<u64, Instant>| {

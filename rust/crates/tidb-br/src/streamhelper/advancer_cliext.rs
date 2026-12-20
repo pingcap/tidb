@@ -280,7 +280,7 @@ impl AdvancerExt {
         let ctx = ctx.clone();
         // The watches live until the context ends; then the listener sees
         // the context's error, as Go's `ch <- errorEvent(ctx.Err())`.
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("log-backup-task-watch".into())
             .spawn(move || {
                 let _ = ctx.done().recv();

@@ -47,12 +47,21 @@ pub trait ResourceGroupsController: Send + Sync {
         name: &str,
     ) -> Result<Option<std::sync::Arc<tidb_proto::resource_manager::ResourceGroup>>, String>;
 
-    /// Fast check whether the named resource group has runaway settings configured,
-    /// avoiding cloning the full `ResourceGroup` protobuf on every statement.
-    fn has_runaway_settings(&self, name: &str) -> Result<bool, String> {
+    /// [`Self::get_resource_group`]'s `RunawaySettings`, for a statement's
+    /// checker: `None` when the group does not exist, else its settings
+    /// (copied only when it has some). Every statement asks, so an
+    /// implementation reads the cached meta in place instead of taking a
+    /// count on a group all connections share.
+    ///
+    /// # Errors
+    /// Whatever the resource manager reports.
+    fn runaway_settings(
+        &self,
+        name: &str,
+    ) -> Result<Option<Option<tidb_proto::resource_manager::RunawaySettings>>, String> {
         Ok(self
             .get_resource_group(name)?
-            .is_some_and(|group| group.runaway_settings.is_some()))
+            .map(|group| group.runaway_settings.clone()))
     }
 
     /// Go `GetConfig`: the RU model the controller charges by.

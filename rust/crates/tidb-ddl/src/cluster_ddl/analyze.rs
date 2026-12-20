@@ -237,7 +237,7 @@ fn analyze_table_inner(
         let job_id = job.id;
         let db = db_name.to_owned();
         let table = tbl_name.clone();
-        std::thread::spawn(tidb_cpuprofile::labels::inherit(move || {
+        tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(move || {
             // Go `statsutil.UpdateSCtxVarsForStats`: the system session
             // loads the statistics variables from the global ones itself.
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", &mut ());

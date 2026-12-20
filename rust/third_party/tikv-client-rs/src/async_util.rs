@@ -482,7 +482,7 @@ impl Cancellation {
             Some(deadline) => {
                 tokio::select! {
                     _ = self.cancel_requested() => {}
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                    _ = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
                 }
             }
             None => self.cancel_requested().await,

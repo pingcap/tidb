@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{Domain, UsageWorkerStop};

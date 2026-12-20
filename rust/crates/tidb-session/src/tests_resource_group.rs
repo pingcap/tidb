@@ -346,6 +346,18 @@ fn a_statement_runs_its_goroutine_at_its_resource_groups_priority() {
         classes.push(session.statement_goroutine_priority());
     }
     assert_eq!(classes, [Priority::High, Priority::Low, Priority::Normal]);
+    // The answer is kept per schema version: a group whose PRIORITY changes
+    // is read again, and so is the same name after a drop and a create.
+    run(&mut session, "set resource group rg_high");
+    run(&mut session, "select 1");
+    assert_eq!(session.statement_goroutine_priority(), Priority::High);
+    run(&mut session, "alter resource group rg_high priority = low");
+    run(&mut session, "select 1");
+    assert_eq!(session.statement_goroutine_priority(), Priority::Low, "an altered group is read again");
+    run(&mut session, "alter resource group rg_high priority = medium");
+    run(&mut session, "select 1");
+    assert_eq!(session.statement_goroutine_priority(), Priority::Normal);
+    run(&mut session, "set resource group default");
     session.vars.restricted_sql = true;
     assert_eq!(session.statement_goroutine_priority(), Priority::Low);
     session.vars.restricted_sql = false;

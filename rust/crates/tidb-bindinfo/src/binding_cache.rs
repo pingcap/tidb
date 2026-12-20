@@ -203,6 +203,13 @@ impl SharedBindingCache {
     pub fn load(&self) -> Arc<BindingCache> {
         Arc::clone(&self.0)
     }
+
+    /// Whether the cache holds no binding, read in place: no count is
+    /// taken on the cache, which every connection shares.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.size() == 0
+    }
 }
 
 /// Go bindingCache and bindingCacheUpdater's shared state. The digest index
@@ -615,11 +622,16 @@ mod tests {
             .load()
             .update_storage_rows(vec![row("enabled", old)], 1_000_000, true);
         let pinned = shared.load();
+        pinned.store.wait();
+        // The in-place emptiness check a statement makes agrees with the
+        // cache's size.
+        assert!(!shared.is_empty());
         shared
             .load()
             .update_storage_rows(vec![row("deleted", new)], 1_000_000, true);
         assert!(Arc::ptr_eq(&pinned, &shared.load()));
         pinned.store.wait();
+        assert!(shared.is_empty());
         assert_eq!(pinned.size(), 0);
         assert_eq!(shared.load().size(), 0);
         assert_eq!(

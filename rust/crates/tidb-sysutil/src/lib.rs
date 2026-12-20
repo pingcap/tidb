@@ -87,11 +87,13 @@ impl pb::diagnostics_server::Diagnostics for DiagnosticsServer {
         // one-slot channel keeps the reader exactly one batch ahead, and a
         // closed receiver is Go's `stream.Context().Done()`.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tokio::task::spawn_blocking(move || {
+        // The search runs on a goroutine of its own (Go's handler goroutine
+        // reading the files), suspended while the stream is a batch ahead.
+        let started = tidb_goruntime::proc::go(SEARCH_LOG_STACK, move || {
             let send = tx.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 search_log::search_log(&log_file, &request, &|| send.is_closed(), &mut |res| {
-                    send.blocking_send(Ok(res)).map_err(|_| ())
+                    tidb_goruntime::proc::block_on(send.send(Ok(res))).map_err(|_| ())
                 })
             }));
             let error = match outcome {
@@ -114,9 +116,12 @@ impl pb::diagnostics_server::Diagnostics for DiagnosticsServer {
             };
             if let Some(message) = error {
                 // A Go handler's plain error reaches the client as Unknown.
-                let _ = tx.blocking_send(Err(tonic::Status::unknown(message)));
+                let _ = tidb_goruntime::proc::block_on(tx.send(Err(tonic::Status::unknown(message))));
             }
         });
+        if let Err(error) = started {
+            return Err(tonic::Status::unknown(error.to_string()));
+        }
         let stream = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
@@ -129,12 +134,14 @@ impl pb::diagnostics_server::Diagnostics for DiagnosticsServer {
         request: tonic::Request<pb::ServerInfoRequest>,
     ) -> Result<tonic::Response<pb::ServerInfoResponse>, tonic::Status> {
         let tp = request.into_inner().tp;
-        let items = tokio::task::spawn_blocking(move || server_info_items(tp))
-            .await
-            .map_err(|error| tonic::Status::unknown(error.to_string()))?;
+        // Go reads the host's state on the handler's goroutine.
+        let items = server_info_items(tp);
         Ok(tonic::Response::new(pb::ServerInfoResponse { items }))
     }
 }
+
+/// The log-search goroutine's stack (reserved, committed as touched).
+const SEARCH_LOG_STACK: usize = 2 << 20;
 
 /// The items Go `ServerInfo` answers for `tp`, ordered by type then name.
 fn server_info_items(tp: i32) -> Vec<pb::ServerInfoItem> {

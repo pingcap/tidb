@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
@@ -518,14 +518,14 @@ impl TopSqlReporter for RemoteTopSqlReporter {
         let mut workers = self.workers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tsr = Arc::clone(&self);
         workers.extend(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("topsql-collect-worker".to_owned())
                 .spawn(move || tsr.collect_worker())
                 .ok(),
         );
         let tsr = Arc::clone(&self);
         workers.extend(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("topsql-report-worker".to_owned())
                 .spawn(move || tsr.report_worker())
                 .ok(),

@@ -63,6 +63,45 @@ blocks its OS thread) is in the Decision Log and gated by
    Port Go's value semantics.
 2. read_only throughput at 16 threads (was 1.8k vs Go 2.5k TPS): latency,
    not CPU; re-measure, then profile the range queries.
+3. No tokio runtime in a SQL server (Go has one runtime). Measured
+   2026-12-20 on a fresh playground (1 PD, 1 TiKV) with `sample <pid>`,
+   counting threads with a `tokio::runtime` frame: 40 at idle before this
+   milestone, 17 after the etcd step, 2 after the HTTP step (the
+   goroutine runtime's own `tidb-background` runtime; idle server on a
+   fresh playground, 2026-12-20). Done: hot-path tokio mpsc/Notify
+   (7ce87d9961), the HTTP/2 driver as `tidb-grpc-transport` (078257c83f),
+   etcd on goroutines over generated stubs (5d9bed9117), TopSQL sink on
+   goroutines, autoid and diagnostics runtimes started on first use
+   (1ea7920d8d); then `tidb-go-http` (Go's net/http client on goroutines)
+   for the internal HTTP client, PD's HTTP API and the endpoint check; the
+   status listener (HTTP + gRPC) on goroutines with hyper hooks
+   (`tidb_go_http::rt`); host lookup (`proc::lookup_host`) and TLS file
+   reads without the background runtime; the client's task runtime started
+   on first use.
+   Remaining: `tidb-background` (2 threads) is the store runtime that
+   `TikvStore::runtime()` hands to every synchronous transaction
+   (`SyncTransaction`), the GC worker, log backup, resource-group control
+   and batch coprocessor tasks, for plain-thread callers. It goes once
+   those callers are goroutines (milestone 4) and the plumbing passes no
+   runtime.
+4. Background loops as goroutines. 2026-12-20: the ~140 loops Go runs
+   as goroutines (owner campaign and lease, DDL syncer and schedulers,
+   reloaders, stats, TTL, timers, DXF managers, MV service, TopSQL, log
+   backup advancer, memory and CPU monitors, ...) start through
+   `tidb_goruntime::go::Builder` (std's Builder shape; `sql_worker_thread`
+   returns it). An idle server after DDL, analyze and point selects on a
+   playground: 31 threads (16 goroutine workers), was 179.
+   Still OS threads, each for a reason: the SQL accept loop (a blocking
+   `accept`; move it to the poller as the status listener did), signal
+   handlers, the CPU profiler, the DNS resolver, and per-job workers that
+   run backfill and ingest (DDL job worker, DXF task executor and
+   scheduler): the ingest path's TiKV import client blocks on tokio
+   (`tidb-ingestor-ingestctrl/src/region_job.rs`), which held a goroutine
+   worker for the whole ingest (sysmon caught it). They become goroutines
+   once that client runs on `tidb-grpc-transport`.
+   The blocking audit (`scripts/go-blocking-audit.py`) now also matches
+   multi-line `use std::sync::{...}` imports: one hid a std channel a
+   converted loop blocked its worker on.
 
 ## Findings
 

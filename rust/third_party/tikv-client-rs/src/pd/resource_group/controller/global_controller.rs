@@ -240,7 +240,7 @@ pub struct ResourceGroupsController {
     /// not configured, which is treated as v1.
     pub(crate) ru_version: AtomicI32,
 
-    wg: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
     self_ref: Weak<ResourceGroupsController>,
 }
 
@@ -311,10 +311,10 @@ enum LoopEvent {
     TokenBucketUpdate(Option<Arc<GroupCostController>>),
 }
 
-fn new_ticker(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+fn new_ticker(period: Duration) -> crate::go::Interval {
+    let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + period, period);
     // Go's ticker delivers one late tick and keeps its original phase.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
     ticker
 }
 
@@ -447,7 +447,7 @@ impl ResourceGroupsController {
         let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
         *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
         let this = self.clone();
-        let handle = tokio::spawn(async move { this.main_loop(loop_ctx, receivers).await });
+        let handle = crate::go::spawn_background(async move { this.main_loop(loop_ctx, receivers).await });
         if let Ok(mut wg) = self.wg.try_lock() {
             *wg = Some(handle);
         }
@@ -657,7 +657,7 @@ impl ResourceGroupsController {
                 LoopEvent::TokenBucketUpdate(gc) => {
                     if let Some(gc) = gc {
                         let ctx = ctx.clone();
-                        tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
+                        crate::go::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
                     }
                 }
             }
@@ -842,6 +842,24 @@ impl ResourceGroupsController {
                 cached.3 = found.clone();
             }
             found
+        })
+    }
+
+    /// client-go `GetResourceGroup` when the group is in the local cache
+    /// (`tryGetResourceGroupController`'s first branch), with its meta read
+    /// in place: no count is taken on the controller or its meta, which
+    /// every connection shares. `None` when the cache has no such group and
+    /// the resource manager must be asked ([`Self::get_resource_group`]).
+    pub fn cached_resource_group<R>(
+        &self,
+        resource_group_name: &str,
+        f: impl FnOnce(&ResourceGroup) -> R,
+    ) -> Option<crate::Result<R>> {
+        self.with_group_controller(resource_group_name, |gc| {
+            if gc.tombstone.load(Ordering::SeqCst) {
+                return Err(new_resource_group_not_exist_err(resource_group_name));
+            }
+            Ok(f(&gc.meta.load()))
         })
     }
 
@@ -1152,7 +1170,7 @@ impl ResourceGroupsController {
         let provider = self.provider.clone();
         let token_response_chan = self.token_response_chan.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        crate::go::spawn(async move {
             log_controller_trace!(
                 now:% = crate::logutil::zap_time(sent_at),
                 req:% = crate::logutil::go_json_protobuf_slice(Some(req.requests.as_slice())),
@@ -1253,6 +1271,12 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
+        // A cached group answers in place (`tryGetResourceGroupController`'s
+        // first branch): no count on its controller or meta, which every
+        // connection shares. Only a miss asks the resource manager.
+        if let Ok(cached) = self.background_request_from_cache(resource_group_name, request_resource) {
+            return cached;
+        }
         let Ok(gc) = self
             .try_get_resource_group_controller(resource_group_name, false)
             .await
@@ -1295,54 +1319,71 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
-        // The group's controller and metadata are borrowed, not cloned: every
-        // request of every session asks, and an `Arc` clone writes the line
-        // they all share. `None`: not cached; `Some(None)`: tombstoned.
+        match self.background_request_from_cache(resource_group_name, request_resource) {
+            Ok(answer) => answer,
+            Err(missing) => {
+                self.prefetch_resource_group(missing);
+                false
+            }
+        }
+    }
+
+    /// `is_background_request` from the local cache alone: `Err` names the
+    /// group (the request's, or the default one it falls back to) that the
+    /// cache lacks. The group's controller and metadata are borrowed, not
+    /// cloned: every request of every session asks, and an `Arc` clone
+    /// writes the line they all share.
+    fn background_request_from_cache<'a>(
+        &self,
+        resource_group_name: &'a str,
+        request_resource: &str,
+    ) -> std::result::Result<bool, &'a str> {
+        // `None`: not cached; `Some(None)`: tombstoned.
         let own = self.with_group_controller(resource_group_name, |gc| {
             (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-                gc.with_meta(|meta| {
-                    meta.background_settings.is_some().then(|| {
-                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                // No settings: the default group decides, without a load.
+                gc.has_background_settings.load(Ordering::Acquire).then(|| {
+                    gc.with_meta(|meta| {
+                        meta.background_settings.is_some().then(|| {
+                            background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                        })
                     })
-                })
+                }).flatten()
             })
         });
         match own {
-            None => {
-                self.prefetch_resource_group(resource_group_name);
-                return false;
-            }
-            Some(None) => return false,
-            Some(Some(Some(decided))) => return decided,
+            None => return Err(resource_group_name),
+            Some(None) => return Ok(false),
+            Some(Some(Some(decided))) => return Ok(decided),
             Some(Some(None)) => {}
         }
         let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
             (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
-                gc.with_meta(|meta| {
-                    background_job_types_contain(meta.background_settings.as_ref(), request_resource)
-                })
+                gc.has_background_settings.load(Ordering::Acquire)
+                    && gc.with_meta(|meta| {
+                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                    })
             })
         });
         match default {
-            None => {
-                self.prefetch_resource_group(DEFAULT_RESOURCE_GROUP_NAME);
-                false
-            }
-            Some(answer) => answer.unwrap_or(false),
+            None => Err(DEFAULT_RESOURCE_GROUP_NAME),
+            Some(answer) => Ok(answer.unwrap_or(false)),
         }
     }
 
     fn prefetch_resource_group(&self, name: &str) {
-        let (Some(this), Ok(runtime)) = (
+        // A goroutine runs in no tokio runtime: the fetch goes to the
+        // client's task runtime then.
+        let (Some(this), true) = (
             self.self_ref.upgrade(),
-            tokio::runtime::Handle::try_current(),
+            tokio::runtime::Handle::try_current().is_ok() || crate::go::has_task_runtime(),
         ) else {
             return;
         };
         let name = name.to_owned();
-        runtime.spawn(async move {
+        drop(crate::go::spawn(async move {
             let _ = this.try_get_resource_group_controller(&name, false).await;
-        });
+        }));
     }
 
     /// The meta setting of the given resource group.

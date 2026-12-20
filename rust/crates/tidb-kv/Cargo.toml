@@ -16,6 +16,8 @@ tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-metaservice = { path = "../tidb-metaservice" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-go-http = { path = "../tidb-go-http" }
+tidb-grpc-transport = { path = "../tidb-grpc-transport" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-model = { path = "../tidb-model" }
@@ -52,16 +54,16 @@ tidb-vardef = { path = "../tidb-vardef" }
 tikv-client.workspace = true
 tokio.workspace = true
 tonic.workspace = true
-h2 = "0.4"
-http-body = "1"
-hyper = { version = "1", features = ["client", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls.workspace = true
-rustls-pemfile.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint" }
 
 [dev-dependencies]
+h2 = "0.4"
+http-body = "1"
+hyper = { version = "1", features = ["client", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile.workspace = true
 tonic-prost.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }

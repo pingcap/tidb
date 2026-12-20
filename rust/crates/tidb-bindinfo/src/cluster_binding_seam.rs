@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
@@ -43,6 +43,11 @@ pub trait BindingSessionPool: Send + Sync {
 pub trait ClusterBindings: Send + Sync {
     /// Shared live planner cache.
     fn cache(&self) -> SharedBindingCache;
+    /// Whether [`Self::cache`] holds no binding. Every statement asks, so an
+    /// implementation answers without taking a count on the shared cache.
+    fn cache_is_empty(&self) -> bool {
+        self.cache().is_empty()
+    }
     /// Go `LoadFromStorageToCache(fullLoad, ...)`: refresh from committed
     /// storage, every row when `full_load` and otherwise those updated since
     /// the last load; failures retain the prior image.
@@ -72,6 +77,10 @@ struct StoredBindings {
 impl ClusterBindings for StoredBindings {
     fn cache(&self) -> SharedBindingCache {
         self.cache.clone()
+    }
+
+    fn cache_is_empty(&self) -> bool {
+        self.cache.is_empty()
     }
 
     fn reload(&self, full_load: bool) -> Result<(), String> {

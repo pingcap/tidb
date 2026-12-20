@@ -552,6 +552,29 @@ fn prepared_insert_select_rebuilds_and_executes_its_cached_select_plan() {
     );
 }
 
+/// Go caches an INSERT's value expressions (`Insert.Lists`) with its
+/// parameters as marker constants: every hit evaluates the cached
+/// expressions over its own values.
+#[test]
+fn prepared_insert_values_evaluate_their_cached_expressions_over_each_execution() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE cached_insert_values (id int primary key, v int, s varchar(20))")
+        .unwrap();
+    session
+        .run("PREPARE insert_values FROM 'INSERT INTO cached_insert_values VALUES (?, ? + 1, CONCAT(?, ''x''))'")
+        .unwrap();
+    for (id, v, s, cached) in [(1, 10, "a", "0"), (2, 20, "b", "1"), (3, 30, "c", "1")] {
+        session.run(&format!("SET @id = {id}, @v = {v}, @s = '{s}'")).unwrap();
+        session.run("EXECUTE insert_values USING @id, @v, @s").unwrap();
+        assert_eq!(cache_flag(&mut session), cached, "execution {id}");
+    }
+    assert_eq!(
+        row_text(session.run("SELECT id, v, s FROM cached_insert_values ORDER BY id")),
+        vec![vec!["1", "11", "ax"], vec!["2", "21", "bx"], vec!["3", "31", "cx"]]
+    );
+}
+
 #[test]
 fn prepared_delete_rebuilds_and_executes_its_cached_physical_source() {
     let mut session = Session::new();

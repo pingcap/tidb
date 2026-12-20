@@ -51,7 +51,7 @@ pub(super) fn dispatch(body: impl FnOnce() + Send + 'static, done: CallbackDone)
             return;
         }
     }
-    drop(std::thread::spawn(move || run_worker(callback)));
+    drop(tidb_goruntime::go::spawn(move || run_worker(callback)));
 }
 
 fn run_worker(mut callback: Callback) {

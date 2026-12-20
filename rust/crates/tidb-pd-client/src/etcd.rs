@@ -21,10 +21,8 @@
 //! port — no second discovery. A node holds one [`EtcdClient`], as Go's
 //! domain holds one `etcdClient`.
 //!
-//! Like Go's `clientv3.Client`, which starts goroutines on the one scheduler
-//! and multiplexes its calls, watches and keep-alives over one connection per
-//! endpoint, everything here runs on the process's I/O runtime
-//! ([`IoRuntime`]), given when the client is built:
+//! Calls, watches and keep-alives share one connection per endpoint over
+//! the goroutine HTTP/2 transport. The shared [`IoRuntime`] owns tenant tasks:
 //!
 //! * [`EtcdClient`]'s synchronous calls wait through [`IoRuntime::block_on`]:
 //!   the caller polls the call, parks, and the reply wakes it; no call waits
@@ -45,11 +43,17 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use etcd_client::{
-    Client as RawEtcdClient, Compare, CompareOp, ConnectOptions, DeleteOptions,
-    Error as RawEtcdError, EventType, GetOptions, PutOptions, SortOrder, SortTarget, Txn, TxnOp,
-    TxnOpResponse,
+use tidb_proto::etcdserverpb::{
+    range_request::{SortOrder, SortTarget},
+    response_op::Response as TxnResponseOp,
+    watch_request::RequestUnion,
+    LeaseGrantRequest, LeaseKeepAliveRequest, LeaseRevokeRequest, RangeRequest, TxnRequest,
+    WatchCreateRequest, WatchRequest,
 };
+use tidb_proto::mvccpb::{event::EventType, KeyValue};
+use tonic::Status;
+
+use crate::etcd_rpc::{self, Connection};
 use tidb_log::{Field, Value};
 pub use tikv_client::IoRuntime;
 use tikv_client::io_runtime::enter_tenant;
@@ -243,7 +247,7 @@ struct EtcdConnections {
 #[derive(Clone)]
 struct EtcdConnection {
     generation: u64,
-    client: RawEtcdClient,
+    client: Connection,
 }
 
 impl EtcdConnections {
@@ -275,12 +279,7 @@ impl EtcdConnections {
         if let Some(client) = self.lock().get(endpoint) {
             return Ok(client.clone());
         }
-        let options = etcd_connect_options_with_tls(
-            endpoint,
-            &self.security,
-            ConnectOptions::new().with_connect_timeout(self.connect_timeout),
-        )?;
-        let client = RawEtcdClient::connect([strip_scheme(endpoint)], Some(options))
+        let client = Connection::connect(endpoint, &self.security, self.connect_timeout, None)
             .await
             .map_err(|error| EtcdError::Unreachable {
                 endpoint: endpoint.to_owned(),
@@ -468,8 +467,8 @@ impl EtcdClient {
     fn call<T, F, Fut>(&self, timeout: Duration, call: F) -> Result<T, EtcdError>
     where
         T: Send,
-        F: FnMut(RawEtcdClient) -> Fut + Send,
-        Fut: Future<Output = Result<T, RawEtcdError>> + Send,
+        F: FnMut(Connection) -> Fut + Send,
+        Fut: Future<Output = Result<T, Status>> + Send,
     {
         self.run(across_endpoints(&self.shared.connections, timeout, call))
     }
@@ -568,9 +567,9 @@ impl EtcdClient {
         timeout: Duration,
     ) -> Result<(), EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |mut client| {
+        self.call(timeout, |client| {
             let (key, value) = (key.clone(), value.to_vec());
-            async move { client.put(key, value, None).await.map(|_| ()) }
+            async move { client.kv().put(client.request(etcd_rpc::put(key, value, 0))).await.map(|_| ()) }
         })
     }
 
@@ -589,11 +588,10 @@ impl EtcdClient {
         timeout: Duration,
     ) -> Result<(), EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |mut client| {
+        self.call(timeout, |client| {
             let (key, value) = (key.clone(), value.to_vec());
             async move {
-                let options = PutOptions::new().with_lease(lease);
-                client.put(key, value, Some(options)).await.map(|_| ())
+                client.kv().put(client.request(etcd_rpc::put(key, value, lease))).await.map(|_| ())
             }
         })
     }
@@ -610,11 +608,10 @@ impl EtcdClient {
         ttl_seconds: i64,
         timeout: Duration,
     ) -> Result<(i64, i64), EtcdError> {
-        self.call(timeout, |mut client| async move {
-            client
-                .lease_grant(ttl_seconds, None)
-                .await
-                .map(|response| (response.id(), response.ttl()))
+        self.call(timeout, |client| async move {
+            let grant = LeaseGrantRequest { ttl: ttl_seconds, id: 0 };
+            let response = client.lease().lease_grant(client.request(grant)).await?.into_inner();
+            Ok((response.id, response.ttl))
         })
     }
 
@@ -640,31 +637,20 @@ impl EtcdClient {
     /// Revokes a lease; every key stored under it expires immediately --
     /// the graceful-shutdown half of the serverinfo session.
     pub fn lease_revoke(&self, id: i64) -> Result<(), EtcdError> {
-        self.call(self.shared.timeout, |mut client| async move {
-            client.lease_revoke(id).await.map(|_| ())
+        self.call(self.shared.timeout, |client| async move {
+            client.lease().lease_revoke(client.request(LeaseRevokeRequest { id })).await.map(|_| ())
         })
     }
 
     /// One keepalive round for the lease -- Go's `KeepAliveOnce`. Answers
     /// the refreshed TTL in seconds.
     pub fn lease_keep_alive_once(&self, id: i64) -> Result<i64, EtcdError> {
-        self.call(self.shared.timeout, |mut client| async move {
-            // `Client::lease_keep_alive` itself sends the first request and
-            // validates the first response (`ttl > 0`) internally, but does
-            // not hand that response's TTL back to the caller. Go's
-            // `KeepAliveOnce` is a single request/response round trip; the
-            // closest equivalent on this crate's public API sends one more
-            // request on the same stream and reads its response for the TTL,
-            // which is behaviorally equivalent (a freshly refreshed lease TTL
-            // is returned) at the cost of one extra round trip on this
-            // uncommon, non-hot-path call.
-            let (mut keeper, mut stream) = client.lease_keep_alive(id).await?;
-            keeper.keep_alive().await?;
+        self.call(self.shared.timeout, |client| async move {
+            let request = client.request(etcd_rpc::open_stream(LeaseKeepAliveRequest { id }));
+            let mut stream = client.lease().lease_keep_alive(request).await?.into_inner();
             match stream.message().await? {
-                Some(response) => Ok(response.ttl()),
-                None => Err(RawEtcdError::LeaseKeepAliveError(
-                    "keepalive stream closed without a response".to_owned(),
-                )),
+                Some(response) => Ok(response.ttl),
+                None => Err(Status::unavailable("keepalive stream closed without a response")),
             }
         })
         .and_then(|ttl| {
@@ -679,17 +665,12 @@ impl EtcdClient {
     /// Reads every key under the prefix -- `clientv3.WithPrefix()`.
     pub fn get_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, EtcdError> {
         let prefix = self.namespace_key(prefix);
-        self.call(self.shared.timeout, |mut client| {
+        self.call(self.shared.timeout, |client| {
             let prefix = prefix.clone();
             async move {
-                let options = GetOptions::new().with_prefix();
-                client.get(prefix, Some(options)).await.map(|mut response| {
-                    response
-                        .take_kvs()
-                        .into_iter()
-                        .map(|kv| kv.into_key_value())
-                        .collect::<Vec<_>>()
-                })
+                let (key, end) = etcd_rpc::prefix_range(&prefix);
+                let request = client.request(etcd_rpc::range(key, end, 0));
+                Ok(key_values(client.kv().range(request).await?.into_inner().kvs))
             }
         })
         .map(|mut entries| {
@@ -710,19 +691,12 @@ impl EtcdClient {
         limit: i64,
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), EtcdError> {
         let (from, to) = (self.namespace_key(from), self.namespace_key(to));
-        self.call(self.shared.timeout, |mut client| {
+        self.call(self.shared.timeout, |client| {
             let (from, to) = (from.clone(), to.clone());
             async move {
-                let options = GetOptions::new().with_range(to).with_limit(limit);
-                client.get(from, Some(options)).await.map(|mut response| {
-                    let more = response.more();
-                    let kvs = response
-                        .take_kvs()
-                        .into_iter()
-                        .map(|kv| kv.into_key_value())
-                        .collect::<Vec<_>>();
-                    (kvs, more)
-                })
+                let request = client.request(etcd_rpc::range(from, to, limit));
+                let response = client.kv().range(request).await?.into_inner();
+                Ok((key_values(response.kvs), response.more))
             }
         })
         .map(|(mut kvs, more)| {
@@ -747,27 +721,18 @@ impl EtcdClient {
         prefix: &[u8],
     ) -> Result<(Vec<EtcdKeyValue>, i64), EtcdError> {
         let prefix = self.namespace_key(prefix);
-        self.call(self.shared.timeout, |mut client| {
+        self.call(self.shared.timeout, |client| {
             let prefix = prefix.clone();
             async move {
-                let options = GetOptions::new()
-                    .with_prefix()
-                    .with_sort(SortTarget::Create, SortOrder::Ascend);
-                client.get(prefix, Some(options)).await.map(|response| {
-                    let revision = response.header().map_or(0, |header| header.revision());
-                    let entries = response
-                        .kvs()
-                        .iter()
-                        .map(|kv| EtcdKeyValue {
-                            key: kv.key().to_vec(),
-                            value: kv.value().to_vec(),
-                            create_revision: kv.create_revision(),
-                            mod_revision: kv.mod_revision(),
-                            lease: kv.lease(),
-                        })
-                        .collect::<Vec<_>>();
-                    (entries, revision)
-                })
+                let (key, end) = etcd_rpc::prefix_range(&prefix);
+                let request = RangeRequest {
+                    sort_order: SortOrder::Ascend as i32,
+                    sort_target: SortTarget::Create as i32,
+                    ..etcd_rpc::range(key, end, 0)
+                };
+                let response = client.kv().range(client.request(request)).await?.into_inner();
+                let revision = response.header.map_or(0, |header| header.revision);
+                Ok((response.kvs.into_iter().map(etcd_key_value).collect::<Vec<_>>(), revision))
             }
         })
         .map(|(mut entries, revision)| {
@@ -779,10 +744,18 @@ impl EtcdClient {
     }
 
     /// Runs one transaction and answers whether its comparisons held.
-    fn txn_succeeded(&self, txn: impl Fn() -> Txn + Sync) -> Result<bool, EtcdError> {
-        self.call(self.shared.timeout, |mut client| {
-            let txn = txn();
-            async move { client.txn(txn).await.map(|response| response.succeeded()) }
+    fn txn_succeeded(
+        &self,
+        compare: tidb_proto::etcdserverpb::Compare,
+        success: tidb_proto::etcdserverpb::RequestOp,
+    ) -> Result<bool, EtcdError> {
+        self.call(self.shared.timeout, |client| {
+            let txn = TxnRequest {
+                compare: vec![compare.clone()],
+                success: vec![success.clone()],
+                failure: Vec::new(),
+            };
+            async move { Ok(client.kv().txn(client.request(txn)).await?.into_inner().succeeded) }
         })
     }
 
@@ -794,16 +767,10 @@ impl EtcdClient {
         lease: i64,
     ) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            let put = TxnOp::put(
-                key.clone(),
-                value.to_vec(),
-                Some(PutOptions::new().with_lease(lease)),
-            );
-            Txn::new()
-                .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
-                .and_then([put])
-        })
+        self.txn_succeeded(
+            etcd_rpc::create_revision_is(key.clone(), 0),
+            etcd_rpc::put_op(key, value.to_vec(), lease),
+        )
     }
 
     /// Atomically creates `key` under `lease`, or returns the existing key's
@@ -826,41 +793,22 @@ impl EtcdClient {
         timeout: Duration,
     ) -> Result<EtcdCreateOrGet, EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |mut client| {
-            let put = TxnOp::put(
-                key.clone(),
-                value.to_vec(),
-                Some(PutOptions::new().with_lease(lease)),
-            );
-            let txn = Txn::new()
-                .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
-                .and_then([put])
-                .or_else([TxnOp::get(key.clone(), None)]);
+        self.call(timeout, |client| {
+            let txn = TxnRequest {
+                compare: vec![etcd_rpc::create_revision_is(key.clone(), 0)],
+                success: vec![etcd_rpc::put_op(key.clone(), value.to_vec(), lease)],
+                failure: vec![etcd_rpc::get_op(key.clone())],
+            };
             async move {
-                client.txn(txn).await.map(|response| {
-                    if response.succeeded() {
-                        return EtcdCreateOrGet {
-                            created: true,
-                            existing: None,
-                        };
-                    }
-                    let existing = response.op_responses().into_iter().find_map(|op| {
-                        let TxnOpResponse::Get(get) = op else {
-                            return None;
-                        };
-                        get.kvs().first().map(|kv| EtcdKeyValue {
-                            key: kv.key().to_vec(),
-                            value: kv.value().to_vec(),
-                            create_revision: kv.create_revision(),
-                            mod_revision: kv.mod_revision(),
-                            lease: kv.lease(),
-                        })
-                    });
-                    EtcdCreateOrGet {
-                        created: false,
-                        existing,
-                    }
-                })
+                let response = client.kv().txn(client.request(txn)).await?.into_inner();
+                if response.succeeded {
+                    return Ok(EtcdCreateOrGet { created: true, existing: None });
+                }
+                let existing = response.responses.into_iter().find_map(|op| match op.response {
+                    Some(TxnResponseOp::ResponseRange(range)) => range.kvs.into_iter().next().map(etcd_key_value),
+                    _ => None,
+                });
+                Ok(EtcdCreateOrGet { created: false, existing })
             }
         })
         .map(|mut result| {
@@ -874,11 +822,10 @@ impl EtcdClient {
     /// Creates `key` without a lease iff it does not exist.
     pub fn create(&self, key: &[u8], value: &[u8]) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            Txn::new()
-                .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
-                .and_then([TxnOp::put(key.clone(), value.to_vec(), None)])
-        })
+        self.txn_succeeded(
+            etcd_rpc::create_revision_is(key.clone(), 0),
+            etcd_rpc::put_op(key, value.to_vec(), 0),
+        )
     }
 
     /// Replaces `key` iff its current value equals `expected_value`.
@@ -889,15 +836,10 @@ impl EtcdClient {
         value: &[u8],
     ) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            Txn::new()
-                .when([Compare::value(
-                    key.clone(),
-                    CompareOp::Equal,
-                    expected_value.to_vec(),
-                )])
-                .and_then([TxnOp::put(key.clone(), value.to_vec(), None)])
-        })
+        self.txn_succeeded(
+            etcd_rpc::value_is(key.clone(), expected_value.to_vec()),
+            etcd_rpc::put_op(key, value.to_vec(), 0),
+        )
     }
 
     /// Replaces `key` under `lease` iff its modification revision still
@@ -910,20 +852,10 @@ impl EtcdClient {
         lease: i64,
     ) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            let put = TxnOp::put(
-                key.clone(),
-                value.to_vec(),
-                Some(PutOptions::new().with_lease(lease)),
-            );
-            Txn::new()
-                .when([Compare::mod_revision(
-                    key.clone(),
-                    CompareOp::Equal,
-                    expected_mod_revision,
-                )])
-                .and_then([put])
-        })
+        self.txn_succeeded(
+            etcd_rpc::mod_revision_is(key.clone(), expected_mod_revision),
+            etcd_rpc::put_op(key, value.to_vec(), lease),
+        )
     }
 
     /// Replaces `key` iff its modification revision still equals
@@ -935,15 +867,10 @@ impl EtcdClient {
         value: &[u8],
     ) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            Txn::new()
-                .when([Compare::mod_revision(
-                    key.clone(),
-                    CompareOp::Equal,
-                    expected_mod_revision,
-                )])
-                .and_then([TxnOp::put(key.clone(), value.to_vec(), None)])
-        })
+        self.txn_succeeded(
+            etcd_rpc::mod_revision_is(key.clone(), expected_mod_revision),
+            etcd_rpc::put_op(key, value.to_vec(), 0),
+        )
     }
 
     /// Deletes `key` iff its modification revision still equals the expected
@@ -954,15 +881,10 @@ impl EtcdClient {
         expected_mod_revision: i64,
     ) -> Result<bool, EtcdError> {
         let key = self.namespace_key(key);
-        self.txn_succeeded(|| {
-            Txn::new()
-                .when([Compare::mod_revision(
-                    key.clone(),
-                    CompareOp::Equal,
-                    expected_mod_revision,
-                )])
-                .and_then([TxnOp::delete(key.clone(), None)])
-        })
+        self.txn_succeeded(
+            etcd_rpc::mod_revision_is(key.clone(), expected_mod_revision),
+            etcd_rpc::delete_op(key),
+        )
     }
 
     /// Atomically deletes the listed keys and writes one leased key.
@@ -976,18 +898,11 @@ impl EtcdClient {
         let delete_keys: Vec<Vec<u8>> =
             delete_keys.iter().map(|key| self.namespace_key(key)).collect();
         let key = self.namespace_key(key);
-        self.call(self.shared.timeout, |mut client| {
-            let mut operations = delete_keys
-                .iter()
-                .cloned()
-                .map(|key| TxnOp::delete(key, None))
-                .collect::<Vec<_>>();
-            operations.push(TxnOp::put(
-                key.clone(),
-                value.to_vec(),
-                Some(PutOptions::new().with_lease(lease)),
-            ));
-            async move { client.txn(Txn::new().and_then(operations)).await.map(|_| ()) }
+        self.call(self.shared.timeout, |client| {
+            let mut success = delete_keys.iter().cloned().map(etcd_rpc::delete_op).collect::<Vec<_>>();
+            success.push(etcd_rpc::put_op(key.clone(), value.to_vec(), lease));
+            let txn = TxnRequest { success, ..TxnRequest::default() };
+            async move { client.kv().txn(client.request(txn)).await.map(|_| ()) }
         })
     }
 
@@ -1008,13 +923,11 @@ impl EtcdClient {
 
     fn delete_count_with_timeout(&self, key: &[u8], timeout: Duration) -> Result<i64, EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |mut client| {
+        self.call(timeout, |client| {
             let key = key.clone();
             async move {
-                client
-                    .delete(key, None)
-                    .await
-                    .map(|response| response.deleted())
+                let request = client.request(etcd_rpc::delete(key, Vec::new()));
+                Ok(client.kv().delete_range(request).await?.into_inner().deleted)
             }
         })
     }
@@ -1037,11 +950,11 @@ impl EtcdClient {
     /// `DeleteKeysWithPrefixFromEtcd`.
     pub fn delete_prefix(&self, prefix: &[u8]) -> Result<(), EtcdError> {
         let prefix = self.namespace_key(prefix);
-        self.call(self.shared.timeout, |mut client| {
+        self.call(self.shared.timeout, |client| {
             let prefix = prefix.clone();
             async move {
-                let options = DeleteOptions::new().with_prefix();
-                client.delete(prefix, Some(options)).await.map(|_| ())
+                let (key, end) = etcd_rpc::prefix_range(&prefix);
+                client.kv().delete_range(client.request(etcd_rpc::delete(key, end))).await.map(|_| ())
             }
         })
     }
@@ -1063,17 +976,12 @@ impl EtcdClient {
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, EtcdError> {
         let key = self.namespace_key(key);
-        self.call(timeout, |mut client| {
+        self.call(timeout, |client| {
             let key = key.clone();
             async move {
-                let options = GetOptions::new().with_limit(1);
-                client.get(key, Some(options)).await.map(|mut response| {
-                    response
-                        .take_kvs()
-                        .into_iter()
-                        .next()
-                        .map(|kv| kv.into_key_value().1)
-                })
+                let request = client.request(etcd_rpc::range(key, Vec::new(), 1));
+                let response = client.kv().range(request).await?.into_inner();
+                Ok(response.kvs.into_iter().next().map(|kv| kv.value))
             }
         })
     }
@@ -1190,8 +1098,8 @@ async fn across_endpoints<T, F, Fut>(
     mut call: F,
 ) -> Result<T, EtcdError>
 where
-    F: FnMut(RawEtcdClient) -> Fut,
-    Fut: Future<Output = Result<T, RawEtcdError>>,
+    F: FnMut(Connection) -> Fut,
+    Fut: Future<Output = Result<T, Status>>,
 {
     let mut last = None;
     for endpoint in &connections.endpoints {
@@ -1201,7 +1109,7 @@ where
             let EtcdConnection { generation, client } =
                 connections.client(endpoint).await.map_err(|error| (error, None))?;
             in_use = Some(generation);
-            call(client).await.map_err(|error| {
+            call(client.with_call_timeout(timeout)).await.map_err(|error| {
                 let broken = connection_failed(&error).then_some(generation);
                 (classify_rpc_error(endpoint, error), broken)
             })
@@ -1232,13 +1140,18 @@ where
     Err(last.unwrap_or(EtcdError::NoEndpoint))
 }
 
-/// Let etcd-client choose its transport from the configured TLS options, just
-/// as Go does. Strip either advertised scheme while preserving the authority.
-fn strip_scheme(endpoint: &str) -> &str {
-    endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .unwrap_or(endpoint)
+fn key_values(kvs: Vec<KeyValue>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    kvs.into_iter().map(|kv| (kv.key, kv.value)).collect()
+}
+
+fn etcd_key_value(kv: KeyValue) -> EtcdKeyValue {
+    EtcdKeyValue {
+        key: kv.key,
+        value: kv.value,
+        create_revision: kv.create_revision,
+        mod_revision: kv.mod_revision,
+        lease: kv.lease,
+    }
 }
 
 /// Whether a failed call says its connection may be broken: no answer from
@@ -1248,70 +1161,22 @@ fn strip_scheme(endpoint: &str) -> &str {
 /// revision, ...) and the TTL-zero "lease not found" are cluster state, and
 /// keep the connection, as grpc-go keeps a `ClientConn` through any RPC
 /// error.
-fn connection_failed(error: &RawEtcdError) -> bool {
-    match error {
-        RawEtcdError::GRpcStatus(status) => matches!(
-            status.code(),
-            tonic::Code::Unavailable
-                | tonic::Code::Unknown
-                | tonic::Code::Internal
-                | tonic::Code::Cancelled
-                | tonic::Code::DeadlineExceeded
-        ),
-        RawEtcdError::LeaseKeepAliveError(message) => !is_lease_not_found(message),
-        RawEtcdError::TransportError(_)
-        | RawEtcdError::IoError(_)
-        | RawEtcdError::WatchError(_)
-        | RawEtcdError::EndpointError(_)
-        | RawEtcdError::Internal(_) => true,
-        _ => false,
-    }
+fn connection_failed(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+            | tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+    )
 }
 
-/// etcd-client's answer for a keep-alive whose first response had TTL zero.
-fn is_lease_not_found(message: &str) -> bool {
-    message == "lease not found"
-}
-
-fn classify_rpc_error(endpoint: &str, error: RawEtcdError) -> EtcdError {
-    match error {
-        // etcd-client consumes the initial TTL-zero response and exposes it
-        // through this precise variant/message. Preserve it as expiration,
-        // not a transport outage, so claim owners can create a new session.
-        RawEtcdError::LeaseKeepAliveError(message) if is_lease_not_found(&message) => {
-            EtcdError::LeaseExpired
-        }
-        RawEtcdError::GRpcStatus(status) => EtcdError::Unreachable {
-            endpoint: endpoint.to_owned(),
-            code: format!("{:?}", status.code()),
-            message: status.message().to_owned(),
-        },
-        other => EtcdError::Unreachable {
-            endpoint: endpoint.to_owned(),
-            code: "transport".to_owned(),
-            message: other.to_string(),
-        },
-    }
-}
-
-/// Builds the TLS half of [`ConnectOptions`] from this crate's shared
-/// [`ClusterSecurity`]. A connection carries no request timeout
-/// (`ConnectOptions::with_timeout`): a KV call's deadline is its own, and a
-/// `grpc-timeout` deadline applies to a streaming RPC's whole lifetime, so it
-/// would end every watch and keep-alive stream sharing the connection.
-fn etcd_connect_options_with_tls(
-    endpoint: &str,
-    security: &ClusterSecurity,
-    options: ConnectOptions,
-) -> Result<ConnectOptions, EtcdError> {
-    match security
-        .client_tls_config()
-        .map_err(|error| EtcdError::InvalidEndpoint {
-            endpoint: endpoint.to_owned(),
-            message: error.to_string(),
-        })? {
-        Some(tls) => Ok(options.with_tls(tls)),
-        None => Ok(options),
+fn classify_rpc_error(endpoint: &str, status: Status) -> EtcdError {
+    EtcdError::Unreachable {
+        endpoint: endpoint.to_owned(),
+        code: format!("{:?}", status.code()),
+        message: status.message().to_owned(),
     }
 }
 
@@ -1469,6 +1334,18 @@ impl Drop for EtcdLeaseSession {
 
 const LEASE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
+async fn first_keep_alive(
+    client: &Connection,
+    requests: futures::channel::mpsc::UnboundedReceiver<LeaseKeepAliveRequest>,
+) -> Result<Option<tonic::codec::Streaming<tidb_proto::etcdserverpb::LeaseKeepAliveResponse>>, Status> {
+    let mut stream = client.lease().lease_keep_alive(tonic::Request::new(requests)).await?.into_inner();
+    match stream.message().await? {
+        Some(response) if response.ttl > 0 => Ok(Some(stream)),
+        Some(_) => Ok(None),
+        None => Err(Status::unavailable("failed to create lease keeper")),
+    }
+}
+
 async fn keep_lease_alive(
     connections: Arc<EtcdConnections>,
     timeout: Duration,
@@ -1491,7 +1368,7 @@ async fn keep_lease_alive(
             return;
         }
         for endpoint in &connections.endpoints {
-            let EtcdConnection { generation, mut client } = tokio::select! {
+            let EtcdConnection { generation, client } = tokio::select! {
                 result = connections.client(endpoint) => {
                     let Ok(connection) = result else { continue; };
                     connection
@@ -1500,17 +1377,16 @@ async fn keep_lease_alive(
                 () = wait_until_cancelled(is_cancelled) => return,
                 () = tokio::time::sleep(deadline.saturating_duration_since(std::time::Instant::now())) => return,
             };
-            let (mut keeper, mut stream) = tokio::select! {
-                result = client.lease_keep_alive(lease) => {
+            let (keeper, requests) = futures::channel::mpsc::unbounded();
+            if keeper.unbounded_send(LeaseKeepAliveRequest { id: lease }).is_err() {
+                continue;
+            }
+            let mut stream = tokio::select! {
+                result = first_keep_alive(&client, requests) => {
                     match result {
-                        Ok(session) => session,
-                        // The first response had TTL zero: the lease is
-                        // gone, and the session ends, as in the loop below
-                        // (Go `lessor.recvKeepAlive`: `karesp.TTL <= 0`
-                        // closes the keep-alive). The connection stays.
-                        Err(RawEtcdError::LeaseKeepAliveError(message)) if is_lease_not_found(&message) => {
-                            return;
-                        }
+                        Ok(Some(stream)) => stream,
+                        // The first response had TTL zero. The session ends but the connection stays.
+                        Ok(None) => return,
                         Err(error) => {
                             if connection_failed(&error) {
                                 connections.forget(endpoint, generation);
@@ -1524,7 +1400,7 @@ async fn keep_lease_alive(
                 () = tokio::time::sleep(deadline.saturating_duration_since(std::time::Instant::now())) => return,
             };
 
-            // `lease_keep_alive` has already sent and validated the first
+            // `first_keep_alive` has already sent and validated the first
             // response. Subsequent sends follow etcd/clientv3's TTL/3 cadence;
             // while a response is overdue it retries every 500ms.
             deadline = std::time::Instant::now()
@@ -1538,7 +1414,7 @@ async fn keep_lease_alive(
                 let message = tokio::select! {
                     result = stream.message() => Some(result),
                     () = tokio::time::sleep(next_send.saturating_duration_since(now)) => {
-                        if keeper.keep_alive().await.is_err() {
+                        if keeper.unbounded_send(LeaseKeepAliveRequest { id: lease }).is_err() {
                             break;
                         }
                         next_send = std::time::Instant::now()
@@ -1556,10 +1432,10 @@ async fn keep_lease_alive(
                 let Ok(Some(response)) = message else {
                     break;
                 };
-                if response.ttl() <= 0 {
+                if response.ttl <= 0 {
                     return;
                 }
-                let response_ttl = Duration::from_secs(u64::try_from(response.ttl()).unwrap_or(1));
+                let response_ttl = Duration::from_secs(u64::try_from(response.ttl).unwrap_or(1));
                 let received = std::time::Instant::now();
                 deadline = received.checked_add(response_ttl).unwrap_or(received);
                 next_send = received.checked_add(response_ttl / 3).unwrap_or(received);
@@ -2072,7 +1948,7 @@ async fn watch_one_stream(
     stats: &WatchCounters,
     shutdown: &mut watch::Receiver<bool>,
 ) -> WatchEnd {
-    let EtcdConnection { generation, mut client } = tokio::select! {
+    let EtcdConnection { generation, client } = tokio::select! {
         result = connections.client(endpoint) => {
             let Ok(connection) = result else {
                 return WatchEnd::NotEstablished { broken: None };
@@ -2082,22 +1958,21 @@ async fn watch_one_stream(
         _ = shutdown.changed() => return WatchEnd::Shutdown,
         () = wait_until_cancelled(is_cancelled) => return WatchEnd::ContextCancelled,
     };
-    let options = if *next_revision > 0 || with_prefix {
-        let mut options = etcd_client::WatchOptions::new();
-        if *next_revision > 0 {
-            options = options.with_start_revision(*next_revision);
-        }
-        if with_prefix {
-            options = options.with_prefix();
-        }
-        Some(options)
-    } else {
-        None
+    // clientv3 `Watch(key, WithRev(rev), WithPrefix())`.
+    let (key, range_end) = if with_prefix { etcd_rpc::prefix_range(key) } else { (key.to_vec(), Vec::new()) };
+    let create = WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key,
+            range_end,
+            start_revision: (*next_revision).max(0),
+            ..WatchCreateRequest::default()
+        })),
     };
+    let mut watch = client.watch();
     let mut stream = tokio::select! {
-        result = client.watch(key.to_vec(), options) => {
+        result = watch.watch(tonic::Request::new(etcd_rpc::open_stream(create))) => {
             match result {
-                Ok(stream) => stream,
+                Ok(stream) => stream.into_inner(),
                 Err(error) => {
                     return WatchEnd::NotEstablished {
                         broken: connection_failed(&error).then_some(generation),
@@ -2118,8 +1993,8 @@ async fn watch_one_stream(
         let Ok(Some(response)) = message else {
             return WatchEnd::Disconnected;
         };
-        let header_revision = response.header().map_or(0, |header| header.revision());
-        if response.created() {
+        let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
+        if response.created {
             if *next_revision == 0 {
                 *next_revision = header_revision;
             }
@@ -2137,13 +2012,13 @@ async fn watch_one_stream(
             resume_revision = header_revision + 1;
         }
         let mut last_event_revision = None;
-        let raw_events = response.events();
+        let raw_events = response.events;
         let mut events = Vec::with_capacity(raw_events.len());
         for event in raw_events {
-            let deleted = event.event_type() == EventType::Delete;
-            let (key, value, mod_revision) = event.kv().map_or_else(
+            let deleted = event.r#type == EventType::Delete as i32;
+            let (key, value, mod_revision) = event.kv.map_or_else(
                 || (Vec::new(), Vec::new(), 0),
-                |kv| (kv.key().to_vec(), kv.value().to_vec(), kv.mod_revision()),
+                |kv| (kv.key, kv.value, kv.mod_revision),
             );
             last_event_revision = Some(mod_revision);
             events.push(EtcdWatchEvent {
@@ -2157,13 +2032,13 @@ async fn watch_one_stream(
             resume_revision = last + 1;
         }
         let delivered = events.len() as u64;
-        let canceled = response.canceled();
+        let canceled = response.canceled;
         match delivery.offer(WatchResponse {
             header_revision,
             events,
             canceled,
-            compact_revision: response.compact_revision(),
-            cancel_reason: response.cancel_reason().to_owned(),
+            compact_revision: response.compact_revision,
+            cancel_reason: response.cancel_reason,
         }) {
             Offered::Queued => {}
             Offered::Full => return WatchEnd::Behind,
@@ -2324,7 +2199,8 @@ mod tests {
             "http://127.0.0.1:2379",
             "https://127.0.0.1:2379",
         ] {
-            assert_eq!(strip_scheme(endpoint), "127.0.0.1:2379");
+            assert_eq!(etcd_rpc::origin(endpoint, false), "http://127.0.0.1:2379");
+            assert_eq!(etcd_rpc::origin(endpoint, true), "https://127.0.0.1:2379");
         }
     }
 
@@ -2550,7 +2426,7 @@ mod tests {
                         if let Some(late) = late {
                             let _ = late.await;
                         }
-                        Err::<(), _>(RawEtcdError::IoError(std::io::Error::other("connection reset")))
+                        Err::<(), _>(Status::unavailable("connection reset"))
                     }
                 })
             })
@@ -2561,7 +2437,7 @@ mod tests {
         // the next call opens its replacement.
         assert!(client
             .call(Duration::from_secs(5), |_client| async {
-                Err::<(), _>(RawEtcdError::IoError(std::io::Error::other("connection reset")))
+                Err::<(), _>(Status::unavailable("connection reset"))
             })
             .is_err());
         client.put(b"/k", b"2").unwrap();

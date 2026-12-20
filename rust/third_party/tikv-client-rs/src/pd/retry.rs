@@ -10,7 +10,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::FutureExt;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::pd::Cluster;
@@ -406,7 +406,7 @@ pub struct RetryClient<Cl = Cluster> {
     tso_slot: std::sync::OnceLock<super::cluster::TsoSlot>,
     connection: Connection,
     reconnect: Arc<DiscoveryRefresh>,
-    discovery_worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    discovery_worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
     cancellation: Cancellation,
     timeout: Duration,
     initial_keyspace: Option<keyspacepb::KeyspaceMeta>,
@@ -850,7 +850,7 @@ impl RetryClient<Cluster> {
                 // The refresh may replace and close the very TSO client that
                 // asked for it, which joins the asking task; run it in its own
                 // task so the asker can be abandoned meanwhile.
-                let refresh_task = tokio::spawn(async move {
+                let refresh_task = crate::go::spawn(async move {
                     let (Some(cluster), Some(refresh)) = (cluster.upgrade(), refresh.upgrade())
                     else {
                         return Err(Error::ContextCanceled);
@@ -860,7 +860,7 @@ impl RetryClient<Cluster> {
                 async move {
                     refresh_task
                         .await
-                        .unwrap_or_else(|error| Err(Error::JoinError(error)))
+                        .unwrap_or_else(|error| Err(Error::from(error)))
                 }
                 .boxed()
             }),
@@ -885,7 +885,7 @@ impl RetryClient<Cluster> {
         let rm_connection = self.connection.clone();
         let rm_cancellation = self.cancellation.clone();
         let rm_mode = mode.clone();
-        let worker = tokio::spawn(async move {
+        let worker = crate::go::spawn_background(async move {
             let mut mode_changes = mode.subscribe();
             // pd-client `setServiceMode`: each new service mode resets the
             // resource manager discovery (`resetResourceManagerDiscoveryLocked`).
@@ -915,11 +915,11 @@ impl RetryClient<Cluster> {
                 }
             };
             let observe_mode = async {
-                let mut ticks = tokio::time::interval_at(
+                let mut ticks = crate::go::interval_at(
                     tokio::time::Instant::now() + super::service_discovery::UPDATE_INTERVAL,
                     super::service_discovery::UPDATE_INTERVAL,
                 );
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     ticks.tick().await;
                     let Some(cluster) = cluster.upgrade() else {
@@ -961,8 +961,8 @@ impl RetryClient<Cluster> {
             let members = async {
                 let period = super::service_discovery::MEMBER_UPDATE_INTERVAL;
                 let mut ticks =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     tokio::select! {
                         _ = ticks.tick() => {},
@@ -987,8 +987,8 @@ impl RetryClient<Cluster> {
             let health = async {
                 let period = super::region_service::HEALTH_CHECK_INTERVAL;
                 let mut ticks =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     ticks.tick().await;
                     let Some(cluster) = cluster.upgrade() else {
@@ -1235,7 +1235,7 @@ impl super::router::ServiceDiscovery for PdServiceDiscovery {
         self.connection.membership.leader_url()
     }
 
-    fn get_client_conns(&self) -> Vec<(String, tonic::transport::Channel)> {
+    fn get_client_conns(&self) -> Vec<(String, crate::go::transport::Channel)> {
         self.connection
             .membership
             .member_urls()
@@ -2242,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
     cancellation: Cancellation,
 ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
     let (events, receiver) = tokio::sync::mpsc::channel(100);
-    tokio::spawn(async move {
+    crate::go::spawn(async move {
         let opened = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return,

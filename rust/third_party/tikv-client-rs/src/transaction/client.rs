@@ -729,7 +729,7 @@ impl<PdC: PdClient> Client<PdC> {
             match backoff.next_delay_duration() {
                 None => return Ok(live_locks),
                 Some(delay_duration) => {
-                    tokio::time::sleep(delay_duration).await;
+                    crate::go::transport::sleep(delay_duration).await;
                 }
             }
         }

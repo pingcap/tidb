@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
@@ -773,7 +773,7 @@ impl StatsReloader {
         let stats = Arc::new(StatsReloadCounters::default());
         let worker_signal = Arc::clone(&signal);
         let worker_stats = Arc::clone(&stats);
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("stats-reloader".to_owned())
             .spawn(move || {
                 let (lock, condvar) = &*worker_signal;
@@ -925,7 +925,7 @@ impl AsyncStatsLoader {
         }
         let signal = Arc::new((Mutex::new(AsyncStatsLoadSignal::default()), Condvar::new()));
         let worker_signal = Arc::clone(&signal);
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("async-stats-loader".to_owned())
             .spawn(move || {
                 let (lock, condvar) = &*worker_signal;

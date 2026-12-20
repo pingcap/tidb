@@ -934,7 +934,7 @@ impl BufferedSyncer {
             max_size,
         });
         let weak: Weak<Self> = Arc::downgrade(&syncer);
-        std::thread::spawn(move || loop {
+        tidb_goruntime::go::spawn_os_thread(move || loop {
             tidb_goruntime::proc::sleep(interval);
             let Some(syncer) = weak.upgrade() else {
                 break;

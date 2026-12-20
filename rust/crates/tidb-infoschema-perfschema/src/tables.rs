@@ -216,7 +216,7 @@ fn internal_http_schema() -> &'static str {
 }
 
 /// Go `util.InternalHTTPClient()`.
-fn internal_http_client() -> Result<reqwest::blocking::Client, String> {
+fn internal_http_client() -> Result<tidb_go_http::Client, String> {
     let security = &tidb_config::config_tree::config::get_global_config().security;
     let security = tidb_pd_client::ClusterSecurity::new(
         security.cluster_ssl_ca.clone(),
@@ -272,7 +272,7 @@ fn data_for_remote_profile(
             continue;
         }
         let uri = uri.to_owned();
-        handles.push(std::thread::spawn(move || {
+        handles.push(tidb_goruntime::go::spawn_os_thread(move || {
             let url = format!("{}://{status_addr}{uri}", internal_http_schema());
             let fetched = (|| {
                 let resp = internal_http_client()?
@@ -283,7 +283,7 @@ fn data_for_remote_profile(
                     .header("Content-Type", "application/protobuf")
                     .send()
                     .map_err(|error| error.to_string())?;
-                if resp.status() != reqwest::StatusCode::OK {
+                if resp.status() != tidb_go_http::StatusCode::OK {
                     return Err(format!("request {url} failed: {}", resp.status()));
                 }
                 let body = resp.bytes().map_err(|error| error.to_string())?;

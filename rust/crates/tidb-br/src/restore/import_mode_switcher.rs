@@ -36,7 +36,7 @@ pub struct ImportModeSwitcher {
     switch_mode_interval: Duration,
     security: tidb_pd_client::ClusterSecurity,
     runtime: Arc<tokio::runtime::Runtime>,
-    state: Mutex<Option<(CancelFunc, std::thread::JoinHandle<()>)>>,
+    state: Mutex<Option<(CancelFunc, tidb_goruntime::proc::JoinHandle<()>)>>,
 }
 
 impl ImportModeSwitcher {
@@ -127,12 +127,12 @@ impl ImportModeSwitcher {
                 &[Field::new("error", Value::Str(err.to_string()))],
             );
             // Go keeps the cancel func set after a failed first switch.
-            *state = Some((cancel, std::thread::spawn(|| {})));
+            *state = Some((cancel, tidb_goruntime::go::spawn_os_thread(|| {})));
             return Err(err);
         }
         let this = Arc::clone(self);
         let loop_ctx = ctx.clone();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             let tick = tidb_goruntime::chan::tick(this.switch_mode_interval);
             loop {
                 tidb_goruntime::select! {

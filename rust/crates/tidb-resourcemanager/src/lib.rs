@@ -25,7 +25,7 @@ use tidb_jemalloc as _;
 
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use tidb_resourcemanager_scheduler::{Command, CpuScheduler, Scheduler};
@@ -90,13 +90,13 @@ impl ResourceManager {
             .stopped = false;
         self.cpu_observer.reopen();
         let cpu_observer = Arc::clone(&self.cpu_observer);
-        let cpu_start = std::thread::spawn(move || cpu_observer.start());
+        let cpu_start = tidb_goruntime::go::spawn(move || cpu_observer.start());
         let pool_map = Arc::clone(&self.pool_map);
         let schedulers = Arc::clone(&self.schedulers);
         let (stop, receiver) = tidb_goruntime::chan::bounded(1);
         let keepalive = stop.clone();
         let ticker = tidb_goruntime::chan::tick(Duration::from_millis(100));
-        let thread = std::thread::spawn(move || {
+        let thread = tidb_goruntime::go::spawn(move || {
             let _keepalive = keepalive;
             loop {
                 tidb_goruntime::select! {

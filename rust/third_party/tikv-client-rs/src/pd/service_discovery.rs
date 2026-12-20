@@ -7,7 +7,8 @@ pub use super::service_mode::ServiceModeDiscovery;
 use crate::proto::{keyspacepb, pdpb};
 use std::sync::{Arc, Mutex};
 use std::{future::Future, time::Duration};
-use tonic::{transport::Channel, Request, Status};
+use crate::go::transport::Channel;
+use tonic::{Request, Status};
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct HealthCheckRequest {
@@ -71,22 +72,20 @@ pub fn pick_service_url(urls: &[String], tls: bool) -> Option<String> {
 /// Go grpcutil creates nonblocking connections and applies caller dial options.
 /// Invoke this inside the discovery cache's factory so all consumers reuse the
 /// resulting configured channel; its connection runs as a PD client
-/// goroutine ([`super::home`]).
+/// goroutine ([`super::home`]). This is tonic's own connection, for a client
+/// with no embedder transport or with dial options, which configure a tonic
+/// endpoint ([`super::cluster::Connection::new_channel`]).
 pub fn lazy_channel(
     endpoint: tonic::transport::Endpoint,
     options: &super::opt::Options,
 ) -> Channel {
-    let endpoint = options
+    options
         .grpc_dial_options
         .iter()
         .fold(endpoint, |endpoint, configure| configure(endpoint))
-        .executor(super::home::Executor::current());
-    // On an embedder's sockets when it supplies them: the connection then
-    // lives on the threads that run the PD client's goroutines.
-    match crate::go::transport::dial() {
-        Some(dial) => endpoint.connect_with_connector_lazy(dial),
-        None => endpoint.connect_lazy(),
-    }
+        .executor(super::home::Executor::current())
+        .connect_lazy()
+        .into()
 }
 
 /// Cached connections belong to discovery and are shared by all PD consumers.

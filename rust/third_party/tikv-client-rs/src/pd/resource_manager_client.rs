@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::client::PdRpcClient;
 use super::metastorage;

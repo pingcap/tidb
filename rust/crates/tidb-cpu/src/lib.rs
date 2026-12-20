@@ -22,7 +22,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prometheus::{Gauge, Opts};
@@ -170,7 +170,7 @@ impl Observer {
         if state.stopped {
             return;
         }
-        let thread = std::thread::spawn(move || observe_loop(receiver, keepalive, observation));
+        let thread = tidb_goruntime::go::spawn(move || observe_loop(receiver, keepalive, observation));
         state.threads.push(ObserverThread { stop, thread });
     }
 

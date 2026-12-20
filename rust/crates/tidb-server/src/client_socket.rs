@@ -207,7 +207,7 @@ impl ClientSocket {
     pub(crate) fn wait_readable(
         &self,
         deadline: Option<std::time::Instant>,
-        interrupt: &tokio::sync::Notify,
+        interrupt: &tidb_goruntime::notify::Notify,
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {
@@ -460,7 +460,7 @@ mod goroutine_io_tests {
         .unwrap()
         .join()
         .unwrap();
-        let drainer = std::thread::spawn(move || {
+        let drainer = tidb_goruntime::go::spawn_os_thread(move || {
             tidb_goruntime::proc::sleep(Duration::from_millis(50));
             let mut received = 0;
             let mut buffer = vec![0_u8; 1 << 16];

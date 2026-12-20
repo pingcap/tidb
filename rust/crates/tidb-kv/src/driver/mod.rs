@@ -16,8 +16,9 @@
 //! arguments its errors carry (`transaction_error`).
 
 pub mod tikv_store;
-mod transport;
 pub mod transaction_error;
 
 #[cfg(test)]
 mod keyspace_test;
+#[cfg(test)]
+mod transport_tests;

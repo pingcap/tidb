@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_log::{Field, Value};
@@ -255,7 +255,7 @@ impl DdlNotifier {
         let handlers = self.handlers.lock().expect("handler lock poisoned").clone();
         let interval = self.poll_interval;
         let (stop, stopped) = mpsc::unbounded();
-        let join = std::thread::spawn(move || loop {
+        let join = tidb_goruntime::go::spawn(move || loop {
             match stopped.recv_timeout(interval) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {

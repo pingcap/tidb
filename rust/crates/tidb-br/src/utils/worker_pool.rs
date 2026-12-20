@@ -73,7 +73,7 @@ impl WorkerPool {
 
 /// Go `errgroup.WithContext`.
 pub struct ErrGroup {
-    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    handles: Mutex<Vec<tidb_goruntime::proc::JoinHandle<()>>>,
     first: Arc<Mutex<Option<Error>>>,
     cancel: CancelFunc,
 }
@@ -97,7 +97,7 @@ impl ErrGroup {
     pub fn go(&self, f: impl FnOnce() -> Result<()> + Send + 'static) {
         let first = Arc::clone(&self.first);
         let cancel = self.cancel.clone();
-        let h = std::thread::spawn(move || {
+        let h = tidb_goruntime::go::spawn_os_thread(move || {
             if let Err(err) = f() {
                 let mut first = first.lock().unwrap();
                 if first.is_none() {

@@ -236,7 +236,7 @@ fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore
 /// barrier can be deleted.
 struct RecoverGcBarrierRenewer {
     stop: Option<tidb_goruntime::chan::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
     renew_err: Arc<tidb_goruntime::sync::Mutex<Option<String>>>,
 }
 
@@ -251,7 +251,7 @@ impl RecoverGcBarrierRenewer {
         );
         let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
         let slot = Arc::clone(&renew_err);
-        let worker = std::thread::spawn(move || loop {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || loop {
             match stopped.recv_timeout(interval) {
                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                 _ => return,

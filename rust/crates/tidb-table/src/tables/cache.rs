@@ -261,7 +261,7 @@ impl CachedTable {
                 if let Some(handle) = self.take_state_remote_handle_no_wait() {
                     let table = std::sync::Arc::clone(self);
                     let data = std::sync::Arc::clone(&data);
-                    std::thread::spawn(move || table.renew_lease(handle, ts, &data, lease_duration));
+                    tidb_goruntime::go::spawn_os_thread(move || table.renew_lease(handle, ts, &data, lease_duration));
                 }
             }
             // Data present without rows: a background load is running.
@@ -311,7 +311,7 @@ impl CachedTable {
     ) {
         if let Some(handle) = self.take_state_remote_handle_no_wait() {
             let table = std::sync::Arc::clone(self);
-            std::thread::spawn(move || table.update_lock_for_read_with(handle, store, ts, lease_duration));
+            tidb_goruntime::go::spawn_os_thread(move || table.update_lock_for_read_with(handle, store, ts, lease_duration));
         }
     }
 
@@ -338,7 +338,7 @@ impl CachedTable {
                 // The load runs on its own, so a load longer than the lease
                 // cannot keep staling and restarting forever.
                 let table = std::sync::Arc::clone(self);
-                std::thread::spawn(move || {
+                tidb_goruntime::go::spawn_os_thread(move || {
                     let started = std::time::Instant::now();
                     let loaded = table.load_data_from_original_table(store.as_ref());
                     tidb_metrics::server::LOAD_TABLE_CACHE_SECONDS

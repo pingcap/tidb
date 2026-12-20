@@ -835,7 +835,7 @@ impl JobManagerState {
         let request_id = cmd.request_id.clone();
         let database = trigger.db_name.clone();
         let table = trigger.table_name.clone();
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("ttl-trigger-job".to_owned())
             .spawn(move || {
                 let ticker = tidb_goruntime::chan::tick(get_check_job_triggered_interval());

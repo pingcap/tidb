@@ -781,7 +781,7 @@ impl Tracker {
             0
         };
         let helper = Arc::new(TrackerArbitrationHelper {
-            killer: Arc::clone(&killer),
+            killer,
             heap_inuse: AtomicI64::new(0),
         });
         let context = ArbitrationContext::new(

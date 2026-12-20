@@ -36,9 +36,8 @@ struct Scheduler {
 }
 
 static SCHEDULER: LazyLock<Scheduler> = LazyLock::new(|| {
-    std::thread::Builder::new()
-        .name("context-deadlines".to_owned())
-        .spawn(|| SCHEDULER.run())
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("context-deadlines".to_owned()), || SCHEDULER.run())
         .expect("context deadline scheduler thread spawns");
     Scheduler::default()
 });

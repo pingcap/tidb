@@ -585,7 +585,7 @@ struct MergePropBaseIter {
     /// Go `closeCh`: dropping the receiver stops the pre-opening.
     pre_open: Arc<Mutex<Option<Receiver<PreOpened>>>>,
     /// Go `wg`.
-    producer: Option<std::thread::JoinHandle<()>>,
+    producer: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl MergePropBaseIter {
@@ -610,12 +610,12 @@ impl MergePropBaseIter {
         let producer = {
             let (ctx, store, paths) =
                 (ctx.clone(), Arc::clone(ex_storage), paths[limit..].to_vec());
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn_os_thread(move || {
                 let mut openers = Vec::new();
                 for path in paths {
                     let (async_tx, async_rx) = bounded(1);
                     let (ctx, store) = (ctx.clone(), Arc::clone(&store));
-                    openers.push(std::thread::spawn(move || {
+                    openers.push(tidb_goruntime::go::spawn_os_thread(move || {
                         let rd = StatsReader::new(&ctx, store.as_ref(), &path, 250 * 1024)
                             .map(|r| StatReaderProxy { p: path, r });
                         // The iterator was closed: close what was opened.

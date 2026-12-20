@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tidb_goruntime::chan::{Sender, TrySendError, bounded};
@@ -85,7 +85,7 @@ pub fn new_etcd_timer_watch_event_notifier(
     let worker_state = Arc::clone(&notify_state);
     let worker_etcd = Arc::clone(&etcd);
     let worker_key = key.clone();
-    let worker = thread::Builder::new()
+    let worker = tidb_goruntime::go::Builder::new()
         .name("timer-etcd-notify".to_owned())
         .spawn(move || notify_loop(worker_etcd, worker_key, worker_closed, worker_state))
         .expect("timer etcd notifier worker thread can be created");
@@ -153,7 +153,7 @@ impl TimerWatchEventNotifier for EtcdNotifier {
         let monitor_cancel = Arc::clone(&cancel);
         let monitor_closed = Arc::clone(&self.closed);
         let monitor_ctx = ctx.clone();
-        let monitor = thread::Builder::new()
+        let monitor = tidb_goruntime::go::Builder::new()
             .name("timer-etcd-watch-monitor".to_owned())
             .spawn(move || {
                 while !monitor_closed.load(Ordering::Acquire) && !monitor_ctx.is_done() {

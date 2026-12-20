@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Go `DetectPeriod`.
@@ -189,7 +189,7 @@ impl MppFailedStoreProber {
             .closed = false;
         let inner = Arc::clone(&self.inner);
         *worker = Some(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("tidb-mpp-prober".to_owned())
                 .spawn(move || {
                     while !inner.stopped.load(SeqCst) {
@@ -305,7 +305,7 @@ fn scan(inner: &Arc<ProbeInner>) {
     for state in stores {
         let inner = Arc::clone(inner);
         probes.handles.push(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("tidb-mpp-probe".into())
                 .spawn(move || detect_one(&inner, &state))
                 .expect("spawn MPP failed-store probe"),

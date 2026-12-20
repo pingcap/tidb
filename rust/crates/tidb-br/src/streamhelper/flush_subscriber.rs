@@ -305,7 +305,7 @@ impl Subscription {
             err: Arc::clone(&self.err),
             cancel: cancel.clone(),
         };
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name(format!("log-backup-flush-sub-{}", self.store_id))
             .spawn(move || {
                 worker.listen_over(&cx, cli);

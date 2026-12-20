@@ -16,7 +16,6 @@
 //! warning-only check that the advertised status endpoint (`advertise-address`
 //! with the effective status port) answers `/info` with this TiDB's `ddl_id`.
 
-use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,7 +113,8 @@ pub(crate) fn start(options: &Options<'_>) -> Option<EndpointCheck> {
     };
     let cancelled = Arc::new(AtomicBool::new(false));
     let check = EndpointCheck { cancelled: Arc::clone(&cancelled) };
-    std::thread::spawn(move || {
+    // Go `go func() { ... checkEndpoint ... }()`.
+    let _ = tidb_goruntime::proc::go(1 << 20, move || {
         let result = check_endpoint(&client, &input.endpoint, &input.local_id);
         if cancelled.load(Ordering::Acquire) || result.reason.is_none() {
             return;
@@ -128,14 +128,9 @@ pub(crate) fn start(options: &Options<'_>) -> Option<EndpointCheck> {
 /// redirects, which could make a different endpoint pass the check.
 fn new_endpoint_http_client(
     security: &tidb_pd_client::ClusterSecurity,
-) -> Result<reqwest::blocking::Client, String> {
-    let builder = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(ENDPOINT_CHECK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    tidb_store_driver_txn::cluster_http::with_cluster_tls(builder, security)?
-        .build()
-        .map_err(|error| error.to_string())
+) -> Result<tidb_go_http::Client, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(ENDPOINT_CHECK_TIMEOUT).no_redirects();
+    tidb_store_driver_txn::cluster_http::with_cluster_tls_go(builder, security)?.build()
 }
 
 /// The `ddl_id` of the `/info` response (Go decodes `serverinfo.StaticInfo`,
@@ -148,7 +143,7 @@ struct ResponseInfo {
 }
 
 /// Go `checkEndpoint`.
-fn check_endpoint(client: &reqwest::blocking::Client, endpoint: &str, expected_id: &str) -> EndpointCheckResult {
+fn check_endpoint(client: &tidb_go_http::Client, endpoint: &str, expected_id: &str) -> EndpointCheckResult {
     let request_failed = |error: String| EndpointCheckResult {
         err: Some(error),
         reason: Some(EndpointCheckReason::RequestFailed),
@@ -168,13 +163,14 @@ fn check_endpoint(client: &reqwest::blocking::Client, endpoint: &str, expected_i
         result.reason = Some(EndpointCheckReason::UnexpectedStatus);
         return result;
     }
-    let mut body = Vec::new();
-    let limit = u64::try_from(ENDPOINT_RESPONSE_BODY_LIMIT + 1).unwrap_or(u64::MAX);
-    if let Err(error) = response.take(limit).read_to_end(&mut body) {
-        result.reason = Some(EndpointCheckReason::RequestFailed);
-        result.err = Some(error.to_string());
-        return result;
-    }
+    let body = match response.bytes() {
+        Ok(body) => body,
+        Err(error) => {
+            result.reason = Some(EndpointCheckReason::RequestFailed);
+            result.err = Some(error.to_string());
+            return result;
+        }
+    };
     if body.len() > ENDPOINT_RESPONSE_BODY_LIMIT {
         result.reason = Some(EndpointCheckReason::InvalidResponse);
         result.err = Some(format!("response body exceeds {ENDPOINT_RESPONSE_BODY_LIMIT}-byte limit"));
@@ -255,7 +251,7 @@ fn endpoint_warning_fields(input: &EndpointCheckInput, result: &EndpointCheckRes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
 
     /// One-shot HTTP server answering every request with `response`.
     fn serve(response: Vec<u8>) -> String {

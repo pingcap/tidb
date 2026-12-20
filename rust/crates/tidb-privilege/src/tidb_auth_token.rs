@@ -268,9 +268,8 @@ impl JwksImpl {
         *self.filepath.lock().unwrap_or_else(PoisonError::into_inner) = jwks_path.to_owned();
         if let Some((interval, stop)) = reload {
             let path = jwks_path.to_owned();
-            std::thread::Builder::new()
-                .name("jwks-reload".to_owned())
-                .spawn(move || loop {
+            tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+                .name("jwks-reload".to_owned()), move || loop {
                     let deadline = std::time::Instant::now() + interval;
                     while std::time::Instant::now() < deadline {
                         if stop.load(std::sync::atomic::Ordering::Acquire) {

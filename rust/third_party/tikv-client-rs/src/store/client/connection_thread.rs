@@ -169,7 +169,7 @@ fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpc
     thread_local! {
         static FOUND: std::cell::RefCell<Found> = std::cell::RefCell::default();
     }
-    let live = |client: &KvRpcClient| !client.is_idle() && !client.is_closed();
+    let live = |client: &KvRpcClient| client.is_live();
     // The identity is kept with its entry, so its address stays its own.
     let key = (Arc::as_ptr(identity) as usize, home);
     let remembered = FOUND.with(|found| {
@@ -395,8 +395,7 @@ async fn dial(
             .find(|(owner, k, existing)| {
                 Arc::ptr_eq(owner, identity)
                     && *k == home
-                    && !existing.is_idle()
-                    && !existing.is_closed()
+                    && existing.is_live()
             })
             .map(|(_, _, existing)| Arc::clone(existing));
         if winner.is_some() {
@@ -405,7 +404,7 @@ async fn dial(
         let mut next: Homed = current
             .iter()
             .filter(|(owner, _, existing)| {
-                !owner.is_closed() && !existing.is_idle() && !existing.is_closed()
+                !owner.is_closed() && existing.is_live()
             })
             .cloned()
             .collect();

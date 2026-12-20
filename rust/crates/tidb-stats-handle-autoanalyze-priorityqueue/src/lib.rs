@@ -27,7 +27,7 @@ use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
 use tidb_goruntime::chan as mpsc;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 use tidb_model::{SchemaState, TableInfo};
 use tidb_stats::Table;
@@ -1057,7 +1057,7 @@ impl AnalysisPriorityQueue {
         state.initialized = true;
         let (stop, receiver) = mpsc::unbounded();
         let queue = Arc::downgrade(self);
-        let join = std::thread::spawn(move || {
+        let join = tidb_goruntime::go::spawn(move || {
             let Some(queue) = queue.upgrade() else {
                 return;
             };

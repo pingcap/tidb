@@ -81,7 +81,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             select_plan,
             insert_select,
             fk_triggers,
-            insert_expressions: Some(expressions),
+            insert_expressions: Some(std::sync::Arc::new(expressions)),
             plan_id,
             ..Default::default()
         })))

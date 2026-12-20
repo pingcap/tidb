@@ -232,7 +232,7 @@ impl ClusterCollector {
         };
         let ctx = self.master_ctx.clone();
         let res = Arc::clone(&result);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coll.recv_loop(&ctx, &rx))) {
                 Ok(r) => r,
                 Err(p) => Err(errors::errorf(format!("panicked: {}", tidb_goruntime::recovered::sprint(p.as_ref())))),

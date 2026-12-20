@@ -316,12 +316,12 @@ const EMPTY_MDL_RETRY: Duration = Duration::from_secs(1);
 /// The background acknowledger; dropping it stops the thread.
 pub struct SchemaSyncAck {
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    global_watch_thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
+    global_watch_thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
     syncer_context: SchemaVersionContext,
     /// Go `cancel` of `syncer_context` (`context.WithCancel`).
     syncer_cancel: tidb_gocontext::CancelFunc,
-    syncer_thread: Option<std::thread::JoinHandle<()>>,
+    syncer_thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
     syncer: Arc<dyn SchemaVersionSyncer>,
 }
 

@@ -12,6 +12,7 @@ description = "Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a ses
 workspace = true
 
 [dependencies]
+tidb-go-http = { path = "../tidb-go-http" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 arc-swap = "1.9.2"
 tidb-failpoint = { path = "../tidb-failpoint" }

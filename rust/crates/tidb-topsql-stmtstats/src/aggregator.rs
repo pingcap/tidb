@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -163,7 +163,7 @@ impl Aggregator {
         *self.stop.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.running.store(true, Ordering::SeqCst);
         let this = Arc::clone(self);
-        *worker = Some(std::thread::spawn(move || this.run()));
+        *worker = Some(tidb_goruntime::go::spawn(move || this.run()));
     }
 
     /// Go `aggregator.run`: blocks the current thread and executes the main

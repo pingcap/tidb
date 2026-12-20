@@ -1962,7 +1962,7 @@ fn execute_shutdown(connection_id: u64) {
         "execute shutdown statement",
         &[tidb_log::Field::new("conn", tidb_log::Value::U64(connection_id))],
     );
-    std::thread::spawn(|| async_delay_shutdown(std::time::Duration::from_secs(1)));
+    tidb_goruntime::go::spawn_os_thread(|| async_delay_shutdown(std::time::Duration::from_secs(1)));
 }
 
 /// Go `asyncDelayShutdown`: SIGTERM after `delay`, which the installed

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
@@ -337,7 +337,7 @@ impl Watcher {
         let events_tx = self.events_tx.take().expect("events sender present");
         let errors_tx = self.errors_tx.take().expect("errors sender present");
         let ticker = tidb_goruntime::chan::tick(d);
-        self.handle = Some(std::thread::spawn(move || {
+        self.handle = Some(tidb_goruntime::go::spawn_os_thread(move || {
             do_watch(&ticker, &state, &closed_rx, &events_tx, &errors_tx);
         }));
         Ok(())

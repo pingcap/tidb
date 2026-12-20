@@ -691,7 +691,8 @@ impl WorkerSleep {
         Self { deadline: nanotime().saturating_add(nanos), registration: None }
     }
 
-    fn until(at: std::time::Instant) -> Self {
+    /// Expire at `at` (at once when it has passed).
+    pub fn until(at: std::time::Instant) -> Self {
         Self::new(at.saturating_duration_since(std::time::Instant::now()))
     }
 }
@@ -962,10 +963,41 @@ mod netpoll;
 
 pub use netpoll::{Fd, TcpStream};
 
+/// Resolves `host:port` (Go's `net.DefaultResolver.LookupHost` as a dial
+/// uses it): an IP literal at once, a name with the system resolver on a
+/// thread of its own (Go's cgo resolver runs on OS threads too), so the
+/// waiting goroutine or task is suspended, not its worker.
+pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let slot = Arc::new((crate::sync::Mutex::new(None), crate::notify::Notify::new()));
+    let answer = Arc::clone(&slot);
+    let name = host.to_owned();
+    std::thread::Builder::new().name("dns-lookup".to_owned()).spawn(move || {
+        use std::net::ToSocketAddrs;
+        let result = (name.as_str(), port).to_socket_addrs().map(Iterator::collect);
+        *answer.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        answer.1.notify_one();
+    })?;
+    loop {
+        if let Some(result) = slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return result;
+        }
+        slot.1.notified().await;
+    }
+}
+
 /// A started goroutine: [`JoinHandle::join`] waits for it (suspending a
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
 pub struct JoinHandle<T> {
     inner: Arc<JoinInner<T>>,
+}
+
+impl<T> std::fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("JoinHandle").finish_non_exhaustive()
+    }
 }
 
 /// What a goroutine and its [`JoinHandle`] share: one allocation holding
@@ -3162,6 +3194,21 @@ where
     spawn_on(Arc::clone(place(workers())), stack_bytes, f)
 }
 
+/// An OS thread whose handle is a goroutine's [`JoinHandle`]: a goroutine
+/// that joins it suspends instead of blocking its worker thread, so a thread
+/// that needs that worker (a session goroutine pinned to it) still finishes.
+/// For work that must keep its own thread (it blocks in the OS), started from
+/// or joined by goroutines.
+pub fn spawn_thread<F, T>(builder: std::thread::Builder, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (job, handle) = with_result(f);
+    builder.spawn(job)?;
+    Ok(handle)
+}
+
 #[track_caller]
 fn spawn_on<F, T>(shared: Arc<Shared>, stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
 where
@@ -3900,7 +3947,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
-        let interrupt = Arc::new(tokio::sync::Notify::new());
+        let interrupt = Arc::new(crate::notify::Notify::new());
         let notify = Arc::clone(&interrupt);
         let waiter = spawn(STACK, move || {
             let fd = Fd::new(server.as_raw_fd());

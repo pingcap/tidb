@@ -619,7 +619,7 @@ pub struct LocalMppCoordinator {
     resp_rx: Option<Receiver<MppResponse>>,
     reports: Arc<CoordinatorReports>,
     /// Go `wgDoneChan`: the dispatching thread.
-    dispatch_all: Option<std::thread::JoinHandle<()>>,
+    dispatch_all: Option<tidb_goruntime::proc::JoinHandle<()>>,
     node_cnt: usize,
     memory: StatementMemory,
     start_ts: u64,
@@ -763,7 +763,7 @@ impl LocalMppCoordinator {
             let rpc_interceptor = statement.rpc_interceptor.clone();
             // Go: `_, allowTiFlashFallback := AllowFallbackToTiKV[kv.TiFlash]`.
             let need_trigger_fallback = statement.allow_tiflash_fallback;
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn_os_thread(move || {
                 dispatch_all(
                     &client,
                     &mpp_ctx,

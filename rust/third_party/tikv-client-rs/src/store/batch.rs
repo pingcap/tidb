@@ -18,7 +18,6 @@ use crate::proto::tikvpb;
 use futures::FutureExt;
 use rand::RngExt;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
 
 use super::client::{ClientEventListener, KvClient, KvRpcClient, TIKV_DIAL_TIMEOUT};
 use super::command::BatchRequestIdAllocator;
@@ -1329,14 +1328,14 @@ impl BatchQueue {
 /// The batch send loop: a tokio task, or a goroutine kept on the thread
 /// whose runtime drives its connections ([`crate::go::go_local`]).
 enum LoopTask {
-    Tokio(JoinHandle<()>),
+    Spawned(crate::go::Task<()>),
     Go(crate::go::LocalGoroutine),
 }
 
 impl LoopTask {
     fn abort(&self) {
         match self {
-            LoopTask::Tokio(task) => task.abort(),
+            LoopTask::Spawned(task) => task.abort(),
             LoopTask::Go(task) => task.abort(),
         }
     }
@@ -1344,7 +1343,7 @@ impl LoopTask {
     #[cfg(test)]
     fn is_finished(&self) -> bool {
         match self {
-            LoopTask::Tokio(task) => task.is_finished(),
+            LoopTask::Spawned(task) => task.is_finished(),
             LoopTask::Go(task) => task.is_finished(),
         }
     }
@@ -2047,7 +2046,7 @@ impl BatchCommandsStream {
         );
         let supervisor = match crate::go::go_transport(supervise) {
             Ok(task) => LoopTask::Go(task),
-            Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
+            Err(supervise) => LoopTask::Spawned(crate::go::spawn(supervise)),
         };
         let stream_labels = Arc::new(BatchStreamMetricLabels {
             connection_index,
@@ -2588,10 +2587,10 @@ impl BatchCommandsDispatcher {
         let task = if local || crate::go::transport::shared().is_some() {
             match crate::go::go_transport(send_loop) {
                 Ok(task) => LoopTask::Go(task),
-                Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
+                Err(send_loop) => LoopTask::Spawned(crate::go::spawn(send_loop)),
             }
         } else {
-            LoopTask::Tokio(tokio::spawn(send_loop))
+            LoopTask::Spawned(crate::go::spawn(send_loop))
         };
         BatchCommandsWorker {
             sender,
@@ -3997,7 +3996,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
+            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -4039,7 +4038,7 @@ mod tests {
         sender.send(occupied).await.unwrap();
         let worker = BatchCommandsWorker {
             sender,
-            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
+            task: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
             dispatcher,
         };
 
@@ -5259,7 +5258,7 @@ mod tests {
             outbound_ready: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(tokio::sync::Notify::new()),
             cancellation,
-            supervisor: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
+            supervisor: LoopTask::Spawned(crate::go::spawn(futures::future::pending())),
         };
         let mut builder = BatchCommandsBuilder::new();
         let mut submission = builder.push(empty(1), 0, "");

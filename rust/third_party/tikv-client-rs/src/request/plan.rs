@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use futures::prelude::*;
 use tokio::sync::{Mutex, Semaphore};
 use crate::go::GoSet;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::backoff::Backoff;
@@ -3779,7 +3779,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
                 crate::trace::inherit_client_spans(Box::pin(async move {
                     let _permit = permits.acquire_owned().await;
-                    let result = match tokio::time::timeout(timeout, plan.execute()).await {
+                    let result = match crate::go::transport::timeout(timeout, plan.execute()).await {
                         Ok(result) => result,
                         Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
                             "context deadline exceeded",

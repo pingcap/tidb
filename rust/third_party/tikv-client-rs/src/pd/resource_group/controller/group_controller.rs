@@ -58,6 +58,10 @@ pub(crate) struct GroupCostController {
     /// load writes no line the other readers share (a read lock and an `Arc`
     /// clone each wrote two).
     pub(crate) meta: arc_swap::ArcSwap<ResourceGroup>,
+    /// Whether [`Self::meta`] has `background_settings`, kept beside it as
+    /// [`Self::priority`] is: every request asks whether it is a background
+    /// one, and most groups have none to look at.
+    pub(crate) has_background_settings: AtomicBool,
     pub(crate) priority: std::sync::atomic::AtomicU32,
 
     // Used by the token limiter.
@@ -302,6 +306,7 @@ pub(crate) fn new_group_cost_controller(
         ],
         main_cfg,
         priority: std::sync::atomic::AtomicU32::new(group.priority),
+        has_background_settings: AtomicBool::new(group.background_settings.is_some()),
         meta: arc_swap::ArcSwap::new(group),
         metrics,
         mu: Mutex::new(GroupCostMu::default()),
@@ -689,6 +694,7 @@ impl GroupCostController {
 
     pub(crate) fn modify_meta(&self, new_meta: Arc<ResourceGroup>) {
         self.priority.store(new_meta.priority, Ordering::Release);
+        self.has_background_settings.store(new_meta.background_settings.is_some(), Ordering::Release);
         self.meta.store(new_meta);
     }
 

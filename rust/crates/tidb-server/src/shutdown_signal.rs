@@ -39,9 +39,8 @@ pub fn install(on_signal: impl Fn() + Send + 'static) -> std::io::Result<LastSig
     let last = Arc::new(AtomicI32::new(0));
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])?;
     let recorded = Arc::clone(&last);
-    std::thread::Builder::new()
-        .name("tidb-shutdown-signal".to_owned())
-        .spawn(move || {
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("tidb-shutdown-signal".to_owned()), move || {
             if let Some(signal) = signals.forever().next() {
                 recorded.store(signal, Ordering::SeqCst);
                 on_signal();
@@ -75,9 +74,8 @@ fn usr1_dump_message(now: chrono::DateTime<chrono::Local>, stacks: &str) -> Stri
 /// of terminating the server (the signal's default action).
 pub fn setup_usr1_handler() -> std::io::Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([SIGUSR1])?;
-    std::thread::Builder::new()
-        .name("tidb-usr1-signal".to_owned())
-        .spawn(move || {
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("tidb-usr1-signal".to_owned()), move || {
             for _ in signals.forever() {
                 eprint!("{}", usr1_dump_message(chrono::Local::now(), &get_goroutine_stacks()));
             }

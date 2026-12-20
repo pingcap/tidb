@@ -820,7 +820,7 @@ impl Default for SyncIntervals {
 pub struct SyncerRunner {
     syncer: Arc<Syncer>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl SyncerRunner {
@@ -840,7 +840,7 @@ impl SyncerRunner {
             .keep_alive
             .min(std::time::Duration::from_secs(TOPOLOGY_SESSION_TTL / 3));
         threads.push(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("server-info-syncer".to_owned())
                 .spawn(move || {
                     while !sleep_until_stopped(&keepalive_stop, keep_alive) {
@@ -860,7 +860,7 @@ impl SyncerRunner {
         let topology_stop = Arc::clone(&stop);
         let topology_refresh = intervals.topology_refresh;
         threads.push(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("topology-syncer".to_owned())
                 .spawn(move || {
                     while !sleep_until_stopped(&topology_stop, topology_refresh) {
@@ -885,7 +885,7 @@ impl SyncerRunner {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let keepalive_syncer = syncer.clone();
         let keepalive_stop = stop.clone();
-        let thread = std::thread::Builder::new()
+        let thread = tidb_goruntime::go::Builder::new()
             .name("cross-ks-server-info-syncer".to_owned())
             .spawn(move || {
                 while !sleep_until_stopped(&keepalive_stop, intervals.keep_alive) {
@@ -906,7 +906,7 @@ impl SyncerRunner {
         let syncer = Arc::clone(&self.syncer);
         let stop = Arc::clone(&self.stop);
         self.threads.push(
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("min-start-ts".into())
                 .spawn(move || {
                     while !sleep_until_stopped(&stop, std::time::Duration::from_secs(30)) {

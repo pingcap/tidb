@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::time::timeout;
+use crate::go::transport::timeout;
 
 static NEXT_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,7 +42,13 @@ impl CustomDnsDialer {
         }
     }
 
+    /// Dials `target` inside a runtime (tokio sockets need its reactor),
+    /// whatever the caller runs on.
     pub async fn connect(&self, target: &str) -> io::Result<TcpStream> {
+        crate::go::in_task_runtime(self.connect_in_runtime(target)).await
+    }
+
+    async fn connect_in_runtime(&self, target: &str) -> io::Result<TcpStream> {
         let target = wrap_with_domain(target, &self.dns_domain)?;
         let (host, port) = split_host_port(&target)?;
         let port = port.parse::<u16>().map_err(|error| {

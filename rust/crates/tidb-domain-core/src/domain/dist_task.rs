@@ -19,7 +19,7 @@
 //! it stops the loop and waits for it.
 
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::NodeResource;
@@ -73,7 +73,7 @@ impl MeteringLoop {
         tidb_dxf_metering::set_metering(meter.clone());
         let Some(meter) = meter else {return Ok(None)};
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let handle = std::thread::Builder::new().name("dxfMeteringFlushLoop".into()).spawn(move || {
+        let handle = tidb_goruntime::go::Builder::new().name("dxfMeteringFlushLoop".into()).spawn(move || {
             struct Reset;
             impl Drop for Reset {fn drop(&mut self) {tidb_dxf_metering::set_metering(None);}}
             let _reset = Reset;

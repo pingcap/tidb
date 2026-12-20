@@ -313,7 +313,7 @@ pub struct ClusterApproximateTableCountProvider {
     /// Wakes the cache cleanup worker.
     pub cleanup_tx: tidb_goruntime::chan::Sender<bool>,
     /// The cache cleanup worker, joined on drop.
-    pub cleanup_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub cleanup_worker: Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
 }
 
 impl ClusterApproximateTableCountProvider {
@@ -326,7 +326,7 @@ impl ClusterApproximateTableCountProvider {
         ));
         let (cleanup_tx, cleanup_rx) = tidb_goruntime::chan::bounded(1);
         let cleanup_cache = Arc::clone(&cache);
-        let cleanup_worker = std::thread::Builder::new()
+        let cleanup_worker = tidb_goruntime::go::Builder::new()
             .name("pd-helper-cleanup".to_owned())
             .spawn(move || loop {
                 let now = std::time::SystemTime::now()
@@ -2386,7 +2386,7 @@ pub struct StatsUsageWorkers {
     /// Stops the workers.
     pub stop: Arc<UsageWorkerStop>,
     /// The worker threads, joined on drop.
-    pub threads: Vec<std::thread::JoinHandle<()>>,
+    pub threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
     /// Whether dropping flushes the pending usage first.
     pub flush_on_drop: bool,
 }
@@ -2394,13 +2394,13 @@ pub struct StatsUsageWorkers {
 /// Go `Domain.analyzeJobsCleanupWorker`.
 pub struct AnalyzeJobsCleanupWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 /// Go `Domain.autoAnalyzeWorker`.
 pub struct AutoAnalyzeWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl AutoAnalyzeWorker {
@@ -2848,13 +2848,13 @@ impl ClusterStatsReadWriter {
 /// (Go's `do.exit`).
 pub(crate) struct SigningCertLoop {
     exit: Option<tidb_goruntime::chan::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl SigningCertLoop {
     fn start() -> Self {
         let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
-        let thread = std::thread::Builder::new()
+        let thread = tidb_goruntime::go::Builder::new()
             .name("load-signing-cert-loop".to_owned())
             .spawn(move || {
                 while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
@@ -2886,7 +2886,7 @@ pub(crate) fn spawn_usage_worker(
     stop: Arc<UsageWorkerStop>,
     interval: Duration,
     action: fn(&Domain) -> Result<(), String>,
-) -> std::thread::JoinHandle<()> {
+) -> tidb_goruntime::proc::JoinHandle<()> {
     let worker_name = name.to_owned();
     let log_name = worker_name.clone();
     tidb_worker_stack::sql_worker_thread(worker_name)

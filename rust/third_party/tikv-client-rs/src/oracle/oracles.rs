@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinHandle;
 
 use super::{
     add_wrapping_nanoseconds, extract_physical, get_physical, get_time_from_ts,
@@ -193,7 +192,7 @@ struct PdOracleState {
     shrink_sender: mpsc::Sender<Duration>,
     deferred_shrink_receiver: Mutex<Option<mpsc::Receiver<Duration>>>,
     close_notify: Notify,
-    update_task: Mutex<Option<JoinHandle<()>>>,
+    update_task: Mutex<Option<crate::go::Task<()>>>,
     closed: AtomicBool,
 }
 
@@ -354,7 +353,7 @@ impl PdOracle {
             let source_option = option.clone();
             let flight_key = flight_key.clone();
             let flight_id = flight.id;
-            tokio::spawn(async move {
+            crate::go::spawn(async move {
                 crate::stats::increment_validate_read_ts_from_pd();
                 let result = oracle
                     .get_timestamp(&source_option)
@@ -416,7 +415,7 @@ impl PdOracle {
 
     fn start_update_loop(&self, mut shrink_receiver: mpsc::Receiver<Duration>) {
         let oracle = self.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             let mut interval = oracle.adaptive_update_interval();
             let mut deadline = tokio::time::Instant::now() + interval;
             loop {
@@ -424,7 +423,7 @@ impl PdOracle {
                     return;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = crate::go::transport::sleep_until(deadline) => {
                         let now = SystemTime::now();
                         let next_interval = oracle.next_update_interval(now, None);
                         oracle.refresh_timestamps(now).await;

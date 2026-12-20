@@ -312,7 +312,7 @@ impl EtcdWatchOps for EtcdClientOps {
         }
         .map_err(|error| error.to_string())?;
         let thread_stop = Arc::clone(&stop);
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("schemaver-etcd-watch".to_owned())
             .spawn(move || {
                 // This thread only keeps the watcher alive until `stop`;

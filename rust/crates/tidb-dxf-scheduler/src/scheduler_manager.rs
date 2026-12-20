@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::{
@@ -187,7 +187,7 @@ impl Manager {
 
     fn spawn(self: &Arc<Self>, name: &str, f: impl FnOnce(Arc<Self>) + Send + 'static) {
         let manager = Arc::clone(self);
-        let handle = std::thread::Builder::new()
+        let handle = tidb_goruntime::go::Builder::new()
             .name(format!("dxf-scheduler-{name}"))
             .spawn(move || f(manager))
             .expect("the scheduler manager thread spawns");
@@ -483,9 +483,13 @@ impl Manager {
         let manager = Arc::clone(self);
         let basic_task = basic_task.clone();
         let reserved_exec_id = reserved_exec_id.to_owned();
-        let handle = std::thread::Builder::new()
-            .name(format!("dxf-scheduler-task-{task_id}"))
-            .spawn(move || {
+        // A job runs backfill and ingest, whose TiKV import client still blocks
+        // on tokio: an OS thread until those clients run on goroutines.
+        let thread = std::thread::Builder::new()
+            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+            .name(format!("dxf-scheduler-task-{task_id}"));
+        // Joined by the manager's goroutine: the handle is goroutine-aware.
+        let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
                 scheduler.schedule_task();
                 let _ = manager.finish_ch.0.try_send(());
                 scheduler.close();

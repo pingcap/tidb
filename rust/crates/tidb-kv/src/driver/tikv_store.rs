@@ -208,13 +208,14 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // within one poll.
             scopes::install();
             warn_ignored_io_runtime_workers();
-            // The client's synchronous reads wait like `block_on_runtime`:
-            // in place on a goroutine.
+            // Generic IoRuntime waits may create Tokio timers or tasks. Keep
+            // their handle current only while polling. The client-only fast
+            // path in block_on_client polls without entering the runtime.
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
-            super::transport::install();
+            tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.
             tikv_client::connection_thread::set_pool_per_thread(1);
@@ -233,8 +234,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 applies: tidb_goruntime::proc::is_goroutine,
                 spawn: |job| {
                     let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                        let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
-                        tidb_goruntime::proc::block_on_in(runtime.handle(), job);
+                        tidb_goruntime::proc::block_on(job);
                     });
                     if let Err(error) = started {
                         panic!("start a client goroutine: {error}");
@@ -243,8 +243,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 spawn_local: |job| {
                     if let Err(error) =
                         tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                            let runtime = tidb_goruntime::proc::background_runtime().expect("store runtime");
-                            tidb_goruntime::proc::block_on_in(runtime.handle(), job);
+                            tidb_goruntime::proc::block_on(job);
                         })
                     {
                         panic!("start a client goroutine: {error}");
@@ -260,14 +259,16 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // worker and a reply is handled where its socket is polled. On
             // tokio's threads each request and each reply woke a sleeping
             // thread (3-5 of a write transaction's voluntary context
-            // switches came from those two threads). They keep the store
-            // runtime's context for their timers.
-            tikv_client::pd_home::set_home(|job| {
-                let handle = tidb_goruntime::proc::background_runtime().expect("PD runtime").handle().clone();
-                tidb_goruntime::proc::spawn_io_shared(InRuntime { handle, job });
+            // switches came from those two threads).
+            // They need no tokio runtime: PD's connections are this
+            // transport's (their timers are the workers'), and what they
+            // spawn are goroutines.
+            tikv_client::pd_home::set_home(|job| tidb_goruntime::proc::spawn_io_shared(job));
+            let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
+            tikv_client::go::set_task_runtime(|| {
+                tidb_goruntime::proc::background_runtime().expect("the store runtime").handle().clone()
             });
-            tidb_goruntime::proc::background_runtime()
-                .map_err(|error| error.to_string())
+            Ok(runtime)
         })
         .clone()
 }
@@ -287,20 +288,49 @@ fn warn_ignored_io_runtime_workers() {
     }
 }
 
-/// A PD client goroutine polled in the store runtime's context, where its
-/// timers register.
-struct InRuntime {
-    handle: tokio::runtime::Handle,
-    job: tikv_client::pd_home::Job,
+/// Go pdhttp's `defaultTimeout`.
+const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// PD's HTTP API over [`tidb_go_http`] (Go pdhttp's default client).
+struct GoHttpTransport(tidb_go_http::Client);
+
+fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT);
+    let builder = match tls.filter(|tls| tls.tls_configured()) {
+        Some(tls) => {
+            let (ca, cert, key) = tls.tls_paths();
+            let ca = std::fs::read(ca.ok_or("TLS is not configured")?).map_err(|error| error.to_string())?;
+            let identity = match (cert, key) {
+                (Some(cert), Some(key)) => Some((
+                    std::fs::read(cert).map_err(|error| error.to_string())?,
+                    std::fs::read(key).map_err(|error| error.to_string())?,
+                )),
+                _ => None,
+            };
+            builder.cluster_tls(ca, identity)
+        }
+        None => builder.proxy_from_environment()?,
+    };
+    builder.build().map(GoHttpTransport)
 }
 
-impl std::future::Future for InRuntime {
-    type Output = ();
-
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let this = &mut *self;
-        let _context = this.handle.enter();
-        this.job.as_mut().poll(cx)
+#[async_trait::async_trait]
+impl pd_http::RoundTripper for GoHttpTransport {
+    async fn round_trip(&self, request: pd_http::HttpRequest) -> tikv_client::Result<pd_http::HttpResponse> {
+        let response = self
+            .0
+            .execute(request.method.clone(), &request.url, request.headers.clone(), request.body.clone().into(), None)
+            .await
+            .map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = response.bytes().map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        Ok(pd_http::HttpResponse {
+            status_code: status.as_u16(),
+            status: status.to_string(),
+            headers,
+            body: body.to_vec(),
+            request,
+        })
     }
 }
 
@@ -355,10 +385,11 @@ impl TikvStore {
         .map_err(|error| error.to_string())?;
         let store = io.block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
             .map_err(|error| error.to_string())?;
-        let mut opts = Vec::new();
-        if let Some(tls_config) = tls_config {
-            opts.push(pd_http::with_tls_config(Arc::new(tls_config)));
-        }
+        // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
+        // TLS transport with the cluster CA, else `DefaultTransport`), as a
+        // goroutine client: no tokio runtime behind PD's HTTP API.
+        let http = pd_http_transport(tls_config.as_ref())?;
+        let opts = vec![pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http)))];
         let pd_http_client = pd_http::new_client_with_service_discovery(
             "tikv-driver",
             store.pd_client().get_service_discovery(),
@@ -617,6 +648,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The calling thread's span is the operation's Go `ctx` span: under a
     /// traced statement the client spans it opens report under it
     /// ([`crate::rpc::trace::with_span_ctx`]).
+    #[inline(never)]
     pub fn block_on<F>(&self, operation: F) -> F::Output
     where
         F: std::future::Future + Send,
@@ -624,6 +656,21 @@ impl<PdC: PdClient> TikvStore<PdC> {
     {
         let span = tidb_tracing::current_span();
         self.io.block_on(crate::rpc::trace::with_span_ctx(span, operation))
+    }
+
+    /// [`Self::block_on`] for an operation that is the client's own (a call
+    /// into `tikv_client`): on a goroutine it is polled in place in no
+    /// tokio runtime, which the client does not need.
+    #[inline(always)]
+    pub fn block_on_client<F>(&self, operation: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        if tidb_goruntime::proc::is_goroutine() {
+            return block_on_goroutine(operation);
+        }
+        self.block_on(operation)
     }
 
     /// client-go `KVStore.CheckVisibility`.
@@ -840,6 +887,14 @@ pub fn new_pd_http_client_with_mock_service_discovery(
             .collect(),
     });
     pd_http::new_client_with_service_discovery(source, sd, opts).map_err(|error| error.to_string())
+}
+
+/// [`TikvStore::block_on_client`] on a goroutine: its own frame, so the
+/// caller's holds only one of the two waits' futures.
+#[inline(never)]
+fn block_on_goroutine<F: std::future::Future>(operation: F) -> F::Output {
+    let span = tidb_tracing::current_span();
+    tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation))
 }
 
 /// The lock waits of an API-v2 store's keyspace among `entries` (every

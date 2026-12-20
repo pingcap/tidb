@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-grpc-transport = { path = "../tidb-grpc-transport" }
+tikv-client.workspace = true
 futures.workspace = true
 prost.workspace = true
 prometheus = { version = "0.14", default-features = false }

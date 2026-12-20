@@ -54,21 +54,22 @@ impl<T> Default for ResolvedSeries<T> {
 
 impl<T> ResolvedSeries<T> {
     fn hash_key(vector: &'static str, values: &[&str]) -> u64 {
-        // Fast FNV-1a 64-bit hash over static metric name and label values.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in vector.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x100000001b3);
-        for v in values {
-            for &b in v.as_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
+        // The metric name is a static: its address names it, so it is mixed
+        // in (and compared) as one word. The label values are mixed a word at
+        // a time (FxHash's mix); the key only picks a bucket, which the
+        // lookup then compares exactly.
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        let mut h = mix(0xcbf29ce484222325, vector.as_ptr() as u64 ^ ((vector.len() as u64) << 48));
+        for value in values {
+            let bytes = value.as_bytes();
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                h = mix(h, u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
             }
-            h ^= 0xfe;
-            h = h.wrapping_mul(0x100000001b3);
+            let mut tail = [0u8; 8];
+            tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+            h = mix(h, u64::from_le_bytes(tail) ^ ((bytes.len() as u64) << 56));
         }
         h
     }
@@ -88,7 +89,7 @@ impl<T> ResolvedSeries<T> {
         let hash = Self::hash_key(vector, values);
         let bucket = self.by_hash.entry(hash).or_default();
         if let Some((_, _, series)) = bucket.iter().find(|(name, labels, _)| {
-            *name == vector && labels.iter().map(String::as_str).eq(values.iter().copied())
+            std::ptr::eq(*name, vector) && labels.iter().map(String::as_str).eq(values.iter().copied())
         }) {
             return use_series(series);
         }

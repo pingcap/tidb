@@ -1002,7 +1002,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: region retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1021,7 +1021,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: region retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1040,7 +1040,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: RPC retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1056,7 +1056,7 @@ impl TxnFileRetryBackoff {
                 .await
                 .map_err(Error::from),
             Self::Legacy(_) => {
-                tokio::time::sleep(Duration::from_millis(max_sleep_ms)).await;
+                crate::go::transport::sleep(Duration::from_millis(max_sleep_ms)).await;
                 Ok(())
             }
         }
@@ -5420,7 +5420,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 &committer.settings.variables,
             )
         });
-        tokio::spawn(crate::async_util::inherit_background_rpc_context(
+        crate::go::spawn(crate::async_util::inherit_background_rpc_context(
             async move {
                 if let Err(error) = committer
                     .rollback_with_retry_owner(false, retry_owner)
@@ -5529,7 +5529,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             let hooks = self.commit_settings.lifecycle_hooks.clone();
             let committer = committer.detached();
             let cancellation = committer.lock_resolver_context.background_cancellation();
-            tokio::spawn(async move {
+            crate::go::spawn(async move {
                 if let Some(pre) = hooks.pre {
                     pre();
                 }
@@ -6603,7 +6603,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 if let Some(actions) = value.as_string() {
                     for action in actions.split(',') {
                         match action {
-                            "delay" => Box::pin(tokio::time::sleep(Duration::from_nanos(rand::random::<u64>() % 5_000_000_000))).await,
+                            "delay" => Box::pin(crate::go::transport::sleep(Duration::from_nanos(rand::random::<u64>() % 5_000_000_000))).await,
                             "fail" => return Err(Error::StringError("injected failure at pessimistic lock".into())),
                             _ => {},
                         }
@@ -6669,7 +6669,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         };
         // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
         if crate::util::eval_failpoint_async("PessimisticLockErrWriteConflict", crate::util::FailpointValue).await.ok().flatten().is_some() {
-            Box::pin(tokio::time::sleep(Duration::from_millis(300))).await;
+            Box::pin(crate::go::transport::sleep(Duration::from_millis(300))).await;
             return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
         }
         let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
@@ -6896,7 +6896,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     || (max_execution_limits_wait && crate::error::is_lock_wait_timeout(error))
                 {
                     if let Ok(remaining) = deadline.duration_since(now) {
-                        Box::pin(tokio::time::sleep(remaining)).await;
+                        Box::pin(crate::go::transport::sleep(remaining)).await;
                     }
                     return Err(crate::error::QueryInterruptedWithSignalError {
                         signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
@@ -6946,7 +6946,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
             }
             if deadlock_is_retryable {
-                Box::pin(tokio::time::sleep(Duration::from_millis(5))).await;
+                Box::pin(crate::go::transport::sleep(Duration::from_millis(5))).await;
             }
             if let Some(deadlock) = deadlock {
                 Err(crate::error::DeadlockError {
@@ -7130,7 +7130,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         if let Some(value) = crate::util::eval_failpoint_async("beforeAsyncPessimisticRollback", crate::util::FailpointValue).await.ok().flatten() {
             match value.as_string() {
                 Some("skip") => return Ok(()),
-                Some("delay") => Box::pin(tokio::time::sleep(Duration::from_millis(rand::random::<u64>() % 2000))).await,
+                Some("delay") => Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 2000))).await,
                 _ => {},
             }
         }
@@ -9126,7 +9126,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let secondary = self.clone().detached();
         let secondary_commit_timestamp = commit_timestamp.clone();
         let hooks = self.settings.lifecycle_hooks.clone();
-        tokio::spawn(crate::async_util::with_background_rpc_context(
+        crate::go::spawn(crate::async_util::with_background_rpc_context(
             secondary.lock_resolver_context.background_cancellation(),
             async move {
                 if let Some(pre) = hooks.pre {
@@ -9177,7 +9177,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => break,
-                        _ = tokio::time::sleep(interval) => {}
+                        _ = crate::go::transport::sleep(interval) => {}
                     }
                     match committer.send_pipelined_heartbeat().await {
                         Ok(false) => consecutive_failures = 0,
@@ -9713,7 +9713,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 }
             }
         };
-        tokio::spawn(crate::async_util::inherit_background_rpc_context(broadcast));
+        crate::go::spawn(crate::async_util::inherit_background_rpc_context(broadcast));
     }
 
     async fn finish_pipelined_locks(&self, commit_version: u64) -> Result<()> {
@@ -9739,7 +9739,7 @@ impl<PdC: PdClient> Committer<PdC> {
             session = self.settings.session_id;
             "[pipelined dml] resolve flushed locks done"
         );
-        tokio::time::sleep(pipelined_broadcast_grace_period()).await;
+        crate::go::transport::sleep(pipelined_broadcast_grace_period()).await;
         self.broadcast_pipelined_status(commit_version, true, rolled_back, false)
             .await;
         Ok(())
@@ -10035,7 +10035,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     )
                     .await?;
                     if resolution.ms_before_expired > 0 {
-                        tokio::time::sleep(Duration::from_millis(
+                        crate::go::transport::sleep(Duration::from_millis(
                             resolution.ms_before_expired as u64,
                         ))
                         .await;
@@ -10049,7 +10049,7 @@ impl<PdC: PdClient> Committer<PdC> {
             let delay = backoff.next_delay_duration().ok_or_else(|| {
                 Error::StringError("txn file: pre-split retry exhausted".to_owned())
             })?;
-            tokio::time::sleep(delay).await;
+            crate::go::transport::sleep(delay).await;
             pending = retry_keys;
         }
         Ok(())
@@ -10117,7 +10117,7 @@ impl<PdC: PdClient> Committer<PdC> {
             let mut secondary = self.clone().detached();
             let secondary_chunks = chunks.clone();
             let hooks = self.settings.lifecycle_hooks.clone();
-            tokio::spawn(crate::async_util::with_background_rpc_context(
+            crate::go::spawn(crate::async_util::with_background_rpc_context(
                 secondary.lock_resolver_context.background_cancellation(),
                 async move {
                     let mut retry_backoff =
@@ -11270,9 +11270,9 @@ impl<PdC: PdClient> Committer<PdC> {
                         if action == "fail" && !self.options.async_commit {
                             return Err(Error::StringError("injected failure before commit".to_owned()));
                         } else if action == "delay" {
-                            Box::pin(tokio::time::sleep(Duration::from_millis(rand::random::<u64>() % 5000))).await;
+                            Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 5000))).await;
                         } else if let Some(millis) = action.strip_prefix("delay(").and_then(|value| value.strip_suffix(')')) {
-                            Box::pin(tokio::time::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))).await;
+                            Box::pin(crate::go::transport::sleep(Duration::from_millis(millis.parse().expect("Go beforeCommit delay duration")))).await;
                         }
                     }
                 }
@@ -11699,7 +11699,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
                     match value.as_string() {
                         Some("skip") => return Ok(()),
-                        None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
+                        None => Box::pin(crate::go::transport::sleep(Duration::from_secs(2))).await,
                         _ => {},
                     }
                 }

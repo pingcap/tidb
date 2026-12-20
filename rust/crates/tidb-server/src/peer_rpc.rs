@@ -244,9 +244,8 @@ impl PeerService {
     ) -> Result<coprocessor::Response, tonic::Status> {
         let service = self.clone();
         let (respond, response) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("peer-coprocessor".into())
-            .spawn(move || {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("peer-coprocessor".into()), move || {
                 let _ = respond.send(service.handle(request));
             })
             .map_err(|error| tonic::Status::internal(error.to_string()))?;
@@ -363,7 +362,7 @@ mod tests {
     /// A peer coprocessor service on a local port, stopped when dropped.
     struct ServedPeer(
         Option<tokio::sync::oneshot::Sender<()>>,
-        Option<std::thread::JoinHandle<()>>,
+        Option<tidb_goruntime::proc::JoinHandle<()>>,
     );
     impl Drop for ServedPeer {
         fn drop(&mut self) {
@@ -376,7 +375,7 @@ mod tests {
     fn serve_peer<S: tikvpb::tikv_server::Tikv>(service: S) -> (std::net::SocketAddr, ServedPeer) {
         let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -2626,7 +2625,7 @@ mod tests {
         let service = Recorder(inner, captured.clone());
         let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -2650,7 +2649,7 @@ mod tests {
         });
         struct StopPeer(
             Option<tokio::sync::oneshot::Sender<()>>,
-            Option<std::thread::JoinHandle<()>>,
+            Option<tidb_goruntime::proc::JoinHandle<()>>,
         );
         impl Drop for StopPeer {
             fn drop(&mut self) {

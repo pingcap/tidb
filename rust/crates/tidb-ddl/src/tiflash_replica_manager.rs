@@ -41,7 +41,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_log::{Field, Value};
@@ -464,7 +464,7 @@ pub struct TiFlashReplicaPoller {
 impl TiFlashReplicaPoller {
     fn start(mut poll: impl FnMut() + Send + 'static) -> Self {
         let (stop, stopped) = mpsc::unbounded();
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("tiflash-replica-poll".to_owned())
             .spawn(move || {
                 // Go `time.After(PollTiFlashInterval)`, read every round.
@@ -1293,7 +1293,7 @@ mod tests {
     struct HttpFixture {
         address: String,
         stop: mpsc::Sender<()>,
-        worker: Option<JoinHandle<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
         requests: Arc<Mutex<Vec<(String, String)>>>,
     }
 

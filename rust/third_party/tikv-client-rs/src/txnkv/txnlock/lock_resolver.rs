@@ -16,8 +16,7 @@ use std::time::Duration;
 
 use fail::fail_point;
 use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
-use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::backoff::Backoff;
@@ -187,7 +186,7 @@ impl AsyncResolveTaskPool {
         &self,
         resolve: F,
         task_kind: &'static str,
-    ) -> std::result::Result<JoinHandle<()>, F>
+    ) -> std::result::Result<crate::go::Task<()>, F>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -203,7 +202,7 @@ impl AsyncResolveTaskPool {
         resolve: F,
         task_kind: &'static str,
         background: Option<Cancellation>,
-    ) -> std::result::Result<JoinHandle<()>, F>
+    ) -> std::result::Result<crate::go::Task<()>, F>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -216,7 +215,7 @@ impl AsyncResolveTaskPool {
         build: B,
         task_kind: &'static str,
         background: Option<Cancellation>,
-    ) -> std::result::Result<JoinHandle<()>, B>
+    ) -> std::result::Result<crate::go::Task<()>, B>
     where
         F: Future<Output = ()> + Send + 'static,
         B: FnOnce(bool) -> F + Send + 'static,
@@ -236,7 +235,7 @@ impl AsyncResolveTaskPool {
         }
 
         let inner = self.inner.clone();
-        Ok(tokio::spawn(async move {
+        Ok(crate::go::spawn(async move {
             let cancellation = inner.cancellation.clone();
             stats::add_lock_resolver_async_running_tasks(task_kind, 1);
             let _completion = AsyncResolveTaskCompletion { inner, task_kind };
@@ -1813,7 +1812,7 @@ async fn schedule_read_cleanup_task<F>(
     resolve: F,
     task_kind: &'static str,
     fallback_action: &'static str,
-) -> Option<JoinHandle<()>>
+) -> Option<crate::go::Task<()>>
 where
     F: Future<Output = ()> + Send + 'static,
 {

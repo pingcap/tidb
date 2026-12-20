@@ -21,7 +21,7 @@ use tidb_pd_client::ClusterSecurity;
 
 /// Shared HTTP connection pool; request workers borrow it and join before return.
 pub struct ClusterConfigClient {
-    http: reqwest::blocking::Client,
+    http: tidb_go_http::Client,
     scheme: &'static str,
 }
 
@@ -105,7 +105,7 @@ impl ClusterConfigClient {
             .header("PD-Allow-follower-handle", "true")
             .send()
             .map_err(|error| error.to_string())?;
-        if response.status() != reqwest::StatusCode::OK {
+        if response.status() != tidb_go_http::StatusCode::OK {
             return Err(format!("request {url} failed: {}", response.status()));
         }
         let body = response.bytes().map_err(|error| error.to_string())?;

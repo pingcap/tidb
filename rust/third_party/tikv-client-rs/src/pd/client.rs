@@ -744,7 +744,7 @@ fn recycle_idle_kv_client<C: KvClient>(
     let retired = {
         let mut cache = cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.get(address) {
-            Some(cached) if cached.client.is_idle() || cached.client.is_closed() => {
+            Some(cached) if !cached.client.is_live() => {
                 cache.remove(address)
             }
             _ => None,
@@ -766,7 +766,7 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() && !cached.client.is_closed() {
+            if cached.client.is_live() {
                 return Ok(cached.client.clone());
             }
         }
@@ -780,7 +780,7 @@ impl<KvC: KvConnect + Clone + Send + Sync + 'static> StoreHealthFeedbackRequeste
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() && !cached.client.is_closed() {
+            if cached.client.is_live() {
                 return Ok(cached.client.clone());
             }
         }
@@ -1417,7 +1417,7 @@ where
             let (sender, receiver) = watch::channel(None);
             flights.insert(target.clone(), receiver.clone());
             let flight_target = target.clone();
-            tokio::spawn(async move {
+            crate::go::spawn(async move {
                 let liveness = probe().await;
                 let _ = sender.send(Some(liveness));
                 STORE_LIVENESS_FLIGHTS.lock().await.remove(&flight_target);
@@ -1500,7 +1500,7 @@ where
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cached = cache.get(address)?;
-        (!cached.client.is_idle() && !cached.client.is_closed()).then(|| Arc::clone(&cached.shared))
+        (cached.client.is_live()).then(|| Arc::clone(&cached.shared))
     }
 
     /// The route to `target_peer` through `physical` (the target itself, or a
@@ -2969,7 +2969,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() && !cached.client.is_closed() {
+            if cached.client.is_live() {
                 return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }
@@ -2983,7 +2983,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(address)
         {
-            if !cached.client.is_idle() && !cached.client.is_closed() {
+            if cached.client.is_live() {
                 return Ok((cached.client.clone(), Arc::clone(&cached.shared)));
             }
         }
