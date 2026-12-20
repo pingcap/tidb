@@ -1544,6 +1544,12 @@ pub trait KvClient {
     fn is_idle(&self) -> bool {
         false
     }
+
+    /// Neither [`Self::is_idle`] nor [`Self::is_closed`]; a client may answer
+    /// from one read of its connection.
+    fn is_live(&self) -> bool {
+        !self.is_idle() && !self.is_closed()
+    }
 }
 
 /// Receives store health information attached to BatchCommands responses.
@@ -2722,6 +2728,15 @@ impl KvClient for KvRpcClient {
             .load()
             .as_deref()
             .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
+    }
+
+    /// Neither idle nor closed, from one load of the connection (every
+    /// request's homed-client and cached-client checks ask both).
+    fn is_live(&self) -> bool {
+        self.connection
+            .load()
+            .as_deref()
+            .is_none_or(|connection| !connection.idle.load(Ordering::Acquire) && !connection.is_closed())
     }
 
     fn close(&self) {
