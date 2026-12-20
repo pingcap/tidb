@@ -3344,6 +3344,15 @@ func testIndexJoinSeekCostPerLookup(t *testing.T) {
 	// A few lookups stay an index join.
 	name, _ = joinOf("select count(*) from few_t o join inner_t i on i.k = 1 and i.id = o.id")
 	require.Contains(t, name, "Index")
+
+	// The seek is charged with the factor of the table that is looked up, whichever side of the join it is.
+	tk.MustExec("create global temporary table temp_t (id int primary key) on commit delete rows")
+	for _, hint := range []string{"leading(o, i)", "leading(i, o)"} {
+		_, cost = joinOf("select /*+ inl_join(i) " + hint + " */ count(*) from temp_t o join inner_t i on i.k = 1 and i.id = o.id")
+		require.Regexp(t, `seeking\([^ ]*tikv_scan_factor`, cost, hint)
+		_, cost = joinOf("select /*+ inl_join(o) " + hint + " */ count(*) from temp_t o join inner_t i on i.k = 1 and i.id = o.id")
+		require.Regexp(t, `seeking\([^ ]*tidb_temp_table_factor`, cost, hint)
+	}
 }
 
 func TestIssue72090(t *testing.T) {

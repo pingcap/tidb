@@ -874,7 +874,9 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	cpuFactor := getTaskCPUFactorVer2(p, taskType)
 	memFactor := getTaskMemFactorVer2(p, taskType)
 	requestFactor := getTaskRequestFactorVer2(p, taskType)
-	scanFactor := getTaskScanFactorVer2(p, kv.TiKV, taskType)
+	// The seeks are done on the probe side, so the factor is the one of its table: getTaskScanFactorVer2
+	// on the join itself would look at the table of its first child, which may be the build side.
+	scanFactor := getTaskScanFactorVer2(probe, kv.TiKV, taskType)
 
 	buildFilterCost := filterCostVer2(option, buildRows, buildFilters, cpuFactor)
 	buildChildCost, err := build.GetPlanCostVer2(taskType, option)
