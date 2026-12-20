@@ -45,6 +45,7 @@ mod golock;
 pub use golock::count as lock_count;
 #[allow(unsafe_code)]
 pub mod chan;
+pub mod go;
 pub mod notify;
 pub mod recovered;
 pub mod thread;

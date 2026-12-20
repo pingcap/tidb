@@ -88,7 +88,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -232,7 +232,7 @@ impl InfoCache {
         let running = Running(Arc::clone(&self.gc_running));
         let store = self.gc_store.read().unwrap().clone();
         let data = self.data.clone();
-        let _ = std::thread::Builder::new().name("infoschema-gc".into()).spawn(move || {
+        let _ = tidb_goruntime::go::Builder::new().name("infoschema-gc".into()).spawn(move || {
             let _running = running;
             // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
             let Some(store) = store else { return; };
@@ -928,7 +928,7 @@ impl Syncer {
         let worker_signal = Arc::clone(&signal);
         let worker_passes = Arc::clone(&passes);
         let worker_stats = Arc::clone(&stats);
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("catalog-reloader".to_owned())
             .spawn(move || {
                 let (lock, condvar) = &*worker_signal;

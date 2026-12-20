@@ -25,7 +25,7 @@ pub use mock::{MockGlobalState, MockGlobalStateSelector, MockManager, MOCK_GLOBA
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Once};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_pd_client::{EtcdClient, EtcdKeyValue, EtcdWatcher};
@@ -429,7 +429,7 @@ impl OwnerManager {
                     let keeper_failed = Arc::clone(&failed);
                     let store = Arc::clone(&self.inner.store);
                     let cadence = Duration::from_secs((ttl.max(1) as u64).div_ceil(3));
-                    let keeper = std::thread::Builder::new()
+                    let keeper = tidb_goruntime::go::Builder::new()
                         .name("owner-lease".to_owned())
                         .spawn(move || {
                             while !keeper_stop.load(Ordering::Acquire) {
@@ -549,7 +549,7 @@ impl Manager for OwnerManager {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let manager = self.clone();
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("owner-campaign".to_owned())
             .spawn(move || campaign_loop(&manager, ttl, &worker_stop))
             .map_err(|error| error.to_string())?;
@@ -1071,7 +1071,7 @@ pub fn acquire_distributed_lock(
     let keeper_stop = Arc::clone(&stop);
     let keeper_store = Arc::clone(&store);
     let cadence = Duration::from_secs((ttl_seconds.max(1) as u64).div_ceil(3));
-    let keeper = std::thread::spawn(move || {
+    let keeper = tidb_goruntime::go::spawn(move || {
         while !keeper_stop.load(Ordering::Acquire) {
             if sleep_until_stopped(&keeper_stop, cadence)
                 || keeper_store.lease_keep_alive_once(lease).is_err()

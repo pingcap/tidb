@@ -87,7 +87,7 @@ pub struct StatisticsLoadWorkers {
     _needed_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
     _timeout_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
     stop: Option<tidb_goruntime::chan::Sender<()>>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl StatisticsLoadWorkers {
@@ -124,7 +124,7 @@ impl StatisticsLoadWorkers {
             let timeout_tx = timeout_tx.clone();
             let stopped = stopped.clone();
             workers.push(
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("stats-sync-load".to_owned())
                     .spawn(move || {
                         worker_loop(needed_rx, timeout_rx, timeout_tx, retry_backoff, stopped)
@@ -312,7 +312,7 @@ impl SyncLoadService {
         }
 
         let service = Arc::clone(self);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let outcome = service.run_flight(item, timeout);
             let mut flights = GLOBAL_SINGLEFLIGHT
                 .lock()

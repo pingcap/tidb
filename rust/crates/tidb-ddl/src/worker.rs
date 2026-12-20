@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tidb_goruntime::chan::{unbounded, Receiver, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
@@ -620,8 +620,8 @@ pub trait ClusterDdl: Send + Sync {
 /// A named thread with the SQL worker's stack, for every background worker
 /// that runs a transaction or a catalog reload (the same stack the server's
 /// `sql_worker_thread` gives its own).
-pub(crate) fn sql_worker_thread(name: impl Into<String>) -> std::thread::Builder {
-    std::thread::Builder::new()
+pub(crate) fn sql_worker_thread(name: impl Into<String>) -> tidb_goruntime::go::Builder {
+    tidb_goruntime::go::Builder::new()
         .name(name.into())
         .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
 }
@@ -1232,7 +1232,7 @@ where
                 server_state_context.clone(),
             );
             let recalc_ctx = recalc_ctx.clone();
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("ddl-storage-class-interval-recalc".to_owned())
                 .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
                 .spawn(move || recalculator.run(&recalc_ctx))
@@ -1249,7 +1249,7 @@ where
             .clamp(1, REORG_WORKER_CNT);
         let reorg_worker_pool = WorkerPool::new(reorg_cnt);
         let general_ddl_worker_pool = WorkerPool::new(GENERAL_WORKER_CNT);
-        let mut job_workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut job_workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
@@ -1349,7 +1349,12 @@ where
                         // Go `deliveryJob`.
                         running_jobs.add_running(job.id, &involving);
                         let job_id = job.id;
-                        let worker = sql_worker_thread("ddl-job-worker").spawn({
+                        // A job runs backfill and ingest, whose TiKV import client still blocks
+                        // on tokio: an OS thread until those clients run on goroutines.
+                        let worker = std::thread::Builder::new()
+                            .name("ddl-job-worker".to_owned())
+                            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                            .spawn({
                             let opener = Arc::clone(&opener);
                             let notifier = notifier.clone();
                             let schema_sync = Arc::clone(&schema_sync);
@@ -1547,7 +1552,7 @@ where
         // (client-rust's `ResolveLock` retry chain on top of the commit
         // future): `ddl/constraint`, `ddl/bdr_mode` and `infoschema/tables`
         // aborted the whole-corpus replay over the embedded store.
-        let handle = std::thread::Builder::new()
+        let handle = tidb_goruntime::go::Builder::new()
             .name("ddl-job-scheduler".to_owned())
             .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
             .spawn({

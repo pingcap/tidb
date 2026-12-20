@@ -116,7 +116,7 @@ impl JobSubmitter {
         S: StoreClient + Send + Sync + 'static,
     {
         let (limit_job_ch, receiver) = tidb_goruntime::chan::bounded(BATCH_ADDING_JOBS);
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("ddl-job-submitter".to_owned())
             .spawn(move || {
                 submit_loop(
@@ -188,7 +188,7 @@ pub(crate) fn submit_job_without_waiting(
         recv(ctx.done()) -> _ => {
             let ddl_job_done_ch_map = Arc::clone(ddl_job_done_ch_map);
             let executor_ctx = executor_ctx.clone();
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn(move || {
                 tidb_goruntime::select! {
                     recv(result) -> answer => {
                         if let Ok(Ok(answer)) = answer {

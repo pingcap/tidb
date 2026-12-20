@@ -75,7 +75,7 @@ impl tidb_telemetry::Session for TelemetrySession {
 /// The node's `TelemetryLoop` goroutine.
 pub(super) struct TelemetryWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl TelemetryWorker {

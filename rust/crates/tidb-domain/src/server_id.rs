@@ -267,7 +267,7 @@ fn random_id(min: u64, max: u64) -> Result<u64, String> {
 /// Retained and joined Domain server-ID keeper. Drop precedes etcd retirement.
 pub struct ServerIdKeeper {
     stop: Option<mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 impl ServerIdKeeper {
     /// Acquire once at startup, then own refresh/loss/recovery until joined close.
@@ -296,7 +296,7 @@ impl ServerIdKeeper {
             }
             Err(error) => tracing::warn!(%error, "acquire serverID failed; keeper will retry"),
         }
-        let thread = std::thread::Builder::new()
+        let thread = tidb_goruntime::go::Builder::new()
             .name("server-id-keeper".into())
             .spawn(move || loop {
                 let interval = if state.authority.is_lost() {

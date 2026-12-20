@@ -303,7 +303,7 @@ fn domain_to_meta(stats: &RuStats) -> tidb_meta::transaction::RuStats {
 /// that shutdown interrupts.
 pub(super) struct RuStatsWriterWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl RuStatsWriterWorker {

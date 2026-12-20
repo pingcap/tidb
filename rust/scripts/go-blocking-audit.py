@@ -37,6 +37,12 @@ KINDS = {
 }
 
 
+MULTILINE_IMPORTS = {
+    "std_mpsc": re.compile(r"\bstd::sync::\{(?:[^{}]|\{[^{}]*\})*?\bmpsc\b"),
+    "std_condvar": re.compile(r"\bstd::sync::\{(?:[^{}]|\{[^{}]*\})*?\b(?:Condvar|Barrier)\b"),
+}
+
+
 def is_test_path(path):
     parts = path.split(os.sep)
     name = parts[-1]
@@ -100,9 +106,18 @@ def scan():
                 if is_test_path(rel):
                     continue
                 text = open(path, encoding="utf-8").read()
-                for number, line in enumerate(production_lines(text), 1):
+                lines = production_lines(text)
+                for number, line in enumerate(lines, 1):
                     for kind, pattern in KINDS.items():
                         if pattern.search(line):
+                            hits[kind].append(rel)
+                # An import spread over lines (`use std::sync::{\n mpsc, ...}`)
+                # escapes the per-line patterns; it hid a std channel that a
+                # goroutine then blocked its worker on.
+                joined = "\n".join(lines)
+                for kind, pattern in MULTILINE_IMPORTS.items():
+                    for found in pattern.finditer(joined):
+                        if "\n" in found.group(0):
                             hits[kind].append(rel)
     return hits
 

@@ -248,7 +248,7 @@ pub fn provision_accounts(
     // A statement runs on a SQL worker's stack, never the caller's.
     tidb_goruntime::thread::scope(|scope| {
         scope
-            .spawn_with(tidb_worker_stack::sql_worker_thread("tidb-account-fixture"), || {
+            .spawn_with(std::thread::Builder::new().name("tidb-account-fixture".into()).stack_size(tidb_worker_stack::SQL_WORKER_STACK_BYTES), || {
                 provision_accounts_on_worker(domain, accounts)
             })
             .map_err(|error| error.to_string())?
@@ -324,7 +324,7 @@ fn provision_accounts_on_worker(
 pub fn init_privilege_loop_session(domain: &Arc<Domain>) -> Result<(), String> {
     tidb_goruntime::thread::scope(|scope| {
         scope
-            .spawn_with(tidb_worker_stack::sql_worker_thread("tidb-privilege-loop"), || {
+            .spawn_with(std::thread::Builder::new().name("tidb-privilege-loop".into()).stack_size(tidb_worker_stack::SQL_WORKER_STACK_BYTES), || {
                 let context = super::open_pool_session(domain, 0)?;
                 let mut result = None;
                 cluster_stats_session(&*context)

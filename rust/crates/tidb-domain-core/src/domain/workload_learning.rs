@@ -89,7 +89,7 @@ impl SessionPool for SysSessionPool {
 /// The node's `readTableCostWorker`.
 pub(super) struct WorkloadLearningWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl WorkloadLearningWorker {

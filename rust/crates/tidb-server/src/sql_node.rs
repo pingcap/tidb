@@ -571,12 +571,12 @@ pub(crate) fn run_expensive_query_handle(
     manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>,
 ) {
     handle.set_session_manager(manager);
-    std::thread::spawn(move || handle.run());
+    tidb_goruntime::go::spawn(move || handle.run());
 }
 
 struct ServerMemoryLimitRunner {
     exit: mpsc::Sender<()>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl ServerMemoryLimitRunner {
@@ -584,7 +584,7 @@ impl ServerMemoryLimitRunner {
         let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
-        let thread = std::thread::spawn(move || handle.run());
+        let thread = tidb_goruntime::go::spawn(move || handle.run());
         Self {
             exit,
             thread: Some(thread),
@@ -603,7 +603,7 @@ impl Drop for ServerMemoryLimitRunner {
 
 struct MemoryUsageAlarmRunner {
     exit: tidb_goruntime::chan::Sender<()>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl MemoryUsageAlarmRunner {
@@ -614,7 +614,7 @@ impl MemoryUsageAlarmRunner {
             Arc::new(tidb_memoryusagealarm::TiDBConfigProvider),
         );
         handle.set_session_manager(Some(manager));
-        let thread = std::thread::spawn(move || handle.run());
+        let thread = tidb_goruntime::go::spawn(move || handle.run());
         Self {
             exit,
             thread: Some(thread),

@@ -429,7 +429,7 @@ fn initialize_temp_dir(config: &NodeConfig) -> Result<(), RunConfiguredNodeError
 static SYSTEM_TIME_JUMP_BACKWARD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn start_system_time_monitor() {
-    let _ = std::thread::spawn(|| {
+    let _ = tidb_goruntime::go::spawn(|| {
         tidb_systimemon::start_monitor(SystemTime::now, || {
             SYSTEM_TIME_JUMP_BACKWARD_COUNT.fetch_add(1, Ordering::Relaxed);
             tidb_metrics::server::TIME_JUMP_BACK_TOTAL.inc();

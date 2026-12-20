@@ -8044,6 +8044,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util-disttask",
  "tidb-vardef",
+ "tidb-worker-stack",
 ]
 
 [[package]]
@@ -8156,6 +8157,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-vardef",
+ "tidb-worker-stack",
 ]
 
 [[package]]
@@ -17737,6 +17739,7 @@ name = "tidb-worker-stack"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 

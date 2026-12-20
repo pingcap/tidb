@@ -123,7 +123,7 @@ fn usage_workers_stop_before_the_shutdown_delta_flush() {
     });
     let worker_stop = Arc::clone(&stop);
     let worker_events = Arc::clone(&events);
-    let thread = std::thread::spawn(move || {
+    let thread = tidb_goruntime::go::spawn(move || {
         worker_stop.wait(std::time::Duration::from_secs(60));
         worker_events.lock().unwrap().push("stopped");
     });

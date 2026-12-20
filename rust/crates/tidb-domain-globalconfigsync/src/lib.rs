@@ -21,9 +21,10 @@ use tidb_jemalloc as _;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, SyncSender},
     Arc,
 };
+
+use tidb_goruntime::chan::{self, Receiver, Sender};
 
 use tidb_proto::pdpb::GlobalConfigItem;
 
@@ -40,7 +41,7 @@ pub trait GlobalConfigStore: Send + Sync {
 /// Producer/store authority. Only the domain keeper receives notifications.
 pub struct GlobalConfigSyncer {
     pd: Option<Arc<dyn GlobalConfigStore>>,
-    notify: SyncSender<Option<GlobalConfigItem>>,
+    notify: Sender<Option<GlobalConfigItem>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -53,7 +54,9 @@ pub struct Notifications {
 impl GlobalConfigSyncer {
     /// Construct Go's eight-item blocking notification channel.
     pub fn new(pd: Option<Arc<dyn GlobalConfigStore>>) -> (Arc<Self>, Notifications) {
-        let (notify, receive) = mpsc::sync_channel(8);
+        // Go `make(chan pdpb.GlobalConfigItem, 8)`: a goroutine-aware channel,
+        // so the syncer goroutine waiting on it suspends, not its worker.
+        let (notify, receive) = chan::bounded(8);
         let stopped = Arc::new(AtomicBool::new(false));
         (
             Arc::new(Self {
@@ -108,6 +111,7 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 

@@ -121,7 +121,7 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
             return;
         }
         let worker = Arc::clone(self);
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("ttl-worker".to_owned())
             .spawn(move || worker.run_loop())
             .expect("ttl worker thread spawns");

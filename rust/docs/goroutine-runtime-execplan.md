@@ -84,9 +84,24 @@ blocks its OS thread) is in the Decision Log and gated by
    and batch coprocessor tasks, for plain-thread callers. It goes once
    those callers are goroutines (milestone 4) and the plumbing passes no
    runtime.
-4. The other ~167 OS threads at idle are background loops (`etcd-watch`
-   callers, `mvservice-task`, `stats-sync-load`, `ttl-worker`, owner
-   campaign and lease, dxf scheduler loops, ...) that Go runs as goroutines.
+4. Background loops as goroutines. 2026-12-20: the ~140 loops Go runs
+   as goroutines (owner campaign and lease, DDL syncer and schedulers,
+   reloaders, stats, TTL, timers, DXF managers, MV service, TopSQL, log
+   backup advancer, memory and CPU monitors, ...) start through
+   `tidb_goruntime::go::Builder` (std's Builder shape; `sql_worker_thread`
+   returns it). An idle server after DDL, analyze and point selects on a
+   playground: 31 threads (16 goroutine workers), was 179.
+   Still OS threads, each for a reason: the SQL accept loop (a blocking
+   `accept`; move it to the poller as the status listener did), signal
+   handlers, the CPU profiler, the DNS resolver, and per-job workers that
+   run backfill and ingest (DDL job worker, DXF task executor and
+   scheduler): the ingest path's TiKV import client blocks on tokio
+   (`tidb-ingestor-ingestctrl/src/region_job.rs`), which held a goroutine
+   worker for the whole ingest (sysmon caught it). They become goroutines
+   once that client runs on `tidb-grpc-transport`.
+   The blocking audit (`scripts/go-blocking-audit.py`) now also matches
+   multi-line `use std::sync::{...}` imports: one hid a std channel a
+   converted loop blocked its worker on.
 
 ## Findings
 

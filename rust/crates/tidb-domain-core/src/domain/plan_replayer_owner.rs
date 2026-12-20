@@ -169,7 +169,7 @@ pub struct PlanReplayerRuntime {
     /// Go `GetPlanReplayerHandle()`.
     pub handle: Arc<PlanReplayerHandle<PooledSql>>,
     stop: Arc<UsageWorkerStop>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl PlanReplayerRuntime {

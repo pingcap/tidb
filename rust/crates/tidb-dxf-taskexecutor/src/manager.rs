@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING, TASK_STATE_RUNNING};
@@ -57,7 +57,7 @@ pub struct Manager {
     /// The node's ID, the server ID now, i.e. host:port.
     id: String,
     wg: Mutex<Vec<JoinHandle<()>>>,
-    executor_wg: Mutex<Vec<JoinHandle<()>>>,
+    executor_wg: Mutex<Vec<std::thread::JoinHandle<()>>>,
     ctx: Context,
     cancel: CancelFunc,
     logger: tidb_logutil::Logger,
@@ -123,7 +123,7 @@ impl Manager {
     /// loop, false)`: the loop runs again after a panic.
     fn spawn_loop(self: &Arc<Self>, name: &'static str, f: fn(&Arc<Self>)) {
         let manager = Arc::clone(self);
-        let handle = std::thread::Builder::new()
+        let handle = tidb_goruntime::go::Builder::new()
             .name(format!("dxf-executor-{name}"))
             .spawn(move || loop {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&manager))) {
@@ -154,7 +154,9 @@ impl Manager {
     /// Go `Stop`.
     pub fn stop(&self) {
         self.cancel.cancel();
-        Self::wait(&self.executor_wg);
+        for handle in std::mem::take(&mut *self.executor_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+            let _ = handle.join();
+        }
         Self::wait(&self.wg);
     }
 
@@ -466,7 +468,10 @@ impl Manager {
             ],
         );
         let manager = Arc::clone(self);
+        // A job runs backfill and ingest, whose TiKV import client still blocks
+        // on tokio: an OS thread until those clients run on goroutines.
         let handle = std::thread::Builder::new()
+            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
             .name(format!("dxf-task-executor-{task_id}"))
             .spawn(move || {
                 run_with_log(|| executor.run());
