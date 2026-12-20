@@ -754,6 +754,18 @@ scheduling applies to every KV wait.
   Stack on a goroutine: autocommit update 76 KB, write transaction 90 KB.
 - [x] BatchGet synchronous (2026-12-21): the snapshot's BatchGet and the union
   store's.
+- [x] Goroutine-aware task-locals (2026-12-21, 282e106c5e): the testbed's
+  first Part F build (g33) collapsed on multi-key writes (update_index
+  23.6k -> 5.0k TPS, write_only 8.3k -> 3.0k, read_write 2.6k -> 0.9k; point
+  select and update_non_index unchanged or better). A goroutine parked
+  inside a tokio task-local's poll (a prewrite shard under its trace scope)
+  left the value in the worker thread, so other sessions wrapped another
+  commit's ctx: the chain grew three values per commit and its walks took
+  most of the CPU. `go::TaskLocal` keeps tokio's API with the value on the
+  goroutine (the embedder's slot), and all client task-locals use it; the
+  synchronous scopes are its `sync_scope`. Local reproduction (playground,
+  sysbench update_index, 64 threads): TPS decayed 4.9k -> 2.3k in 15 s
+  before, steady 5-6k after.
 - [ ] Remaining Part F work, by value: TiDB's statement ctx in `Context` (deadline,
   cancellation, TopSQL's interceptor) so statements with
   `max_execution_time` or TopSQL keep the synchronous attempt (today their
