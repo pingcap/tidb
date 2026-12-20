@@ -196,7 +196,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 applies: tidb_goruntime::proc::is_goroutine,
                 run: |_handle, future| tidb_goruntime::proc::block_on(future),
             });
-            super::transport::install();
+            tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.
             tikv_client::connection_thread::set_pool_per_thread(1);

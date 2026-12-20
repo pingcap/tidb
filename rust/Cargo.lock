@@ -9962,6 +9962,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-grpc-transport"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "http-body",
+ "hyper",
+ "rustls",
+ "rustls-pemfile",
+ "tidb-dev-unify",
+ "tidb-goruntime",
+ "tikv-client",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+]
+
+[[package]]
 name = "tidb-hack"
 version = "0.0.0"
 dependencies = [
@@ -10608,6 +10626,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
