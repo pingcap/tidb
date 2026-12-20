@@ -1224,7 +1224,13 @@ pub(crate) fn inherit_trace_context<F>(future: F) -> impl Future<Output = F::Out
 where
     F: Future,
 {
-    ACTIVE_TRACE_CONTEXT.scope(current_trace_context(), future)
+    // An empty or absent context reads as none, so a shard of a caller
+    // without one needs no scope (on a new goroutine, a scope is its
+    // task-local table's first allocation).
+    match current_active_trace_context() {
+        Some(context) => futures::future::Either::Left(ACTIVE_TRACE_CONTEXT.scope(context, future)),
+        None => futures::future::Either::Right(future),
+    }
 }
 
 #[pin_project::pin_project(project = InheritedShardProj)]

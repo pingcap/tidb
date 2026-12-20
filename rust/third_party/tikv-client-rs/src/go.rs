@@ -167,31 +167,44 @@ impl<T: 'static> TaskLocal<T> {
     /// The calling goroutine's (else thread's) cell of this value, boxed in
     /// its cells, which only grow and live as long as it does: valid for
     /// the caller's call on that goroutine, also across a park (a goroutine
-    /// keeps its cells). Not inlined: the lookup stays out of its callers'
-    /// frames.
+    /// keeps its cells). With `create` false a goroutine that never set the
+    /// value gets null and allocates nothing (a read). Not inlined: the
+    /// lookup stays out of its callers' frames.
     #[inline(never)]
-    fn cell(&'static self) -> *const std::cell::RefCell<Option<T>> {
+    fn cell(&'static self, create: bool) -> *const std::cell::RefCell<Option<T>> {
         let index = *self
             .index
             .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let mut cell: *const std::cell::RefCell<Option<T>> = std::ptr::null();
         let mut find = |cells: &mut TaskLocalCells| {
             if cells.0.len() <= index {
-                cells.0.resize_with(index + 1, || None);
+                if !create {
+                    return;
+                }
+                // Room for every task-local at once: a goroutine's first
+                // scope sizes the table for the ones after it.
+                let locals = NEXT_TASK_LOCAL.load(std::sync::atomic::Ordering::Relaxed).max(index + 1);
+                cells.0.resize_with(locals, || None);
             }
-            let boxed = cells.0[index].get_or_insert_with(|| Box::new(std::cell::RefCell::new(None::<T>)));
+            let boxed = match &mut cells.0[index] {
+                Some(boxed) => boxed,
+                slot @ None if create => slot.insert(Box::new(std::cell::RefCell::new(None::<T>))),
+                None => return,
+            };
             cell = boxed
                 .downcast_ref::<std::cell::RefCell<Option<T>>>()
                 .expect("a task-local's cell holds its type");
         };
         match GOROUTINE_LOCAL.get() {
-            Some(slot) => (slot.with)(&mut |boxed| {
-                find(
+            Some(slot) => (slot.with)(&mut |boxed| match boxed {
+                Some(cells) => find(cells.downcast_mut::<TaskLocalCells>().expect("the client's goroutine slot holds its task-locals")),
+                None if create => find(
                     boxed
-                        .get_or_insert_with(|| Box::new(TaskLocalCells::default()))
+                        .insert(Box::new(TaskLocalCells::default()))
                         .downcast_mut::<TaskLocalCells>()
                         .expect("the client's goroutine slot holds its task-locals"),
-                )
+                ),
+                None => {}
             }),
             None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
         }
@@ -202,7 +215,11 @@ impl<T: 'static> TaskLocal<T> {
     pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
         // SAFETY: see `cell`; the slot's borrow ended there, so `f` may
         // reach other task-locals.
-        let cell = unsafe { &*self.cell() };
+        let cell = self.cell(false);
+        if cell.is_null() {
+            return Err(AccessError);
+        }
+        let cell = unsafe { &*cell };
         match cell.try_borrow() {
             Ok(value) => value.as_ref().map(f).ok_or(AccessError),
             Err(_) => Err(AccessError),
@@ -213,7 +230,7 @@ impl<T: 'static> TaskLocal<T> {
     /// its goroutine parks.
     pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
         // SAFETY: see `cell`.
-        let cell = unsafe { &*self.cell() };
+        let cell = unsafe { &*self.cell(true) };
         let previous = enter(cell, Some(value));
         let _restore = Restore { cell, previous };
         run()
@@ -263,7 +280,7 @@ impl<T: 'static, F: Future> Future for TaskLocalFuture<T, F> {
         let this = self.project();
         let (key, slot, future) = (*this.key, this.slot, this.future);
         // SAFETY: see `TaskLocal::cell`.
-        let cell = unsafe { &*key.cell() };
+        let cell = unsafe { &*key.cell(true) };
         let previous = enter(cell, slot.take());
         let mut restore = Restore { cell, previous };
         let poll = poll_scoped(future, cx);
@@ -301,7 +318,7 @@ impl<T: 'static, F> PinnedDrop for TaskLocalFuture<T, F> {
         let (key, slot, mut future) = (*this.key, this.slot, this.future);
         // tokio drops an unfinished future inside its scope.
         // SAFETY: see `TaskLocal::cell`.
-        let cell = unsafe { &*key.cell() };
+        let cell = unsafe { &*key.cell(true) };
         let Ok(mut current) = cell.try_borrow_mut() else {
             future.set(None);
             return;
