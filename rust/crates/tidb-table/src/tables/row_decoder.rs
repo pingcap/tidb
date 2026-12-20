@@ -45,7 +45,9 @@ pub enum GeneratedColumnSelection {
 /// One decoded row in both table-column order and column-id form.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedRow {
+    /// The row in table-column order.
     pub values: Vec<Datum>,
+    /// The row by column id.
     pub by_id: BTreeMap<i64, Datum>,
 }
 
@@ -344,6 +346,7 @@ impl PreparedPointGetRowDecoder {
         })
     }
 
+    /// Decodes the point-get row `value` of `handle`.
     pub fn decode(
         &self,
         handle: &TableHandle,
@@ -693,6 +696,7 @@ impl RowDecoder {
         )
     }
 
+    /// A decoder for reading the table's stored columns.
     pub fn for_table_read(
         columns: Arc<Vec<crate::column::Column>>,
         pk_handle_offset: Option<usize>,
@@ -716,6 +720,7 @@ impl RowDecoder {
         Ok(decoder)
     }
 
+    /// A decoder that also recomputes the generated columns.
     pub fn for_recomputed_read(
         columns: Arc<Vec<crate::column::Column>>,
         pk_handle_offset: Option<usize>,
@@ -915,6 +920,7 @@ impl RowDecoder {
         Ok(self)
     }
 
+    /// The ids of the columns the decoder decodes.
     pub fn decoded_column_ids(&self) -> impl Iterator<Item = i64> + '_ {
         self.column_types.keys().copied()
     }
@@ -927,6 +933,7 @@ impl RowDecoder {
         self.decoded_offsets.iter().copied().collect()
     }
 
+    /// The stored columns the decoder reads: its offsets less the generated ones.
     pub fn physical_offsets(&self) -> Vec<usize> {
         self.decoded_offsets
             .iter()
@@ -958,6 +965,7 @@ impl RowDecoder {
         Ok(self.project_values(decoded.values))
     }
 
+    /// The handle a record `key` encodes.
     pub fn record_handle(&self, key: &[u8]) -> Result<TableHandle, KvTableError> {
         if self.common_handle_offsets.is_empty() {
             return decode_int_handle(key).map(TableHandle::Int);
@@ -1150,6 +1158,7 @@ impl RowDecoder {
         Ok(())
     }
 
+    /// Decodes a record `key`/`value` into its handle and row.
     pub fn decode_record(
         &self,
         key: &[u8],

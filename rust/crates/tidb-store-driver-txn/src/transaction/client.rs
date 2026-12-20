@@ -56,7 +56,9 @@ pub struct TikvTxn<S: PdClient> {
     /// Go `tikvTxn.idxNameCache`: the tables the transaction wrote, which
     /// `extractKeyExistsErr` names a duplicate from (the SQL buffer's cache,
     /// shared).
-    idx_name_cache: crate::cluster_storage::TableInfoCache,
+    /// Go `tikvTxn.idxNameCache`, installed by the statements that write
+    /// (`None` until one does: an empty cache, kept unallocated).
+    idx_name_cache: Option<crate::cluster_storage::TableInfoCache>,
     snapshot_read_options: Option<tidb_kv::SnapshotReadOptions>,
     /// Go `KVTxn.isPessimistic`.
     pessimistic: bool,
@@ -68,7 +70,29 @@ pub struct TikvTxn<S: PdClient> {
     max_conflict_ts: u64,
     statement_stage: Option<tidb_kv::StagingHandle>,
     /// The statement values last installed on the client transaction.
-    applied_kv_context: tidb_kv::StatementKvContext,
+    applied_kv_context: AppliedKvContext,
+}
+
+/// The [`tidb_kv::StatementKvContext`] values a transaction installed on its
+/// client transaction and hands the snapshots it makes: what tells a call
+/// whether the statement values changed since the last one.
+#[derive(Default)]
+struct AppliedKvContext {
+    caller_context: Option<tikv_client::trace::TraceContext>,
+    ru_details: Option<Arc<tikv_client::RuDetails>>,
+    exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    resource_group_tagger: Option<tidb_kv::StatementResourceGroupTagger>,
+    request_source_type: Option<std::borrow::Cow<'static, str>>,
+    resource_group_name: Option<String>,
+}
+
+/// Whether two optional handles are the same one.
+fn same_arc<T: ?Sized>(applied: &Option<Arc<T>>, current: &Option<Arc<T>>) -> bool {
+    match (applied, current) {
+        (Some(applied), Some(current)) => Arc::ptr_eq(applied, current),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// One point-read result. Physical diagnostics are supplied by the client engine.
@@ -200,7 +224,7 @@ impl<S: PdClient> TikvTxn<S> {
         let mut txn = Self {
             snapshot,
             ts_snapshot: None,
-            idx_name_cache: Default::default(),
+            idx_name_cache: None,
             kv_txn,
             pipelined_dml,
             read_only,
@@ -294,9 +318,24 @@ impl<S: PdClient> TikvTxn<S> {
     /// `BatchGet`, `LockKeys`, `Commit`), and tags every request with the
     /// statement's tagger (Go `KVTxn.SetResourceGroupTagger`).
     fn apply_statement_kv_context(&mut self) {
-        let Some(context) = self.snapshot.read_state().kv_context.as_ref().map(|cell| cell.get()) else {
+        // The values are read in place: a call copies only what changed
+        // since the last one (Go passes the statement ctx by reference).
+        let Some(cell) = self.snapshot.read_state().kv_context.clone() else {
             return;
         };
+        // The resource group name is set once the cell is released: setting
+        // it takes the snapshot's state, which readers take before the cell.
+        if cell.with(|context| self.install_statement_kv_context(context)) {
+            if let Some(name) = self.applied_kv_context.resource_group_name.take() {
+                tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(self, &name);
+                self.applied_kv_context.resource_group_name = Some(name);
+            }
+        }
+    }
+
+    /// Installs the values that changed, and answers whether the resource
+    /// group name changed, for the caller to set.
+    fn install_statement_kv_context(&mut self, context: &tidb_kv::StatementKvContext) -> bool {
         // Go `util.SetSessionID(ctx, ConnectionID)`.
         if let Some(session_id) = context.session_id {
             self.kv_txn.inner_mut().set_context_session_id(session_id);
@@ -305,63 +344,62 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(caller) = &context.caller_context {
             self.kv_txn.inner_mut().set_caller_context(caller.clone());
         }
-        if let Some(ru_details) = &context.ru_details {
-            let applied = self
-                .applied_kv_context
-                .ru_details
-                .as_ref()
-                .is_some_and(|applied| Arc::ptr_eq(applied, ru_details));
-            if !applied {
-                self.kv_txn
-                    .set_ru_details(Arc::clone(ru_details));
+        self.applied_kv_context.caller_context.clone_from(&context.caller_context);
+        if !same_arc(&self.applied_kv_context.ru_details, &context.ru_details) {
+            if let Some(ru_details) = &context.ru_details {
+                self.kv_txn.set_ru_details(Arc::clone(ru_details));
             }
+            self.applied_kv_context.ru_details.clone_from(&context.ru_details);
         }
-        if let Some(exec_details) = &context.exec_details {
-            let applied = self
-                .applied_kv_context
-                .exec_details
-                .as_ref()
-                .is_some_and(|applied| Arc::ptr_eq(applied, exec_details));
-            if !applied {
-                self.kv_txn
-                    .set_exec_details(Arc::clone(exec_details));
+        if !same_arc(&self.applied_kv_context.exec_details, &context.exec_details) {
+            if let Some(exec_details) = &context.exec_details {
+                self.kv_txn.set_exec_details(Arc::clone(exec_details));
             }
+            self.applied_kv_context.exec_details.clone_from(&context.exec_details);
         }
         // The slot is per statement; a statement without one commits without
         // publishing details.
-        self.commit_details = context.commit_details.clone();
-        if let Some(tagger) = &context.resource_group_tagger {
-            let applied = self.applied_kv_context.resource_group_tagger.as_ref();
-            // Go: a pipelined transaction may already flush in the
-            // background, so its tagger is not touched once it is set.
-            let pipelined =
-                applied.is_some() && self.kv_txn.inner_mut().is_pipelined();
-            if !pipelined && !applied.is_some_and(|applied| Arc::ptr_eq(applied, tagger)) {
-                let tagger = Arc::clone(tagger);
-                self.kv_txn
-                    .inner_mut()
-                    .set_resource_group_tagger(Some(Arc::new(
-                        move |request: &mut dyn tikv_client::tikv::Request| {
-                            tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                        },
-                    )));
+        self.commit_details.clone_from(&context.commit_details);
+        if !same_arc(&self.applied_kv_context.resource_group_tagger, &context.resource_group_tagger) {
+            if let Some(tagger) = &context.resource_group_tagger {
+                // Go: a pipelined transaction may already flush in the
+                // background, so its tagger is not touched once it is set.
+                let pipelined = self.applied_kv_context.resource_group_tagger.is_some()
+                    && self.kv_txn.inner_mut().is_pipelined();
+                if !pipelined {
+                    let tagger = Arc::clone(tagger);
+                    self.kv_txn
+                        .inner_mut()
+                        .set_resource_group_tagger(Some(Arc::new(
+                            move |request: &mut dyn tikv_client::tikv::Request| {
+                                tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
+                            },
+                        )));
+                }
             }
+            self.applied_kv_context
+                .resource_group_tagger
+                .clone_from(&context.resource_group_tagger);
         }
         // Go `txn.SetOption(kv.RequestSourceType, ...)` per statement
         // (`setRequestSource`, `prepareTxn`).
-        if let Some(source_type) = &context.request_source_type {
-            if self.applied_kv_context.request_source_type.as_ref() != Some(source_type) {
+        if self.applied_kv_context.request_source_type != context.request_source_type {
+            if let Some(source_type) = &context.request_source_type {
                 self.kv_txn
                     .inner_mut()
                     .set_request_source_type(source_type.to_string());
             }
+            self.applied_kv_context
+                .request_source_type
+                .clone_from(&context.request_source_type);
         }
-        if let Some(name) = &context.resource_group_name {
-            if self.applied_kv_context.resource_group_name.as_ref() != Some(name) {
-                tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(self, name);
-            }
+        if self.applied_kv_context.resource_group_name == context.resource_group_name {
+            return false;
         }
-        self.applied_kv_context = context;
+        self.applied_kv_context
+            .resource_group_name
+            .clone_from(&context.resource_group_name);
+        true
     }
     /// Go `KVTxn.SetRequestSourceInternal` / `SetRequestSourceType` /
     /// `SetExplicitRequestSourceType`.
@@ -754,13 +792,13 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvTxn.CacheTableInfo`'s cache: the SQL buffer's, which the
     /// executors fill.
     pub fn set_idx_name_cache(&mut self, cache: crate::cluster_storage::TableInfoCache) {
-        self.idx_name_cache = cache;
+        self.idx_name_cache = Some(cache);
     }
     /// Go `tikvTxn.Commit(ctx)`: client-go's commit of the staged buffer, its
     /// error through `tikvTxn.extractKeyErr`; then `CommitTS()` (0 when
     /// nothing was committed).
     pub fn commit(
-        mut self,
+        &mut self,
         call: &tidb_gocontext::Context,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.finish_statement(true)?;
@@ -790,7 +828,10 @@ impl<S: PdClient> TikvTxn<S> {
         } else {
             crate::cluster_storage::select_staged_value(self.kv_txn.get_mem_buffer(), key)
         };
-        let hint = self.idx_name_cache.extract_key_exists_err(key, &value);
+        let hint = self
+            .idx_name_cache
+            .get_or_insert_with(Default::default)
+            .extract_key_exists_err(key, &value);
         tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&[hint.value.as_str().into(), hint.key.as_str().into()])
     }
     /// Go `KVTxn.Rollback`: ends the transaction and releases its locks

@@ -5,10 +5,10 @@
 //! Resource construction and shutdown live in the session manager implementation,
 //! allowing the same manager to exercise Go's internal tests with counted resources.
 
-/// Go `cross_ks.go`: handle ownership and eviction.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Go `cross_ks.go`: handle ownership and eviction.
 pub mod cross_ks;
 pub use cross_ks::{CreateSessionManager, Manager, SessionManager};

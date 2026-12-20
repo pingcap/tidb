@@ -403,6 +403,7 @@ pub fn histogram_row_item(
 }
 
 impl ClusterStatsItem {
+    /// The loaded item as column statistics of `table_info`, when it is a column.
     pub fn to_column(&self, table_id: i64, table_info: &TableInfo) -> Option<Column> {
         let metadata = table_info.find_column_by_id(self.id)?;
         let is_handle = is_handle_column(table_info, &metadata);
@@ -420,6 +421,7 @@ impl ClusterStatsItem {
         })
     }
 
+    /// The loaded item as index statistics of `table_info`, when it is an index.
     pub fn to_index(&self, table_id: i64, table_info: &TableInfo) -> Option<Index> {
         let metadata = table_info.find_index_by_id(self.id)?;
         Some(Index {

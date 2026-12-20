@@ -314,15 +314,6 @@ impl MergeSortKeys {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn values(&self, row: usize) -> Vec<Datum> {
-        match self {
-            Self::Materialized(rows) => rows[row].clone(),
-            Self::Typed { fields, .. } => (0..fields.len())
-                .map(|column| self.datum(row, column).unwrap().into_owned())
-                .collect(),
-        }
-    }
 }
 
 /// One `indexMergeTableTask` as produced by a partial worker's
@@ -914,6 +905,7 @@ impl IndexMergeReaderExecutor {
         self
     }
 
+    /// Go `IndexMergeReaderExecutor.pushedLimit`: the limit pushed into the merge.
     pub fn with_pushed_limit(mut self, limit: PushedDownLimit) -> Self {
         self.pushed_limit = Some(limit);
         self

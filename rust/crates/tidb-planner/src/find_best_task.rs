@@ -904,9 +904,6 @@ pub(crate) fn project_one_join(
             .unwrap_or_default()
     };
     let children = node.children();
-    let ids = |cols: &[tidb_expr::column::Column]| -> Vec<i64> {
-        cols.iter().map(|col| col.unique_id).collect()
-    };
     Ok(LogicalJoin {
         join_type: join.join_type,
         left_keys: left_key_cols.clone(),

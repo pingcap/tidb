@@ -243,6 +243,7 @@ impl Ver2Coster {
         coster.plan_cost(plan, task_type, is_child_of_inl)
     }
 
+    /// The cost option the coster traces under, when tracing.
     pub fn cost_option(&self) -> Option<&tidb_planner_costusage::PlanCostOption> {
         self.cost_option.as_ref()
     }

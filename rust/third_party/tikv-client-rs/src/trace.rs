@@ -1207,13 +1207,14 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
 
 /// Scope a future spawned for one shard of a request to the spawning task's
 /// trace context, as client-go's batch goroutines share the request's `ctx`.
-/// The shard future moves to the heap here, so the scope adds no copy of it
-/// to the spawning task's stack.
+/// A caller with a large shard future boxes it before the wrappers, so the
+/// scope moves a pointer; the spawn then holds the wrapped future in the one
+/// allocation of its goroutine.
 pub(crate) fn inherit_trace_context<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    ACTIVE_TRACE_CONTEXT.scope(current_trace_context(), Box::pin(future))
+    ACTIVE_TRACE_CONTEXT.scope(current_trace_context(), future)
 }
 
 #[pin_project::pin_project(project = InheritedShardProj)]

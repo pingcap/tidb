@@ -27,7 +27,7 @@
 //! read as one table instead of scattered through the rewrite arms.
 
 use crate::expression::Expression;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::{FieldType, FieldTypeCode};
 
 use crate::builtin_ext::{GlCmpStringMode, GlSignature};
 

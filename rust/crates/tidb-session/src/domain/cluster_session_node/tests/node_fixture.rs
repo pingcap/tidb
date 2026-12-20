@@ -287,13 +287,6 @@ impl MockNode {
     }
 }
 
-/// A detached copy of one registry's rows, since
-/// [`PrivilegeRegistry::replace_from`] empties its source.
-pub(super) fn clone_registry(source: &PrivilegeRegistry) -> PrivilegeRegistry {
-    let image = tidb_privilege::load::cluster_image_from_registry(source);
-    tidb_privilege::load::registry_from_cluster(&image).registry
-}
-
 /// The node IS its committed store as far as an assertion is concerned, so
 /// a test that only cares about rows and timestamps reads them directly.
 impl std::ops::Deref for MockNode {
@@ -315,7 +308,7 @@ impl MockNode {
         let catalog = Arc::new(InfoCache::new(loaded));
         Self {
             cluster: Arc::new(MockCluster::default()),
-            ddl: Arc::new(MockDdl::new(Arc::clone(&catalog))),
+            ddl: Arc::new(MockDdl::new()),
             accounts: Arc::new(MockAccountWriter::new()),
             sysvars: Arc::new(MockSysvarWriter::new()),
             catalog,

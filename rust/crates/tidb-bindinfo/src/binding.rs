@@ -56,7 +56,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 
-use tidb_ast::{Stmt, Visitable as _, Visitor};
+use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 use tidb_hack::go_to_lower;
 
@@ -89,6 +89,12 @@ pub fn normalized_for_binding_count() -> u64 {
 
 static NORMALIZED_FOR_BINDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Go `NormalizeStmtForBinding`: normalizes a statement for binding. This function skips Explain
+/// automatically, and literals in in-lists will be normalized as '...'. For normal bindings, DB
+/// name will be completed automatically: when noDB is false, schema names will be completed
+/// automatically: `select * from t` --> `select * from db . t`. when noDB is true, schema names
+/// will be eliminated automatically: `select * from db . t` --> `select * from t`.  e.g. `select *
+/// from t where a in (1, 2, 3)` --> `select * from test.t where a in (...)`
 pub fn normalize_stmt_for_binding(stmt: &Stmt, default_db: &str) -> (String, String) {
     NORMALIZED_FOR_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (normalized, digest) =
@@ -179,15 +185,21 @@ pub struct Binding {
     /// `enabled` for every binding this tier creates; `SET BINDING DISABLED`
     /// is not modelled, so the column is constant rather than absent.
     pub status: &'static str,
+    /// Go `Charset`.
     pub charset: String,
+    /// Go `Collation`.
     pub collation: String,
     /// Go `bindinfo.SourceManual`.
     pub source: &'static str,
     /// Digest of [`Self::original_sql`], and the store's own key.
     pub sql_digest: String,
+    /// Go `PlanDigest`.
     pub plan_digest: String,
+    /// When the binding was last used, shared by its copies.
     pub usage: std::sync::Arc<tidb_goruntime::sync::Mutex<BindingUsageTimes>>,
+    /// Go `CreateTime`.
     pub create_time: String,
+    /// Go `UpdateTime`.
     pub update_time: String,
     /// Digest of the HINTED statement restored WITHOUT its schema, which is
     /// Go's `noDBDigestFromBinding` -- it parses `BindSQL`, not the origin.
@@ -195,7 +207,10 @@ pub struct Binding {
     /// because the only legal difference between them is hints and the
     /// normalizer erases those.
     pub no_db_digest: String,
+    /// Go `TableNames`: records all schema and table names in this binding statement, which are
+    /// used for cross-db matching.
     pub table_names: Vec<(String, String)>,
+    /// Go `Hint`: the binding's hints.
     pub hints: HintsSet,
 }
 
@@ -291,6 +306,7 @@ impl SessionBindings {
         self.bindings.remove(digest).is_some()
     }
 
+    /// Whether the session holds no binding.
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
@@ -402,6 +418,7 @@ pub const STATUS_ENABLED: &str = "enabled";
 /// Go `bindinfo.StatusDisabled`: listed by `SHOW BINDINGS`, skipped by the
 /// plan-time match.
 pub const STATUS_DISABLED: &str = "disabled";
+/// Go `StatusDeleted`: the bind info's deleted status.
 pub const STATUS_DELETED: &str = "deleted";
 /// Go `bindinfo.StatusUsing`, the pre-v6 spelling of `enabled`, still
 /// accepted by `SET BINDING DISABLED`'s status guard and by the match.

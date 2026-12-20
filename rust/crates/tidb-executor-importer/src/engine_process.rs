@@ -41,7 +41,7 @@ pub fn process_chunk_from(
     group_checksum: &mut KvGroupChecksum,
     collector: Option<&dyn tidb_dxf_execute::Collector>,
 ) -> Result<(), ChunkError> {
-    let meta = ti.controller.table.meta().read().clone();
+    let meta = ti.controller.table.read_meta().clone();
     let has_auto_increment_auto_id = tidb_lightning_common::table_has_auto_row_id(&meta)
         && meta.auto_random_bits == 0
         && meta.shard_row_id_bits == 0

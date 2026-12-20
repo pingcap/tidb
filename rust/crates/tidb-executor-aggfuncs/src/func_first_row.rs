@@ -72,16 +72,27 @@ struct FirstRowScalar<T> {
 /// The value type each Go `firstRow4X` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstRowKind {
+    /// Go `firstRow4Int`.
     Int,
+    /// Go `firstRow4Float32`.
     Float32,
+    /// Go `firstRow4Float64`.
     Float64,
+    /// Go `firstRow4Decimal`.
     Decimal,
+    /// Go `firstRow4String`.
     String,
+    /// Go `firstRow4Time`.
     Time,
+    /// Go `firstRow4Duration`.
     Duration,
+    /// Go `firstRow4JSON`.
     JSON,
+    /// Go `firstRow4VectorFloat32`.
     VectorFloat32,
+    /// Go `firstRow4Enum`.
     Enum,
+    /// Go `firstRow4Set`.
     Set,
 }
 

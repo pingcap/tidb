@@ -18,11 +18,15 @@ use tidb_datatype::FieldType;
 use super::{DriverError, SelectMeta};
 use crate::{Executor, StatementMemory};
 
+/// A result's column names and types, shared: a kept point get's plan
+/// reuses them across executions, and a detached result shares them.
+pub type ResultColumns = std::sync::Arc<[(String, FieldType)]>;
+
 /// Go `recordSet`: an opened query executor whose results remain in chunks.
 /// The caller retains the statement and snapshot until `finish`.
 pub struct RecordSet {
     executor: Option<Box<dyn Executor>>,
-    columns: Vec<(String, FieldType)>,
+    columns: ResultColumns,
     /// Go `ExecStmt.OutputNames`, one per column; empty when the plan has
     /// none.
     output_names: tidb_datatype::OutputNames,
@@ -42,12 +46,16 @@ pub struct RecordSet {
     /// runs a cached prepared plan: the connection keeps the result's
     /// column descriptions there for the plan's next execution.
     column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
+    /// Go `PsStmt.PointGet.Executor`'s slot when the executor may be kept
+    /// for the cached plan's next execution: a tree that closed cleanly
+    /// after reads without error returns there when the record set drops.
+    point_get_memo: Option<std::sync::Arc<super::physical_builder::PointGetMemo>>,
 }
 
 impl RecordSet {
     pub(super) fn open(
         mut executor: Box<dyn Executor>,
-        columns: Vec<(String, FieldType)>,
+        columns: ResultColumns,
         memory: StatementMemory,
     ) -> Result<Self, DriverError> {
         if let Err(error) = executor.open() {
@@ -67,6 +75,7 @@ impl RecordSet {
             found_rows: None,
             closed: None,
             column_infos: None,
+            point_get_memo: None,
         })
     }
 
@@ -77,6 +86,13 @@ impl RecordSet {
         column_infos: Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>>,
     ) -> Self {
         self.column_infos = column_infos;
+        self
+    }
+
+    /// The slot a cleanly closed point-get tree returns to.
+    #[must_use]
+    pub(super) fn with_point_get_memo(mut self, memo: Option<std::sync::Arc<super::physical_builder::PointGetMemo>>) -> Self {
+        self.point_get_memo = memo;
         self
     }
 
@@ -169,6 +185,15 @@ impl RecordSet {
 
     /// Fills a caller-owned chunk; an empty chunk is EOF, not implicit close.
     pub fn next(&mut self, req: &mut Chunk) -> Result<(), DriverError> {
+        let result = self.next_inner(req);
+        if result.is_err() {
+            // A tree that failed is not kept for the next execution.
+            self.point_get_memo = None;
+        }
+        result
+    }
+
+    fn next_inner(&mut self, req: &mut Chunk) -> Result<(), DriverError> {
         self.memory.check()?;
         let executor = self.executor.as_mut().ok_or_else(|| {
             DriverError::Mysql(crate::MysqlError::from_terror(
@@ -196,6 +221,9 @@ impl RecordSet {
     pub fn finish(&mut self) -> Result<(), DriverError> {
         if let Some(mut executor) = self.executor.take() {
             let closed = executor.close();
+            if closed.is_err() {
+                self.point_get_memo = None;
+            }
             self.closed = Some(executor);
             closed?;
         }
@@ -218,13 +246,18 @@ impl RecordSet {
             }
         }
         self.finish()?;
-        Ok((std::mem::take(&mut self.columns), rows))
+        Ok((self.columns.to_vec(), rows))
     }
 }
 
 impl Drop for RecordSet {
     fn drop(&mut self) {
         let _ = self.finish();
+        if let (Some(memo), Some(mut executor)) = (self.point_get_memo.take(), self.closed.take()) {
+            if executor.kept_for_reuse() {
+                memo.keep_executor(executor);
+            }
+        }
     }
 }
 

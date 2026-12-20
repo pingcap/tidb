@@ -1236,6 +1236,8 @@ mod tests {
     }
 }
 
+/// The scratch catalog with each table's storage statistics attached, which
+/// `TABLE_STORAGE_STATS` reads.
 pub fn table_storage_statistics_catalog_of(
     mut scratch: crate::SessionExtendedInfoSchema,
     stats_handle: &tidb_stats_handle::StatsHandle,
@@ -1288,6 +1290,8 @@ pub struct InformationSchemaRetriever {
 }
 
 impl InformationSchemaRetriever {
+    /// A retriever over the schemas `visibility` allows, reading table sizes from
+    /// `table_storage_stats`.
     pub fn new(
         visibility: SchemaVisibility,
         table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>>,

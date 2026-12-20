@@ -432,7 +432,7 @@ fn reset_exec_metrics_for_test(m: &MemArbitrator) {
         elem.size.store(0, SeqCst);
         elem.quota.store(0, SeqCst);
     }
-    let n = m.digest_shards.lock().unwrap().len() as u64;
+    let n = m.digest_shards.load().len() as u64;
     m.reset_digest_profile_cache(n);
     m.reset_statistics();
     m.mu_last_gc.store(m.mu_released.load(SeqCst), SeqCst);

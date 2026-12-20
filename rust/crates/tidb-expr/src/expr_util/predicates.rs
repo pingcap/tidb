@@ -550,7 +550,6 @@ pub fn is_const_null(expr: &Expression) -> bool {
 mod mutable_constant_tests {
     use super::*;
     use crate::constant::{Constant, ParamMarker};
-    use crate::expression::ScalarFunction;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     struct Strict;

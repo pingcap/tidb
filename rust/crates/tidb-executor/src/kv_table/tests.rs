@@ -14,11 +14,8 @@
 
 use tidb_kv::staged_writes::{StagedKey, StagedWrites};
 use super::*;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_expr::column::Column;
-use tidb_expr::schema::Schema;
 
 fn long() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -443,7 +440,7 @@ fn column_and_index_mutators_keep_the_table_info_in_step() {
         assert_eq!((part.read().name.original(), part.read().offset), ("z", 3));
     }
     assert!(table.drop_index(&mut store, "iz").unwrap());
-    assert!(table.meta().read().find_index_by_id(9).is_none());
+    assert!(table.read_meta().find_index_by_id(9).is_none());
 
     table.set_common_handle_offsets(vec![1]);
     let meta = table.meta();

@@ -248,6 +248,8 @@ pub struct JoinFilter<'a> {
 }
 
 impl<'a> JoinFilter<'a> {
+    /// A filter evaluating `predicates` over `context`, column-wise when
+    /// `vectorized`.
     pub fn new<C: tidb_exprctx::Columns + Send + Sync + 'a>(
         context: C,
         predicates: Vec<tidb_expr::expression::Expression>,
@@ -266,6 +268,7 @@ impl<'a> JoinFilter<'a> {
         }
     }
 
+    /// Narrows `selected` to the rows of `chunk` the predicates keep.
     pub fn evaluate(
         &self,
         chunk: &Chunk,

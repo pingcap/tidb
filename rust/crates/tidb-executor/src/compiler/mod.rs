@@ -58,6 +58,12 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     >;
 
 
+    /// Go `StmtCtx.RelatedTableIDs` as the statement's planner has filled it
+    /// so far: every table, view and sequence it resolved.
+    fn statement_related_table_ids(&self) -> Vec<i64> {
+        Vec::new()
+    }
+
     /// Holds an autocommit `EXPLAIN ANALYZE` write's rendering until the
     /// statement committed (Go `runStmt`'s `IsExplainAnalyzeDML` commit
     /// before the `ExplainExec` record set renders).

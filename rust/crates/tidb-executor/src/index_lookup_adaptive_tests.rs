@@ -216,7 +216,7 @@ fn test_adaptive_limit_pending_handles() {
     for i in 0..5 {
         pending_handles_mem_usage += worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
     }
-    worker.consume_pending_handles_memory(pending_handles_mem_usage);
+    worker.consume_pending_handles_memory(pending_handles_mem_usage).unwrap();
     assert_eq!(handles.len(), 2);
     assert_eq!(worker.pending_handles.len(), 3);
     assert!(worker.mem_tracker.bytes_consumed() > 0);
@@ -235,7 +235,7 @@ fn test_adaptive_limit_pending_handles() {
     for i in 0..4 {
         pending_handles_mem_usage += worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
     }
-    worker.consume_pending_handles_memory(pending_handles_mem_usage);
+    worker.consume_pending_handles_memory(pending_handles_mem_usage).unwrap();
     assert_eq!(worker.pending_handles.len(), 2);
     assert!(worker.mem_tracker.bytes_consumed() > 0);
     worker.release_pending_handles();

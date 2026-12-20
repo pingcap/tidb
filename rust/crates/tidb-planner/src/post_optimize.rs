@@ -115,10 +115,6 @@ pub fn eliminate_union_scan_and_lock(plan: PhysicalPlan, lock_eligible: bool) ->
     remove_locks(remove_union_scans(plan))
 }
 
-/// Go `eliminatePhysicalProjection`, the first physical post-optimization
-/// pass. It removes only strict identity projections; computed expressions,
-/// reordered columns, `CalculateNoDelay`, and schema-width changes remain.
-#[must_use]
 /// Go `avoidColumnEvaluatorForProjBelowUnion` (`optimizer.go`, run by
 /// `postOptimize` after `eliminateUnionScanAndLock`): a Projection directly
 /// under a UnionAll evaluates its column expressions cell by cell
@@ -168,6 +164,10 @@ pub fn merge_continuous_selections(plan: &mut PhysicalPlan) {
     }
 }
 
+/// Go `eliminatePhysicalProjection`, the first physical post-optimization
+/// pass. It removes only strict identity projections; computed expressions,
+/// reordered columns, `CalculateNoDelay`, and schema-width changes remain.
+#[must_use]
 pub fn eliminate_physical_projection(plan: PhysicalPlan) -> PhysicalPlan {
     eliminate_physical_projection_for_update(plan, &std::collections::BTreeSet::new())
 }

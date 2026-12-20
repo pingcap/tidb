@@ -44,3 +44,7 @@ version = "1.0.144"
 [features]
 default = ["std"]
 std = ["dlv-list/std"]
+
+# Upstream code: allow its warnings, as cargo caps a registry dependency's lints.
+[lints.rust]
+warnings = "allow"

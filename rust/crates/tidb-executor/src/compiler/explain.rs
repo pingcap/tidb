@@ -43,6 +43,7 @@ pub trait ExplainCompile: super::CompilerSession {
     // `explain_analyze_insert_stmt`'s own docs for which operators get a real
     // `actRows` and which print the honest `N/A` placeholder this tier uses
     // for every counter (timing, memory, disk) it does not collect at all.
+    /// Go `ExplainExec`: compiles and, for EXPLAIN ANALYZE, runs `explain`.
     fn explain_stmt(
         &mut self,
         explain: &tidb_ast::ExplainStmt,

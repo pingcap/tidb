@@ -20,7 +20,6 @@ use tidb_jemalloc as _;
 
 use std::sync::Arc;
 
-use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_session::domain::cluster_session_node::DomainTestSessions as _;
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_domain_core::node_config::{NodeConfig, NodeOptions};

@@ -50,8 +50,9 @@ pub static STMT_SUMMARY_BY_DIGEST_MAP: LazyLock<StmtSummaryByDigestMap> =
 
 /// Go `StmtDigestKey`: the key for `stmtSummaryByDigestMap.summaryMap`.
 ///
-/// Go's `StmtDigestKeyPool` (`sync.Pool`) is dropped; keys are allocated per
-/// call.
+/// Go's `StmtDigestKeyPool` (`sync.Pool`) is one key buffer per thread
+/// ([`StmtSummaryByDigestMap::add_statement`]): a statement builds its key
+/// there, and the map copies it only when it inserts.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StmtDigestKey {
     /// Go `StmtDigestKey.hash`: the hash value of this object.
@@ -1251,6 +1252,12 @@ impl StmtSummaryByDigestElement {
 pub struct StmtSummaryByDigest {
     /// Go `initialized`.
     pub initialized: bool,
+    /// This digest's place in the map's LRU order: the map's access clock at
+    /// its latest hit under the shared lock (see
+    /// [`StmtSummaryByDigestMap::exclusive`]).
+    lru_stamp: u64,
+    /// Whether a hit since the last promotion queued this digest.
+    lru_queued: bool,
     /// Go `cumulative`.
     pub cumulative: StmtSummaryStats,
     /// Go `history`: each element is a summary in one interval.
@@ -1350,49 +1357,43 @@ impl StmtSummaryByDigest {
         }
         self.cumulative.add(sei, warning_count, affected_rows);
 
-        let mut ss_element = None;
-        let mut is_element_new = true;
+        // The last element is locked once: it takes this statement when its
+        // interval is current, and expires to the history otherwise. Go adds
+        // to a current element after the history trim, outside `ssbd`'s lock;
+        // the trim never removes the last element, and the map's lock is held
+        // throughout, so the order is not observable.
         if let Some(last_element) = self.history.back() {
-            if last_element.lock().unwrap().begin_time >= begin_time {
-                ss_element = Some(Arc::clone(last_element));
-                is_element_new = false;
-            } else {
-                // The last element expires to the history.
-                last_element.lock().unwrap().on_expire(interval_seconds);
-            }
-        }
-        if is_element_new {
-            // If the element is new created, `ssElement.add(sei)` should be
-            // done inside the lock of `ssbd`.
-            let Some(element) = StmtSummaryByDigestElement::new(
-                sei,
-                begin_time,
-                interval_seconds,
-                warning_count,
-                affected_rows,
-            ) else {
+            let mut last = last_element.lock().unwrap();
+            if last.begin_time >= begin_time {
+                last.add(sei, interval_seconds, warning_count, affected_rows);
+                drop(last);
+                self.trim_history(history_size);
                 return;
-            };
-            let element = Arc::new(Mutex::new(element));
-            self.history.push_back(Arc::clone(&element));
-            ss_element = Some(element);
+            }
+            // The last element expires to the history.
+            last.on_expire(interval_seconds);
         }
+        // If the element is new created, `ssElement.add(sei)` should be
+        // done inside the lock of `ssbd`.
+        let Some(element) = StmtSummaryByDigestElement::new(
+            sei,
+            begin_time,
+            interval_seconds,
+            warning_count,
+            affected_rows,
+        ) else {
+            return;
+        };
+        self.history.push_back(Arc::new(Mutex::new(element)));
+        self.trim_history(history_size);
+    }
 
-        // `historySize` might be modified anytime, so check expiration every
-        // time. Even if history is set to 0, the current summary is still
-        // needed.
+    /// `historySize` might be modified anytime, so check expiration every
+    /// time. Even if history is set to 0, the current summary is still
+    /// needed.
+    fn trim_history(&mut self, history_size: usize) {
         while self.history.len() > history_size && self.history.len() > 1 {
             self.history.pop_front();
-        }
-
-        // Lock a single entry, not the whole `ssbd`.
-        if !is_element_new {
-            if let Some(element) = ss_element {
-                element
-                    .lock()
-                    .unwrap()
-                    .add(sei, interval_seconds, warning_count, affected_rows);
-            }
         }
     }
 
@@ -1411,19 +1412,16 @@ impl StmtSummaryByDigest {
         let Some(last_element) = self.history.back() else {
             return false;
         };
-        let element = {
-            let guard = last_element.lock().unwrap();
-            if guard.begin_time < begin_time {
-                return false;
-            }
-            Arc::clone(last_element)
-        };
+        // The current element is locked once (see `add`).
+        let mut element = last_element.lock().unwrap();
+        if element.begin_time < begin_time {
+            return false;
+        }
+        element.add_fast(fast, interval_seconds);
+        drop(element);
         self.is_internal = self.is_internal && fast.is_internal;
         self.cumulative.add_fast(fast);
-        while self.history.len() > history_size && self.history.len() > 1 {
-            self.history.pop_front();
-        }
-        element.lock().unwrap().add_fast(fast, interval_seconds);
+        self.trim_history(history_size);
         true
     }
 
@@ -1514,6 +1512,13 @@ struct MapInner {
     begin_time_for_cur_interval: i64,
 }
 
+thread_local! {
+    /// Go `StmtDigestKeyPool`: one digest-key buffer per thread, taken out
+    /// of the cell for an add and put back after it (never borrowed across
+    /// the add, which can park its goroutine).
+    static DIGEST_KEY_POOL: std::cell::Cell<StmtDigestKey> = std::cell::Cell::new(StmtDigestKey::new());
+}
+
 /// Go `stmtSummaryByDigestMap`: an LRU cache that stores statement summaries.
 pub struct StmtSummaryByDigestMap {
     inner: RwLock<MapInner>,
@@ -1539,6 +1544,12 @@ pub struct StmtSummaryByDigestMap {
     /// Go `currentWindowEvictedCount`: counts LRU evictions observed in the
     /// current interval.
     current_window_evicted_count: Arc<AtomicI64>,
+
+    /// Hits on existing digests made under the shared lock, each digest once,
+    /// promoted in the LRU by [`Self::exclusive`] in access order.
+    touched: Mutex<Vec<(StmtDigestKey, Arc<Mutex<StmtSummaryByDigest>>)>>,
+    /// Orders those hits: a digest's `lru_stamp` is this clock at its latest.
+    access_clock: AtomicU64,
 
     metrics: Box<dyn WindowMetricsSink>,
 }
@@ -1611,6 +1622,8 @@ impl StmtSummaryByDigestMap {
             other,
             other_evicted: None,
             current_window_evicted_count: evicted_count,
+            touched: Mutex::new(Vec::new()),
+            access_clock: AtomicU64::new(0),
             metrics,
         }
     }
@@ -1633,11 +1646,66 @@ impl StmtSummaryByDigestMap {
             history_size = self.history_size();
         }
 
-        let mut key = StmtDigestKey::new();
+        // Go `StmtDigestKeyPool`: the key is built in a buffer kept per
+        // thread (no allocation once it has grown to fit) and copied only on
+        // insert. The buffer is taken out for the add and put back after:
+        // the add can park its goroutine on the map's lock, and another
+        // goroutine on this thread then takes a buffer of its own rather
+        // than one still in use.
+        let mut key = DIGEST_KEY_POOL.take();
+        self.add_statement_with_key(sei, now, interval_seconds, history_size, &mut key);
+        DIGEST_KEY_POOL.set(key);
+    }
+
+    fn add_statement_with_key(
+        &self,
+        sei: &StmtExecInfo,
+        now: i64,
+        interval_seconds: i64,
+        history_size: usize,
+        key: &mut StmtDigestKey,
+    ) {
+        // A statement of an existing digest in the current interval holds the
+        // map shared (see `exclusive`): its digest's mutex orders it with the
+        // digest's other statements, and the LRU promotion is recorded for
+        // the next exclusive holder. Inserts and the interval rollover stay
+        // exclusive.
+        {
+            let inner = self.inner.read().unwrap();
+            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                sei.user.as_ref()
+            } else {
+                ""
+            };
+            key.init(
+                &sei.schema_name,
+                &sei.digest,
+                &sei.prev_sql_digest,
+                &sei.plan_digest,
+                &sei.resource_group_name,
+                user_for_key,
+            );
+            key.append_keyspace(&sei.keyspace_name);
+            if !self.enabled() || (sei.is_internal && !self.enabled_internal()) {
+                return;
+            }
+            let begin_time = inner.begin_time_for_cur_interval;
+            if begin_time + interval_seconds > now {
+                if let Some(summary) = inner.summary_map.peek(&*key) {
+                    let mut digest = summary.lock().unwrap();
+                    if digest.initialized {
+                        digest.is_internal = digest.is_internal && sei.is_internal;
+                    }
+                    digest.add(sei, begin_time, interval_seconds, history_size);
+                    self.touch(key, summary, &mut digest);
+                    return;
+                }
+            }
+        }
 
         // Using a global lock here instead of fine-grained locks because the
         // critical sections are very short and layered locks contended badly.
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.exclusive();
 
         // Decide userForKey under the lock so SetGroupByUser's flag flip +
         // Clear is atomic w.r.t. AddStatement; otherwise a post-clear insert
@@ -1675,28 +1743,29 @@ impl StmtSummaryByDigestMap {
         }
 
         let begin_time = inner.begin_time_for_cur_interval;
-        let summary = match inner.summary_map.get(&key) {
-            Some(value) => Arc::clone(value),
-            None => {
-                // Lazy initialize it to release ssMap.mutex ASAP.
-                let summary = Arc::new(Mutex::new(StmtSummaryByDigest {
-                    // Go initializes `isInternal` from the first statement;
-                    // subsequent statements narrow it with logical AND.
-                    is_internal: sei.is_internal,
-                    ..StmtSummaryByDigest::default()
-                }));
-                inner.summary_map.put(key, Arc::clone(&summary));
-                summary
-            }
-        };
-        {
+        let inner = &mut *inner;
+        if let Some(summary) = inner.summary_map.get(&*key) {
+            // The map's lock is held throughout: the entry is borrowed, not
+            // cloned (its count is a cache line every thread writes).
             let mut summary = summary.lock().unwrap();
             if summary.initialized {
                 summary.is_internal = summary.is_internal && sei.is_internal;
             }
             summary.add(sei, begin_time, interval_seconds, history_size);
+            drop(summary);
+            self.update_metrics_locked(inner);
+            return;
         }
-        self.update_metrics_locked(&inner);
+        // Lazy initialize it to release ssMap.mutex ASAP. Go initializes
+        // `isInternal` from the first statement; later statements narrow it
+        // with logical AND.
+        let summary = Arc::new(Mutex::new(StmtSummaryByDigest {
+            is_internal: sei.is_internal,
+            ..StmtSummaryByDigest::default()
+        }));
+        inner.summary_map.put(key.clone(), Arc::clone(&summary));
+        summary.lock().unwrap().add(sei, begin_time, interval_seconds, history_size);
+        self.update_metrics_locked(inner);
     }
 
     /// [`Self::add_statement`] from a borrowed payload: an existing digest
@@ -1726,15 +1795,44 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        // Goroutine-local: the borrow below spans the map's lock, whose wait
-        // runs another goroutine of this worker.
-        tidb_goruntime::goroutine_local! {
-            static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
-                std::cell::RefCell::new(StmtDigestKey::new());
-        }
-        let updated = REUSABLE_DIGEST_KEY.with(|cell| {
-            let mut key = cell.borrow_mut();
-            let mut inner = self.inner.write().unwrap();
+        // The pooled key buffer, taken out for the add (see `add_statement`).
+        let mut pooled = DIGEST_KEY_POOL.take();
+        let updated = (|| {
+            let key = &mut pooled;
+            // A hit on an existing digest in the current interval holds the
+            // map shared (see `exclusive`). It leaves the window metrics as
+            // they are: a hit changes neither the map's size nor the evicted
+            // count, which Go's `updateMetricsLocked` sets again.
+            {
+                let inner = self.inner.read().unwrap();
+                let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+                    fast.user
+                } else {
+                    ""
+                };
+                key.init(
+                    fast.schema_name,
+                    fast.digest,
+                    fast.prev_sql_digest,
+                    fast.plan_digest,
+                    fast.resource_group_name,
+                    user_for_key,
+                );
+                if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+                    return true;
+                }
+                let begin_time = inner.begin_time_for_cur_interval;
+                if begin_time + interval_seconds > now {
+                    if let Some(summary) = inner.summary_map.peek(&*key) {
+                        let mut digest = summary.lock().unwrap();
+                        if digest.try_add_fast(fast, begin_time, interval_seconds, history_size) {
+                            self.touch(&key, summary, &mut digest);
+                            return true;
+                        }
+                    }
+                }
+            }
+            let mut inner = self.exclusive();
             let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
                 fast.user
             } else {
@@ -1768,7 +1866,8 @@ impl StmtSummaryByDigestMap {
             }
             self.update_metrics_locked(&inner);
             true
-        });
+        })();
+        DIGEST_KEY_POOL.set(pooled);
         if !updated {
             self.add_statement(&build_full());
         }
@@ -1776,7 +1875,7 @@ impl StmtSummaryByDigestMap {
 
     /// Go `(*stmtSummaryByDigestMap).Clear`: removes all statement summaries.
     pub fn clear(&self) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.exclusive();
         self.clear_locked(&mut inner);
     }
 
@@ -1792,7 +1891,7 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).clearInternal`: removes all statement
     /// summaries which are internal summaries.
     pub fn clear_internal(&self) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.exclusive();
         // Snapshot keys and values without calling `get`: Go's `Peek` keeps
         // the LRU order unchanged while the record mutex protects
         // `isInternal` from concurrent AddStatement updates.
@@ -1903,7 +2002,7 @@ impl StmtSummaryByDigestMap {
         // Hold the lock across the flag flip and clear so add_statement (which
         // reads the flag under the same lock) cannot insert a record with the
         // old grouping mode after the clear completes.
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.exclusive();
         if self.opt_group_by_user.load(Ordering::SeqCst) == value {
             return;
         }
@@ -1920,7 +2019,7 @@ impl StmtSummaryByDigestMap {
     pub fn set_max_stmt_count(&self, value: u32) -> Result<(), InvalidCapacity> {
         self.opt_max_stmt_count.store(value, Ordering::SeqCst);
 
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.exclusive();
         let result = inner.summary_map.set_capacity(value as usize);
         self.update_metrics_locked(&inner);
         result
@@ -1929,6 +2028,56 @@ impl StmtSummaryByDigestMap {
     /// Go `(*stmtSummaryByDigestMap).maxStmtCount`.
     pub fn max_stmt_count(&self) -> usize {
         self.opt_max_stmt_count.load(Ordering::SeqCst) as usize
+    }
+
+    /// Go's `ssMap.Lock()`: the map exclusively, its LRU order brought up to
+    /// date first.
+    ///
+    /// Go holds one mutex for every statement, a hit included, because a hit
+    /// promotes its digest in the LRU list. Here a hit on an existing digest
+    /// in the current interval holds the map's lock shared (and its digest's
+    /// mutex): it stamps the digest from `access_clock` and queues it once in
+    /// `touched`. Everything that reads or changes the order (an insert, which
+    /// may evict, a listing, a capacity change) takes this exclusive guard,
+    /// which first promotes the queued digests in stamp order. Every queued
+    /// digest was hit after the last promotion, so the order is exactly Go's:
+    /// the digests by their latest access. Inserts, the interval rollover,
+    /// `Clear` and `SetGroupByUser` stay exclusive, so they remain atomic
+    /// with respect to every add, as in Go.
+    fn exclusive(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, MapInner> {
+        let mut inner = self.inner.write().unwrap();
+        let touched = std::mem::take(&mut *self.touched.lock().unwrap());
+        if !touched.is_empty() {
+            let mut order: Vec<_> = touched
+                .into_iter()
+                .map(|(key, summary)| {
+                    let stamp = {
+                        let mut digest = summary.lock().unwrap();
+                        digest.lru_queued = false;
+                        digest.lru_stamp
+                    };
+                    (stamp, key, summary)
+                })
+                .collect();
+            order.sort_unstable_by_key(|(stamp, ..)| *stamp);
+            for (_, key, summary) in order {
+                // A digest deleted since its hit (or replaced under the same
+                // key) is not promoted.
+                if inner.summary_map.peek(&key).is_some_and(|entry| Arc::ptr_eq(entry, &summary)) {
+                    inner.summary_map.get(&key);
+                }
+            }
+        }
+        inner
+    }
+
+    /// Records a hit made under the shared lock (see [`Self::exclusive`]).
+    fn touch(&self, key: &StmtDigestKey, summary: &Arc<Mutex<StmtSummaryByDigest>>, digest: &mut StmtSummaryByDigest) {
+        digest.lru_stamp = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        if !digest.lru_queued {
+            digest.lru_queued = true;
+            self.touched.lock().unwrap().push((key.clone(), Arc::clone(summary)));
+        }
     }
 
     /// Go `(*stmtSummaryByDigestMap).updateMetricsLocked`.
@@ -1951,7 +2100,7 @@ impl StmtSummaryByDigestMap {
 
     /// Go's direct test writes to `ssMap.beginTimeForCurInterval`.
     pub fn set_begin_time_for_cur_interval(&self, value: i64) {
-        self.inner.write().unwrap().begin_time_for_cur_interval = value;
+        self.exclusive().begin_time_for_cur_interval = value;
     }
 
     /// Go's direct test reads of `ssMap.beginTimeForCurInterval`.
@@ -1967,14 +2116,12 @@ impl StmtSummaryByDigestMap {
     /// Go's `ssMap.summaryMap.Get(key)`.
     #[must_use]
     pub fn summary_map_get(&self, key: &StmtDigestKey) -> Option<Arc<Mutex<StmtSummaryByDigest>>> {
-        self.inner.write().unwrap().summary_map.get(key).cloned()
+        self.exclusive().summary_map.get(key).cloned()
     }
 
     /// Go's `ssMap.summaryMap.Values()`, in most-recently-used order.
     pub fn summary_map_values(&self) -> Vec<Arc<Mutex<StmtSummaryByDigest>>> {
-        self.inner
-            .read()
-            .unwrap()
+        self.exclusive()
             .summary_map
             .values()
             .into_iter()
@@ -2181,6 +2328,27 @@ mod fast_update_tests {
         assert!(guard.cumulative.auth_users.contains("root"));
     }
 
+    #[test]
+    fn shared_digest_lookup_distinguishes_unbound_and_named_keyspaces() {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        let mut info = crate::statement_summary::tests::generate_any_exec_info();
+        info.is_internal = false;
+        for name in ["", "alpha", "beta", "alpha"] {
+            info.keyspace_name = name.into();
+            map.add_statement(&info);
+        }
+        let inner = map.inner.read().unwrap();
+        let mut counts: Vec<_> = inner.summary_map.values().into_iter().map(|summary| {
+            let entry = summary.lock().unwrap();
+            (entry.keyspace_name.clone(), entry.cumulative.exec_count)
+        }).collect();
+        counts.sort();
+        assert_eq!(counts, [("".to_owned(), 1), ("alpha".to_owned(), 2), ("beta".to_owned(), 1)]);
+    }
+
     /// Two connections of one worker record a statement while another
     /// thread holds the map: each waits as a goroutine, so both are inside
     /// the fast path on one thread at once.
@@ -2280,5 +2448,153 @@ mod fast_update_tests {
             .collect();
         digests.sort();
         assert_eq!(digests, ["aaaa", "cccc"]);
+    }
+    fn lru_map(capacity: u32) -> StmtSummaryByDigestMap {
+        let map = StmtSummaryByDigestMap::new();
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        map.set_max_stmt_count(capacity).unwrap();
+        map
+    }
+
+    fn digest_info(digest: &str) -> StmtExecInfo<'static> {
+        let mut info = crate::statement_summary::tests::generate_any_exec_info();
+        info.digest = digest.to_owned().into();
+        info.start_time = Utc::now();
+        info
+    }
+
+    fn digests_most_recent_first(map: &StmtSummaryByDigestMap) -> Vec<String> {
+        map.summary_map_values().iter().map(|entry| entry.lock().unwrap().digest.clone()).collect()
+    }
+
+    /// Hits under the shared lock are promoted in the order they happened,
+    /// by each digest's latest hit (a digest hit twice counts at its second
+    /// hit): the listing and the eviction are Go's LRU, as if every hit had
+    /// moved its digest to the front.
+    #[test]
+    fn shared_hits_keep_go_lru_order() {
+        let map = lru_map(4);
+        let infos: Vec<_> = ["aaaa", "bbbb", "cccc", "dddd"].into_iter().map(digest_info).collect();
+        for info in &infos {
+            map.add_statement(info);
+        }
+        assert_eq!(digests_most_recent_first(&map), ["dddd", "cccc", "bbbb", "aaaa"]);
+        // Hits: c, a, d, b, c, a. Latest hits order them a, c, b, d.
+        for i in [2, 0, 3, 1, 2, 0] {
+            map.add_statement_lazy(&fast_of(&infos[i]), || panic!("the digest exists"));
+        }
+        assert_eq!(digests_most_recent_first(&map), ["aaaa", "cccc", "bbbb", "dddd"]);
+        // More hits after the listing promoted the earlier ones: d, b.
+        for i in [3, 1] {
+            map.add_statement_lazy(&fast_of(&infos[i]), || panic!("the digest exists"));
+        }
+        // A new digest evicts the least recently used one: c.
+        map.add_statement(&digest_info("eeee"));
+        assert_eq!(digests_most_recent_first(&map), ["eeee", "bbbb", "dddd", "aaaa"]);
+        // A digest cleared after its hit is not promoted back (nor kept).
+        map.add_statement_lazy(&fast_of(&infos[0]), || panic!("the digest exists"));
+        map.clear();
+        assert!(digests_most_recent_first(&map).is_empty());
+    }
+
+    /// The full add (the one the executor calls) takes the shared hit path
+    /// too: hits keep Go's LRU order and every statement is counted.
+    #[test]
+    fn full_adds_on_existing_digests_keep_go_lru_order_and_counts() {
+        let map = lru_map(4);
+        let infos: Vec<_> = ["aaaa", "bbbb", "cccc", "dddd"].into_iter().map(digest_info).collect();
+        for info in &infos {
+            map.add_statement(info);
+        }
+        for i in [2, 0, 3, 1, 2, 0] {
+            map.add_statement(&infos[i]);
+        }
+        assert_eq!(digests_most_recent_first(&map), ["aaaa", "cccc", "bbbb", "dddd"]);
+        map.add_statement(&digest_info("eeee"));
+        assert_eq!(digests_most_recent_first(&map), ["eeee", "aaaa", "cccc", "bbbb"]);
+
+        let map = std::sync::Arc::new(lru_map(16));
+        let infos: std::sync::Arc<Vec<_>> = std::sync::Arc::new((0..4).map(|i| digest_info(&format!("d-{i}"))).collect());
+        for info in infos.iter() {
+            map.add_statement(info);
+        }
+        std::thread::scope(|scope| {
+            for thread in 0..16 {
+                let (map, infos) = (&map, &infos);
+                scope.spawn(move || {
+                    for i in 0..500 {
+                        map.add_statement(&infos[(thread + i) % infos.len()]);
+                    }
+                });
+            }
+        });
+        for entry in map.summary_map_values() {
+            let digest = entry.lock().unwrap();
+            assert_eq!(digest.cumulative.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+        }
+    }
+
+    /// Statements run as goroutines, many on one worker thread: one that
+    /// parks while it waits for the map's lock lets another on the same
+    /// thread add its own statement. Their digest keys must not share a
+    /// per-thread buffer held across that wait (it panicked with "RefCell
+    /// already borrowed" on every connection under load).
+    #[test]
+    fn goroutines_that_park_inside_an_add_keep_their_own_keys() {
+        let map = std::sync::Arc::new(lru_map(64));
+        let infos: std::sync::Arc<Vec<_>> = std::sync::Arc::new((0..4).map(|i| digest_info(&format!("hot-{i}"))).collect());
+        for info in infos.iter() {
+            map.add_statement(info);
+        }
+        let handles: Vec<_> = (0..64)
+            .map(|goroutine| {
+                let (map, infos) = (std::sync::Arc::clone(&map), std::sync::Arc::clone(&infos));
+                tidb_goruntime::proc::go(256 << 10, move || {
+                    for i in 0..200 {
+                        map.add_statement_lazy(&fast_of(&infos[(goroutine + i) % infos.len()]), || unreachable!());
+                        if i % 8 == 0 {
+                            // An insert takes the map exclusively: the others park.
+                            map.add_statement(&digest_info(&format!("cold-{goroutine}-{i}")));
+                        }
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("no goroutine panicked");
+        }
+    }
+
+    /// Hits from many threads at once, on a few digests, under the shared
+    /// lock: every statement is counted, in the digest's cumulative stats and
+    /// in its current element.
+    #[test]
+    fn concurrent_shared_hits_count_every_statement() {
+        let map = lru_map(16);
+        let infos: Vec<_> = (0..4).map(|i| digest_info(&format!("digest-{i}"))).collect();
+        for info in &infos {
+            map.add_statement(info);
+        }
+        std::thread::scope(|scope| {
+            for thread in 0..16 {
+                let (map, infos) = (&map, &infos);
+                scope.spawn(move || {
+                    for i in 0..500 {
+                        let info = &infos[(thread + i) % infos.len()];
+                        map.add_statement_lazy(&fast_of(info), || panic!("the digest exists"));
+                    }
+                });
+            }
+        });
+        for entry in map.summary_map_values() {
+            let digest = entry.lock().unwrap();
+            assert_eq!(digest.cumulative.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+            let element = digest.history.back().unwrap().lock().unwrap();
+            assert_eq!(element.stats.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+        }
     }
 }

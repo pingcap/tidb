@@ -52,6 +52,7 @@ impl InfoCache {
     pub fn len(&self) -> usize {
         self.cache.len()
     }
+    /// Whether no version is cached.
     pub fn is_empty(&self) -> bool {
         self.cache.is_empty()
     }
@@ -179,12 +180,15 @@ impl InfoCache {
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Arc<SessionExtendedInfoSchema>> {
         self.cache.iter_mut().map(|v| &mut v.infoschema)
     }
+    /// The cached schema versions.
     pub fn keys(&self) -> impl Iterator<Item = &i64> {
         self.cache.iter().map(|item| &item.version)
     }
+    /// Whether `version` is cached.
     pub fn contains_key(&self, version: &i64) -> bool {
         self.position(*version).is_ok()
     }
+    /// The cached schema of `version`.
     pub fn get(&self, version: &i64) -> Option<&Arc<SessionExtendedInfoSchema>> {
         self.position(*version)
             .ok()

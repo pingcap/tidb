@@ -49,6 +49,10 @@ impl Executor for TableDualExec {
         Ok(())
     }
 
+    fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         if self.num_returned >= self.num_dual_rows {

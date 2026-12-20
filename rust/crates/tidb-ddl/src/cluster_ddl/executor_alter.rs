@@ -29,7 +29,6 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             default_schema,
             context,
             reorg_store,
-            has_null,
         ),
         tidb_ast::AlterTableAction::AddForeignKey(definition) => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
@@ -317,12 +316,11 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     tiflash_stores,
                 );
             }
-            let ignored = match option {
-                tidb_ast::TableOption::Engine(_) => Some("ENGINE"),
-                tidb_ast::TableOption::RowFormat(_) => Some("ROW_FORMAT"),
-                _ => None,
-            };
-            if let Some(option) = ignored {
+            // Go `TableOptionEngine` / `TableOptionRowFormat`: accepted, no job.
+            if matches!(
+                option,
+                tidb_ast::TableOption::Engine(_) | tidb_ast::TableOption::RowFormat(_)
+            ) {
                 let (schema, table) = split_name(&alter.name, default_schema, "table")?;
                 return alter_table_no_job(catalog, &schema, &table, None);
             }
@@ -717,7 +715,6 @@ fn build_alter_table_spec<S: MetaSnapshot>(
         ) => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             partition::drop_table_partition_job(
-                snapshot,
                 catalog,
                 &schema,
                 &table,
@@ -748,7 +745,6 @@ fn build_alter_table_spec<S: MetaSnapshot>(
         ) => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             partition::truncate_table_partition_job(
-                snapshot,
                 catalog,
                 &schema,
                 &table,
@@ -927,7 +923,6 @@ fn create_index_from_constraint<S: MetaSnapshot>(
     default_schema: &str,
     context: &DdlContext,
     reorg_store: crate::reorg_util::ReorgStore<'_>,
-    has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     // go's `ADD PRIMARY KEY` is a unique index named PRIMARY whose columns
     // gain NOT NULL+PRI — the same shape a CREATE TABLE PK carries

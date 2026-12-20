@@ -79,17 +79,15 @@ pub(crate) fn stored_column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMet
 
 /// [`ColumnDefaultMeta`] of one stored column.
 pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnDefaultMeta {
+    // One read of the shared ColumnInfo for all its fields, not one each.
+    let info = column.read();
     ColumnDefaultMeta {
         default_value: column.default_value.clone(),
-        not_null: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
-        no_default_value: column
-            .read().field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
-        name: column.read().name.original().to_owned(),
-        field_type: column.read().field_type.clone(),
-        column_info_version: column.read().version,
+        not_null: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
+        no_default_value: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
+        name: info.name.original().to_owned(),
+        field_type: info.field_type.clone(),
+        column_info_version: info.version,
         generated: column.generated.is_some(),
     }
 }
@@ -110,6 +108,12 @@ impl PreparedOnUpdateNow {
         metadata: &[ColumnDefaultMeta],
         explicitly_assigned: impl IntoIterator<Item = usize>,
     ) -> Result<Self, DriverError> {
+        // Most tables have no `ON UPDATE CURRENT_TIMESTAMP` column: then
+        // nothing is collected (the common UPDATE builds no set).
+        let has_clock_column = |meta: &ColumnDefaultMeta| meta.field_type.has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW);
+        if !metadata.iter().any(has_clock_column) {
+            return Ok(Self { columns: Vec::new() });
+        }
         let assigned: std::collections::BTreeSet<usize> = explicitly_assigned.into_iter().collect();
         let mut columns = Vec::new();
         for (offset, meta) in metadata.iter().enumerate() {

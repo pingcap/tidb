@@ -59,6 +59,7 @@ mod tests {
                 read_req_type: ReadReqType::Cop,
                 plan_part_info: None,
                 table_scan_and_partition_infos: Vec::new(),
+                exec_memo: Default::default(),
             }))
         };
         let tikv = reader(StoreType::TiKv);

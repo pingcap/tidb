@@ -76,12 +76,17 @@ pub fn lazy_channel(
     endpoint: tonic::transport::Endpoint,
     options: &super::opt::Options,
 ) -> Channel {
-    options
+    let endpoint = options
         .grpc_dial_options
         .iter()
         .fold(endpoint, |endpoint, configure| configure(endpoint))
-        .executor(super::home::Executor::current())
-        .connect_lazy()
+        .executor(super::home::Executor::current());
+    // On an embedder's sockets when it supplies them: the connection then
+    // lives on the threads that run the PD client's goroutines.
+    match crate::go::transport::dial() {
+        Some(dial) => endpoint.connect_with_connector_lazy(dial),
+        None => endpoint.connect_lazy(),
+    }
 }
 
 /// Cached connections belong to discovery and are shared by all PD consumers.
@@ -138,7 +143,7 @@ impl ChannelCache {
                 return Ok(channel.clone());
             }
         }
-        let candidate = tokio::time::timeout(Duration::from_secs(3), connect())
+        let candidate = crate::go::transport::timeout(Duration::from_secs(3), connect())
             .await
             .map_err(|_| Status::deadline_exceeded("PD channel dial timed out"))??;
         // Recheck close and concurrent publication after dialing.

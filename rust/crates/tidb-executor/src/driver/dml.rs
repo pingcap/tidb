@@ -868,7 +868,7 @@ fn run_insert_rows(
         };
         Some(
             tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
+                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
                     &insert.partitions)
                 .map_err(|partition| {
                     DriverError::from(
@@ -2164,7 +2164,7 @@ struct CollectInsertSnapshotStats<'a> {
 
 impl<'a> CollectInsertSnapshotStats<'a> {
     fn install(ctx: &'a crate::StmtContext, stats: &InsertRuntimeStat) -> Self {
-        crate::statement_store(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+        crate::statement_store_ref(ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
             runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
             ..ctx.snapshot_read_options(0.0)
         });
@@ -2174,7 +2174,7 @@ impl<'a> CollectInsertSnapshotStats<'a> {
 
 impl Drop for CollectInsertSnapshotStats<'_> {
     fn drop(&mut self) {
-        crate::statement_store(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+        crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
     }
 }
 
@@ -2309,7 +2309,7 @@ impl<'a> CollectUpdateStats<'a> {
     /// snapshot RPCs into the update's stats.
     pub(crate) fn before_write(&self) {
         if let Some(stats) = self.stats {
-            crate::statement_store(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
+            crate::statement_store_ref(self.ctx).set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
                 runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
                 ..self.ctx.snapshot_read_options(0.0)
             });
@@ -2321,7 +2321,7 @@ impl Drop for CollectUpdateStats<'_> {
     fn drop(&mut self) {
         if self.stats.is_some() {
             self.ctx.set_allocator_runtime_stats(None);
-            crate::statement_store(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+            crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
         }
     }
 }
@@ -2400,8 +2400,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
         return Ok(None);
     };
     let (mlog_id, partitioned, table_name, table_id) = {
-        let shared = kv.meta();
-        let meta = shared.read();
+        let meta = kv.read_meta();
         (
             meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
             meta.get_partition_info().is_some(),
@@ -2427,6 +2426,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
         .map_err(kv_write_error)
 }
 
+/// The driver error a table write's error reports.
 pub fn kv_write_error(error: tidb_table::tables::KvTableError) -> DriverError {
     match error {
         tidb_table::tables::KvTableError::Storage(error) => error.into(),
@@ -2774,6 +2774,8 @@ pub fn compile_update_plan(
     Ok(physical)
 }
 
+/// Runs an UPDATE through its already optimized physical plan (Go
+/// `UpdateExec`).
 pub fn run_update_stmt_with_physical(
     update: &tidb_ast::UpdateStmt,
     catalog: &mut SessionExtendedInfoSchema,
@@ -3077,7 +3079,7 @@ fn run_update_with_physical(
         return Err(DriverError::from(
             tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
                 (table_ref.partitions[0].clone()).into(),
-                name.clone().into(),
+                name.to_owned().into(),
             ]),
         ));
     }
@@ -3085,7 +3087,7 @@ fn run_update_with_physical(
         TableEntry::View(_) => {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                    .gen_with_stack_by_args(&[(name.clone()).into(), "UPDATE".into()]),
+                    .gen_with_stack_by_args(&[name.to_owned().into(), "UPDATE".into()]),
             ))
         }
         TableEntry::Sequence(_) => {
@@ -3108,20 +3110,15 @@ fn run_update_with_physical(
 
     // Go `buildUpdateLists` resolved every SET item at plan time: the planner's
     // assignments name the target column of each expression.
-    let assignments: Vec<(usize, usize)> = multi_layout
-        .1
-        .iter()
-        .map(|assign| (assign.expr, assign.column))
-        .collect();
     // Go builds every ordered-list expression in the planner
     // (`buildUpdateLists`, or the fast plan's `buildOrderedList`).
-    let mut set_exprs = Vec::with_capacity(assignments.len());
-    for (assignment_index, offset) in &assignments {
+    let mut set_exprs = Vec::with_capacity(multi_layout.1.len());
+    for assign in multi_layout.1 {
         let planned = planned_update_expressions
-            .and_then(|expressions| expressions.get(*assignment_index))
+            .and_then(|expressions| expressions.get(assign.expr))
             .and_then(Option::as_ref)
             .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
-        set_exprs.push((*offset, planned.clone()));
+        set_exprs.push((assign.column, planned.clone()));
     }
     let on_update_now =
         PreparedOnUpdateNow::new(&stored_meta, set_exprs.iter().map(|(offset, _)| *offset))?;
@@ -3143,8 +3140,10 @@ fn run_update_with_physical(
         })
     {
         for (offset, expression) in &mut set_exprs {
+            // The copy taken from the plan above is the one cast.
+            let planned = std::mem::replace(expression, tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new_null()));
             *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
-                expression.clone(),
+                planned,
                 &assignment_type(*offset),
                 ctx,
             )
@@ -3159,21 +3158,21 @@ fn run_update_with_physical(
                     tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
                         &[
                             (table_ref.partitions[0].clone()).into(),
-                            name.clone().into(),
+                            name.to_owned().into(),
                         ],
                     ),
                 ));
             };
             Some(
                 tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
+                    &kv.read_meta().get_partition_info().expect("partitioned").read(),
                     &table_ref.partitions)
                     .map_err(|partition| {
                         DriverError::from(
                             tidb_table::table_errors::ERR_UNKNOWN_PARTITION
                                 .gen_with_stack_by_args(&[
                                     partition.into(),
-                                    name.clone().into(),
+                                    name.to_owned().into(),
                                 ]),
                         )
                     })?,
@@ -3193,7 +3192,7 @@ fn run_update_with_physical(
     // Go `buildUpdate`'s `wrapTableWithMLogIfExists`.
     let mlogs = MLogTables::wrap(
         catalog,
-        [(database.as_str(), name.as_str())],
+        [(database, name)],
         tidb_table::tables::mview_log::MLogSourceStmt::Update,
     )?;
     let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
@@ -3612,7 +3611,7 @@ pub fn compile_delete_plan(
             }
             // Go master `buildDelete`: after the view and sequence refusals.
             Some(TableEntry::Kv(kv)) => {
-                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.meta().read(), &name, "DELETE")
+                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.read_meta(), &name, "DELETE")
                     .map_err(super::planner_error_to_driver)?;
             }
             _ => {}
@@ -3642,6 +3641,8 @@ pub fn compile_delete_plan(
     Ok(physical)
 }
 
+/// Runs a DELETE through its already optimized physical plan (Go
+/// `DeleteExec`).
 pub fn run_delete_stmt_with_physical(
     delete: &tidb_ast::DeleteStmt,
     catalog: &mut SessionExtendedInfoSchema,
@@ -3730,7 +3731,7 @@ fn run_delete_with_physical(
         return Err(DriverError::from(
             tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
                 (table_ref.partitions[0].clone()).into(),
-                name.clone().into(),
+                name.to_owned().into(),
             ]),
         ));
     }
@@ -3747,7 +3748,7 @@ fn run_delete_with_physical(
     // Go `buildDelete`'s `wrapTableWithMLogIfExists`.
     let mlogs = MLogTables::wrap(
         catalog,
-        [(database.as_str(), name.as_str())],
+        [(database, name)],
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = DeleteRecords::new(&fk).with_mlogs(&mlogs);
@@ -3993,7 +3994,7 @@ pub(crate) fn record_write_cpu_work_in(
     rows: u64,
 ) {
     if let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) {
-        dml.record_write_cpu_work(&table.meta().read(), usize::try_from(rows).unwrap_or(usize::MAX));
+        dml.record_write_cpu_work(&table.read_meta(), usize::try_from(rows).unwrap_or(usize::MAX));
     }
 }
 

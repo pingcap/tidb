@@ -27,12 +27,16 @@ pub enum StatementExecution<'a, S: RecordSetSession> {
 }
 
 
+/// A statement's execution before its session takes it up.
 pub enum PendingExecution {
+    /// A query whose rows are still to be read.
     Query(PendingQuery),
+    /// A statement that executed completely.
     Complete(StmtOutput),
 }
 
 impl PendingExecution {
+    /// Reads the execution to its output on `session`.
     pub fn collect<S: RecordSetSession>(self, session: &mut S) -> Result<StmtOutput, DriverError> {
         match self {
             Self::Complete(output) => Ok(output),
@@ -41,11 +45,15 @@ impl PendingExecution {
     }
 }
 
+/// How a query's one-statement transaction ends once its rows are read.
 #[derive(Default)]
 pub enum QueryTransactionEnd {
+    /// Nothing to end.
     #[default]
     None,
+    /// Discard the statement's stale-read transaction.
     StaleRead,
+    /// Clear the statement's snapshot read.
     SnapshotRead,
 }
 
@@ -61,9 +69,11 @@ impl QueryTransactionEnd {
     }
 }
 
+/// An opened query and the statement context its rows read under.
 pub struct PendingQuery {
     record_set: RecordSet,
     context: StmtContext,
+    /// How the query's transaction ends.
     pub transaction_end: QueryTransactionEnd,
     /// Go `ExecStmt.startExecute`: the moment the executor was opened; the
     /// run-duration observation at Finish/Close measures to here.
@@ -71,6 +81,7 @@ pub struct PendingQuery {
 }
 
 impl PendingQuery {
+    /// A query over `record_set` under `context`, opened now.
     pub fn new(record_set: RecordSet, context: StmtContext) -> Self {
         Self {
             record_set,
@@ -139,6 +150,7 @@ pub struct StatementRecordSet {
 }
 
 impl StatementRecordSet {
+    /// A record set over `query`.
     pub fn new(query: PendingQuery) -> Self {
         Self {
             query,

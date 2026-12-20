@@ -343,7 +343,6 @@ use tidb_charset::Collation;
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_stats::histogram::Histogram;
 
     fn counted(

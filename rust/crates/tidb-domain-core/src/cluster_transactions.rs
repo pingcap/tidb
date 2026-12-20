@@ -185,6 +185,8 @@ pub trait ClusterTransactions: Send + Sync {
         let timestamp = self.fresh_timestamp();
         Box::new(move || timestamp)
     }
+    /// Go `kv.Storage.GetOracle().GetExternalTimestamp`; unavailable without a
+    /// store.
     fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
         Err("external timestamp is unavailable from this storage owner".into())
     }
@@ -717,6 +719,7 @@ pub struct StatementReadTs {
 }
 
 impl StatementReadTs {
+    /// A statement read TS drawn from `current_tso`.
     pub fn new(current_tso: tidb_exprctx::CurrentTso) -> Self {
         Self {
             value: Arc::default(),
@@ -744,6 +747,7 @@ impl StatementReadTs {
         }
     }
 
+    /// Reports the read TS to the process `observer` as it is taken.
     pub fn with_observer(
         mut self,
         observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
@@ -793,7 +797,7 @@ where
     /// so every statement used to clone the whole opener for its group. A
     /// session's group rarely changes, so the stamped clone is kept and
     /// shared. Bounded by the number of distinct groups this node serves.
-    group_openers: Arc<Mutex<Vec<GroupOpener<S>>>>,
+    group_openers: Arc<arc_swap::ArcSwap<Vec<GroupOpener<S>>>>,
 }
 
 /// One resource group's stamped opener; see `RealClusterTransactions::group_openers`.
@@ -825,7 +829,7 @@ where
         Self {
             opener: Arc::new(opener),
             timeout,
-            group_openers: Arc::new(Mutex::new(Vec::new())),
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
         }
     }
 
@@ -833,15 +837,16 @@ where
         &self,
         resource_group: &str,
     ) -> Arc<TikvStorage<S>> {
-        let mut cached = self
-            .group_openers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, opener)) = cached
-            .iter()
-            .find(|(name, _)| name.as_ref() == resource_group)
-        {
-            return Arc::clone(opener);
+        // Read by every statement without a lock; a new group's opener is
+        // published copy-on-write (groups are few and long-lived).
+        let find = |cached: &[GroupOpener<S>]| {
+            cached
+                .iter()
+                .find(|(name, _)| name.as_ref() == resource_group)
+                .map(|(_, opener)| Arc::clone(opener))
+        };
+        if let Some(opener) = find(&self.group_openers.load()) {
+            return opener;
         }
         let name = Arc::<str>::from(resource_group);
         let opener = Arc::new(
@@ -850,8 +855,21 @@ where
                 .clone()
                 .with_resource_group_name(Arc::clone(&name)),
         );
-        cached.push((name, Arc::clone(&opener)));
-        opener
+        let mut published = Arc::clone(&opener);
+        self.group_openers.rcu(|cached| {
+            // A racing statement may have published this group first: every
+            // statement of the group then shares that opener.
+            if let Some(existing) = find(cached) {
+                published = existing;
+                return Arc::clone(cached);
+            }
+            published = Arc::clone(&opener);
+            let mut next = Vec::with_capacity(cached.len() + 1);
+            next.extend(cached.iter().cloned());
+            next.push((Arc::clone(&name), Arc::clone(&opener)));
+            Arc::new(next)
+        });
+        published
     }
 }
 
@@ -1589,6 +1607,7 @@ impl std::error::Error for ClusterWriteTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterWriteTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         match &self.0 {
@@ -1741,6 +1760,7 @@ impl std::error::Error for ClusterNewTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterNewTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)

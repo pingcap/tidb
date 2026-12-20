@@ -30,6 +30,8 @@ mod plan_tests;
 mod sampler_tests;
 #[cfg(test)]
 mod table_import_tests;
+// Go `findLocalDataFiles`; only the tests reach it.
+#[cfg(test)]
 mod local;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

@@ -14,33 +14,58 @@ use tidb_sqlescape::SqlArg;
 /// Go `Duration`.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Duration {
+    /// Go `Total`: all fields use Go time.Duration string format, for example "40m0s".
     pub total: String,
+    /// Go `Encode`: includes the entire SELECT, encoding and sorting pipeline for FROM SELECT
+    /// imports.
     pub encode: String,
+    /// Go `MergeSort`.
     pub merge_sort: String,
+    /// Go `Ingest`.
     pub ingest: String,
+    /// Go `CollectConflicts`.
     pub collect_conflicts: String,
+    /// Go `ResolveConflicts`.
     pub resolve_conflicts: String,
+    /// Go `PostProcess`.
     pub post_process: String,
 }
 /// Go `Info`.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Info {
+    /// Go `JobID`.
     pub job_id: i64,
+    /// Go `Keyspace`.
     pub keyspace: String,
+    /// Go `TaskID`.
     pub task_id: i64,
+    /// Go `State`.
     pub state: String,
+    /// Go `Concurrency`.
     pub concurrency: isize,
+    /// Go `MaxNodeCount`.
     pub max_node_count: isize,
+    /// Go `DistSQLScanConcurrency`.
     pub distsql_scan_concurrency: isize,
+    /// Go `IndexCount`.
     pub index_count: isize,
+    /// Go `ColumnCount`.
     pub column_count: isize,
+    /// Go `FileSize`.
     pub file_size: String,
+    /// Go `DataKVSize`.
     pub data_kv_size: String,
+    /// Go `IndexKVSize`.
     pub index_kv_size: String,
+    /// Go `PerCoreSpeed`.
     pub per_core_speed: String,
+    /// Go `OverallSpeed`.
     pub overall_speed: String,
+    /// Go `RowCount`.
     pub row_count: i64,
+    /// Go `RowLength`.
     pub row_length: i64,
+    /// Go `Duration`.
     pub duration: Duration,
 }
 

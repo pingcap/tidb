@@ -42,10 +42,6 @@ fn longlong() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
 }
 
-fn null_longlong() -> Expression {
-    Expression::Constant(crate::constant::Constant::new(Datum::Null, longlong()))
-}
-
 fn one() -> Expression {
     Expression::Constant(crate::constant::Constant::new(Datum::Int(1), longlong()))
 }

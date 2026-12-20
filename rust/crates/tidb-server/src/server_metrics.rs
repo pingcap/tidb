@@ -56,8 +56,11 @@ fn register<C: prometheus::core::Collector + Clone + 'static>(
 
 /// Go `pkg/server/metrics` disconnect bindings, as label values.
 pub mod disconnect {
+    /// Go `DisconnectNormal`.
     pub const NORMAL: &str = super::labels::OK;
+    /// Go `DisconnectByClientWithError`.
     pub const BY_CLIENT_WITH_ERROR: &str = super::labels::ERROR;
+    /// Go `DisconnectErrorUndetermined`.
     pub const UNDETERMINED: &str = "undetermined";
 }
 

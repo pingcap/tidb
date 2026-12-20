@@ -622,9 +622,8 @@ mod tests {
 
     #[test]
     fn effective_key_and_handle_redundancy_share_the_range_layout() {
-        use tidb_ast::CiString;
         use tidb_expr::{
-            constant::Constant, expression::Expression, scalar_function::ScalarFunction,
+            constant::Constant, expression::Expression,
             schema::Schema,
         };
         let mut source = source();

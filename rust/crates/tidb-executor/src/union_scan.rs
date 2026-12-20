@@ -370,6 +370,7 @@ pub struct UnionScanExec<C: Columns> {
 pub type BuildAddedRows =
     Box<dyn FnMut(&mut dyn Executor, &CompareExec) -> Result<Box<dyn MemRowsIter>, ExecError> + Send>;
 
+/// What `UnionScanExec` is built from (Go `executorBuilder.buildUnionScanFromReader`).
 pub struct UnionScanSpec<C: Columns> {
     /// Go `exec.NewBaseExecutor(sctx, v.Schema(), v.ID(), reader)`.
     pub meta: ExecutorMeta,

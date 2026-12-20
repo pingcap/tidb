@@ -33,6 +33,16 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
+    fn statement_related_table_ids(&self) -> Vec<i64> {
+        self.statement_handles
+            .stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
     fn defer_explain_analyze_render(&mut self, write: tidb_executor::AnalyzedWrite) {
         self.pending_explain_analyze = Some(write);
     }
@@ -251,9 +261,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         // miss's own build, and its `CheckTableMode` over the prepared
         // statement's tables (which also keeps `TryFastPlan` off a table not
         // in Normal mode). A catalog that cannot be read fails the build.
-        ctx.with_plan_privilege_check_any(Some(tidb_executor::table_privilege::plan_privilege_check_any(
-            self.plan_privilege_check(),
-        )))
+        ctx.with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
         .with_protected_table_mode(self.protected_table_mode(statement).unwrap_or_default())
     }
 

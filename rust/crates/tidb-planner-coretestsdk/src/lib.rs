@@ -543,15 +543,6 @@ fn source_table(table: GoShared<TableInfo>) -> SourceTable {
             )
         })
         .unwrap_or_default();
-    let handle_col_offsets = if info.pk_is_handle {
-        info.columns
-            .iter_deref()
-            .position(|column| column.read().get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0)
-            .into_iter()
-            .collect()
-    } else {
-        Vec::new()
-    };
     { let mut fixture = SourceTable {
         db_info: Some(GoShared::new(DBInfo {
             name: CiString::new("test"),

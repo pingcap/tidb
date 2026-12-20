@@ -2218,23 +2218,38 @@ mod tests {
 
 /// Go `plan_replayer_dump.go`'s archive file names.
 pub mod dump_file {
+    /// Go `PlanReplayerSQLMetaFile`: indicates sql meta path for plan replayer
     pub const PLAN_REPLAYER_SQL_META_FILE: &str = "sql_meta.toml";
+    /// Go `PlanReplayerConfigFile`: indicates config file path for plan replayer
     pub const PLAN_REPLAYER_CONFIG_FILE: &str = "config.toml";
+    /// Go `PlanReplayerMetaFile`: meta file path for plan replayer
     pub const PLAN_REPLAYER_META_FILE: &str = "meta.txt";
+    /// Go `PlanReplayerVariablesFile`: indicates for session variables file path for plan replayer
     pub const PLAN_REPLAYER_VARIABLES_FILE: &str = "variables.toml";
+    /// Go `PlanReplayerTiFlashReplicasFile`: indicates for table tiflash replica file path for plan
+    /// replayer
     pub const PLAN_REPLAYER_TIFLASH_REPLICAS_FILE: &str = "table_tiflash_replica.txt";
+    /// Go `PlanReplayerSessionBindingFile`: indicates session binding file path for plan replayer
     pub const PLAN_REPLAYER_SESSION_BINDING_FILE: &str = "session_bindings.sql";
+    /// Go `PlanReplayerGlobalBindingFile`: indicates global binding file path for plan replayer
     pub const PLAN_REPLAYER_GLOBAL_BINDING_FILE: &str = "global_bindings.sql";
+    /// Go `PlanReplayerSchemaMetaFile`: indicates the schema meta
     pub const PLAN_REPLAYER_SCHEMA_META_FILE: &str = "schema_meta.txt";
+    /// Go `PlanReplayerErrorMessageFile`: the file name for error messages
     pub const PLAN_REPLAYER_ERROR_MESSAGE_FILE: &str = "errors.txt";
 }
 
 /// Go `plan_replayer_dump.go`'s sql-meta TOML keys.
 pub mod sql_meta_key {
+    /// The statement's start TS.
     pub const START_TS: &str = "startTS";
+    /// Whether the dump is a capture.
     pub const IS_CAPTURE: &str = "isCapture";
+    /// Whether the dump is a continuous capture.
     pub const IS_CONTINUES: &str = "isContinues";
+    /// The statement's SQL digest.
     pub const SQL_DIGEST: &str = "sqlDigest";
+    /// The statement's plan digest.
     pub const PLAN_DIGEST: &str = "planDigest";
 }
 
@@ -2563,22 +2578,6 @@ pub(crate) mod table_name_extractor_tests {
             
             tidb_parser::parse(sql)
                 .map_err(|error| PlanReplayerError::Other(error.compatibility_message(sql)))
-        }
-    }
-
-    /// Adapts `&mut dyn Visitor` into the AST walker's visitor argument.
-    fn stmt_visit<'a>(visitor: &'a mut dyn Visitor) -> StmtWalk<'a> {
-        StmtWalk(visitor)
-    }
-
-    struct StmtWalk<'a>(&'a mut dyn Visitor);
-
-    impl Visitor for StmtWalk<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            self.0.enter(node)
-        }
-        fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
-            self.0.leave(node)
         }
     }
 
@@ -2998,6 +2997,7 @@ mod presign_tests {
 /// `None` when the table is missing (logged + skipped) or has no replica
 /// configured.
 pub trait TiFlashReplicaSource {
+    /// The TiFlash replica count of `db`.`table`, if it has one.
     fn tiflash_replica_count(&self, db: &str, table: &str) -> Option<u64>;
 }
 
@@ -3286,11 +3286,17 @@ mod stats_dump_tests {
 pub struct DumpSeams<'a> {
     /// Go `sctx.GetSQLExecutor()`: the dumping session's own statements.
     pub sql: &'a dyn PlanReplayerSessionContext,
+    /// The schema source the dump reads table definitions from.
     pub extract_schema: &'a dyn ExtractSchemaSource,
+    /// Parses views to find the tables they read.
     pub view_parser: &'a dyn ExtractViewParser,
+    /// Go `DumpStatsToJSON`: the tables' statistics.
     pub stats: &'a dyn StatsDumpSource,
+    /// The in-memory statistics, dumped with `historical_stats` off.
     pub mem_stats: &'a dyn StatsDumpSource,
+    /// The tables' TiFlash replicas.
     pub tiflash: &'a dyn TiFlashReplicaSource,
+    /// Presigns the dump file's download URL.
     pub presign: &'a dyn PresignSource,
     /// The registry and the dumping session's SEM view `dumpVariables`
     /// filters on.
@@ -3301,7 +3307,9 @@ pub struct DumpSeams<'a> {
 /// inserts, plus the error Go would have returned (the defer stamps every
 /// record's `failed_reason` with it).
 pub struct DumpOutcome {
+    /// The status records to insert.
     pub records: Vec<PlanReplayerStatusRecord>,
+    /// The error the dump returned.
     pub error: Option<PlanReplayerError>,
 }
 

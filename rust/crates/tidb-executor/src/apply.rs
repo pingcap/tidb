@@ -286,7 +286,7 @@ impl LateralApplyExec {
 
     fn release_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
-            self.tracker
+            let _ = self.tracker
                 .consume(-inner_relation_bytes(pending.inner.as_ref()));
         }
     }
@@ -361,7 +361,7 @@ impl Executor for LateralApplyExec {
                 pending.position += 1;
             }
             if pending.position >= pending.inner.len() {
-                self.tracker
+                let _ = self.tracker
                     .consume(-inner_relation_bytes(pending.inner.as_ref()));
                 self.pending = None;
             }
@@ -759,7 +759,7 @@ use tidb_exprctx::Columns;
 
     #[test]
     fn nested_loop_apply_filtered_correlation_source() {
-        use tidb_expr::{constant::Constant, scalar_function::ScalarFunction};
+        use tidb_expr::constant::Constant;
         // Go pkg/executor/pkg_test.go::TestNestedLoopApply: both child
         // filters are col < 6, and the join condition is outer = inner.
         let column = |index| {

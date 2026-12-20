@@ -607,7 +607,7 @@ fn build_over_t(
 
 #[test]
 fn test_build_merge_source_select_join_operator_by_mv_nullability() {
-    let (base, mlog, mut mv) = build_over_t(
+    let (base, mlog, mv) = build_over_t(
         (4011, 4022, 4033),
         "mv_tbl",
         &[("y", FieldTypeCode::Long), ("cnt", FieldTypeCode::LongLong)],

@@ -16,12 +16,15 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 
+#[cfg(test)]
 use tidb_goruntime::select;
 
 use crate::{
-    operator::display_type_name, AsyncOperator, Context, Operator, OperatorError,
-    SimpleDataChannel, TaskMayPanic, TunableOperator, WithSink, WithSource,
+    operator::display_type_name, Context, Operator, OperatorError,
+    SimpleDataChannel, TaskMayPanic, WithSink,
 };
+#[cfg(test)]
+use crate::{AsyncOperator, TunableOperator, WithSource};
 
 /// Go `SimpleDataSource`.
 pub struct SimpleDataSource<T: TaskMayPanic<OperatorError>> {
@@ -104,6 +107,7 @@ impl<T: TaskMayPanic<OperatorError>> Operator for SimpleDataSource<T> {
 }
 
 /// Go private `simpleSink`, exposed for native external package tests.
+#[cfg(test)]
 pub(crate) struct SimpleSink<R: Send + 'static> {
     context: Arc<Context>,
     drainer: Arc<dyn Fn(R) + Send + Sync>,
@@ -111,6 +115,7 @@ pub(crate) struct SimpleSink<R: Send + 'static> {
     handle: Mutex<Option<JoinHandle<Result<(), OperatorError>>>>,
 }
 
+#[cfg(test)]
 impl<R: Send + 'static> SimpleSink<R> {
     /// Go `newSimpleSink`.
     pub(crate) fn new(context: Arc<Context>, drainer: impl Fn(R) + Send + Sync + 'static) -> Self {
@@ -123,6 +128,7 @@ impl<R: Send + 'static> SimpleSink<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: Send + 'static> WithSource<R> for SimpleSink<R> {
     fn set_source(&self, channel: SimpleDataChannel<R>) {
         *self
@@ -132,6 +138,7 @@ impl<R: Send + 'static> WithSource<R> for SimpleSink<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: Send + 'static> Operator for SimpleSink<R> {
     fn open(&self) -> Result<(), OperatorError> {
         let source = self
@@ -179,10 +186,12 @@ impl<R: Send + 'static> Operator for SimpleSink<R> {
 }
 
 /// Go private `simpleOperator`, exposed for native external package tests.
+#[cfg(test)]
 pub(crate) struct SimpleOperator<T: TaskMayPanic<OperatorError>, R: Send + 'static> {
     inner: AsyncOperator<T, R>,
 }
 
+#[cfg(test)]
 impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> SimpleOperator<T, R> {
     /// Go `newSimpleOperator`.
     pub(crate) fn new(
@@ -196,18 +205,21 @@ impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> SimpleOperator<T, R> {
     }
 }
 
+#[cfg(test)]
 impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> WithSource<T> for SimpleOperator<T, R> {
     fn set_source(&self, channel: SimpleDataChannel<T>) {
         self.inner.set_source(channel);
     }
 }
 
+#[cfg(test)]
 impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> WithSink<R> for SimpleOperator<T, R> {
     fn set_sink(&self, channel: SimpleDataChannel<R>) {
         self.inner.set_sink(channel);
     }
 }
 
+#[cfg(test)]
 impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> Operator for SimpleOperator<T, R> {
     fn open(&self) -> Result<(), OperatorError> {
         self.inner.open()
@@ -226,6 +238,7 @@ impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> Operator for SimpleOpera
     }
 }
 
+#[cfg(test)]
 impl<T: TaskMayPanic<OperatorError>, R: Send + 'static> TunableOperator for SimpleOperator<T, R> {
     fn tune_worker_pool_size(&self, worker_num: i32, wait: bool) {
         self.inner.tune_worker_pool_size(worker_num, wait);

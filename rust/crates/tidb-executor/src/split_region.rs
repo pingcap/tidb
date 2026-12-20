@@ -261,7 +261,7 @@ fn plan_table_split(
     table: &TableCommon,
     converter: &ValueConverter<'_>,
 ) -> Result<SplitValues, DriverError> {
-    let handle_columns = tidb_util_regionsplit::get_handle_column_infos(&table.meta().read());
+    let handle_columns = tidb_util_regionsplit::get_handle_column_infos(&table.read_meta());
     // Go `convertValueListToData`: a value-count mismatch names the bound, or
     // the row by its ZERO-based position.
     let convert_list = |values: &[tidb_ast::Expr], mismatch: DriverError| {
@@ -340,7 +340,7 @@ fn physical_ids(
     table: &TableCommon,
     table_name: &str,
 ) -> Result<Vec<i64>, DriverError> {
-    let Some(pi) = table.meta().read().get_partition_info() else {
+    let Some(pi) = table.read_meta().get_partition_info() else {
         return Ok(vec![table.table_id()]);
     };
     let definitions = pi.read().definitions.snapshot();

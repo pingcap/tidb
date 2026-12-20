@@ -1240,7 +1240,6 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
     ];
     for (error, code) in cases {
         let mut store = bootstrapped();
-        let catalog = load_info_schema(&mut store).unwrap();
         let mut job = Job::default();
         job.id = 990;
         job.type_ = ActionType::ACTION_CREATE_SCHEMA;

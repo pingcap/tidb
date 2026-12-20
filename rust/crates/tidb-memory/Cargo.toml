@@ -27,7 +27,6 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
-parking_lot = "0.12"
 tidb-sysutil = { path = "../tidb-sysutil" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -47,6 +46,7 @@ tidb-fastrand = { path = "../tidb-fastrand" }
 tidb-allocator-stats = { path = "../tidb-allocator-stats", features = ["jemalloc"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = ".", features = ["failpoints", "intest", "jemalloc"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }

@@ -286,7 +286,7 @@ where
         let mut last: Option<(Arc<Cli>, Option<Error>)> = None;
         for attempt in 0..DISPATCH_RETRY_COUNT {
             if attempt > 0 {
-                tokio::time::sleep(DISPATCH_RETRY_DELAY).await;
+                crate::go::transport::sleep(DISPATCH_RETRY_DELAY).await;
             }
             // The client may be created or switched meanwhile.
             let Some(client) = current() else {
@@ -503,7 +503,7 @@ impl CliCore {
                             None => Ok(()),
                         };
                     }
-                    _ = tokio::time::sleep(RETRY_INTERVAL) => {}
+                    _ = crate::go::transport::sleep(RETRY_INTERVAL) => {}
                 }
             }
             self.svc_discovery.schedule_check_member_changed();
@@ -649,7 +649,7 @@ impl CliCore {
             }
             tokio::select! {
                 _ = ctx.cancelled() => break,
-                _ = tokio::time::sleep(CHECK_LEADER_INTERVAL) => {
+                _ = crate::go::transport::sleep(CHECK_LEADER_INTERVAL) => {
                     (channel, current) = self.get_tso_leader_client_conn().await;
                 }
             }

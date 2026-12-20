@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB session context: Go pkg/sessionctx, the context a session hands every statement's planner and executor (Rust rewrite)."
 
 [dependencies]
+arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-expropt = { path = "../tidb-expropt" }
@@ -80,6 +81,7 @@ tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpo
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }

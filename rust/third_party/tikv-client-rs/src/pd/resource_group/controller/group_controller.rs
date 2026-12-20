@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 // Go `groupCostController.mu` is a `sync.Mutex`, which spins before it
 // parks: every request of a group takes it, and a pthread mutex sends each
@@ -54,7 +54,10 @@ pub(crate) struct GroupCostController {
     pub(crate) mode: i32,
     pub(crate) main_cfg: Arc<RUConfig>,
     // Meta info.
-    pub(crate) meta: RwLock<Arc<ResourceGroup>>,
+    /// Read on every request by every session of the group: an `ArcSwap`
+    /// load writes no line the other readers share (a read lock and an `Arc`
+    /// clone each wrote two).
+    pub(crate) meta: arc_swap::ArcSwap<ResourceGroup>,
     pub(crate) priority: std::sync::atomic::AtomicU32,
 
     // Used by the token limiter.
@@ -299,7 +302,7 @@ pub(crate) fn new_group_cost_controller(
         ],
         main_cfg,
         priority: std::sync::atomic::AtomicU32::new(group.priority),
-        meta: RwLock::new(group),
+        meta: arc_swap::ArcSwap::new(group),
         metrics,
         mu: Mutex::new(GroupCostMu::default()),
         burstable: AtomicBool::new(burstable),
@@ -467,7 +470,7 @@ impl GroupCostController {
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            _ = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                 let cancel_ch = {
                     let mut notify = lock(&counter.notify);
                     let same_cancel = notify
@@ -676,12 +679,17 @@ impl GroupCostController {
     }
 
     pub(crate) fn get_meta(&self) -> Arc<ResourceGroup> {
-        self.meta.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.meta.load_full()
+    }
+
+    /// The group's metadata, borrowed for `f`.
+    pub(crate) fn with_meta<R>(&self, f: impl FnOnce(&ResourceGroup) -> R) -> R {
+        f(&self.meta.load())
     }
 
     pub(crate) fn modify_meta(&self, new_meta: Arc<ResourceGroup>) {
         self.priority.store(new_meta.priority, Ordering::Release);
-        *self.meta.write().unwrap_or_else(|e| e.into_inner()) = new_meta;
+        self.meta.store(new_meta);
     }
 
     fn calc_request(&self, run: &GroupRunState, counter: &TokenCounter) -> f64 {
@@ -759,7 +767,7 @@ impl GroupCostController {
                     return (d, Err(error.into()));
                 }
                 _ = reconfigured_ch.cancelled() => {}
-                _ = tokio::time::sleep(self.main_cfg.wait_retry_interval) => {}
+                _ = crate::go::transport::sleep(self.main_cfg.wait_retry_interval) => {}
             }
             *wait_duration += wait_start.elapsed();
         }
@@ -903,7 +911,7 @@ impl GroupCostController {
             penalty
         };
 
-        Ok((delta, penalty, wait_duration, self.get_meta().priority))
+        Ok((delta, penalty, wait_duration, self.with_meta(|meta| meta.priority)))
     }
 
     /// Go `onResponseImpl`.

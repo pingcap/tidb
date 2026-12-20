@@ -1021,7 +1021,6 @@ fn attach_agg_over_cop(
     // Go's expression context is consulted only for argument TYPES during
     // the split's TypeInfer; a column-free context is exact for that.
     let ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
-    let query_block_offset = plan.query_block_offset();
     // Go `NewPartialAggregate(cop.GetStoreType(), false)`.
     let (partial, final_plan) = if cop.get_store_type() == StoreType::TiDb {
         tidb_planner_core_operator_physicalop::final_mode_agg::new_partial_aggregate_tidb(&ctx, column_ids, plan, allocator, blacklist, &report)?
@@ -2650,11 +2649,9 @@ mod attach_tests {
 
     #[test]
     fn mpp_topn_materializes_heavy_by_items_once() {
-        use tidb_ast::CiString;
         use tidb_datatype::{Datum, FieldType, FieldTypeCode, VectorFloat32};
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
-        use tidb_expr::scalar_function::ScalarFunction;
 
         let id = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
         let score = Column::new(2, FieldType::new(FieldTypeCode::Double));
@@ -3215,7 +3212,6 @@ mod attach_tests {
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::column::Column;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let column = |id| Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -3326,7 +3322,6 @@ mod attach_tests {
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
         use tidb_expr::expression::Expression;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let column = |id| Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -4755,7 +4750,7 @@ mod task_tests {
     fn root_task_filter_preserves_go_one_row_floor() {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::constant::Constant;
-        use tidb_expr::expression::{Expression, ScalarFunction};
+        use tidb_expr::expression::Expression;
         use tidb_stats::histogram::{Bucket, Histogram};
 
         let unique_id = 1;
@@ -4876,7 +4871,7 @@ mod task_tests {
         use std::sync::Arc;
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::constant::Constant;
-        use tidb_expr::expression::{Expression, ScalarFunction};
+        use tidb_expr::expression::Expression;
         use tidb_stats::histogram::{Bucket, Histogram};
 
         let unique_id = 1;

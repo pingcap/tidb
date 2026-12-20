@@ -606,7 +606,6 @@ mod analyzed_filter_selectivity_tests {
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_planner_cardinality::row_count_estimator::EstimatorOptions;
     use tidb_planner_property::stats_info::{HistCollExt as _, StatsInfo};
     use tidb_stats::{Bucket, Histogram};

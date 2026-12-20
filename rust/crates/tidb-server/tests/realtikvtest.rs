@@ -288,15 +288,6 @@ impl Tk {
         assert_eq!(actual, expected, "{sql}");
     }
 
-    /// Go `testkit.Result.Sort().Check(testkit.Rows(...))`.
-    #[track_caller]
-    pub(crate) fn check_sorted(&mut self, sql: &str, expected: &[&str]) {
-        let mut actual = self.must_query(sql);
-        actual.sort();
-        let actual: Vec<String> = actual.iter().map(|row| row.join(" ")).collect();
-        assert_eq!(actual, expected, "{sql}");
-    }
-
     /// Go `testkit.TestKit.MustContainErrMsg`.
     #[track_caller]
     pub(crate) fn must_contain_err_msg(&mut self, sql: &str, message: &str) {

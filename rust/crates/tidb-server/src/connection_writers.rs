@@ -48,7 +48,6 @@ pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
     status: WireStatus,
     warnings: u16,
     protocol_41: bool,
-    info: &[u8],
 ) -> Result<(), MysqlConnectionError> {
     write_affected_rows_ok_with_info(
         output,

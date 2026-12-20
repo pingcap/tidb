@@ -23,6 +23,7 @@
 use tidb_jemalloc as _;
 pub mod table_errors;
 pub mod tables_errors;
+#[cfg(test)]
 pub mod table_write_policy;
 pub mod zero_date;
 pub mod column_default;

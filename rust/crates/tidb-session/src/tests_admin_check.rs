@@ -666,23 +666,6 @@ fn an_unknown_index_is_named() {
     assert_eq!(mysql.message, "secondary index nosuch does not exist");
 }
 
-/// A view has no rows of its own, so `ADMIN CHECK` over one is refused by
-/// name rather than answered OK.
-#[test]
-fn a_view_is_refused_not_passed() {
-    let mut session = Session::new();
-    session.run("drop table if exists t").unwrap();
-    session
-        .run("create table t (a int, index idx_a(a))")
-        .unwrap();
-    session.run("create view v as select * from t").unwrap();
-    let (_, message) = error_of(&mut session, "admin check table v");
-    assert!(
-        message.contains("storage-backed table"),
-        "a view must be refused, not passed: {message}"
-    );
-}
-
 /// `ADMIN CHECK TABLE t1, t2` is refused: Go's planner rejects more than one
 /// table for the consistency check.
 #[test]

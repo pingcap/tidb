@@ -2835,6 +2835,9 @@ pub struct PhysicalTableReader {
     /// Go `TableScanAndPartitionInfos`: an MPP reader's table scans with
     /// their partition pruning metadata (`collectPartitionInfosFromMPPPlan`).
     pub table_scan_and_partition_infos: Vec<TableScanAndPartitionInfo>,
+    /// What the executor derives from this plan alone, shared by every
+    /// copy of it (a cached plan's executions compute it once).
+    pub exec_memo: SharedExecMemo,
 }
 
 /// Go `TableScanAndPartitionInfo`.
@@ -2886,6 +2889,7 @@ impl PhysicalTableReader {
             read_req_type: ReadReqType::Cop,
             plan_part_info,
             table_scan_and_partition_infos: Vec::new(),
+            exec_memo: Default::default(),
         })
     }
 
@@ -6389,6 +6393,7 @@ impl PhysicalPlan {
                 read_req_type: op.read_req_type,
                 plan_part_info: op.plan_part_info.clone(),
                 table_scan_and_partition_infos: op.table_scan_and_partition_infos.clone(),
+                exec_memo: Default::default(),
             })),
             Self::ExchangeSender(op) => Self::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
                 base: base_of(&op.base),
@@ -6597,6 +6602,7 @@ impl PhysicalPlan {
         DEEP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The plan behind `plan`, deep-cloned first when it is shared.
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
         if std::sync::Arc::get_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());

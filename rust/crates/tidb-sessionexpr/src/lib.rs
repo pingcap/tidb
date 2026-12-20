@@ -126,7 +126,7 @@ use tidb_errctx::{
 use tidb_terror::TerrorError;
 use tidb_mysql::consts::SqlMode;
 use tidb_mysql::privilege::PrivilegeType;
-use tidb_parser::auth::{RoleIdentity, UserIdentity};
+use tidb_parser::auth::RoleIdentity;
 use tidb_context::{PlanCacheTracker, SqlWarn, WarnAppender, WarnErr, WarnHandler};
 use tidb_mathutil::MysqlRng;
 use tidb_timeutil::{zone_name, TimeZone};
@@ -1113,6 +1113,7 @@ impl<C: PropSessionContext + ?Sized + 'static> ExproptSessionContext for Session
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_parser::auth::UserIdentity;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use tidb_goruntime::sync::Mutex;
 

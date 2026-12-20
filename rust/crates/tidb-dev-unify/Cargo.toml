@@ -292,7 +292,7 @@ serde_ignored = { version = "=0.1.14", default-features = false }
 serde_json = { version = "=1.0.150", features = ["float_roundtrip", "raw_value", "std"] }
 serde_spanned = { version = "=0.6.9", default-features = false, features = ["serde"] }
 serde_urlencoded = { version = "=0.7.1", default-features = false }
-serde_yaml = { version = "=0.9.34+deprecated", default-features = false }
+serde_yaml = { version = "=0.9.34", default-features = false }
 sha1 = { version = "=0.11.0", features = ["alloc", "oid"] }
 sha1_smol = { version = "=1.0.1", default-features = false }
 sha2 = { version = "=0.11.1", features = ["alloc", "oid", "zeroize"] }
@@ -322,7 +322,7 @@ thiserror = { version = "=2.0.19", features = ["std"] }
 thrift = { version = "=0.23.0", default-features = false }
 tikv-client = { path = "../../third_party/tikv-client-rs", features = ["failpoints", "prometheus"] }
 tikv-client-kvproto = { path = "../../third_party/tikv-client-rs/kvproto", default-features = false }
-tikv-jemalloc-sys = { version = "=0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8", features = ["background_threads_runtime_support", "profiling"] }
+tikv-jemalloc-sys = { version = "=0.7.1", features = ["background_threads_runtime_support", "profiling"] }
 tikv-jemallocator = { version = "=0.7.0", features = ["background_threads_runtime_support", "profiling"] }
 time = { version = "=0.3.54", features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.4", default-features = false, features = ["zerovec"] }
@@ -377,7 +377,7 @@ zlib-rs = { version = "=0.6.8", features = ["c-allocator", "rust-allocator", "st
 zmij = { version = "=1.0.23", default-features = false }
 zstd = { version = "=0.13.3", features = ["arrays", "legacy", "zdict_builder"] }
 zstd-safe = { version = "=7.2.4", default-features = false, features = ["arrays", "legacy", "std", "zdict_builder"] }
-zstd-sys = { version = "=2.0.16+zstd.1.5.7", default-features = false, features = ["legacy", "std", "zdict_builder"] }
+zstd-sys = { version = "=2.0.16", default-features = false, features = ["legacy", "std", "zdict_builder"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 anyhow = { version = "=1.0.103", features = ["std"] }

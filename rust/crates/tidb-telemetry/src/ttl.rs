@@ -76,16 +76,22 @@ pub struct TtlHistItem {
 /// Go `ttlUsageCounter`.
 #[derive(Debug, Default, Serialize)]
 pub struct TtlUsageCounter {
+    /// Go `TTLJobEnabled`.
     #[serde(rename = "ttl_job_enabled")]
     pub ttl_job_enabled: bool,
+    /// Go `TTLTables`.
     #[serde(rename = "ttl_table_count")]
     pub ttl_tables: i64,
+    /// Go `TTLJobEnabledTables`.
     #[serde(rename = "ttl_job_enabled_tables")]
     pub ttl_job_enabled_tables: i64,
+    /// Go `TTLHistDate`.
     #[serde(rename = "ttl_hist_date")]
     pub ttl_hist_date: String,
+    /// Go `TableHistWithDeleteRows`.
     #[serde(rename = "table_hist_with_delete_rows")]
     pub table_hist_with_delete_rows: Vec<TtlHistItem>,
+    /// Go `TableHistWithDelayTime`.
     #[serde(rename = "table_hist_with_delay_time")]
     pub table_hist_with_delay_time: Vec<TtlHistItem>,
 }

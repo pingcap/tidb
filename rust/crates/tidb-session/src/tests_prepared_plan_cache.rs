@@ -3198,3 +3198,423 @@ fn a_multi_table_update_is_cached_and_rebinds_its_parameters() {
     assert_eq!(cache_flag(&mut session), "1");
     assert_eq!(row_text(session.run("select * from t")), [["1", "21"], ["2", "2"]]);
 }
+
+/// Go rebinds a cached DML statement's one `PreparedAst` for every
+/// execution: an execution rebinds the tree the previous one ran, through a
+/// failed execution and a schema change, with the same results as a fresh
+/// copy and fewer allocations.
+#[test]
+fn cached_prepared_dml_rebinds_the_previous_execution_tree() {
+    use tidb_param::PreparedValue::SignedLongLong as Int;
+    let rebound = || crate::dispatch::REBOUND_DML_TREES.with(std::cell::Cell::get);
+    let mut session = Session::new();
+    session
+        .run("create table recycle (id int primary key, v int, u int, unique key uk (u))")
+        .unwrap();
+    session
+        .run("insert into recycle values (1, 0, 10), (2, 0, 20), (3, 0, 30)")
+        .unwrap();
+    let rows = |session: &mut Session| {
+        crate::tests_support::row_text(session.run("select id, v, u from recycle order by id"))
+    };
+    let update = session.prepare_stmt("update recycle set v = ?, u = ? where id = ?").unwrap();
+    // The first execution plans and keeps its walked tree; the second runs
+    // the kept plan and hands its tree back.
+    for round in 0..2 {
+        session.execute_prepared_stmt(&update, &[Int(round), Int(10), Int(1)]).unwrap();
+    }
+    let before = rebound();
+    for round in 0..8 {
+        let id = round % 3 + 1;
+        session
+            .execute_prepared_stmt(&update, &[Int(100 + round), Int(id * 10), Int(id)])
+            .unwrap();
+    }
+    assert_eq!(rebound() - before, 8, "every steady execution rebinds the previous tree");
+    assert_eq!(
+        rows(&mut session),
+        [["1", "106", "10"], ["2", "107", "20"], ["3", "105", "30"]].map(|row| row.map(str::to_owned).to_vec())
+    );
+
+    // A duplicate key fails the statement, and the next execution binds the
+    // same tree to other values.
+    let error = session
+        .execute_prepared_stmt(&update, &[Int(1), Int(20), Int(1)])
+        .unwrap_err();
+    assert!(error.to_string().contains("Duplicate entry '20'"), "{error}");
+    let before = rebound();
+    session.execute_prepared_stmt(&update, &[Int(7), Int(11), Int(1)]).unwrap();
+    assert_eq!(rebound() - before, 1, "the failed execution handed its tree back");
+    assert_eq!(rows(&mut session)[0], ["1", "7", "11"]);
+
+    // A schema change replans; the new plan's executions rebind again.
+    session.run("alter table recycle add column z int default 5").unwrap();
+    for round in 0..3 {
+        session.execute_prepared_stmt(&update, &[Int(200 + round), Int(12), Int(1)]).unwrap();
+    }
+    assert_eq!(
+        crate::tests_support::row_text(session.run("select v, u, z from recycle where id = 1")),
+        [["202", "12", "5"]].map(|row| row.map(str::to_owned).to_vec())
+    );
+    let before = rebound();
+    session.execute_prepared_stmt(&update, &[Int(9), Int(13), Int(1)]).unwrap();
+    assert_eq!(rebound() - before, 1, "the replanned statement rebinds its tree");
+
+    // The steady state allocates less than executions that copy the kept
+    // tree, with the same result.
+    let measure = |session: &mut Session| {
+        for _ in 0..3 {
+            session.execute_prepared_stmt(&update, &[Int(1), Int(30), Int(3)]).unwrap();
+        }
+        let start = tidb_jemalloc::thread_allocations();
+        for _ in 0..20 {
+            session.execute_prepared_stmt(&update, &[Int(1), Int(30), Int(3)]).unwrap();
+        }
+        (tidb_jemalloc::thread_allocations() - start) / 20
+    };
+    let recycled = measure(&mut session);
+    crate::dispatch::REBIND_DML_TREES.with(|rebind| rebind.set(false));
+    let copied = measure(&mut session);
+    crate::dispatch::REBIND_DML_TREES.with(|rebind| rebind.set(true));
+    assert!(recycled < copied, "recycled {recycled} allocations, copied {copied}");
+    eprintln!("allocations per execution: recycled {recycled}, copied {copied}");
+    assert_eq!(rows(&mut session)[2], ["3", "1", "30"]);
+}
+
+/// Go evaluates `PhysPlanPartInfo.PruningConds` against the current execute's
+/// `PlanCacheParams` on every plan-cache hit. Rebinding the scan ranges alone
+/// leaves `pruning_conds` pinned to the first execution's parameters and drops
+/// rows from newly targeted partitions.
+#[test]
+fn cached_dynamic_partition_plan_rebinds_pruning_conds() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table t1 (c_int int, c_str varchar(40), primary key (c_int), key idx_str (c_str)) \
+         partition by range (c_int) ( \
+           partition p0 values less than (10), \
+           partition p1 values less than (20), \
+           partition p2 values less than maxvalue \
+         )",
+        "create table t2 (c_int int, c_str varchar(40), primary key (c_int)) \
+         partition by range (c_int) ( \
+           partition p0 values less than (10), \
+           partition p1 values less than (20), \
+           partition p2 values less than maxvalue \
+         )",
+        "insert into t1 values (1, 'a'), (5, 'b'), (6, 'c'), (8, 'd'), (11, 'e'), (25, 'f')",
+        "insert into t2 values (1, 'x'), (2, 'y'), (5, 'z'), (12, 'w')",
+        "prepare s_table from 'select c_int from t1 where c_int in (?, ?, ?) order by c_int'",
+        "prepare s_join from 'select /*+ INL_JOIN(t1, t2) */ t1.c_int, t2.c_int from t1, t2 where t2.c_int in (?, ?, ?) and t1.c_int in (?, ?, ?) order by t1.c_int, t2.c_int'",
+        "prepare s_idx from 'select c_int, c_str from t1 use index (idx_str) where c_int in (?, ?) and c_str > ? order by c_int'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // 1. TableReader: warm in p0 (1, 5, 2), then hit crossing p0 + p1 + p2 (11, 6, 25).
+    session.run("set @a=1, @b=5, @c=2").unwrap();
+    assert_eq!(row_text(session.run("execute s_table using @a, @b, @c")), [["1"], ["5"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @a=11, @b=6, @c=25").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_table using @a, @b, @c")),
+        [["6"], ["11"], ["25"]]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 2. IndexJoin on two partitioned tables (exact shape from tp-test plan-cache-multitable).
+    session.run("set @p1=1, @p2=5, @p3=2, @p4=1, @p5=5, @p6=6").unwrap();
+    let _ = row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6"));
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @p1=1, @p2=5, @p3=12, @p4=11, @p5=6, @p6=8").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")),
+        [
+            ["6", "1"],
+            ["6", "5"],
+            ["6", "12"],
+            ["8", "1"],
+            ["8", "5"],
+            ["8", "12"],
+            ["11", "1"],
+            ["11", "5"],
+            ["11", "12"],
+        ]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 3. IndexLookUpReader on a partitioned table.
+    session.run("set @a=1, @b=5, @s=''").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_idx using @a, @b, @s")),
+        [["1", "a"], ["5", "b"]]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("set @a=11, @b=25, @s=''").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_idx using @a, @b, @s")),
+        [["11", "e"], ["25", "f"]]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // 4. Dirty partitioned table in an open transaction must miss the clean
+    //    cached plan (so UnionScan is planned) and see the uncommitted row.
+    session.run("begin").unwrap();
+    session.run("set @p1=1, @p2=5, @p3=2, @p4=6, @p5=8, @p6=13").unwrap();
+    let clean_rows = [
+        ["6", "1"],
+        ["6", "2"],
+        ["6", "5"],
+        ["8", "1"],
+        ["8", "2"],
+        ["8", "5"],
+    ];
+    assert_eq!(row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")), clean_rows);
+    assert_eq!(row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")), clean_rows);
+    assert_eq!(cache_flag(&mut session), "1");
+    session.run("insert into t1 values (13, 'staged')").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_join using @p1, @p2, @p3, @p4, @p5, @p6")),
+        [
+            ["6", "1"],
+            ["6", "2"],
+            ["6", "5"],
+            ["8", "1"],
+            ["8", "2"],
+            ["8", "5"],
+            ["13", "1"],
+            ["13", "2"],
+            ["13", "5"],
+        ]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}
+
+/// Go `planCacheStmtProcessor` (`pkg/planner/core/plan_cache_utils.go:701`)
+/// walks the entire query AST to collect every referenced `TableName`,
+/// including tables inside `WHERE` / `SELECT` / `HAVING` subqueries and CTEs.
+/// Collecting only top-level `FROM` tables omits subquery tables from
+/// `PlanCacheStmt.table_keys`, so modifying a subquery table inside an open
+/// transaction erroneously hits the cached clean plan and misses staged rows.
+#[test]
+fn prepared_plan_cache_invalidates_on_dirty_subquery_table() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table sub_t1 (c_int int primary key, c_str varchar(20))",
+        "create table sub_t2 (c_int int primary key, c_str varchar(20))",
+        "insert into sub_t1 values (1, 'a'), (2, 'b'), (3, 'c')",
+        "insert into sub_t2 values (1, 'x')",
+        "prepare s from 'select c_int from sub_t1 where c_int != all (select c_int from sub_t2 where c_str != ?) order by c_int'",
+        "set @p = 'zzz'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // Warm the cache inside an open transaction so `in_txn` matches on the
+    // subsequent execution after modifying only `sub_t2`.
+    session.run("begin").unwrap();
+    assert_eq!(row_text(session.run("execute s using @p")), [["2"], ["3"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    assert_eq!(row_text(session.run("execute s using @p")), [["2"], ["3"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // Modify ONLY the subquery table sub_t2 inside the same transaction:
+    // the cached clean plan must miss so UnionScan sees the staged row (2).
+    session.run("insert into sub_t2 values (2, 'y')").unwrap();
+    assert_eq!(row_text(session.run("execute s using @p")), [["3"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}
+
+/// Go keys a prepared plan on the tables its PREPARE build resolved
+/// (`StmtCtx.RelatedTableIDs`), so a statement over a VIEW keys on the view's
+/// base table: writing that table in the open transaction makes the next
+/// EXECUTE miss and plan its `UnionScan`, while writing an unrelated table
+/// still hits (gorun-master: `@@last_plan_from_cache` 1, then 0).
+#[test]
+fn prepared_plan_cache_invalidates_on_dirty_view_underlying_table() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "create table view_unrelated_t (a int)",
+        "create table view_base_t (c_int int, c_k int, c_str varchar(20), primary key (c_int, c_k))",
+        "create view view_over_t as select * from view_base_t",
+        "insert into view_base_t values (1, 1, 'a'), (2, 2, 'b')",
+        "prepare s from 'select c_int, c_str from view_over_t where c_int in (?, ?) order by c_int'",
+        "set @a = 1, @b = 21",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // Warm the cache inside an open transaction so `in_txn` matches after the
+    // subsequent write to the underlying table.
+    session.run("begin").unwrap();
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "0");
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // A table the view does not read is dirty: the clean plan still serves.
+    session.run("insert into view_unrelated_t values (1)").unwrap();
+    assert_eq!(row_text(session.run("execute s using @a, @b")), [["1", "a"]]);
+    assert_eq!(cache_flag(&mut session), "1");
+
+    // Modify the underlying table inside the same transaction: the cached clean
+    // plan (without UnionScan) must miss so the staged row (21) is visible.
+    session.run("insert into view_base_t values (21, 21, 'new_row')").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s using @a, @b")),
+        [["1", "a"], ["21", "new_row"]]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+    session.run("rollback").unwrap();
+}
+
+/// Go `ExecStmt.PointGet`: an autocommit prepared point get reading at
+/// `math.MaxUint64` keeps its executor (`PsStmt.PointGet.Executor`) and
+/// `Recreated`s it for the next execution, which reads the newly bound key.
+/// A read through a secondary unique index does not read at `MaxUint64`
+/// (Go `IsPointGetWithPKOrUniqueKeyByAutoCommit`), so it builds every time;
+/// an explicit transaction takes the ordinary path (no executor is kept or
+/// reused), and a schema change replans, whose first execution builds anew.
+#[test]
+fn autocommit_prepared_point_get_recreates_its_kept_executor() {
+    use tidb_param::PreparedValue::{SignedLongLong, String as Text};
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE kept_point (id INT PRIMARY KEY, u INT, v VARCHAR(10), UNIQUE KEY uu(u))")
+        .unwrap();
+    session
+        .run("INSERT INTO kept_point VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')")
+        .unwrap();
+    session
+        .run("CREATE TABLE kept_common (k VARCHAR(10) PRIMARY KEY CLUSTERED, v VARCHAR(10))")
+        .unwrap();
+    session
+        .run("INSERT INTO kept_common VALUES ('1', 'one'), ('2', 'two'), ('3', 'three')")
+        .unwrap();
+    let recreated = || tidb_executor::POINT_GET_EXECUTORS_RECREATED.with(std::cell::Cell::get);
+    let rows = |session: &mut Session, prepared: &crate::domain::session_api::PreparedGeneral, key: tidb_param::PreparedValue| {
+        match session.execute_prepared_stmt(prepared, &[key]).unwrap() {
+            tidb_executor::StmtOutput::Rows { rows, .. } => rows
+                .iter()
+                .map(|row| row.iter().map(crate::tests_support::cell_text).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    };
+    let expect = |value: Option<&str>| value.map(|value| vec![vec![value.to_owned()]]).unwrap_or_default();
+    let values = [Some("one"), Some("three"), None, Some("two"), Some("one")];
+    // A handle read, a clustered primary key read, and a unique-index read.
+    for (sql, keys, kept) in [
+        ("SELECT v FROM kept_point WHERE id = ?", [1, 3, 4, 2, 1].map(SignedLongLong), 4),
+        ("SELECT v FROM kept_common WHERE k = ?", ["1", "3", "4", "2", "1"].map(|key| Text(key.as_bytes().to_vec())), 4),
+        ("SELECT v FROM kept_point WHERE u = ?", [10, 30, 40, 20, 10].map(SignedLongLong), 0),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let before = recreated();
+        for (key, value) in keys.into_iter().zip(values) {
+            let shown = format!("{key:?}");
+            assert_eq!(rows(&mut session, &prepared, key), expect(value), "{sql} with {shown}");
+        }
+        // The first execution builds; each later one runs the kept tree.
+        assert_eq!(recreated() - before, kept, "{sql}");
+    }
+    let prepared = session.prepare_stmt("SELECT v FROM kept_point WHERE id = ?").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
+    session.run("BEGIN").unwrap();
+    let before = recreated();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("one")));
+    session.run("UPDATE kept_point SET v = 'uno' WHERE id = 1").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("uno")));
+    assert_eq!(recreated(), before, "an explicit transaction builds its executor");
+    session.run("COMMIT").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(3)), expect(Some("three")));
+    assert_eq!(recreated(), before + 1);
+    // A schema change replans; the new plan's first execution builds.
+    session.run("ALTER TABLE kept_point ADD COLUMN w INT").unwrap();
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(1)), expect(Some("uno")));
+    assert_eq!(recreated(), before + 1, "a replanned statement builds its executor");
+    assert_eq!(rows(&mut session, &prepared, SignedLongLong(2)), expect(Some("two")));
+    assert_eq!(recreated(), before + 2);
+}
+
+/// Go `SetParameterValuesIntoSCtx` sets each marker's datum for the
+/// execution. A cached statement's markers take each execution's values in
+/// their order, wherever they sit (a subquery, an IN list, LIMIT, ON
+/// DUPLICATE KEY UPDATE), and a later execution never sees an earlier one's;
+/// a value count that does not match the markers is still 8112.
+#[test]
+fn cached_statements_bind_each_executions_values_in_marker_order() {
+    use tidb_param::PreparedValue::SignedLongLong as V;
+    let mut session = Session::new();
+    session.run("CREATE TABLE bind_order (id INT PRIMARY KEY, c INT)").unwrap();
+    session.run("INSERT INTO bind_order VALUES (1, 10), (2, 20), (3, 30), (4, 40)").unwrap();
+    let text = |output: tidb_executor::StmtOutput| match output {
+        tidb_executor::StmtOutput::Rows { rows, .. } => rows
+            .iter()
+            .map(|row| row.iter().map(crate::tests_support::cell_text).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let select = session
+        .prepare_stmt(
+            "SELECT id FROM bind_order WHERE c > ? AND id IN (?, ?, ?) \
+             AND id <> (SELECT MIN(id) + ? FROM bind_order) ORDER BY id LIMIT ?",
+        )
+        .unwrap();
+    for (values, expected) in [
+        ([V(0), V(1), V(2), V(3), V(0), V(5)], vec!["2", "3"]),
+        ([V(15), V(2), V(3), V(4), V(2), V(1)], vec!["2"]),
+        ([V(0), V(1), V(2), V(4), V(9), V(2)], vec!["1", "2"]),
+    ] {
+        assert_eq!(text(session.execute_prepared_stmt(&select, &values).unwrap()), expected, "{values:?}");
+    }
+    let upsert = session
+        .prepare_stmt("INSERT INTO bind_order VALUES (?, ?) ON DUPLICATE KEY UPDATE c = c + ?")
+        .unwrap();
+    for values in [[V(1), V(0), V(5)], [V(5), V(50), V(7)], [V(1), V(0), V(100)]] {
+        session.execute_prepared_stmt(&upsert, &values).unwrap();
+    }
+    assert_eq!(
+        row_text(session.run("SELECT id, c FROM bind_order WHERE id IN (1, 5) ORDER BY id")),
+        vec![vec!["1".to_owned(), "115".to_owned()], vec!["5".to_owned(), "50".to_owned()]]
+    );
+    let error = session.execute_prepared_stmt(&upsert, &[V(1), V(2)]).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 8112, "{error:?}");
+    let error = session.execute_prepared_stmt(&select, &[V(1)]).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 8112, "{error:?}");
+}
+
+/// Go sets a cached statement's markers through `PlanCacheStmt.Params`,
+/// without walking the statement. Once a cached SELECT and a cached UPDATE
+/// have run, their executions bind with no marker walk, and each still
+/// reads its own values.
+#[test]
+fn cached_executions_bind_without_walking_the_statement() {
+    use tidb_param::PreparedValue::SignedLongLong as V;
+    let mut session = Session::new();
+    session.run("CREATE TABLE bind_walk (id INT PRIMARY KEY, c INT)").unwrap();
+    session.run("INSERT INTO bind_walk VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    let select = session.prepare_stmt("SELECT c FROM bind_walk WHERE id = ?").unwrap();
+    let update = session.prepare_stmt("UPDATE bind_walk SET c = c + ? WHERE id = ?").unwrap();
+    let selected = |session: &mut Session, id: i64| match session.execute_prepared_stmt(&select, &[V(id)]).unwrap() {
+        tidb_executor::StmtOutput::Rows { rows, .. } => {
+            rows.iter().map(|row| crate::tests_support::cell_text(&row[0])).collect::<Vec<_>>()
+        }
+        other => panic!("expected rows, got {other:?}"),
+    };
+    for id in 1..=3 {
+        selected(&mut session, id);
+        session.execute_prepared_stmt(&update, &[V(0), V(id)]).unwrap();
+    }
+    let walks = tidb_planner::plan_cache::marker_walks();
+    for id in 1..=3 {
+        session.execute_prepared_stmt(&update, &[V(id * 100), V(id)]).unwrap();
+        assert_eq!(selected(&mut session, id), vec![(id * 10 + id * 100).to_string()]);
+    }
+    assert_eq!(tidb_planner::plan_cache::marker_walks(), walks, "a cached execution walked its statement");
+}

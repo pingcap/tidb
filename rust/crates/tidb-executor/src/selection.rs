@@ -458,15 +458,11 @@ impl<C: Columns> Drop for SelectionExec<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
 
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
-    use tidb_expr::expression::ScalarFunction;
     use tidb_exprctx::NoColumns;
 
     use crate::OomAction;

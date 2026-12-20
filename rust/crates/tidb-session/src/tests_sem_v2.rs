@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::tests_support::*;
-use crate::*;
 
 // Go `pkg/util/sem/compat/sem_integration_test.go::TestRestrictedSQL`, plus
 // the integrations exercised by `restricted_hint.go` and the GRANT/REVOKE

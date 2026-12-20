@@ -77,9 +77,13 @@ tikv-client-kvproto = { path = "kvproto" }
 unistore = { path = "unistore" }
 tokio = { version = "1.21", features = ["sync", "rt-multi-thread", "macros", "time", "net", "io-util"] }
 hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tonic = { version = "0.14", features = ["tls-ring", "gzip"] }
 tonic-prost = "0.14"
 url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 libc = "0.2"

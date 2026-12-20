@@ -1549,7 +1549,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         let trace_context = crate::trace::current_trace_context();
         let ru_details = crate::util::ru_details_from_context(&trace_context).cloned();
         let controller = PdClient::resource_control(self.pd_client().as_ref())
-            .or_else(crate::resource_control::global_controller);
+            .or_else(|| crate::resource_control::global_controller().map(|handle| (*handle).clone()));
         let selected = controller.as_ref().and_then(|controller| {
             crate::resource_control::select(
                 controller,
@@ -1558,6 +1558,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                 crate::kv::AccessLocationType::Unknown,
                 0,
             )
+            .map(crate::resource_control::SelectedResourceControl::into_owned_name)
         });
         if let Some(selected) = &selected {
             let admitted = match selected

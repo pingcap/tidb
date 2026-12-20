@@ -369,7 +369,7 @@ impl TargetTable for SessionTargetTable<'_> {
 
     fn public_col_count(&self) -> usize {
         match self.catalog.get_in(self.database, self.name) {
-            Some(TableEntry::Kv(kv)) => kv.meta().read().columns.len(),
+            Some(TableEntry::Kv(kv)) => kv.read_meta().columns.len(),
             _ => 0,
         }
     }

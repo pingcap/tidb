@@ -284,7 +284,10 @@ pub fn process_plan_info_with_brief(
 /// runtime statistics, the brief plan the process list shows while the
 /// statement runs.
 struct StatementPlanRenderer {
-    /// The statement's context, without its process-plan cell.
+    /// The statement's context, without its process-plan cell and its
+    /// handles into the session's observation: the process row keeps a
+    /// renderer past the statement, and the session's next statement resets
+    /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
     catalog: SessionExtendedInfoSchema,
@@ -328,7 +331,7 @@ fn process_plan_info_over(
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
-        ctx: statement_context.clone().without_process_plan_info(),
+        ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
         plan: std::sync::Arc::clone(&stored),
         catalog: catalog.clone(),
         brief: std::sync::OnceLock::new(),
@@ -346,6 +349,9 @@ fn process_plan_info_over(
         }
         _ => physical,
     };
+    let runtime_stats_coll = statement_context
+        .executor_runtime_stats_source()
+        .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source))));
     let mut info = crate::ProcessPlanInfo {
         // The process list reads the brief binary plan while the statement
         // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
@@ -364,6 +370,7 @@ fn process_plan_info_over(
                     ctx: statement_context
                         .clone()
                         .without_process_plan_info()
+                        .without_statement_handles()
                         .with_executor_runtime_stats_source(None),
                     plan: std::sync::Arc::clone(&stored),
                     catalog: catalog.clone(),
@@ -388,14 +395,10 @@ fn process_plan_info_over(
         // its process info publishes no plan.
         stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
         plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
-        runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .filter(|_| with_brief)
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        stmt_runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
+        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
+        // one collection, stored once and shared by both readers.
+        runtime_stats_coll: runtime_stats_coll.clone().filter(|_| with_brief),
+        stmt_runtime_stats_coll: runtime_stats_coll,
         statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
         plan_source: Some(plan_source),
         in_execute: statement_context.in_execute(),
@@ -428,7 +431,12 @@ fn process_plan_info_over(
                 )
             });
     }
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    // Go evaluates `StatsInfo(info.Plan)` on the process row's plan, which
+    // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
+    // its own plan reads its tables' statistics.
+    if with_brief {
+        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    }
     info
 }
 

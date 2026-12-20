@@ -3831,7 +3831,7 @@ fn mem_table_prunes_only_the_listed_tables_and_keeps_one_column() {
 /// (`logical_mem_table.go:153`).
 #[test]
 fn mem_table_pushes_hints_only_for_a_limit_or_a_slow_log_time_order() {
-    let mut slow = mem_table(TABLE_SLOW_QUERY);
+    let slow = mem_table(TABLE_SLOW_QUERY);
     // The table's own `Time` column, matched BY ID.
     set_table_columns(&slow, &[(42, SLOW_LOG_TIME_STR)]);
 
@@ -3883,11 +3883,11 @@ fn mem_table_pushes_hints_only_for_a_limit_or_a_slow_log_time_order() {
     assert!(!slow.is_slow_log_topn_by_time(&by_other));
     assert_eq!(slow.push_down_topn(&by_other), MemTableTopNHints::default());
     // Nor is the same order on a non-slow-log table.
-    let mut summary = mem_table("STATEMENTS_SUMMARY");
+    let summary = mem_table("STATEMENTS_SUMMARY");
     set_table_columns(&summary, &[(42, SLOW_LOG_TIME_STR)]);
     assert!(!summary.is_slow_log_topn_by_time(&by_time));
     // The cluster-wide slow log is the OTHER table this applies to.
-    let mut cluster = mem_table(CLUSTER_TABLE_SLOW_LOG);
+    let cluster = mem_table(CLUSTER_TABLE_SLOW_LOG);
     set_table_columns(&cluster, &[(42, SLOW_LOG_TIME_STR)]);
     assert!(cluster.is_slow_log_topn_by_time(&by_time));
 }
@@ -4208,7 +4208,7 @@ fn first_row_columns_panics_when_the_schema_outgrows_the_aggs_like_go() {
     );
     let schema = schema(&[9, 10]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aggregation.get_agg_funcs_cols_for_first_row(&schema);
+        let _ = aggregation.get_agg_funcs_cols_for_first_row(&schema);
     }))
     .is_err());
 }
@@ -4222,7 +4222,7 @@ fn first_row_columns_panics_on_an_argument_less_firstrow_like_go() {
     );
     let schema = schema(&[9]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aggregation.get_agg_funcs_cols_for_first_row(&schema);
+        let _ = aggregation.get_agg_funcs_cols_for_first_row(&schema);
     }))
     .is_err());
 }

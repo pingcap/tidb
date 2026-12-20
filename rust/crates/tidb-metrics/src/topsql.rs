@@ -27,6 +27,7 @@ fn register<C: prometheus::core::Collector + Clone + 'static>(
     collector
 }
 
+/// Go `TopSQLIgnoredCounter` (`pkg/metrics`).
 pub static TOPSQL_IGNORED_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
         Opts::new(
@@ -37,6 +38,7 @@ pub static TOPSQL_IGNORED_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `TopSQLReportDurationHistogram` (`pkg/metrics`).
 pub static TOPSQL_REPORT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -48,6 +50,7 @@ pub static TOPSQL_REPORT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `TopSQLReportDataHistogram` (`pkg/metrics`).
 pub static TOPSQL_REPORT_DATA: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

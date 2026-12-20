@@ -103,7 +103,7 @@ impl RequestWait {
                     }
                 }
             }
-            _ = tokio::time::sleep_until(deadline) => Err(Error::GrpcAPI(
+            _ = crate::go::transport::sleep_until(deadline) => Err(Error::GrpcAPI(
                 tonic::Status::deadline_exceeded("context deadline exceeded"),
             )),
             _ = client_ctx.cancelled() => Err(Error::ContextCanceled),

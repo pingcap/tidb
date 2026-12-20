@@ -39,6 +39,8 @@ pub struct GlobalConfigKeeper {
 }
 
 impl GlobalConfigKeeper {
+    /// Go `Domain.globalConfigSyncerKeeper`: starts the syncer, watching PD's
+    /// global config when `pd` is a cluster.
     pub fn start(
         pd: Option<tidb_kv::driver::tikv_store::TikvStore>,
     ) -> std::io::Result<Self> {
@@ -68,6 +70,7 @@ impl GlobalConfigKeeper {
         })
     }
 
+    /// The syncer sessions publish their global config through.
     pub fn syncer(&self) -> Arc<GlobalConfigSyncer> {
         Arc::clone(&self.syncer)
     }

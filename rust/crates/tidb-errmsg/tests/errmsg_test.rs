@@ -14,6 +14,8 @@
 
 //! Tests transcreated from Go `pkg/util/errmsg/errmsg_test.go`.
 
+#![allow(non_snake_case)]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

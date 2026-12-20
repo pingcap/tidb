@@ -358,11 +358,17 @@ pub(crate) fn key_ranges_to_proto<'a>(
         .collect()
 }
 
+thread_local! {
+    // Every cop task's ranges start from an empty list: `Arc::<[_]>::default()`
+    // clones one process-wide static, whose count every core writes.
+    static EMPTY_RANGES: Arc<[KeyRange]> = Arc::from(Vec::new());
+}
+
 impl Default for KeyRanges {
     fn default() -> Self {
         Self {
             first: None,
-            mid: RangeStorage::Owned(Arc::default()),
+            mid: RangeStorage::Owned(EMPTY_RANGES.try_with(Arc::clone).unwrap_or_else(|_| Arc::from(Vec::new()))),
             mid_start: 0,
             mid_end: 0,
             last: None,

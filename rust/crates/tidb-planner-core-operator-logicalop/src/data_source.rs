@@ -37,10 +37,12 @@
 //!   this operator holds the handle COLUMNS, which is what the ported bodies
 //!   need, plus [`DataSource::handle_is_int`].
 
-use tidb_planner_property::stats_info::HistCollExt as _;
 #[cfg(test)]
 use tidb_datatype::Datum;
+#[cfg(test)]
 use tidb_charset::Collation;
+#[cfg(test)]
+use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
@@ -1928,9 +1930,7 @@ fn index_covers_column(
 mod tests {
     use super::*;
     use tidb_planner_cardinality::derive_stats::StatsInfoScale;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_stats::histogram::{Bucket, Histogram};
 
     fn call(name: &str, arguments: Vec<Expression>) -> Expression {

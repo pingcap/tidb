@@ -22,7 +22,6 @@ use tidb_expr::schema::Schema;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::constant::{Constant, ParamMarker};
-use tidb_expr::scalar_function::ScalarFunction;
 
 struct Parameters([i64; 2]);
 

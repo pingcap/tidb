@@ -32,7 +32,7 @@ use crate::{DriverError, Executor, StatementMemory};
 pub struct StaticRecordSet {
     /// Go `fields`, as the result columns and the inputs of
     /// `colNames2ResultFields`.
-    columns: Vec<(String, FieldType)>,
+    columns: crate::driver::ResultColumns,
     output_names: tidb_datatype::OutputNames,
     current_db: String,
     /// Go `executor`; `None` once closed (Go sets it to nil).
@@ -46,7 +46,7 @@ impl StaticRecordSet {
     /// Go `staticrecordset.New`.
     #[must_use]
     pub(crate) fn new(
-        columns: Vec<(String, FieldType)>,
+        columns: crate::driver::ResultColumns,
         output_names: tidb_datatype::OutputNames,
         current_db: String,
         executor: Box<dyn Executor>,

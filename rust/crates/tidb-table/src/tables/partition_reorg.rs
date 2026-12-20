@@ -192,6 +192,7 @@ impl TableCommon {
             .is_some_and(|reorg| reorg.delete_only)
     }
 
+    /// Whether the table's rows are clustered by their primary key.
     pub fn clustered(&self) -> bool {
         self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty()
     }

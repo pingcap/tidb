@@ -6,7 +6,6 @@
 //! seam" and "refused before the seam" two different sentences a test can
 //! tell apart.
 
-use tidb_privilege::PrivilegeTypeExt;
 use super::super::*;
 use super::mock_cluster::*;
 use super::mock_seams::*;
@@ -14,7 +13,6 @@ use super::node_fixture::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_goruntime::sync::Condvar;
 use tidb_datatype::Datum;
 

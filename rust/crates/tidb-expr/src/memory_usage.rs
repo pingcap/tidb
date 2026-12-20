@@ -153,7 +153,6 @@ impl ScalarFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
     fn long() -> FieldType {

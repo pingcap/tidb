@@ -36,6 +36,24 @@ pub trait StatisticsSource: Send + Sync {
         self.table(physical_id)
     }
 
+    /// [`Self::get_physical_table_stats`] read in place: `f` over the table,
+    /// `false` (and `f` not run) when there is none. A source that can lend
+    /// its table borrows it rather than share it.
+    fn with_physical_table_stats(
+        &self,
+        physical_id: i64,
+        table: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
+        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
+    ) -> bool {
+        match self.get_physical_table_stats(physical_id, table) {
+            Some(statistics) => {
+                f(&statistics);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The `PseudoTable` a [`Self::get_physical_table_stats`] miss cached,
     /// while it is still pseudo (Go returns that same object to every later
     /// statement); `None` when nothing is cached.
@@ -73,6 +91,16 @@ impl StatisticsView {
     ) -> Option<Arc<tidb_stats::Table>> {
         self.source
             .get_physical_table_stats(physical_id, schema)
+    }
+
+    /// [`StatisticsSource::with_physical_table_stats`].
+    pub fn with_table(
+        &self,
+        physical_id: i64,
+        schema: &mut dyn FnMut() -> Option<Arc<PseudoStatsTable>>,
+        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
+    ) -> bool {
+        self.source.with_physical_table_stats(physical_id, schema, f)
     }
 
     /// [`StatisticsSource::cached_pseudo_table`].

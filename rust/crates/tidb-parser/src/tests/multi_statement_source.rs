@@ -185,10 +185,18 @@ fn is_sole_statement_agrees_with_the_multi_statement_parse() {
     }
 
     // Conservative declines: escape sequences inside strings are
-    // sql-mode dependent, so the scanner refuses to answer.
+    // sql-mode dependent, and executable comments (`/*!...*/`, `/*T!...*/`,
+    // `/*M!...*/`) emit live SQL tokens (e.g. dumpling/mysqldump schema
+    // files starting with `/*!40101 SET NAMES binary*/; CREATE TABLE ...`),
+    // so the scanner refuses to answer and lets the full parser split them.
     for sql in [
         "SELECT 'a\\'; SELECT 2 -- b'",
         "INSERT INTO t VALUES ('\\'; ')",
+        "/*!40101 SET NAMES binary*/; CREATE TABLE t (a INT);",
+        "SELECT 1; /*!40101 SET NAMES binary*/",
+        "/*T! SET @a = 1 */; SELECT 1",
+        "SELECT 1; /*T! SET @a = 1 */",
+        "/*M! SET @a = 1 */; SELECT 1",
     ] {
         assert!(!crate::is_sole_statement(sql), "{sql} must be declined");
     }

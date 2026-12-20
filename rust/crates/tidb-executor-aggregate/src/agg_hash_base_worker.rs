@@ -27,15 +27,14 @@ pub(crate) struct BaseHashAggWorker {
     /// Go `finishCh`: closed (every sender dropped) when the executor closes.
     pub(crate) finish_ch: Receiver<()>,
     pub(crate) agg_funcs: Arc<Vec<Box<dyn AggFunc>>>,
-    pub(crate) max_chunk_size: usize,
     pub(crate) stats: Option<Arc<AggWorkerStat>>,
     pub(crate) mem_tracker: Arc<Tracker>,
 }
 
 impl BaseHashAggWorker {
     /// Go `newBaseHashAggWorker`.
-    pub(crate) fn new(finish_ch: Receiver<()>, agg_funcs: Arc<Vec<Box<dyn AggFunc>>>, max_chunk_size: usize, mem_tracker: Arc<Tracker>) -> Self {
-        Self { finish_ch, agg_funcs, max_chunk_size, stats: None, mem_tracker }
+    pub(crate) fn new(finish_ch: Receiver<()>, agg_funcs: Arc<Vec<Box<dyn AggFunc>>>, mem_tracker: Arc<Tracker>) -> Self {
+        Self { finish_ch, agg_funcs, stats: None, mem_tracker }
     }
 
     /// Go `getPartialResultSliceLenConsiderByteAlign`.

@@ -274,7 +274,6 @@ fn keepalive_loop(
                     sleep_retry_interval();
                     continue;
                 }
-                need_reput_kv = false;
             }
             // recreate keepalive: the next CONSUMERESP round keeps `lease`.
             break;

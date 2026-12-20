@@ -69,13 +69,16 @@ use crate::DriverError;
 /// plus the cache-owned physical SELECT descriptor.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
+    /// The statement id `PREPARE` returned to the client.
     pub id: u32,
+    /// The statement text as the client prepared it.
     pub original_sql: String,
     /// Go `PlanCacheStmt.NormalizedSQL`: computed once at `PREPARE` so
     /// `EXECUTE` does not re-normalize the prepared SQL text.
     pub normalized_sql: String,
     /// Go `PlanCacheStmt.SQLDigest`: computed once at `PREPARE`.
     pub sql_digest: tidb_parser::Digest,
+    /// The current database at `PREPARE`.
     pub database: String,
     /// The statement text to run, with every unaliased marker-bearing select
     /// field already carrying its Go column name (see [`alias_marker_fields`]).
@@ -498,6 +501,18 @@ pub trait PrepareExec: super::CompilerSession {
         let (cacheable, select_plan, dml_plan, skip_reason) = {
             let cacheable = self.prepared_statement_cacheable(&mut statement, &catalog);
             self.check_prepare_plan(validated_query.as_ref(), param_count, &catalog, &planner_context)?;
+            // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
+            // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
+            // tables included.
+            let related_tables: Vec<tidb_infoschema::CatalogTableKey> = self
+                .statement_related_table_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let (database, table) = catalog.table_by_id(id)?;
+                    let name = table.read_meta().name.original().to_owned();
+                    Some(tidb_infoschema::CatalogTableKey::new(database, &name))
+                })
+                .collect();
             // go's plan cache records the refusal as a statement warning at
             // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
             // answers (ok) with `skip prepared plan-cache: not a
@@ -514,7 +529,7 @@ pub trait PrepareExec: super::CompilerSession {
                     self.session_vars().current_db.as_str(),
                     &planner_context,
                 )
-                .map(|plan| std::sync::Arc::new(plan.with_sql(&text)))
+                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
             } else {
                 None
             };
@@ -525,7 +540,7 @@ pub trait PrepareExec: super::CompilerSession {
                     &catalog,
                     self.session_vars().current_db.as_str(),
                 )?
-                .map(|plan| std::sync::Arc::new(plan.with_sql(&text)))
+                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
             } else {
                 None
             };

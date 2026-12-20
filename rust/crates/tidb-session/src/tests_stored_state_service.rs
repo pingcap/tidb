@@ -170,7 +170,6 @@ fn set_global_persists_each_assignment_through_the_domain() {
 mod analyze {
     use tidb_executor::analyze::exec::AnalyzeExec as _;
     use std::cell::RefCell;
-    use std::sync::Arc;
 
     use tidb_executor::cluster_analyze::AnalyzeStatement;
     use tidb_executor::real_tikv_analyze::AnalyzeExecReport;

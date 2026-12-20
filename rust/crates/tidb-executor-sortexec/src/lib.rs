@@ -294,7 +294,7 @@ where
             compare_funcs,
             ctx,
             memory: memory.clone(),
-            field_types: meta.ret_field_types().to_vec(),
+            field_types: child.ret_field_types().to_vec(),
             spill_storage: memory.spill_storage(),
         });
         SortExec {
@@ -760,12 +760,10 @@ where
 mod tests {
     use super::*;
     use tidb_vardef::OomAction;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
     use tidb_sqlkiller::KillSignal;
 
@@ -1597,8 +1595,61 @@ mod tests {
         drop(exec);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Regression test for `SortExec` spilling when the child carries extra
+    /// sort-key columns beyond the sort's own output schema (e.g. a Projection
+    /// that appends a hidden `ORDER BY` expression column). Spilled chunks must
+    /// keep `child.ret_field_types()` so external merge can evaluate `by_items`.
+    #[test]
+    fn a_spilled_sort_with_hidden_child_key_column_keeps_all_child_columns() {
+        let dir = scratch_temp_dir("sort_hidden_key");
+
+        let n = 8192i64;
+        // Column 0 is the visible output, column 1 is a hidden sort-key column
+        // present in the child schema but omitted from the sort's output meta.
+        let rows: Vec<Vec<Option<i64>>> = (0..n)
+            .map(|i| {
+                let key = (i * 7919) % n;
+                vec![Some(i), Some(key)]
+            })
+            .collect();
+        let mut pairs: Vec<(i64, i64)> = rows
+            .iter()
+            .map(|r| (r[0].expect("no nulls"), r[1].expect("no nulls")))
+            .collect();
+        pairs.sort_unstable_by_key(|&(_, key)| key);
+        let expected: Vec<i64> = pairs.into_iter().map(|(val, _)| val).collect();
+
+        let memory = StatementMemory::new(1 << 16, OomAction::Cancel, 42)
+            .with_spill_storage(test_storage(&dir));
+        let source = ManyChunkSource {
+            meta: ExecutorMeta::new(schema_of(2), 0, 4, 256),
+            rows,
+            emitted: 0,
+            chunk_size: 256,
+        };
+        let mut exec = SortExec::new(
+            ExecutorMeta::new(schema_of(1), 1, 4, 256),
+            vec![ByItems {
+                expr: col_expr(1),
+                desc: false,
+            }],
+            Box::new(source),
+            NoColumns,
+            memory,
+        );
+        exec.set_spill_chunk_size_for_test(64);
+        exec.open().unwrap();
+        let got = drain_first_col(&mut exec);
+        assert!(exec.num_non_empty_partitions() > 1, "this test needs spilled runs");
+        assert_eq!(got, expected);
+        exec.close().unwrap();
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
+/// Spill storage for the tests.
 #[cfg(test)]
 pub mod test_temp_storage {
     use std::path::Path;

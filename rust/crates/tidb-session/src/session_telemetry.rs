@@ -106,18 +106,10 @@ impl Session {
         StatementTelemetry {
             info: std::sync::Arc::clone(&self.telemetry_info),
             internal: self.vars.restricted_sql,
-            store_batch_size: self.store_batch_size(),
+            store_batch_size: self.vars.store_batch_size(),
         }
     }
 
-    /// Go `SessionVars.StoreBatchSize`.
-    fn store_batch_size(&self) -> i64 {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0)
-    }
 
     /// Go `ExecStmt`'s fair-locking accounting of a finished statement:
     /// `FinishExecuteStmt`'s statement counters, and -- for a statement that
@@ -129,13 +121,9 @@ impl Session {
     ) {
         let (used, effective) = fair_locking_of(observation);
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["stmt-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_STMT_USED.inc();
             if effective {
-                tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                    .with_label_values(&["stmt-effective"])
-                    .inc();
+                tidb_metrics::session::FAIR_LOCKING_STMT_EFFECTIVE.inc();
             }
         }
         if succeeded && used && self.in_transaction() {
@@ -157,14 +145,10 @@ impl Session {
             effective |= statement_used && statement_effective;
         }
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_USED.inc();
         }
         if effective {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-effective"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_EFFECTIVE.inc();
         }
     }
 

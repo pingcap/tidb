@@ -48,8 +48,10 @@ impl PdClient for InProcessPdClient {
         Err(Error::StringError("no route expected".to_owned()))
     }
 
-    async fn region_for_key(&self, _key: &Key) -> Result<RegionWithLeader> {
-        Err(no_region())
+    fn region_for_key(&self, _key: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+        async move {
+            Err(no_region())
+        }
     }
 
     async fn region_for_id(&self, _id: RegionId) -> Result<RegionWithLeader> {

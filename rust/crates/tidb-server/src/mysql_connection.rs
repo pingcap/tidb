@@ -1963,7 +1963,6 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // Go `handleChangeUser`: the new account authenticates over the command
     // codec; on success its session replaces the connection's
     // (`handleCommonConnectionReset`), on failure the old one stays.
-    let change_user_stream = stream_for_watch.try_clone().map_err(MysqlConnectionError::Io)?;
     let change_user = |engine: &mut F::Session,
                        reader: &mut PacketIo,
                        output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
@@ -2013,7 +2012,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             extensions: &events.extensions,
             salt: &salt,
             peer_addr: &session_context.peer_addr,
-            stream: &change_user_stream,
+            stream: &stream_for_watch,
             clients,
             user_resource,
             transport_admission: transport_admission.clone(),
@@ -3213,7 +3212,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 end_stmt_retry(engine, &mut was_retrying);
                                 write_error(
                                     output,
-                                    1,
+                                    sequence,
                                     error.code,
                                     error.state,
                                         error.message.clone(),
@@ -4001,7 +4000,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     engine.wire_status(),
                                     engine.warning_count(),
                                     protocol_41,
-                                    &[],
                                 )?;
                             }
                             Err(()) => write_unknown_statement(

@@ -255,6 +255,9 @@ struct ProcessEntry {
     info: String,
     info_active: bool,
     digest: String,
+    /// The last transaction's `current_sql_digest` buffer, which the next
+    /// transaction fills instead of allocating (Go's string header copy).
+    spare_txn_digest: String,
     /// When the current command started, which `Time` counts from.
     since: Instant,
     started_at: DateTime<Utc>,
@@ -300,6 +303,43 @@ struct ProcessEntry {
 }
 
 type SharedProcessEntry = Arc<Mutex<ProcessEntry>>;
+
+fn transaction_state_of(entry: &SharedProcessEntry, state: &'static str) {
+    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(transaction) = &mut entry.transaction {
+        transaction.state = state;
+        transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
+    }
+}
+
+fn transaction_related_table_of(entry: &SharedProcessEntry, table_id: i64) {
+    let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &mut entry.transaction {
+        Some(transaction) => {
+            transaction.related_table_ids.insert(table_id);
+        }
+        None => {
+            entry.pending_related_table_ids.insert(table_id);
+        }
+    }
+}
+
+/// [`ProcessGuard::transaction_updater`]: one process's transaction state
+/// and related tables, updated on its entry.
+#[derive(Clone)]
+pub struct ProcessTransactionUpdater(SharedProcessEntry);
+
+impl ProcessTransactionUpdater {
+    /// [`ProcessGuard::transaction_state`].
+    pub fn transaction_state(&self, state: &'static str) {
+        transaction_state_of(&self.0, state);
+    }
+
+    /// [`ProcessGuard::transaction_related_table`].
+    pub fn transaction_related_table(&self, table_id: i64) {
+        transaction_related_table_of(&self.0, table_id);
+    }
+}
 
 impl ProcessEntry {
 
@@ -427,7 +467,12 @@ impl ProcessEntry {
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: if has_digest { self.digest.clone() } else { String::new() },
+            current_sql_digest: {
+                let mut digest = std::mem::take(&mut self.spare_txn_digest);
+                digest.clear();
+                digest.push_str(&self.digest);
+                digest
+            },
             current_sql_digest_active: has_digest,
             state: "Idle",
             waiting_start: None,
@@ -441,6 +486,7 @@ impl ProcessEntry {
 
     fn finish_transaction(&mut self) {
         if let Some(transaction) = self.transaction.take() {
+            self.spare_txn_digest = transaction.current_sql_digest;
             self.transaction_history
                 .on_transaction_end(transaction.start_ts, transaction.all_sql_digests);
         }
@@ -497,6 +543,7 @@ impl std::fmt::Debug for ProcessRegistry {
 }
 
 impl ProcessRegistry {
+    /// A registry recording finished transactions into `history`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_transaction_history(
         history: Arc<tidb_txninfo::TransactionHistoryRecorder>,
@@ -669,6 +716,7 @@ impl ProcessRegistry {
             info: String::new(),
             info_active: false,
             digest: String::new(),
+            spare_txn_digest: String::new(),
             since: Instant::now(),
             started_at: Utc::now(),
             mem_tracker: None,
@@ -1591,30 +1639,20 @@ impl ProcessGuard {
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_state`].
     pub fn transaction_state(&self, state: &'static str) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(transaction) = &mut entry.transaction {
-            transaction.state = state;
-            transaction.waiting_start = (state == "LockWaiting").then(chrono::Utc::now);
-        }
+        transaction_state_of(&self.entry, state);
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].
     pub fn transaction_related_table(&self, table_id: i64) {
-        let mut entry = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut entry.transaction {
-            Some(transaction) => {
-                transaction.related_table_ids.insert(table_id);
-            }
-            None => {
-                entry.pending_related_table_ids.insert(table_id);
-            }
-        }
+        transaction_related_table_of(&self.entry, table_id);
+    }
+
+    /// This process's transaction updates for an observer that outlives the
+    /// borrow: they go to its entry directly, never through the registry's
+    /// node-wide map lock.
+    #[must_use]
+    pub fn transaction_updater(&self) -> ProcessTransactionUpdater {
+        ProcessTransactionUpdater(Arc::clone(&self.entry))
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::transaction_buffer_metrics`].

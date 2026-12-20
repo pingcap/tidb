@@ -415,8 +415,14 @@ fn publish_global_controller_cache(guard: &GlobalResourceControl) {
         .flatten();
     let is_active = active.is_some();
     global_controller_cache().store(active);
+    GLOBAL_CONTROLLER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     GLOBAL_RESOURCE_CONTROL_ACTIVE.store(is_active, std::sync::atomic::Ordering::Release);
 }
+
+/// Bumped by every publication of the process-wide controller, so a thread
+/// knows when its own handle to it is stale.
+static GLOBAL_CONTROLLER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Enables the process-wide source-compatible resource-control dispatch path.
 pub fn enable_resource_control() {
@@ -470,16 +476,22 @@ pub fn unset_resource_control_interceptor() {
 /// fallback for stores without a controller. The process switch
 /// ([`enable_resource_control`]) governs both.
 #[derive(Clone, Default)]
-pub struct StoreResourceControl(Arc<RwLock<Option<ResourceGroupControllerHandle>>>);
+pub struct StoreResourceControl(Arc<RwLock<Option<Arc<ResourceGroupControllerHandle>>>>);
 
 impl StoreResourceControl {
     /// Installs (or with `None` removes) the store's controller.
     pub fn set(&self, controller: Option<ResourceGroupControllerHandle>) {
-        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = controller.map(Arc::new);
     }
 
     /// The store's controller while the process switch is on.
     pub fn controller(&self) -> Option<ResourceGroupControllerHandle> {
+        self.shared_controller().map(|handle| (*handle).clone())
+    }
+
+    /// Keep one handle across admission, the RPC and its response. Wrap
+    /// the controller once on publication, not once per send.
+    pub(crate) fn shared_controller(&self) -> Option<Arc<ResourceGroupControllerHandle>> {
         if !RESOURCE_CONTROL_SWITCH.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
@@ -503,29 +515,73 @@ impl std::fmt::Debug for StoreResourceControl {
     }
 }
 
-pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
+/// client-go's `ResourceControlInterceptor.Load()`, read by every send.
+///
+/// Go loads a pointer. Cloning the published `Arc` instead wrote one
+/// reference count from every sender on every core; each thread now holds
+/// its own handle to the published controller (one allocation per thread per
+/// publication), so a send's clone and drop stay on the sending thread's
+/// cache line. A publication is seen as soon as before: the generation is
+/// bumped after the controller is stored.
+pub(crate) fn global_controller() -> Option<Arc<ResourceGroupControllerHandle>> {
     if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    global_controller_cache()
-        .load()
-        .as_ref()
-        .map(|boxed| boxed.0.clone())
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Option<(u64, Option<Arc<ResourceGroupControllerHandle>>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let load = || {
+        global_controller_cache()
+            .load()
+            .as_ref()
+            .map(|boxed| Arc::new(boxed.0.clone()))
+    };
+    let generation = GLOBAL_CONTROLLER_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    LOCAL
+        .try_with(|local| {
+            let mut local = local.borrow_mut();
+            if let Some((seen, handle)) = local.as_ref() {
+                if *seen == generation {
+                    return handle.clone();
+                }
+            }
+            let handle = load();
+            *local = Some((generation, handle.clone()));
+            handle
+        })
+        .unwrap_or_else(|_| load())
 }
 
-pub(crate) struct SelectedResourceControl<'a> {
-    pub resource_group_name: String,
+/// The resource group a request is charged to and its controller. The group
+/// name is the request's own (client-go passes the `resourceGroupName`
+/// string header to `OnRequestWait`/`OnResponseWait`), borrowed rather than
+/// copied for every send.
+pub(crate) struct SelectedResourceControl<'a, 'n> {
+    pub resource_group_name: std::borrow::Cow<'n, str>,
     pub controller: &'a dyn ResourceGroupController,
     pub request: RequestInfo,
 }
 
-pub(crate) fn select<'a>(
+impl<'a> SelectedResourceControl<'a, '_> {
+    /// This selection holding its own copy of the group name, for a caller
+    /// that changes the request while the selection is alive.
+    pub(crate) fn into_owned_name(self) -> SelectedResourceControl<'a, 'static> {
+        SelectedResourceControl {
+            resource_group_name: std::borrow::Cow::Owned(self.resource_group_name.into_owned()),
+            controller: self.controller,
+            request: self.request,
+        }
+    }
+}
+
+pub(crate) fn select<'a, 'n>(
     controller: &'a ResourceGroupControllerHandle,
-    request: &dyn Request,
+    request: &'n dyn Request,
     replica_number: i64,
     access_location: AccessLocationType,
     predicted_read_bytes: u64,
-) -> Option<SelectedResourceControl<'a>> {
+) -> Option<SelectedResourceControl<'a, 'n>> {
     let resource_group_name = request.resource_group_name()?;
     let request_source = request
         .tikv_context()
@@ -544,7 +600,7 @@ pub(crate) fn select<'a>(
         request_info.predicted_read_bytes = predicted_read_bytes;
     }
     (!request_info.bypass).then_some(SelectedResourceControl {
-        resource_group_name: resource_group_name.to_owned(),
+        resource_group_name: std::borrow::Cow::Borrowed(resource_group_name),
         controller: controller.as_ref(),
         request: request_info,
     })

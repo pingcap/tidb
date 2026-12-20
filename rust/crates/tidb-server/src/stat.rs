@@ -78,6 +78,7 @@ impl Statistics for CompressionStats {
         tidb_variable::sysvar::SCOPE_SESSION
     }
 
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn stats(&self, vars: Option<&SessionVars>) -> Result<BTreeMap<String, String>, String> {
         use tidb_mysql::consts::{CompressionZlib, CompressionZstd, ZlibCompressDefaultLevel};
         let (algorithm, level) = vars.map_or((0, 0), |vars| {

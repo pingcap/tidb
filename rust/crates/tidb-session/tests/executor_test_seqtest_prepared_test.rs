@@ -279,7 +279,7 @@ fn test_prepared() {
             r#"set @@tidb_enable_prepared_plan_cache={}"#,
             go_v(&flag)
         ));
-        let mut err: Option<tidb_terror::MysqlError> = None;
+        let mut err: Option<tidb_terror::MysqlError>;
         tk.must_exec("use test");
         tk.must_exec("drop table if exists prepare_test");
         tk.must_exec("create table prepare_test (id int PRIMARY KEY AUTO_INCREMENT, c1 int, c2 int, c3 int default 1)");
@@ -350,7 +350,7 @@ fn test_prepared() {
             .to_owned();
         (stmt_id, _, _, err) = tk.prepare_stmt(&query);
         assert!(err.is_none(), "{err:?}");
-        (rs, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
+        (_, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
         assert!(err.is_none(), "{err:?}");
         tk1.must_exec("insert prepare_test (c1) values (3)");
         (rs, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
@@ -362,7 +362,7 @@ fn test_prepared() {
                 .to_owned();
         (stmt_id, _, _, err) = tk.prepare_stmt(&query);
         assert!(err.is_none(), "{err:?}");
-        (rs, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
+        (_, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
         assert!(err.is_none(), "{err:?}");
         tk1.must_exec("insert prepare_test (c1) values (3)");
         (rs, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(3)]);
@@ -380,7 +380,7 @@ fn test_prepared() {
         // Go compiles an `ast.ExecuteStmt` over this statement through
         // `executor.Compiler`, rebuilds its plan in a fresh transaction context
         // and reads one chunk; the session's EXECUTE runs that same path.
-        (rs, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(1)]);
+        (_, err) = tk.execute_prepared_stmt(stmt_id, &[go_arg(1)]);
         assert!(err.is_none(), "{err:?}");
         // Make schema change.
         tk.must_exec("drop table if exists prepare2");

@@ -135,7 +135,6 @@ impl Serialize for RecoverSchemaInfo {
 
 impl<'de> Deserialize<'de> for RecoverSchemaInfo {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
 
         let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
         let mut take = |key: &str| fields.remove(key).filter(|value| !value.is_null());

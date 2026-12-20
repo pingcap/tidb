@@ -564,7 +564,7 @@ pub fn statistics_table_from_json(
     physical_id: i64,
     json: &JsonTable,
 ) -> Result<Table, LoadStatsError> {
-    table_stats_from_json(&table.meta().read(), physical_id, json)
+    table_stats_from_json(&table.read_meta(), physical_id, json)
 }
 
 /// Match wide dumps with one metadata scan. Keep dump-key order and the

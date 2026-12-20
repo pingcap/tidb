@@ -46,9 +46,13 @@ use tidb_kv::storage::{StorageError, TableStorage};
 
 use super::{datum_text, Index, TableCommon, KvTableError, TableHandle};
 
+/// One index entry `ADMIN CHECK` reads back.
 pub struct IndexEntryForCheck {
+    /// The entry's key.
     pub key: Vec<u8>,
+    /// The entry's value.
     pub value: Vec<u8>,
+    /// The row the entry points to.
     pub handle: TableHandle,
     /// The physical table the entry's row is stored under: the partition a
     /// local entry's key names, or the one a global entry's value records.
@@ -58,7 +62,9 @@ pub struct IndexEntryForCheck {
 /// One entry key a row files under one index (see
 /// [`TableCommon::index_entry_keys`]).
 pub struct IndexEntryKey<V = Datum> {
+    /// The encoded entry key.
     pub key: Vec<u8>,
+    /// Whether the key is unique (a non-NULL unique key).
     pub distinct: bool,
     /// The value tuple the key encodes, before key truncation.
     pub values: Vec<V>,
@@ -214,6 +220,7 @@ impl TableCommon {
             .collect())
     }
 
+    /// Every entry of index `index_id`, as `ADMIN CHECK` reads them.
     pub fn index_entry_records_for_check(
         &mut self,
         store: &mut dyn TableStorage,
@@ -265,6 +272,7 @@ impl TableCommon {
         Ok(entries)
     }
 
+    /// The values an index entry `key`/`value` holds.
     pub fn index_entry_values_for_check(
         &self,
         index: &Index,
@@ -306,6 +314,7 @@ impl TableCommon {
         Ok(IndexExistence::Exists)
     }
 
+    /// The values `row` files under `index`.
     pub fn index_values_for_check(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         self.index_values(index, row)
     }
@@ -1309,6 +1318,15 @@ impl TableCommon {
             pessimistic,
             check_in_prewrite,
         )?;
+        // Under case-insensitive or PAD SPACE collations a common-handle column
+        // can change its raw bytes (`'ABC'` -> `'abc'`) while keeping the exact
+        // same collation-encoded `TableHandle`. Secondary index values embed
+        // the restored common-handle columns, so we cannot skip untouched
+        // indexes when any common-handle column changed.
+        let common_handle_unchanged = self
+            .common_handle_offsets
+            .iter()
+            .all(|offset| old_row.get(*offset) == new_row.get(*offset));
         for index in indexes.iter() {
             // A clustered PRIMARY's key IS the record handle; updating the row
             // already rewrote it.
@@ -1338,15 +1356,16 @@ impl TableCommon {
                 }
                 (true, true) => {}
             }
-            // If none of the indexed columns changed, the entry key and its
-            // payload (which only carries indexed/restored values plus the
-            // unchanged handle) cannot change either.  Avoid encoding both
+            // If none of the indexed columns (nor any common-handle column
+            // embedded in the index payload's restored handle) changed, the
+            // entry key and payload cannot change either. Avoid encoding both
             // keys and values in this common non-index UPDATE path; Go's
             // `SkipWriteUntouchedIndices` makes the same early decision.
-            if index
-                .column_offsets
-                .iter()
-                .all(|offset| old_row.get(*offset) == new_row.get(*offset))
+            if common_handle_unchanged
+                && index
+                    .column_offsets
+                    .iter()
+                    .all(|offset| old_row.get(*offset) == new_row.get(*offset))
             {
                 // Inside a transaction Go writes the untouched entry
                 // (`rebuildUpdateRecordIndices` without
@@ -1748,6 +1767,7 @@ fn global_partition_id(handle: &tidb_kv::Handle) -> Option<i64> {
     }
 }
 
+/// A kv handle as a table handle.
 pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
     match handle.int_value() {
         Some(value) => TableHandle::Int(value),
@@ -1755,6 +1775,7 @@ pub fn convert_handle(handle: &tidb_kv::Handle) -> TableHandle {
     }
 }
 
+/// The handle an index entry `key`/`value` points to.
 pub fn index_entry_handle(
     index: &Index,
     key: &[u8],

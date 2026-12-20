@@ -160,6 +160,8 @@ pub fn get_temporary_table(tables: &TemporaryTables, table: &tidb_model::TableIn
     )
 }
 
+/// Go `AddTemporaryTableToTxn`: the temporary table `table` as the
+/// transaction tracks it.
 #[must_use]
 pub fn add_temporary_table_to_txn(
     tables: &TemporaryTables,

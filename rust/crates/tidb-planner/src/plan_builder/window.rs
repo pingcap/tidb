@@ -1232,7 +1232,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// reports `None` exactly as Go's `default: return 0, false, false` does.
     fn frame_offset_uint(&self, offset: &Expr) -> Option<(u64, bool)> {
         // `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-        if matches!(offset, Expr::ParamMarker { in_execute: false, .. }) {
+        if matches!(offset, Expr::ParamMarker { state, .. } if !state.in_execute()) {
             return Some((0, false));
         }
         let expr = self
@@ -2005,19 +2005,19 @@ fn window_item_position(expr: &Expr) -> Option<(usize, String)> {
                 digits.to_string(),
             ))
         }
-        Expr::ParamMarker {
-            value: Some(value), ..
-        } => match value.downcast_ref::<tidb_datatype::Datum>() {
-            Some(tidb_datatype::Datum::Int(value)) => Some((
-                usize::try_from(*value).unwrap_or(usize::MAX),
-                "?".to_owned(),
-            )),
-            Some(tidb_datatype::Datum::UInt(value)) => Some((
-                usize::try_from(*value).unwrap_or(usize::MAX),
-                "?".to_owned(),
-            )),
-            _ => None,
-        },
+        Expr::ParamMarker { state, .. } => state.read(|state| {
+            match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
+                Some(tidb_datatype::Datum::Int(value)) => Some((
+                    usize::try_from(*value).unwrap_or(usize::MAX),
+                    "?".to_owned(),
+                )),
+                Some(tidb_datatype::Datum::UInt(value)) => Some((
+                    usize::try_from(*value).unwrap_or(usize::MAX),
+                    "?".to_owned(),
+                )),
+                _ => None,
+            }
+        }),
         _ => None,
     }
 }
@@ -2043,8 +2043,8 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
     let mut in_prepare_stmt = false;
     for arg in args {
         walk_exprs(arg, &mut |node| {
-            if let Expr::ParamMarker { in_execute, .. } = node {
-                in_prepare_stmt = !in_execute;
+            if let Expr::ParamMarker { state, .. } = node {
+                in_prepare_stmt = !state.in_execute();
                 return true;
             }
             false

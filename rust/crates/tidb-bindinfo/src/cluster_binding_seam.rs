@@ -190,6 +190,8 @@ pub fn start_binding_cache(
 }
 
 impl BindingReloader {
+    /// Starts Go's binding maintenance loop over `target`: reload, usage flush
+    /// and cleanup at `intervals`.
     pub fn spawn(
         target: Arc<dyn ClusterBindings>,
         intervals: [Duration; 3],

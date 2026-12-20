@@ -15,7 +15,9 @@ const SCOPE: &str = "https://storage.azure.com/.default";
 const RESOURCE: &str = "https://storage.azure.com/";
 /// Go `azcore.AccessToken`, with no Debug implementation exposing the token.
 pub struct Token {
+    /// Go `Token`.
     pub token: String,
+    /// Go `ExpiresOn`.
     pub expires: chrono::DateTime<Utc>,
 }
 #[derive(Clone, Copy)]

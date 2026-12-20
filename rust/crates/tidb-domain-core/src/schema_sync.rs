@@ -30,8 +30,8 @@ use tidb_ddl::schema_sync::*;
 /// session without one blocks nothing.
 #[derive(Debug)]
 pub struct ConnectionMdlSink {
-    registry: Arc<SchemaPinRegistry>,
-    connection_id: u64,
+    /// The connection's own pin slot, taken once: its records lock only it.
+    slot: Arc<tidb_ddl::schema_sync::ConnPinSlot>,
 }
 
 impl ConnectionMdlSink {
@@ -39,25 +39,22 @@ impl ConnectionMdlSink {
     #[must_use]
     pub fn new(registry: Arc<SchemaPinRegistry>, connection_id: u64) -> Self {
         Self {
-            registry,
-            connection_id,
+            slot: registry.connection(connection_id),
         }
     }
 }
 
 impl MdlRelatedTableSink for ConnectionMdlSink {
     fn record_table(&self, table_id: i64, version: i64) {
-        self.registry
-            .record_table_use(self.connection_id, table_id, version);
+        self.slot.record_table_use(table_id, version);
     }
 
     fn related_table(&self, table_id: i64) -> Option<i64> {
-        self.registry.table_use(self.connection_id, table_id)
+        self.slot.table_use(table_id)
     }
 
     fn record_skipped(&self, table_id: i64, read_only: bool) {
-        self.registry
-            .record_skipped_mdl(self.connection_id, table_id, read_only);
+        self.slot.record_skipped_mdl(table_id, read_only);
     }
 
     fn record_unresolved(&self) {

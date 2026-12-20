@@ -73,7 +73,7 @@ fn resolve_table(
     let (partition_id, partition_name) = if table_id == physical_id {
         (0, String::new())
     } else {
-        let partition = table.meta().read().get_partition_info()?;
+        let partition = table.read_meta().get_partition_info()?;
         let name = partition.read().definitions.with_visible(|definitions| {
             definitions
                 .iter()

@@ -2117,7 +2117,7 @@ impl PbBuiltin {
                 let mut has_null = cache.is_some_and(|cache| cache.has_null);
                 let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
                     let collator = tidb_datatype::get_collator(function.derived_collation().name());
-                    if cache.contains(&left, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
+                    if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
                     cache.non_const_args.iter().map(|index| &args[*index]).collect()
                 } else { args[1..].iter().collect() };
                 for candidate in candidates {
@@ -2176,7 +2176,7 @@ impl PbBuiltin {
                     .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
                 function.eval_date_arithmetic(unit, subtract, ctx, row)
             }
-            Kernel::Cast { source, target, in_union } => {
+            Kernel::Cast { source, target, .. } => {
                 if args.len() != 1 {
                     return Err(EvalError::Unsupported("protobuf cast arity"));
                 }

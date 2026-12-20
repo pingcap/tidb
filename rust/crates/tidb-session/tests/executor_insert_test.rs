@@ -250,9 +250,9 @@ fn test_insert_on_duplicate_key(tk: &mut TestKit) {
     tk.must_exec("select sleep(1)");
     tk.must_exec("INSERT INTO cache(cache_key, expires) VALUES ('2001-01-01 11:11:11', 60) ON DUPLICATE KEY UPDATE expires = expires + 1");
     tk.must_exec("admin check table cache");
-    let mut rs1 =
+    let rs1 =
         tk.must_query("select cache_key, expired_at from cache use index() order by cache_key");
-    let mut rs2 = tk.must_query(
+    let rs2 = tk.must_query(
         "select cache_key, expired_at from cache use index(idx_c_on_expired_at) order by cache_key",
     );
     assert_eq!(rs1.rows(), rs2.rows());
@@ -456,8 +456,8 @@ fn test_auto_random_id() {
         .check([format!("{}", go_v(&first_value)).as_str()]);
     tk.must_exec(r#"drop table ar"#);
     tk.must_exec(r#"create table ar (id bigint key clustered auto_random(15), name char(10))"#);
-    let mut overflow_val: i64 = 1 << (64 - 5);
-    let mut err_msg = go_sprintf(
+    let overflow_val: i64 = 1 << (64 - 5);
+    let err_msg = go_sprintf(
         "alter auto_random_base to %d overflows the incremental bits, max allowed base is %d",
         &[&overflow_val, &((1i64 << (64 - 16)) - 1)],
     );
@@ -475,7 +475,7 @@ fn test_auto_random_id_allow_zero() {
     tk.must_exec(r#"drop table if exists ar"#);
     tk.must_exec(r#"create table ar (id bigint key clustered auto_random, name char(10))"#);
     let mut rs = tk.must_query(r#"select @@session.sql_mode"#);
-    let mut sql_mode = rs.rows()[0 as usize][0 as usize].clone();
+    let sql_mode = rs.rows()[0 as usize][0 as usize].clone();
     tk.must_exec(&format!(
         r#"set session sql_mode="{},{}""#,
         go_v(&sql_mode),

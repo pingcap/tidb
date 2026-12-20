@@ -50,8 +50,25 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.domain_services()?.domain.upgrade()?.ru_version_provider()
     }
 
-    fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
-        Some(self.chunk_alloc.clone())
+    fn statement_chunk_pool_allocator(&self) -> Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>> {
+        let identity = self.chunk_alloc.identity();
+        let mut kept = self.statement_handles.statement_chunk_pool_allocator.borrow_mut();
+        let pool = match &*kept {
+            Some((built_over, pool)) if *built_over == identity => {
+                pool.rearm();
+                std::sync::Arc::clone(pool)
+            }
+            _ => {
+                let flag = std::sync::Arc::clone(&self.use_chunk_alloc);
+                let pool = std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
+                    tidb_chunk::alloc::new_sync_allocator(self.chunk_alloc.clone()),
+                    move || flag.store(true, std::sync::atomic::Ordering::Relaxed),
+                ));
+                *kept = Some((identity, std::sync::Arc::clone(&pool)));
+                pool
+            }
+        };
+        Some(pool)
     }
 
     fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -64,9 +81,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(std::sync::Arc::clone(&self.statement_chunk_pool))
     }
 
-    fn use_chunk_alloc_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        Some(std::sync::Arc::clone(&self.use_chunk_alloc))
-    }
 
     fn result_write_chunk_slot(
         &self,

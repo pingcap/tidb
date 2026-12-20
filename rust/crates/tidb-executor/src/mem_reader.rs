@@ -769,6 +769,8 @@ impl MemTableDecoder {
     }
 }
 
+/// Go `memTableReader`: reads a table's uncommitted rows from the transaction's
+/// memory buffer for `UnionScan`.
 pub struct MemTableReader {
     /// Go `kvRanges`, already reversed by the builder when `desc` (:295).
     kv_ranges: Vec<MemKeyRange>,

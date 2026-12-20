@@ -232,7 +232,9 @@ impl PreparedTableReadDag {
 }
 
 pub(crate) enum TableReadDag<'a> {
-    Protobuf(tidb_proto::tipb::DagRequest),
+    /// The DAG, encoded when attached: borrowed when every request of one
+    /// reader open sends it unchanged, owned when a request rewrote it.
+    Protobuf(std::borrow::Cow<'a, tidb_proto::tipb::DagRequest>),
     Prepared(&'a PreparedTableReadDag),
     /// Go `SetDAGRequestWithRowCountUpperBound`: the DAG over key ranges
     /// proven to return at most this many rows.
@@ -241,6 +243,12 @@ pub(crate) enum TableReadDag<'a> {
 
 impl From<tidb_proto::tipb::DagRequest> for TableReadDag<'_> {
     fn from(dag: tidb_proto::tipb::DagRequest) -> Self {
+        Self::Protobuf(std::borrow::Cow::Owned(dag))
+    }
+}
+
+impl<'a> From<std::borrow::Cow<'a, tidb_proto::tipb::DagRequest>> for TableReadDag<'a> {
+    fn from(dag: std::borrow::Cow<'a, tidb_proto::tipb::DagRequest>) -> Self {
         Self::Protobuf(dag)
     }
 }

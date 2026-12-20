@@ -468,7 +468,7 @@ fn full_reservoir_materializes_only_admitted_proto_rows() {
     let previous = expected.go_mem_size();
     let fragment_size = fragment.go_mem_size();
     expected.merge(fragment);
-    eager_tracker.consume(expected.go_mem_size() - previous - fragment_size);
+    eager_tracker.consume(expected.go_mem_size() - previous - fragment_size).unwrap();
 
     let conversions = std::cell::Cell::new(0);
     let lazy = RowSampleCollectorProto {

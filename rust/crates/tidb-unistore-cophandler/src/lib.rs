@@ -1378,7 +1378,6 @@ mod tests {
     }
 
     use super::*;
-    use tidb_datatype::CollationCollator;
     use tidb_unistore_tikv::mvcc_store::MvccStore;
 
     // All WRITTEN: Go's cop_handler coverage rides the store's RPC suites.

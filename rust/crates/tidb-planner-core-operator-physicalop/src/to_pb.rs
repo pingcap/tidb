@@ -24,7 +24,6 @@
 //! supported; this port's expression lowering decides from its pushdown
 //! catalog instead (register row X01), so the context carries no client.
 
-use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{self, PbConverter};
 use tidb_expr::schema::Schema;

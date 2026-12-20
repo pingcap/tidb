@@ -133,6 +133,8 @@ pub fn ddl_jobs_not_found(job_ids: &[i64]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The administrative statements a session runs (ADMIN, KILL, SHUTDOWN and the
+/// other server controls), as Go's `executor` package's executors for them.
 pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// The keyspace whose slow-query memory `ADMIN SHOW SLOW` reads (the
     /// session's; design §6.8).
@@ -619,8 +621,17 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         handle_ranges: &[tidb_ast::AdminCheckHandleRange],
     ) -> Result<StmtOutput, DriverError> {
         let table_info = self.with_catalog_mut(|catalog| {
+            if matches!(
+                catalog.table_in(database, name),
+                Some(crate::TableEntry::View(_) | crate::TableEntry::Sequence(_))
+            ) {
+                return Err(DriverError::Mysql(crate::MysqlError::unknown(format!(
+                    "index {} not found",
+                    index_name.to_lowercase()
+                ))));
+            }
             let table = admin_check_table_mut(catalog, database, name, "admin check index")?;
-            Ok(table.meta().read().clone())
+            Ok(table.read_meta().clone())
         })?;
         let lower = index_name.to_lowercase();
         let cols = table_info.cols();
@@ -751,7 +762,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             let table = admin_index_table_mut(catalog, &database, &name)?;
             let table_name = table.name().to_owned();
             // Go `buildCleanupIndex` refuses a columnar index.
-            let columnar = table.meta().read().indices.iter_deref().any(|info| {
+            let columnar = table.read_meta().indices.iter_deref().any(|info| {
                 let info = info.read();
                 info.state == tidb_model::SchemaState::PUBLIC
                     && tidb_hack::GoCaseCompare::go_lower_eq(info.name.original(), &index)
@@ -796,9 +807,25 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // multi-valued, columnar or over a column prefix.
         let fast_check = self.session_vars().system_bool("tidb_enable_fast_table_check", true);
         let plan = self.with_catalog_mut(|catalog| {
+            if matches!(
+                catalog.table_in(&database, &name),
+                Some(crate::TableEntry::View(_) | crate::TableEntry::Sequence(_))
+            ) {
+                return match only_index.as_deref() {
+                    Some(index) => Err(DriverError::Mysql(crate::MysqlError::unknown(format!(
+                        "secondary index {index} does not exist"
+                    )))),
+                    None => Ok(None),
+                };
+            }
             let table = admin_check_table_mut(catalog, &database, &name, statement)?;
-            Ok(fast_check_plan(&table.meta().read(), only_index.as_deref()))
+            Ok(Some(fast_check_plan(&table.read_meta(), only_index.as_deref())))
         })?;
+        // Go `buildAdminCheckTable`: views and sequences have no secondary
+        // indexes (`tbl.Indices()` is empty), so `ADMIN CHECK TABLE` is a no-op.
+        let Some(plan) = plan else {
+            return Ok(0);
+        };
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
             let vars = crate::fast_check_table::FastCheckSessionVars {
                 copied: crate::fast_check_table::FAST_CHECK_COPIED_VARS
@@ -990,6 +1017,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError>;
 
+    /// The id of the TiDB server this session runs on (Go `GetServerID`).
     fn server_id(&self) -> u64;
     /// The session's statement-kill switch, which a BRIE task watches (Go
     /// `cancelBRIEOnKill`).
@@ -1303,6 +1331,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         }
     }
 
+    /// Go `KillStmt` (`executor/simple.go`'s `executeKillStmt`): kills a local
+    /// connection or query, or forwards the kill to the server owning the id.
     fn kill_stmt(&mut self, kill: &tidb_ast::KillStmt) -> Result<Option<StmtOutput>, DriverError> {
         const INVALID_OPERATION: &str = "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead";
         let registry = self.process_registry();
@@ -1371,6 +1401,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         Ok(Some(StmtOutput::Affected(0)))
     }
 
+    /// Go `killRemoteConn`: asks the TiDB server that owns `id` to kill the
+    /// connection, or only its query when `query` is set.
     fn kill_remote_connection(
         &self,
         id: tidb_globalconn::Gcid,

@@ -19,8 +19,6 @@ use super::*;
 use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags};
 
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 
 fn const_arg(datum: Datum) -> Expression {
     let field_type = match &datum {

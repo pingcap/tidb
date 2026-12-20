@@ -151,6 +151,7 @@ pub fn init_dashboard_series() {
     let _ = STATEMENT_TOTAL.with_label_values(&["", "default", "AnalyzeTable"]);
 }
 
+/// Go `IndexLookUpExecutorDuration` (`pkg/metrics`).
 pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -162,6 +163,7 @@ pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new
     ))
 });
 
+/// Go `IndexLookUpExecutorRowNumber` (`pkg/metrics`).
 pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -173,6 +175,7 @@ pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `MppCoordinatorLatency` (`pkg/metrics`).
 pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -184,6 +187,7 @@ pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `OngoingTxnDurationHistogram` (`pkg/metrics`).
 pub static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

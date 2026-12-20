@@ -14,6 +14,8 @@
 
 //! Source-shaped tests for Go `pkg/util/resourcegrouptag`.
 
+#![allow(non_snake_case)]
+
 use prost::Message;
 use tidb_proto::{
     CoprocessorBatchRequest, CoprocessorKeyRange, CoprocessorRegionInfo, CoprocessorRequest,

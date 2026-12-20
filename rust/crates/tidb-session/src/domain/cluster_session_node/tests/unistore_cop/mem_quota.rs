@@ -129,7 +129,30 @@ fn a_runaway_cross_join_is_cancelled_not_run_to_exhaustion() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 686);
     table_of(&mut tk, 48);
-    assert_eq!(error(&mut tk, "SELECT t1.a FROM t t1, t t2, t t3").code, 8175);
+    // `make_bushy_join` pairs four disconnected tables as `(t1 x t2) x (t3 x t4)`,
+    // so the top join's build side materializes `48 * 48 = 2304` rows and
+    // exceeds the 256 KiB query quota (matching Go's `TestCartesianJoinPanic`).
+    assert_eq!(error(&mut tk, "SELECT * FROM t t1, t t2, t t3, t t4").code, 8175);
+}
+
+#[test]
+fn streaming_cross_join_under_group_by_stays_within_quota() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 688);
+    // 500 rows per side: build side is 500 rows (~50 KiB), while the full
+    // Cartesian output is 250,000 rows (> 25 MiB if materialized in one chunk).
+    // Streaming chunk-by-chunk into HashAgg keeps peak memory bounded well
+    // under 2 MiB, matching Go's empty-key HashJoinV1 (`tidb-randgen`).
+    table_of(&mut tk, 500);
+    rows(&mut tk, "SET tidb_mem_quota_query = 2097152");
+    assert_eq!(
+        rows(
+            &mut tk,
+            "SELECT t1.a % 3 AS g1, t2.a % 3 AS g2, COUNT(*) FROM t t1, t t2 GROUP BY g1, g2"
+        )
+        .len(),
+        9
+    );
 }
 
 #[test]

@@ -1,8 +1,8 @@
 diff --git a/src/go.rs b/src/go.rs
-index bd421df..46be35e 100644
+index ee8827b..3be8c14 100644
 --- a/src/go.rs
 +++ b/src/go.rs
-@@ -51,7 +51,7 @@ pub fn set_spawner(spawner: Spawner) {
+@@ -50,7 +50,7 @@ pub fn set_spawner(spawner: Spawner) {
      let _ = SPAWNER.set(spawner);
  }
  
@@ -12,7 +12,7 @@ index bd421df..46be35e 100644
  }
  
 diff --git a/src/store/client/connection_thread.rs b/src/store/client/connection_thread.rs
-index 99b5b67..ef6b9cc 100644
+index 2eb4a9d..eb358b6 100644
 --- a/src/store/client/connection_thread.rs
 +++ b/src/store/client/connection_thread.rs
 @@ -1,17 +1,11 @@
@@ -69,9 +69,9 @@ index 99b5b67..ef6b9cc 100644
          client
              .dispatch_uncollapsed(
                  request,
-@@ -254,7 +257,7 @@ async fn dial(
-     timeout: Duration,
- ) -> Result<Arc<KvRpcClient>> {
+@@ -329,7 +332,7 @@ async fn dial(
+     #[cfg(test)]
+     DIALS.fetch_add(1, Ordering::Relaxed);
      let connections = pool_connections(connector.grpc_connection_count, home);
 -    let mut client = tokio::time::timeout(
 +    let mut client = crate::go::transport::timeout(

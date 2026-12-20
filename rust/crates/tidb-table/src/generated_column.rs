@@ -508,6 +508,8 @@ pub fn build_generated_expr(
     resolve_generated_expr(expression, stored, names, types, zone, b'\\')
 }
 
+/// Resolves a generated column's `expression` over the table's `names` and
+/// `types`, as Go's `BuildSimpleExpr` does at DDL.
 pub fn resolve_generated_expr(
     expression: &tidb_ast::Expr,
     stored: bool,

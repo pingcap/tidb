@@ -64,6 +64,7 @@ pub mod operate_ddl_jobs;
 pub mod builder;
 pub mod ddl_exec;
 pub mod stats_exec;
+/// The record sets a statement returns (Go `ExecStmt`'s `recordSet`).
 pub mod record_set;
 pub mod staticrecordset;
 pub mod stmt_ctx_build;
@@ -137,8 +138,6 @@ pub mod recovery_handler;
 pub mod local_mpp_coordinator;
 pub mod mpp_gather;
 pub mod mppcoordmanager;
-#[cfg(test)]
-pub(crate) mod test_region;
 pub mod dag_request;
 pub mod driver;
 pub mod explain;
@@ -211,9 +210,9 @@ pub mod view;
 pub use apply::ApplyExec;
 #[cfg(any(test, feature = "test-util"))]
 pub use ddl::run_create_table_on;
+#[cfg(any(test, feature = "test-util"))]
+pub use driver::physical_builder::POINT_GET_EXECUTORS_RECREATED;
 pub use ddl_sequence::show_create_sequence;
-#[cfg(test)]
-pub(crate) use driver::access::run_prepared_select_for_test;
 pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
 pub use driver::{
@@ -249,6 +248,15 @@ pub use kv_table::{KvTableReader, RowDecodeContextExt};
 #[track_caller]
 pub fn statement_store(ctx: &StmtContext) -> Box<dyn tidb_kv::storage::TableStorage> {
     ctx.txn_store()
+        .expect("a statement runs over its session's transaction store")
+}
+
+/// [`statement_store`] borrowed, for a caller that only calls its `&self`
+/// methods: the store is the session's (Go's `txn` pointer), not a copy of
+/// its handle boxed for every call.
+#[must_use]
+pub fn statement_store_ref(ctx: &StmtContext) -> &dyn tidb_kv::storage::TableStorage {
+    ctx.txn_store_ref()
         .expect("a statement runs over its session's transaction store")
 }
 
@@ -351,35 +359,6 @@ mod tests_executor_suite_statements_source;
 #[cfg(test)]
 mod tests_set_show_stats_slow_query_source;
 pub mod cluster_analyze_seam;
-#[cfg(test)]
-pub(crate) mod test_temp_storage {
-    use std::path::Path;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
-
-    /// A fresh scratch directory named after the test.
-    pub(crate) fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tidb_rust_exec_spill_test_{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch temp dir");
-        dir
-    }
-
-    /// Opens one immutable authority over `path` for the test statement.
-    pub(crate) fn storage(path: &Path) -> Arc<SpillStorage> {
-        Arc::new(
-            SpillStorage::open(SpillStorageSpec {
-                path: path.to_owned(),
-                quota_bytes: -1,
-                encryption: SpillEncryptionMethod::Plaintext,
-            })
-            .expect("test spill storage"),
-        )
-    }
-}
-
 /// Session-owned reference counts over shared advisory-lock services.
 use tidb_infoschema::tidb_decode_key::TidbDecodeKeySnapshot;
 

@@ -258,7 +258,7 @@ fn test_on_iter() {
     for limit in [None, Some(1), Some(2), Some(3)] {
         for (i, (nil_session, k, upper, expected)) in cases.iter().enumerate() {
             let session = (!nil_session).then(|| session_data(&local_temp_table_data));
-            let mut interceptor = TemporaryTableSnapshotInterceptor::new(
+            let interceptor = TemporaryTableSnapshotInterceptor::new(
                 snapshot(&no_temp_table_data),
                 info_schema(),
                 session,

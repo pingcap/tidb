@@ -128,6 +128,7 @@ impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for OwnedSta
 /// Go `statsHandle.SPool()` for the statistics handle's saves: the domain's
 /// system sessions (`None` once the domain is closed).
 pub struct StatsPool<'a> {
+    /// The domain's system sessions; `None` once the domain is closed.
     pub session_pool: Option<&'a std::sync::Arc<DomainSysSessionPool>>,
 }
 
@@ -145,10 +146,12 @@ impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for StatsPoo
     }
 }
 
+/// A statistics session error carrying `message`.
 pub fn stats_session_error(message: impl Into<String>) -> tidb_sqlexec::SqlExecError {
     Box::new(std::io::Error::other(message.into()))
 }
 
+/// Go `Domain.SysProcTracker`'s track and untrack hooks over `processes`.
 pub fn system_process_trackers(
     processes: tidb_sessmgr::ProcessRegistry,
 ) -> (tidb_sqlexec::TrackSysProc, tidb_sqlexec::UnTrackSysProc) {

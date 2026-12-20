@@ -22,20 +22,27 @@ use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-/// One accepted client connection.
+/// One accepted client connection: Go's `net.Conn`, a reference every part
+/// of the server that touches the connection shares (the reader, the
+/// writer, KILL, the server's shutdown), on one descriptor.
 ///
 /// On a goroutine (`tidb_goruntime::proc`) its blocking reads and writes wait
 /// through the shared netpoller, as Go's `net.Conn` does, instead of
 /// blocking the worker thread; the socket's read and write timeouts still
-/// apply. On a plain thread they block, as std's do.
+/// apply. On a plain thread they block, as std's do. As with Go's
+/// `pollDesc`, one goroutine waits to read and one to write at a time (the
+/// connection's own); the other holders only shut it down or ask about it.
 pub struct ClientSocket {
+    shared: std::sync::Arc<Shared>,
+}
+
+struct Shared {
     /// The netpoller entry; dropped before the socket closes.
     poll: tidb_goruntime::proc::Fd,
     kind: SocketKind,
     /// `O_NONBLOCK` is set, by a goroutine's first wait (macOS ignores
-    /// `MSG_DONTWAIT` on sends). Shared by every handle on the socket, as
-    /// the flag itself is: a plain thread then waits in `poll` itself.
-    nonblocking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `MSG_DONTWAIT` on sends): a plain thread then waits in `poll` itself.
+    nonblocking: std::sync::atomic::AtomicBool,
 }
 
 /// The listener a [`ClientSocket`] came from.
@@ -50,7 +57,7 @@ pub enum SocketKind {
 
 impl std::fmt::Debug for ClientSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.kind.fmt(f)
+        self.shared.kind.fmt(f)
     }
 }
 
@@ -61,7 +68,13 @@ impl From<SocketKind> for ClientSocket {
             #[cfg(unix)]
             SocketKind::Unix(stream) => std::os::fd::AsRawFd::as_raw_fd(stream),
         };
-        Self { poll: tidb_goruntime::proc::Fd::new(raw), kind, nonblocking: std::sync::Arc::default() }
+        Self {
+            shared: std::sync::Arc::new(Shared {
+                poll: tidb_goruntime::proc::Fd::new(raw),
+                kind,
+                nonblocking: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
     }
 }
 
@@ -82,24 +95,19 @@ impl ClientSocket {
     /// The listener this connection came from, and its stream.
     #[must_use]
     pub fn kind(&self) -> &SocketKind {
-        &self.kind
+        &self.shared.kind
     }
 
-    /// Another handle on the same connection.
+    /// Another handle on the same connection: the same socket, with no new
+    /// descriptor (Go hands its `net.Conn` around; a `dup` for each holder
+    /// cost a client connection five descriptors beside its own).
     pub fn try_clone(&self) -> io::Result<Self> {
-        let mut clone: Self = match &self.kind {
-            SocketKind::Tcp(stream) => SocketKind::Tcp(stream.try_clone()?),
-            #[cfg(unix)]
-            SocketKind::Unix(stream) => SocketKind::Unix(stream.try_clone()?),
-        }
-        .into();
-        clone.nonblocking = std::sync::Arc::clone(&self.nonblocking);
-        Ok(clone)
+        Ok(Self { shared: std::sync::Arc::clone(&self.shared) })
     }
 
     /// Shuts down the read, write, or both halves.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.shutdown(how),
             #[cfg(unix)]
             SocketKind::Unix(stream) => stream.shutdown(how),
@@ -108,7 +116,7 @@ impl ClientSocket {
 
     /// Sets the read timeout.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.set_read_timeout(timeout),
             #[cfg(unix)]
             SocketKind::Unix(stream) => stream.set_read_timeout(timeout),
@@ -117,7 +125,7 @@ impl ClientSocket {
 
     /// Sets the write timeout.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.set_write_timeout(timeout),
             #[cfg(unix)]
             SocketKind::Unix(stream) => stream.set_write_timeout(timeout),
@@ -126,7 +134,7 @@ impl ClientSocket {
 
     /// Sets `TCP_NODELAY`; a Unix-domain socket has no Nagle delay.
     pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.set_nodelay(nodelay),
             #[cfg(unix)]
             SocketKind::Unix(_) => Ok(()),
@@ -135,17 +143,17 @@ impl ClientSocket {
 
     /// Moves the socket in or out of nonblocking mode.
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.set_nonblocking(nonblocking),
             #[cfg(unix)]
             SocketKind::Unix(stream) => stream.set_nonblocking(nonblocking),
         }?;
-        self.nonblocking.store(nonblocking, std::sync::atomic::Ordering::Release);
+        self.shared.nonblocking.store(nonblocking, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     fn ensure_nonblocking(&self) -> io::Result<()> {
-        if self.nonblocking.load(std::sync::atomic::Ordering::Acquire) {
+        if self.shared.nonblocking.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
         self.set_nonblocking(true)
@@ -166,7 +174,7 @@ impl ClientSocket {
             match io() {
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
-                        && self.nonblocking.load(std::sync::atomic::Ordering::Acquire) => {}
+                        && self.shared.nonblocking.load(std::sync::atomic::Ordering::Acquire) => {}
                 result => return result,
             }
             let deadline = *deadline.get_or_insert(
@@ -203,7 +211,7 @@ impl ClientSocket {
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        self.poll.wait_read(deadline, Some(interrupt), len, io)
+        self.shared.poll.wait_read(deadline, Some(interrupt), len, io)
     }
 
     /// A blocking socket call made on a goroutine: the non-blocking `io`
@@ -223,7 +231,7 @@ impl ClientSocket {
         }
         let deadline = rustix::net::sockopt::socket_timeout(&*self, timeout)?
             .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
-        match self.poll.wait_io(interest, deadline, None, io) {
+        match self.shared.poll.wait_io(interest, deadline, None, io) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => Err(io::ErrorKind::WouldBlock.into()),
             result => result,
         }
@@ -235,7 +243,7 @@ impl ClientSocket {
     /// `sys_other.go`).
     pub fn peer_os_user(&self) -> io::Result<String> {
         #[cfg(unix)]
-        if let SocketKind::Unix(stream) = &self.kind {
+        if let SocketKind::Unix(stream) = &self.shared.kind {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let uid =
                 nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
@@ -285,7 +293,7 @@ impl ClientSocket {
 #[cfg(unix)]
 impl std::os::fd::AsFd for ClientSocket {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => stream.as_fd(),
             SocketKind::Unix(stream) => stream.as_fd(),
         }
@@ -308,7 +316,7 @@ impl Read for &ClientSocket {
         }
         let socket: &ClientSocket = self;
         socket.thread_io(tidb_goruntime::proc::Interest::Read, rustix::net::sockopt::Timeout::Recv, || {
-            match &socket.kind {
+            match &socket.shared.kind {
                 SocketKind::Tcp(stream) => (&*stream).read(buffer),
                 #[cfg(unix)]
                 SocketKind::Unix(stream) => (&*stream).read(buffer),
@@ -341,7 +349,7 @@ impl Write for &ClientSocket {
         }
         let socket: &ClientSocket = self;
         socket.thread_io(tidb_goruntime::proc::Interest::Write, rustix::net::sockopt::Timeout::Send, || {
-            match &socket.kind {
+            match &socket.shared.kind {
                 SocketKind::Tcp(stream) => (&*stream).write(buffer),
                 #[cfg(unix)]
                 SocketKind::Unix(stream) => (&*stream).write(buffer),
@@ -364,7 +372,7 @@ impl Write for &ClientSocket {
         }
         let socket: &ClientSocket = self;
         socket.thread_io(tidb_goruntime::proc::Interest::Write, rustix::net::sockopt::Timeout::Send, || {
-            match &socket.kind {
+            match &socket.shared.kind {
                 SocketKind::Tcp(stream) => (&*stream).write_vectored(buffers),
                 #[cfg(unix)]
                 SocketKind::Unix(stream) => (&*stream).write_vectored(buffers),
@@ -373,7 +381,7 @@ impl Write for &ClientSocket {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match &self.kind {
+        match &self.shared.kind {
             SocketKind::Tcp(stream) => (&*stream).flush(),
             #[cfg(unix)]
             SocketKind::Unix(stream) => (&*stream).flush(),
@@ -417,6 +425,25 @@ mod goroutine_io_tests {
             received += client.read(&mut buffer).unwrap();
         }
         writer.join().unwrap();
+    }
+
+    /// Another handle is the same socket on the same descriptor (Go's shared
+    /// `net.Conn`), and the connection closes when its last handle goes.
+    #[test]
+    fn handles_share_one_descriptor() {
+        use std::os::fd::{AsFd, AsRawFd};
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let socket = ClientSocket::from(server);
+        let handle = socket.try_clone().unwrap();
+        assert_eq!(handle.as_fd().as_raw_fd(), socket.as_fd().as_raw_fd());
+        drop(socket);
+        let mut byte = [0_u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        (&handle).write_all(b"x").unwrap();
+        assert_eq!(client.read(&mut byte).unwrap(), 1);
+        drop(handle);
+        assert_eq!(client.read(&mut byte).unwrap(), 0, "closed with its last handle");
     }
 
     /// After a goroutine made the socket non-blocking, a plain thread's

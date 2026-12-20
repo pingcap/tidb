@@ -1050,6 +1050,7 @@ fn wait_ddl_retry_until_stopped(stop: &AtomicBool, delay: Duration) -> Result<()
     }
 }
 
+#[cfg(test)]
 fn wait_ddl_retry(stopped: &Receiver<()>, delay: Duration) -> Result<(), String> {
     match stopped.recv_timeout(delay) {
         Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok(()),
@@ -1086,9 +1087,6 @@ where
     notifier: Option<Arc<EtcdClient>>,
     schema_version_syncer: Option<Arc<dyn tidb_schemaver::Syncer>>,
     owner_id: String,
-    /// The node's allocator registry (the scheduler's own), so the reload
-    /// after a rebase drops the ranges reserved before it.
-    row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
 }
 
 struct SchedulerWorker {
@@ -1827,7 +1825,6 @@ where
             notifier: notifier.clone(),
             schema_version_syncer,
             owner_id: owner_id.clone(),
-            row_ids: Arc::clone(&row_ids),
         });
         // Go `ddl.Start`: `d.executor.startMode = startMode`, then
         // `mockBRStartMode`.
@@ -1895,7 +1892,6 @@ where
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
-                server_info:Arc::clone(&server_info) as Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
                 backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move || {
                     let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
                     Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
@@ -2602,12 +2598,8 @@ mod schema_sync_tests {
         job.schema_state = SchemaState::PUBLIC;
         job.last_schema_version = 0;
         job.fill_args(Some(GoShared::new(tidb_model::DropSchemaArgs::default())));
-        let mut tx = opener.begin().unwrap();
-        let current = tidb_infoschema::cluster_catalog::load_info_schema(
-            &mut TransactionMetaSnapshot::new(&mut tx, timeout),
-        )
-        .unwrap();
-        let mut mutations = Vec::new();
+        let tx = opener.begin().unwrap();
+        let mutations = Vec::new();
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
         tx.commit_mutations(
             mutations,
@@ -2669,7 +2661,6 @@ mod schema_sync_tests {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
-        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use crate::real_tikv_ddl::ClusterDdlError;
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
@@ -3222,7 +3213,6 @@ mod schema_sync_tests {
         )
         .unwrap();
         {
-            use tidb_ddl_build::session_pool::DdlSessionPool;
             test_backfiller(&opener)
                 .session_pool
                 .exec_restricted_sql("insert into `pause_database`.`pause_during_validation` values (0)")
@@ -3604,7 +3594,6 @@ mod schema_sync_tests {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
-        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use crate::real_tikv_ddl::{load_history_persisted_ddl_job, JobDoneCh};
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
@@ -5028,6 +5017,7 @@ impl KvTableIndexBackfiller {
 }
 
 /// Go `dbterror.ErrCheckConstraintIsViolated.GenWithStackByArgs(constr.Name.L)`.
+#[cfg(test)]
 fn check_constraint_violated(constraint_name: &str) -> DdlPlanError {
     use tidb_hack::GoToLower;
     tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED

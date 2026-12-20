@@ -852,6 +852,8 @@ fn mock_del_owner_key(mock_cal: &str, owner_key: &[u8], m: &OwnerManager) -> Res
     Ok(())
 }
 
+/// Go `DeleteOwnerKeyByID`: scans the election keys under ownerPath and deletes the one whose value
+/// (UUID) matches the given id.
 pub fn delete_owner_key_by_id(
     context: &Context,
     store: &dyn OwnerStore,

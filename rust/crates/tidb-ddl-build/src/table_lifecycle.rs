@@ -21,8 +21,11 @@ use tidb_hack::GoToLower;
 /// The object kind relevant to Go's DROP TABLE / DROP VIEW admission.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DropObjectKind {
+    /// A base table.
     Table,
+    /// A view.
     View,
+    /// Any other object (a sequence).
     Other,
 }
 
@@ -77,7 +80,9 @@ pub fn check_drop_object(
 /// A target error interrupts immediately; absent names are reported only after
 /// all independently completed targets. Keep each caller's typed error intact.
 pub enum DropObjectsError<E> {
+    /// A target's error.
     Target(E),
+    /// The names that did not exist.
     Missing(Vec<String>),
 }
 

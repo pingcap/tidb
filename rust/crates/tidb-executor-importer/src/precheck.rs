@@ -51,7 +51,7 @@ impl LoadDataController {
         se: &PrecheckSession<'_>,
         check_total_file_size: bool,
     ) -> Result<(), DriverError> {
-        let meta = self.plan.table_info.clone().unwrap_or_else(|| self.table.meta().read().clone());
+        let meta = self.plan.table_info.clone().unwrap_or_else(|| self.table.read_meta().clone());
         if meta.ttl_info.as_ref().is_some_and(|ttl| ttl.read().enable) {
             return Err(pre_check_failed("target table has TTL enabled, please disable TTL before IMPORT INTO"));
         }
@@ -107,7 +107,7 @@ impl LoadDataController {
         let sql = format!(
             "SELECT 1 FROM {}.{} USE INDEX() LIMIT 1",
             tidb_lightning_common::escape_identifier(&self.plan.db_name),
-            tidb_lightning_common::escape_identifier(self.table.meta().read().name.lowercase()),
+            tidb_lightning_common::escape_identifier(self.table.read_meta().name.lowercase()),
         );
         let rows = tidb_sqlexec::exec_sql(se.ctx, se.conn, &sql, &[])
             .map_err(tidb_driver_error::sql_exec_driver_error)?;

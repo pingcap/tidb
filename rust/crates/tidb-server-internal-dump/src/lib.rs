@@ -15,11 +15,11 @@
 //! Go `pkg/server/internal/dump`: the length-encoded integers and strings
 //! the text protocol writes, and one text row's framing.
 
-/// The text-protocol marker for a SQL `NULL` value.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// The text-protocol marker for a SQL `NULL` value.
 pub const NULL_MARKER: u8 = 0xfb;
 
 /// Appends a MySQL length-encoded integer to `buffer`.

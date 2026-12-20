@@ -19,6 +19,8 @@
 //! without a cluster ([`Service::mock_for_test`], Go `MockForTest`) the
 //! process serves itself.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

@@ -29,6 +29,8 @@ use tidb_sqlescape::SqlArg;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
+/// Go `SetGlobalSysVar`'s writer on a TiKV cluster: persists a global
+/// assignment in `mysql.global_variables` and publishes it to the node.
 pub struct RealClusterSysvarWriter<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,

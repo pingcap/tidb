@@ -660,7 +660,7 @@ fn prewrite_shards_from_parts<'a>(
     for_update_ts_constraints: &[kvrpcpb::prewrite_request::ForUpdateTsConstraint],
     retry: bool,
     pd_client: &'a Arc<impl PdClient>,
-) -> BoxStream<'a, Result<((Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64), RegionWithLeader)>> {
+) -> BoxStream<'a, Result<(<kvrpcpb::PrewriteRequest as Shardable>::Shard, RegionWithLeader)>> {
     let has_constraints = !for_update_ts_constraints.is_empty();
     let mut constraints_by_index = if has_constraints {
         let mut table = vec![None; mutations.len()];
@@ -706,6 +706,7 @@ fn prewrite_shards_from_parts<'a>(
         TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
     };
 
+    let input_len = items.len();
     region_stream_for_keys(items.into_iter(), pd_client.as_ref())
         .flat_map(move |result| match result {
             Ok((items, region)) => {
@@ -730,13 +731,20 @@ fn prewrite_shards_from_parts<'a>(
                             batch_constraints.push(item.for_update_ts_constraint);
                         }
                     }
+                    let is_single_batch = batch_mutations.len() == input_len;
                     let batch_region = if idx + 1 == batch_count {
                         region.take().expect("last batch owns region")
                     } else {
                         region.as_ref().expect("region available").clone()
                     };
                     out.push(Ok((
-                        (batch_mutations, batch_actions, batch_constraints, region_txn_size),
+                        (
+                            batch_mutations,
+                            batch_actions,
+                            batch_constraints,
+                            region_txn_size,
+                            is_single_batch,
+                        ),
                         batch_region,
                     )));
                 }
@@ -751,9 +759,11 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     // The protobuf stores pessimistic actions and for-update constraints in
     // arrays parallel to `mutations`. Keep that metadata attached while keys
     // are sorted, grouped by region, and split into physical request batches.
-    // The final element is the source `TxnSize`: the number of mutations in
+    // The fourth element is the source `TxnSize`: the number of mutations in
     // the region, or `MaxUint64` when an already-sent batch is re-sharded.
-    type Shard = (Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64);
+    // The final bool records whether this shard still holds every mutation of
+    // the request being sharded so single-region 1PC retries keep `try_one_pc`.
+    type Shard = (Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64, bool);
 
     fn shards<'a>(
         &self,
@@ -832,8 +842,7 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
-        let full_txn_size = self.txn_size;
-        let (mutations, pessimistic_actions, constraints, region_txn_size) = shard;
+        let (mutations, pessimistic_actions, constraints, region_txn_size, is_single_batch) = shard;
         let has_primary = mutations
             .iter()
             .any(|mutation| mutation.key == self.primary_lock);
@@ -842,8 +851,10 @@ impl Shardable for kvrpcpb::PrewriteRequest {
             self.secondaries = vec![];
         }
 
-        // Only if there is only one request to send
-        if self.try_one_pc && (!has_primary || mutations.len() as u64 != full_txn_size) {
+        // Only if there is only one request to send (Go `client-go`
+        // `prewrite.go`: keep `TryOnePc` across single-batch retries even
+        // after `TxnSize` has been set to `u64::MAX`).
+        if self.try_one_pc && (!has_primary || !is_single_batch) {
             self.try_one_pc = false;
         }
 
@@ -2655,8 +2666,8 @@ mod tests {
             txn_file_chunks: vec![4],
             ..Default::default()
         };
-        same(&prewrite, (vec![mutation(b"a")], vec![2], vec![Some(6)], 1));
-        same(&prewrite, (vec![mutation(b"b"), mutation(b"c")], vec![1, 1], vec![None, None], 2));
+        same(&prewrite, (vec![mutation(b"a")], vec![2], vec![Some(6)], 1, false));
+        same(&prewrite, (vec![mutation(b"b"), mutation(b"c")], vec![1, 1], vec![None, None], 2, false));
         let keys = vec![b"a".to_vec(), b"b".to_vec()];
         let shard = vec![b"b".to_vec()];
         same(
@@ -2956,6 +2967,7 @@ mod tests {
                 vec![PessimisticAction::DoPessimisticCheck as i32],
                 vec![Some(9)],
                 2,
+                false,
             ),
         );
         assert_eq!(request.txn_size, 2);
@@ -4152,14 +4164,14 @@ mod tests {
             .unwrap();
         assert_eq!(shards.len(), 2);
 
-        let ((muts0, actions0, constraints0, _), _) = &shards[0];
+        let ((muts0, actions0, constraints0, _, _), _) = &shards[0];
         assert_eq!(muts0.len(), 1);
         assert_eq!(muts0[0].key, vec![5]);
         assert_eq!(muts0[0].value.as_ptr(), ptr_a);
         assert_eq!(actions0, &[PessimisticAction::DoConstraintCheck as i32]);
         assert_eq!(constraints0, &[None]);
 
-        let ((muts1, actions1, constraints1, _), _) = &shards[1];
+        let ((muts1, actions1, constraints1, _, _), _) = &shards[1];
         assert_eq!(muts1.len(), 1);
         assert_eq!(muts1[0].key, vec![20]);
         assert_eq!(muts1[0].value.as_ptr(), ptr_b);

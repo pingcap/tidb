@@ -194,6 +194,8 @@ fn mark_cluster_table(
     table.set_table_indices(primary);
 }
 
+/// Whether `database`.`name` is a memory table of a virtual schema
+/// (`INFORMATION_SCHEMA`, `PERFORMANCE_SCHEMA`, `METRICS_SCHEMA`).
 pub fn is_virtual_schema_table(database: &str, name: &str) -> bool {
     database.go_lower_eq(crate::infoschema_meta::INFORMATION_SCHEMA)
         || database.go_lower_eq(crate::metricsschema::METRICS_SCHEMA)
@@ -216,8 +218,15 @@ pub fn is_virtual_schema_table(database: &str, name: &str) -> bool {
 #[derive(Debug)]
 pub struct PlannerSchemaView {
     image: Arc<PlannerSchemaImage>,
-    lazy: Option<LazyPlannerSchema>,
+    pub(crate) lazy: Option<LazyPlannerSchema>,
+    /// On an image's shared view under V2: the view with a lazy layer that
+    /// statements share (see [`crate::SessionExtendedInfoSchema::planner_schema_view`]).
+    shared_lazy: arc_swap::ArcSwapOption<PlannerSchemaView>,
 }
+
+/// How many stored tables a shared lazy layer converts before statements
+/// move to a fresh one, so the conversions it keeps alive stay bounded.
+pub(crate) const SHARED_LAZY_TABLES: usize = 256;
 
 impl std::ops::Deref for PlannerSchemaView {
     type Target = PlannerSchemaImage;
@@ -301,13 +310,24 @@ enum LazySource {
     Sequence(String, i64),
 }
 #[derive(Debug)]
-struct LazyPlannerSchema {
+/// A stored object converted for planning, with the V2 table-cache key of
+/// the table it came from (none for the special schemas, which V2 holds
+/// outside its cache).
+struct LazyEntry {
+    source: LazySource,
+    cache_key: Option<infoschema_v2::TableCacheKey>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LazyPlannerSchema {
     source: infoschema_v2::InfoSchemaV2,
-    entries: infoschema_v2::BorrowCache<LazySource>,
+    entries: infoschema_v2::BorrowCache<LazyEntry>,
+    /// How many tables `entries` has converted.
+    pub(crate) converted: std::sync::atomic::AtomicUsize,
 }
 impl LazyPlannerSchema {
     fn new(source: infoschema_v2::InfoSchemaV2) -> Self {
-        Self { source, entries: Default::default() }
+        Self { source, entries: Default::default(), converted: Default::default() }
     }
     fn get_by_strs(
         &self,
@@ -316,11 +336,25 @@ impl LazyPlannerSchema {
     ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
         self.source.keep_alive();
         if let Some((_, entry)) = self.entries.get_by_strs(database, table) {
-            return Ok(Some(entry));
+            // Go plans each statement with `TableByName`, which reads the V2
+            // table cache: the converted table is reused while the cache
+            // holds it (the lookup marks it, as Go's does), and a table the
+            // cache dropped goes through Go's load again, which may fail
+            // as Go's does (its snapshot may be gone).
+            if let Some(key) = &entry.cache_key {
+                if !self.source.table_cached(key) {
+                    self.source.table_by_name(database, table, None)?;
+                }
+            }
+            return Ok(Some(&entry.source));
         }
-        if self.source.table_item_by_name(database, table).is_none() {
+        let Some(item) = self.source.table_item_by_name(database, table) else {
             return Ok(None);
-        }
+        };
+        let cache_key = (!infoschema_v2::is_special_db(item.db_name.lowercase())).then(|| infoschema_v2::TableCacheKey {
+            table_id: item.table_id,
+            schema_version: item.schema_version,
+        });
         let entry = self.source.table_by_name(database, table, None)?;
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`: a loaded table in
         // an intermediate DDL state is not visible to SQL planning.
@@ -355,17 +389,10 @@ impl LazyPlannerSchema {
                 LazySource::Sequence(sequence.name.clone(), sequence.id)
             }
         };
-        Ok(Some(
-            self.entries
-                .insert(
-                    CatalogTableKey {
-                        database: database.to_owned(),
-                        table: table.to_owned(),
-                    },
-                    value,
-                )
-                .1,
-        ))
+        self.converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = CatalogTableKey { database: database.to_owned(), table: table.to_owned() };
+        let (_, entry) = self.entries.insert(key, LazyEntry { source: value, cache_key });
+        Ok(Some(&entry.source))
     }
     fn get(
         &self,
@@ -665,22 +692,37 @@ impl SessionExtendedInfoSchema {
     /// (Go's immutable `InfoSchema` per schema version). Any mutation drops
     /// it, so a statement never plans against a schema that has moved.
     ///
-    /// Under V2 the statement gets a fresh lazy layer over the shared image,
-    /// so the stored tables it converts stay bounded by the V2 table cache.
+    /// Under V2 the statements of this image share a lazy layer over it,
+    /// which converts each stored table they plan against once (the image
+    /// never changes, so neither do its conversions). The layer moves to a
+    /// fresh one after `SHARED_LAZY_TABLES` conversions, so the tables it
+    /// keeps alive past the V2 table cache stay bounded. (A layer per
+    /// statement looked every table up twice in V2 and converted it again,
+    /// a dozen allocations per statement.)
     pub fn planner_schema_view(&self) -> Arc<PlannerSchemaView> {
         let shared = self.planner_view.get_or_init(|| {
             Arc::new(PlannerSchemaView {
                 image: Arc::new(self.build_planner_schema_view(true)),
                 lazy: None,
+                shared_lazy: Default::default(),
             })
         });
-        match self.v2() {
-            Some(source) => Arc::new(PlannerSchemaView {
-                image: Arc::clone(&shared.image),
-                lazy: Some(LazyPlannerSchema::new(source.clone())),
-            }),
-            None => Arc::clone(shared),
+        let Some(source) = self.v2() else {
+            return Arc::clone(shared);
+        };
+        if let Some(view) = shared.shared_lazy.load_full() {
+            let converted = view.lazy.as_ref().map_or(0, |lazy| lazy.converted.load(std::sync::atomic::Ordering::Relaxed));
+            if converted < SHARED_LAZY_TABLES {
+                return view;
+            }
         }
+        let view = Arc::new(PlannerSchemaView {
+            image: Arc::clone(&shared.image),
+            lazy: Some(LazyPlannerSchema::new(source.clone())),
+            shared_lazy: Default::default(),
+        });
+        shared.shared_lazy.store(Some(Arc::clone(&view)));
+        view
     }
 
     /// Builds the view, with the session's LOCAL temporary tables resolving
@@ -869,7 +911,7 @@ impl SessionExtendedInfoSchema {
                 // table outlives its dropped schema under that name.
                 let db_info = self.schema.databases.get(&key.database).map_or_else(
                     || tidb_model::DBInfo {
-                        id: table.meta().read().db_id,
+                        id: table.read_meta().db_id,
                         name: tidb_ast::CiString::new(key.database.clone()),
                         state: tidb_model::SchemaState::PUBLIC,
                         ..tidb_model::DBInfo::default()
@@ -915,7 +957,7 @@ impl SessionExtendedInfoSchema {
                     };
                     table_indexes.insert(
                         table.table_id(),
-                        table.meta().read().indices.iter_deref().collect(),
+                        table.read_meta().indices.iter_deref().collect(),
                     );
                 }
             }

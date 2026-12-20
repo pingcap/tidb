@@ -133,7 +133,7 @@ impl BaseHandler {
             }
         }
         .map_err(|e| other(e.into_mysql_error().to_string()))?;
-        let auto_row_id = if self.target_table.meta().read().has_clustered_index() {
+        let auto_row_id = if self.target_table.read_meta().has_clustered_index() {
             0
         } else {
             handle.int_value().unwrap_or(0)

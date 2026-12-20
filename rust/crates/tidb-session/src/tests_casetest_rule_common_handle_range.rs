@@ -42,7 +42,7 @@ fn test_common_handle_index_ranges() {
         // Several tenants share the same a values so range narrowing is
         // observable.
         tk.must_exec("insert into t_chr values (1, 100, 10, 1, 0), (1, 200, 10, 2, 0), (2, 100, 10, 3, 0), (2, 200, 20, 4, 0), (3, 100, 10, 5, 1)");
-        let mut check = |tk: &mut TestKit, case: &str, sql: &str, range: &str, present: bool, rows: &[&str]| {
+        let check = |tk: &mut TestKit, case: &str, sql: &str, range: &str, present: bool, rows: &[&str]| {
             assert_eq!(explain_has(tk, &plan_tree(sql), range), present, "{cascades} {case}: {range} in {sql}");
             tk.must_query(sql).check(rows);
         };

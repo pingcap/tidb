@@ -28,7 +28,7 @@ use tidb_sessmgr as process;
 use crate::StatsStmtCtx as _;
 use std::sync::Arc;
 
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::Datum;
 use crate::mem_table_retrieval::{MemTableRead, MemTableRetriever};
 use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
@@ -40,7 +40,9 @@ use crate::infoschema_reader::SchemaVisibility;
 /// retrieval answered.
 #[derive(Clone, Debug, Default)]
 pub struct TableSnapshot {
+    /// Go `Rows`.
     pub rows: Vec<Vec<Datum>>,
+    /// Go `Err`.
     pub err: Option<DriverError>,
 }
 
@@ -118,17 +120,24 @@ pub struct ViewerState {
     /// The id the session's process-registry guard registered, absent when no
     /// server front end owns the session.
     pub own_process_id: Option<u64>,
+    /// The connection's user name.
     pub process_user: String,
+    /// The connection's current schema.
     pub current_db: String,
+    /// The connection's status text.
     pub status: String,
+    /// The connection's resource group.
     pub resource_group: String,
     /// The login (`user@host`) and the authenticated account.
     pub login_user: Option<String>,
+    /// The authenticated `(user, host)`.
     pub auth_identity: Option<(String, String)>,
     /// `@@tidb_distsql_scan_concurrency`, the statement-summary history
     /// reader's worker count.
     pub scan_concurrency: usize,
+    /// The schemas and tables the viewer may see.
     pub visibility: SchemaVisibility,
+    /// Go `IndexUsage` collector, which `TIDB_INDEX_USAGE` reads.
     pub index_usage: Arc<tidb_stats_handle_usage_indexusage::Collector>,
     /// Go `RequestVerification("", "", "", mysql.ProcessPriv)`, which the
     /// metric-backed tables ask before they look at their extractor.
@@ -144,16 +153,23 @@ pub struct ViewerState {
     pub ddl_job_history_store: Option<Arc<dyn DdlJobHistoryStore>>,
     /// The analyze-job reader, absent for a session with no statistics.
     pub analyze_status: Option<Arc<dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>>,
+    /// The lock-wait reader `DATA_LOCK_WAITS` queries.
     pub data_lock_waits: Option<Arc<dyn DataLockWaitsProvider>>,
     /// The store client the TiFlash system tables query TiFlash through.
     pub tiflash_system_table: Option<Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
     /// The cluster's discovery and diagnostics clients; absent for a session
     /// no server front end owns, which reads these tables as empty.
     pub cluster_topology: Option<Arc<tidb_domain::cluster_topology::ClusterTopology>>,
+    /// The client the cluster `CLUSTER_CONFIG` table reads each server through.
     pub cluster_config: Option<Arc<crate::cluster_config::ClusterConfigClient>>,
+    /// The client the cluster diagnostics tables (logs, hardware, system load)
+    /// read each server through.
     pub cluster_diagnostics:
         Option<Arc<crate::cluster_diagnostics::ClusterDiagnosticsClient>>,
+    /// The client the cluster tables reach the other TiDB servers through.
     pub cluster_peer: Option<Arc<crate::cluster_peer::ClusterPeerClient>>,
+    /// Go `infosync`'s server info syncer, which the cluster tables list the
+    /// TiDB servers from.
     pub server_info_syncer: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     /// Go `RequestVerification("", "", "", mysql.ConfigPriv)`.
     pub config_scoped: bool,
@@ -348,6 +364,7 @@ pub struct InstanceStateRetriever {
 }
 
 impl InstanceStateRetriever {
+    /// A retriever answering for the session `viewer` describes.
     pub fn new(viewer: ViewerState) -> Self {
         Self { viewer }
     }
@@ -647,6 +664,7 @@ pub fn exec_restricted_sql_with_options(
 }
 
 
+/// The rows of `MEMORY_USAGE`: the process's memory limit and usage.
 pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
     use std::sync::atomic::Ordering;
 

@@ -22,12 +22,14 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use tidb_hack::GoToLower;
 use tidb_stmtsummary::statement_summary::{
     EncodedPlanError, StmtExecInfo, StmtExecLazyInfo, StmtSummaryStmtCtx,
 };
 
+/// What Go's `ExecStmt` and `StmtCtx` carry about one statement for its
+/// observers (statement summary, slow log, Top SQL, last query info).
 pub struct StatementObservation {
+    /// The statement's SQL as the client sent it.
     pub sql: Arc<str>,
     /// Go `stmtNode.Text()` of `sql` ([`Session::statement_text`]), which Go
     /// keeps as `StmtCtx.OriginalSQL`: the summary's sample text, and the
@@ -36,22 +38,31 @@ pub struct StatementObservation {
     /// Go `SensitiveStmtNode.SecureText`, which every consumer of a
     /// password-bearing statement's text reads instead of the text.
     pub secure_text: Option<String>,
+    /// Go `StmtCtx.OriginalSQL`'s normalized form (`parser.NormalizeDigest`).
     pub normalized: Arc<str>,
+    /// Go `StmtCtx.SQLDigest`: the digest of `normalized`.
     pub digest: tidb_parser::Digest,
+    /// When the statement started (Go `ExecStmt.StartTime`'s monotonic clock).
     pub started: tidb_goruntime::time::Instant,
+    /// The statement's wall-clock start (Go `SessionVars.StartTime`).
     pub start_time: chrono::DateTime<chrono::Utc>,
+    /// Go `GetStmtLabel`: the statement's kind label for metrics.
     pub label: std::borrow::Cow<'static, str>,
+    /// Whether the statement is an EXECUTE of a prepared statement.
     pub prepared: bool,
     /// Go `checkPlanReplayerContinuesCaptureValidStmt`: a SELECT, DELETE,
     /// UPDATE, INSERT or EXECUTE.
     pub plan_replayer_continues_capture_valid: bool,
+    /// Whether the statement ran on a routed (non-local) execution path.
     pub routed: bool,
     /// Go `StmtCtx.OriginalTableHints`: the table hints the statement wrote,
     /// after the query-block handler took the view hints out.
     pub original_table_hints: Vec<tidb_ast::Hint>,
     /// Go `ExecStmt.GetBindingSQLAndDigest`.
     pub binding: StatementBinding,
+    /// The statement's phase timings, filled in as it runs.
     pub phases: Arc<Mutex<StatementPhases>>,
+    /// Go `StmtCtx.KvExecCounter`: Top SQL's per-statement KV request counter.
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `StmtCtx.ExecDetails`: what the statement's coprocessor responses
     /// reported, read back when the summary is recorded.
@@ -77,15 +88,25 @@ pub struct StatementObservation {
     pub select_kind_select: bool,
 }
 
+/// The per-phase timings and state Go keeps on `ExecStmt` and the session
+/// variables while one statement runs.
 #[derive(Default)]
 pub struct StatementPhases {
+    /// Go `SessionVars.DurationParse`.
     pub parse: Duration,
+    /// The part of the parse that ran before the statement started.
     pub parse_before_start: Duration,
+    /// When compiling began, until it finishes.
     pub compile_started: Option<tidb_goruntime::time::Instant>,
+    /// Go `SessionVars.DurationCompile`.
     pub compile: Duration,
+    /// Whether compiling finished.
     pub compile_finished: bool,
+    /// Whether `compile` holds a measured duration.
     pub compile_measured: bool,
+    /// Whether execution began (Go `ExecStmt` reached its executor).
     pub execution_started: bool,
+    /// The tables the statement read or wrote, for the statement summary.
     pub tables: Vec<tidb_stmtsummary::statement_summary::TableEntry>,
     /// Go `StmtExecDetails.WriteSQLRespDuration`: the time the server spent
     /// writing this statement's result to the client.
@@ -146,9 +167,17 @@ pub enum StatementBinding {
     #[default]
     None,
     /// Normalized when the statement was observed.
-    Normalized { sql: String, digest: String },
+    Normalized {
+        /// The normalized binding SQL.
+        sql: String,
+        /// Its digest.
+        digest: String,
+    },
     /// A retained statement, normalized when the summary asks.
-    Deferred { stmt: Arc<tidb_ast::Stmt> },
+    Deferred {
+        /// The statement.
+        stmt: Arc<tidb_ast::Stmt>,
+    },
 }
 
 impl StatementBinding {
@@ -331,7 +360,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         std::borrow::Cow::Owned(self.summary_user())
     }
     /// The statement's published plan (Go `StmtCtx`'s plan fields).
-    fn process_plan_info_cell(&self) -> Arc<Mutex<crate::ProcessPlanInfo>>;
+    fn process_plan_info_cell(&self) -> &Arc<Mutex<crate::ProcessPlanInfo>>;
 
     /// Go `vardef.ProcessGeneralLog` / `cfg.Instance.*`: an instance-scoped
     /// switch read through the session's variable table.
@@ -353,6 +382,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         }
     }
 
+    /// Go `SessionVars.EnableRedactLog` as the parser's redact mode.
     fn redact_mode(&self) -> tidb_parser::RedactMode {
         match self.redact_log_mode() {
             "ON" => tidb_parser::RedactMode::Enabled,
@@ -1006,7 +1036,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             prepared: observation.prepared,
             keyspace_name: self.observed_keyspace_name().into(),
             keyspace_id: self.observed_keyspace_id(),
-            resource_group_name: self.observed_resource_group().into(),
+            resource_group_name: self.observed_resource_group_str(),
             ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version())),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
@@ -1360,7 +1390,9 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         // The statement's log text, shared by `PrevStmt` and the summary.
         let log_text = self.log_text(observation);
         if phases.compile_finished || phases.execution_started {
-            let plan_info = self.process_plan_info_cell();
+            // Owned: the plan replayer and slow log below take `&mut self`
+            // while the cell is locked.
+            let plan_info = Arc::clone(self.process_plan_info_cell());
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
@@ -1380,13 +1412,13 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 };
                 let record_db_label =
                     tidb_config::config_tree::config::get_global_config().status.record_db_label;
-                let resource_group = self.observed_resource_group();
+                let resource_group = self.observed_resource_group_str();
                 for db in tidb_metrics::metricsutil::get_db_names(
                     record_db_label,
                     phases.tables.iter().map(|table| table.db.as_str()),
                     &self.session_vars().current_db,
                 ) {
-                    tidb_metrics::local_series::with_series(
+                    tidb_metrics::local_series::with_sharded_series(
                         &tidb_metrics::server::QUERY_DURATION_HISTOGRAM,
                         &[sql_type, &db, &resource_group],
                         |histogram| histogram.observe(elapsed.as_secs_f64()),
@@ -1490,8 +1522,11 @@ fn ru_details_for_statement_log(
 /// (read only with Top Profiling on, so empty otherwise) and its digest's
 /// hex text (empty until the plan is published).
 pub struct TopProfilingPlan {
+    /// Go `StmtCtx.IsFastPlan`.
     pub is_fast_plan: bool,
+    /// The normalized plan text.
     pub normalized_plan: Arc<str>,
+    /// The plan digest's hex text.
     pub plan_digest: Arc<str>,
 }
 

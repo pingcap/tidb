@@ -5,12 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use crate::util::monotonic::Instant;
 
-use prometheus::register_histogram_vec;
 use prometheus::register_int_counter_vec;
 use prometheus::Gauge;
 use prometheus::GaugeVec;
 use prometheus::Histogram;
-use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
 use prometheus::{Counter, CounterVec};
 
@@ -118,7 +116,7 @@ thread_local! {
         std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
     > = std::cell::RefCell::default();
     static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
-        std::collections::HashMap<(usize, &'static str), Histogram>,
+        std::collections::HashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
     > = std::cell::RefCell::default();
 }
 
@@ -426,8 +424,8 @@ static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
 
 struct ResolvedTikvCmdMetrics {
     counter: prometheus::IntCounter,
-    duration: Histogram,
-    failed_duration: Histogram,
+    duration: crate::metrics::ShardedHistogram,
+    failed_duration: crate::metrics::ShardedHistogram,
     failed_counter: prometheus::IntCounter,
 }
 
@@ -474,17 +472,17 @@ pub struct RequestStats {
     start: Instant,
     cmd: &'static str,
     resolved: Option<&'static ResolvedTikvCmdMetrics>,
-    duration: &'static HistogramVec,
-    failed_duration: &'static HistogramVec,
+    duration: &'static crate::metrics::ShardedHistogramVec,
+    failed_duration: &'static crate::metrics::ShardedHistogramVec,
     failed_counter: &'static IntCounterVec,
 }
 
 impl RequestStats {
     pub fn new(
         cmd: &'static str,
-        duration: &'static HistogramVec,
+        duration: &'static crate::metrics::ShardedHistogramVec,
         counter: &'static IntCounterVec,
-        failed_duration: &'static HistogramVec,
+        failed_duration: &'static crate::metrics::ShardedHistogramVec,
         failed_counter: &'static IntCounterVec,
     ) -> Self {
         Self::new_with_start(
@@ -500,9 +498,9 @@ impl RequestStats {
     pub fn new_with_start(
         cmd: &'static str,
         start: Instant,
-        duration: &'static HistogramVec,
+        duration: &'static crate::metrics::ShardedHistogramVec,
         counter: &'static IntCounterVec,
-        failed_duration: &'static HistogramVec,
+        failed_duration: &'static crate::metrics::ShardedHistogramVec,
         failed_counter: &'static IntCounterVec,
     ) -> Self {
         let key = (counter as *const IntCounterVec as usize, cmd);
@@ -539,7 +537,7 @@ impl RequestStats {
             return r;
         }
         if r.is_ok() {
-            let key = (self.duration as *const HistogramVec as usize, self.cmd);
+            let key = (self.duration as *const crate::metrics::ShardedHistogramVec as usize, self.cmd);
             RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
                 cache
                     .borrow_mut()
@@ -549,7 +547,7 @@ impl RequestStats {
             });
         } else {
             let dkey = (
-                self.failed_duration as *const HistogramVec as usize,
+                self.failed_duration as *const crate::metrics::ShardedHistogramVec as usize,
                 self.cmd,
             );
             RESOLVED_STATIC_HISTOGRAMS.with(|cache| {
@@ -1724,25 +1722,31 @@ pub fn observe_tso_batch(batch_size: usize) {
         .observe(batch_size as f64);
 }
 
+/// A `type`-labelled histogram vector in the default registry, as
+/// `register_histogram_vec!` with the default buckets, sharded per thread.
+fn register_sharded_histogram_vec(name: &str, help: &str) -> crate::metrics::ShardedHistogramVec {
+    let vec = crate::metrics::ShardedHistogramVec::new(prometheus::HistogramOpts::new(name, help), &["type"])
+        .expect("a valid histogram");
+    prometheus::register(Box::new(vec.clone())).expect("registered once");
+    vec
+}
+
 lazy_static::lazy_static! {
-    static ref TIKV_REQUEST_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+    // Sharded per thread: every request observes these, from every worker.
+    static ref TIKV_REQUEST_DURATION_HISTOGRAM_VEC: crate::metrics::ShardedHistogramVec = register_sharded_histogram_vec(
         "tikv_request_duration_seconds",
         "Bucketed histogram of TiKV requests duration",
-        &["type"]
-    )
-    .unwrap();
+    );
     static ref TIKV_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_request_total",
         "Total number of requests sent to TiKV",
         &["type"]
     )
     .unwrap();
-    static ref TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+    static ref TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC: crate::metrics::ShardedHistogramVec = register_sharded_histogram_vec(
         "tikv_failed_request_duration_seconds",
         "Bucketed histogram of failed TiKV requests duration",
-        &["type"]
-    )
-    .unwrap();
+    );
     static ref TIKV_FAILED_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_failed_request_total",
         "Total number of failed requests sent to TiKV",
@@ -1761,6 +1765,29 @@ fn duration_to_sec(d: Duration) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// The per-request duration histograms are exported from the default
+    /// registry with their `type` label, sharded or not: a request's
+    /// observation shows in the gathered family.
+    #[test]
+    fn request_durations_are_gathered_by_type() {
+        let stats = super::tikv_stats_with_start("kv_get", Instant::now());
+        let _ = stats.done_with_elapsed(Ok::<(), crate::Error>(()), std::time::Duration::from_millis(3));
+        let stats = super::tikv_stats_with_start("kv_unusual_command", Instant::now());
+        let _ = stats.done_with_elapsed(Err::<(), _>(crate::Error::StringError("x".into())), std::time::Duration::from_millis(5));
+        let families = prometheus::gather();
+        let count = |family: &str, kind: &str| {
+            families
+                .iter()
+                .filter(|f| f.name() == family)
+                .flat_map(|f| f.get_metric().iter())
+                .filter(|m| m.get_label().iter().any(|l| l.name() == "type" && l.value() == kind))
+                .map(|m| m.get_histogram().get_sample_count())
+                .sum::<u64>()
+        };
+        assert!(count("tikv_request_duration_seconds", "kv_get") >= 1);
+        assert!(count("tikv_failed_request_duration_seconds", "kv_unusual_command") >= 1);
+    }
+
     use super::*;
     #[test]
     fn pd_batch_adapter_uses_go_collector_and_exact_buckets() {

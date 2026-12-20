@@ -19,7 +19,6 @@
 //! domain and its session manager. The executors' bodies live in
 //! `tidb_executor`.
 
-use tidb_executor::mview::mview_show::MviewShowExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_privilege::PrivilegeTypeExt;
 use crate::*;

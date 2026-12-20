@@ -164,7 +164,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         if let Some(legacy) = legacy_next_gen.get() {
             let _ = catalog.legacy_next_gen_cell().set(*legacy);
         }
-        catalog.install_schema_builder(Box::new(move |loaded, previous| {
+        catalog.install_schema_builder(Box::new(move |loaded, previous, _is_snapshot| {
             tidb_domain_core::cluster_session::cluster_session_catalog_for_cross_ks(
                 loaded,
                 auto_ids.as_ref(),
@@ -269,7 +269,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             pool: pool.clone(),
             server_state,
             min_job_id: min_job_id.clone(),
-            catalog: catalog.clone(),
             etcd,
             ddl_pool,
         };

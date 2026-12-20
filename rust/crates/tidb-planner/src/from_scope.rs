@@ -22,7 +22,6 @@ use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_infoschema::{split_table_path, TableEntry};
 use tidb_hack::GoCaseCompare;
-use tidb_hack::GoToLower;
 
 /// The joined `FROM` scope: every table's columns concatenated left to right,
 /// which is the row layout [`JoinExec`] produces.
@@ -32,7 +31,9 @@ use tidb_hack::GoToLower;
 /// top of it (see [`coalesce_common_columns`]).
 #[derive(Clone)]
 pub struct FromScope {
+    /// The tables, left to right.
     pub tables: Vec<FromTable>,
+    /// The statement context constant folding evaluates in.
     pub constant_context: Option<tidb_sessionctx::StmtContext>,
     /// The statement's session `time_zone`, which [`ScopeResolver`] publishes
     /// to the expression rewriter as [`ColumnResolver::time_zone`] -- Go's
@@ -42,8 +43,12 @@ pub struct FromScope {
     /// this `FROM` already receives; the statement build points set it from
     /// `StmtContext::session_zone` and every derived scope clones it along.
     pub zone: tidb_datatype::SessionTimeZone,
+    /// The `LIKE` escape when none is written (`\`, or none under
+    /// `NO_BACKSLASH_ESCAPES`).
     pub like_default_escape: u8,
+    /// Whether `NO_UNSIGNED_SUBTRACTION` is in the SQL mode.
     pub no_unsigned_subtraction: bool,
+    /// Go `SessionVars.DivPrecisionIncrement`.
     pub div_precision_increment: u32,
     /// The row offsets a `NATURAL`/`USING` join coalesced AWAY: the inner
     /// side's copy of each common column, which stays reachable through its
@@ -78,6 +83,7 @@ impl Default for FromScope {
 }
 
 impl FromScope {
+    /// An empty scope carrying `ctx`'s expression settings.
     pub fn for_statement(ctx: &tidb_sessionctx::StmtContext) -> Self {
         Self {
             constant_context: Some(ctx.clone()),
@@ -89,6 +95,7 @@ impl FromScope {
         }
     }
 
+    /// The joined row's column count.
     pub fn width(&self) -> usize {
         self.tables.iter().map(|t| t.columns.len()).sum()
     }
@@ -143,6 +150,7 @@ pub fn single_table_scope(
 /// names the right side's own value (captured from Go, which reports the pair
 /// as two distinct columns for `SELECT u1.id, u2.id`).
 pub struct ScopeResolver<'a> {
+    /// The scope resolved against.
     pub scope: &'a FromScope,
 }
 
@@ -329,12 +337,13 @@ impl ColumnResolver for ScopeResolver<'_> {
 }
 
 /// The table a single-table `UPDATE`/`DELETE` targets.
-pub fn single_table_name(
-    table_ref: &tidb_ast::TableRef,
-    current_db: &str,
-) -> Result<(String, String), DriverError> {
-    let (database, name) = split_table_path(&table_ref.name, current_db)?;
-    Ok((database.to_owned(), name.to_owned()))
+/// Borrowed from the statement and the session: every caller only reads the
+/// names (a cached DML statement resolved them on every execution).
+pub fn single_table_name<'a>(
+    table_ref: &'a tidb_ast::TableRef,
+    current_db: &'a str,
+) -> Result<(&'a str, &'a str), DriverError> {
+    split_table_path(&table_ref.name, current_db)
 }
 
 /// Go `buildDataSource`'s extra handle column, for a table that has one.
@@ -362,11 +371,14 @@ pub fn extra_handle_column(entry: &TableEntry) -> Option<(String, FieldType)> {
 /// its first column in the joined row.
 #[derive(Clone, Debug)]
 pub struct FromTable {
+    /// The name a qualifier must match.
     pub name: String,
     /// The schema the table lives in, when a `db.t.column` reference may name
     /// it. `None` for a source that cannot be schema-qualified: an aliased
     /// table (MySQL's alias replaces the whole path) or a synthetic scope.
     pub database: Option<String>,
+    /// The table's columns, with their types.
     pub columns: std::sync::Arc<[(String, FieldType)]>,
+    /// The offset of the table's first column in the joined row.
     pub offset: usize,
 }

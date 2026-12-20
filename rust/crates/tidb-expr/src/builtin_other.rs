@@ -153,6 +153,7 @@ impl InHashSet {
     pub(crate) fn contains(
         &self,
         value: &Datum,
+        domain: EvalType,
         collator: tidb_datatype::Collator,
         is_unsigned0: bool,
     ) -> Result<bool, EvalError> {
@@ -162,7 +163,26 @@ impl InHashSet {
             Datum::Real(value) | Datum::Float32(value) => self.contains_real(*value),
             Datum::String(value) => self.contains_string(value.bytes(), collator),
             Datum::Bytes(value) => self.contains_string(value, collator),
-            value => match in_key(value, collator)? {
+            Datum::Enum(value, _) => match domain {
+                EvalType::String => self.contains_string(value.name_bytes(), collator),
+                EvalType::Int => self.contains_int(value.value() as i64, is_unsigned0),
+                EvalType::Real => self.contains_real(value.to_number()),
+                EvalType::Decimal => self.contains_decimal(&tidb_datatype::MyDecimal::from_uint(value.value()))?,
+                _ => false,
+            },
+            Datum::Set(value, _) => match domain {
+                EvalType::String => self.contains_string(value.name_bytes(), collator),
+                EvalType::Int => self.contains_int(value.value() as i64, is_unsigned0),
+                EvalType::Real => self.contains_real(value.to_number()),
+                EvalType::Decimal => self.contains_decimal(&tidb_datatype::MyDecimal::from_uint(value.value()))?,
+                _ => false,
+            },
+            Datum::Bit(value) | Datum::BinaryLiteral(value) => match domain {
+                EvalType::String => self.contains_string(value.as_bytes(), collator),
+                EvalType::Int => self.contains_int(value.to_int().value() as i64, is_unsigned0),
+                _ => false,
+            },
+            value => match in_key(value, domain, collator)? {
                 Some(InKey::Bytes(bytes)) => self.bytes.contains(bytes.as_slice()),
                 Some(key) => self.values.contains_key(&key),
                 None => false,
@@ -174,6 +194,7 @@ impl InHashSet {
 /// The key Go's `Eval<Type>` result of a list constant hashes to.
 fn in_key(
     value: &Datum,
+    domain: EvalType,
     collator: tidb_datatype::Collator,
 ) -> Result<Option<InKey>, EvalError> {
     Ok(Some(match value {
@@ -181,6 +202,39 @@ fn in_key(
         Datum::UInt(value) => InKey::Int(*value as i64),
         Datum::String(value) => InKey::Bytes(collator.key(value.bytes())),
         Datum::Bytes(value) => InKey::Bytes(collator.key(value)),
+        Datum::Enum(value, _) => match domain {
+            EvalType::String => InKey::Bytes(collator.key(value.name_bytes())),
+            EvalType::Int => InKey::Int(value.value() as i64),
+            EvalType::Real => InKey::Real((value.to_number() + 0.0).to_bits()),
+            EvalType::Decimal => InKey::Bytes(
+                tidb_datatype::MyDecimal::from_uint(value.value())
+                    .to_hash_key()
+                    .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
+                        EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
+                    })?
+                    .to_vec(),
+            ),
+            _ => return Ok(None),
+        },
+        Datum::Set(value, _) => match domain {
+            EvalType::String => InKey::Bytes(collator.key(value.name_bytes())),
+            EvalType::Int => InKey::Int(value.value() as i64),
+            EvalType::Real => InKey::Real((value.to_number() + 0.0).to_bits()),
+            EvalType::Decimal => InKey::Bytes(
+                tidb_datatype::MyDecimal::from_uint(value.value())
+                    .to_hash_key()
+                    .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
+                        EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
+                    })?
+                    .to_vec(),
+            ),
+            _ => return Ok(None),
+        },
+        Datum::Bit(value) | Datum::BinaryLiteral(value) => match domain {
+            EvalType::String => InKey::Bytes(collator.key(value.as_bytes())),
+            EvalType::Int => InKey::Int(value.to_int().value() as i64),
+            _ => return Ok(None),
+        },
         // Go's map compares float64 keys with `==`: the two zeros are one.
         Datum::Real(value) | Datum::Float32(value) => InKey::Real((value + 0.0).to_bits()),
         Datum::Decimal(value) => InKey::Bytes(
@@ -207,15 +261,13 @@ fn build_hash_map_for_const_args(
     bf: &mut BaseBuiltinFunc,
 ) -> Result<(), EvalError> {
     use crate::expression::ConstLevel;
-    if matches!(
-        type_of(&bf.args[0]).eval_type(),
-        EvalType::Json | EvalType::VectorFloat32
-    ) {
+    let domain = type_of(&bf.args[0]).eval_type();
+    if matches!(domain, EvalType::Json | EvalType::VectorFloat32) {
         return Ok(());
     }
     let collator = tidb_datatype::get_collator(bf.collation.charset_and_collation().1);
     let mut cache = InHashSet::default();
-    if matches!(type_of(&bf.args[0]).eval_type(), EvalType::String | EvalType::Decimal) {
+    if matches!(domain, EvalType::String | EvalType::Decimal) {
         cache.bytes.reserve(bf.args.len() - 1);
     } else {
         cache.values.reserve(bf.args.len() - 1);
@@ -237,7 +289,7 @@ fn build_hash_map_for_const_args(
         }
         let unique = match &value {
             Datum::Null => !std::mem::replace(&mut cache.has_null, true),
-            value => in_key(value, collator)?.is_none_or(|key| {
+            value => in_key(value, domain, collator)?.is_none_or(|key| {
                 if matches!(value, Datum::Real(v) | Datum::Float32(v) if v.is_nan()) { return true; }
                 if let InKey::Bytes(key) = key {
                     return cache.bytes.insert(key);

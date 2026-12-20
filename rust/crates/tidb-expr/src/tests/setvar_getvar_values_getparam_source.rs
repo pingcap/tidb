@@ -18,14 +18,11 @@
 //! re-derived from the Go source on `origin/master`
 //! (`pkg/expression/builtin_other.go`'s signatures), not from Rust comments.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::*;
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode as C, Time, TimeType};
 
 /// A [`tidb_exprctx::context::Columns`] stub whose only live behavior is a user

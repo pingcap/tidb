@@ -465,13 +465,18 @@ impl TableCommon {
         pessimistic: bool,
         check_in_prewrite: bool,
     ) -> Result<(), KvTableError> {
+        let common_handle_unchanged = self
+            .common_handle_offsets
+            .iter()
+            .all(|offset| old_row.get(*offset) == new_row.get(*offset));
         for index in indexes {
             if index.index.clustered_primary {
                 continue;
             }
             let old_holds = self.index_condition_holds(&index.index, old_row, zone)?;
             let new_holds = self.index_condition_holds(&index.index, new_row, zone)?;
-            let untouched = old_holds == new_holds
+            let untouched = common_handle_unchanged
+                && old_holds == new_holds
                 && index
                     .index
                     .column_offsets

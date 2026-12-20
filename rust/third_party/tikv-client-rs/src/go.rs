@@ -15,11 +15,9 @@ pub mod transport;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
-use std::task::{Context, Poll};
+use std::task::Poll;
 
 use futures::future::{AbortHandle, Abortable};
-use futures::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::{Error, Result};
@@ -165,33 +163,111 @@ impl LocalGoroutine {
     }
 }
 
-/// A goroutine's result: the goroutine ended without one when it panicked.
-pub(crate) struct Goroutine<T> {
-    result: oneshot::Receiver<T>,
-    abort: AbortHandle,
-}
-
-impl<T> Future for Goroutine<T> {
-    type Output = Option<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
-    }
-}
-
 /// Goroutines whose results a caller collects, aborted when it drops them
 /// (tokio's `JoinSet`, the shape client-go's `errgroup`-like fan-outs
 /// take here).
 pub(crate) enum GoSet<T> {
     Tokio(JoinSet<T>),
-    Go(FuturesUnordered<Goroutine<T>>),
+    Go(GoGroup<T>),
+}
+
+/// client-go `doActionOnBatches`' fan-out: goroutines that each send their
+/// batch's result on one channel the caller reads. Every goroutine of the
+/// set shares one completion queue, so starting one costs its job and a
+/// queue slot (not a channel, an abort handle and a set entry of its own).
+pub(crate) struct GoGroup<T> {
+    shared: std::sync::Arc<GroupShared<T>>,
+    /// Goroutines started and not yet collected.
+    pending: usize,
+}
+
+struct GroupShared<T> {
+    aborted: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<GroupState<T>>,
+}
+
+struct GroupState<T> {
+    /// Results in completion order; `None` for a goroutine that panicked.
+    done: std::collections::VecDeque<Option<T>>,
+    /// The caller waiting in [`GoSet::join_next`].
+    collector: Option<std::task::Waker>,
+    /// Each running goroutine's waker, by its index, for an abort to wake it
+    /// (it then ends at once, dropping its work, as `Abortable` did).
+    running: Vec<Option<std::task::Waker>>,
+}
+
+impl<T> GroupShared<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records goroutine `index`'s end: its result, or `None` when it
+    /// panicked. An aborted set collects nothing.
+    fn finish(&self, index: usize, result: Option<T>) {
+        let collector = {
+            let mut state = self.lock();
+            if let Some(waker) = state.running.get_mut(index) {
+                *waker = None;
+            }
+            if self.is_aborted() {
+                return;
+            }
+            state.done.push_back(result);
+            state.collector.take()
+        };
+        if let Some(collector) = collector {
+            collector.wake();
+        }
+    }
+
+    fn abort(&self) {
+        let running = {
+            let mut state = self.lock();
+            self.aborted.store(true, std::sync::atomic::Ordering::Release);
+            state.done.clear();
+            state.running.iter_mut().filter_map(Option::take).collect::<Vec<_>>()
+        };
+        for waker in running {
+            waker.wake();
+        }
+    }
+}
+
+/// Reports a goroutine that ended without a result (it panicked, or its
+/// runtime dropped it) unless it delivered one or was aborted.
+struct GroupMember<T> {
+    shared: std::sync::Arc<GroupShared<T>>,
+    index: usize,
+    ended: bool,
+}
+
+impl<T> Drop for GroupMember<T> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.shared.finish(self.index, None);
+        }
+    }
 }
 
 impl<T: Send + 'static> GoSet<T> {
     /// A set whose goroutines start the way the current caller's would.
     pub(crate) fn new() -> Self {
         match spawner() {
-            Some(_) => GoSet::Go(FuturesUnordered::new()),
+            Some(_) => GoSet::Go(GoGroup {
+                shared: std::sync::Arc::new(GroupShared {
+                    aborted: std::sync::atomic::AtomicBool::new(false),
+                    state: std::sync::Mutex::new(GroupState {
+                        done: std::collections::VecDeque::new(),
+                        collector: None,
+                        running: Vec::new(),
+                    }),
+                }),
+                pending: 0,
+            }),
             None => GoSet::Tokio(JoinSet::new()),
         }
     }
@@ -202,16 +278,44 @@ impl<T: Send + 'static> GoSet<T> {
     {
         match self {
             GoSet::Tokio(set) => drop(set.spawn(future)),
-            GoSet::Go(set) => {
+            GoSet::Go(group) => {
                 let spawner = SPAWNER.get().expect("a Go set has a spawner");
-                let (sender, result) = oneshot::channel();
-                let (abort, registration) = AbortHandle::new_pair();
+                let index = {
+                    let mut state = group.shared.lock();
+                    state.running.push(None);
+                    state.running.len() - 1
+                };
+                group.pending += 1;
+                let mut member = GroupMember {
+                    shared: std::sync::Arc::clone(&group.shared),
+                    index,
+                    ended: false,
+                };
                 (spawner.spawn)(Box::pin(async move {
-                    if let Ok(value) = Abortable::new(future, registration).await {
-                        let _ = sender.send(value);
+                    let mut future = std::pin::pin!(future);
+                    let mut registered: Option<std::task::Waker> = None;
+                    let value = std::future::poll_fn(|cx| {
+                        let shared = &member.shared;
+                        if registered.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+                            // Registered under the lock an abort takes, so an
+                            // abort either sees this waker or is seen here.
+                            let mut state = shared.lock();
+                            if shared.is_aborted() {
+                                return Poll::Ready(None);
+                            }
+                            state.running[member.index] = Some(cx.waker().clone());
+                            registered = Some(cx.waker().clone());
+                        } else if shared.is_aborted() {
+                            return Poll::Ready(None);
+                        }
+                        future.as_mut().poll(cx).map(Some)
+                    })
+                    .await;
+                    member.ended = true;
+                    if let Some(value) = value {
+                        member.shared.finish(member.index, Some(value));
                     }
                 }));
-                set.push(Goroutine { result, abort });
             }
         }
     }
@@ -220,9 +324,31 @@ impl<T: Send + 'static> GoSet<T> {
     pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
         match self {
             GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
-            GoSet::Go(set) => set.next().await.map(|joined| {
-                joined.ok_or_else(|| Error::StringError("client goroutine panicked".to_owned()))
-            }),
+            GoSet::Go(group) => {
+                if group.pending == 0 {
+                    return None;
+                }
+                let shared = &group.shared;
+                let result = std::future::poll_fn(|cx| {
+                    let mut state = shared.lock();
+                    match state.done.pop_front() {
+                        Some(result) => Poll::Ready(result),
+                        None => {
+                            if !state
+                                .collector
+                                .as_ref()
+                                .is_some_and(|waker| waker.will_wake(cx.waker()))
+                            {
+                                state.collector = Some(cx.waker().clone());
+                            }
+                            Poll::Pending
+                        }
+                    }
+                })
+                .await;
+                group.pending -= 1;
+                Some(result.ok_or_else(|| Error::StringError("client goroutine panicked".to_owned())))
+            }
         }
     }
 
@@ -230,11 +356,9 @@ impl<T: Send + 'static> GoSet<T> {
     pub(crate) async fn shutdown(&mut self) {
         match self {
             GoSet::Tokio(set) => set.shutdown().await,
-            GoSet::Go(set) => {
-                for goroutine in set.iter() {
-                    goroutine.abort.abort();
-                }
-                set.clear();
+            GoSet::Go(group) => {
+                group.shared.abort();
+                group.pending = 0;
             }
         }
     }
@@ -242,9 +366,9 @@ impl<T: Send + 'static> GoSet<T> {
 
 impl<T> Drop for GoSet<T> {
     fn drop(&mut self) {
-        if let GoSet::Go(set) = self {
-            for goroutine in set.iter() {
-                goroutine.abort.abort();
+        if let GoSet::Go(group) = self {
+            if group.pending > 0 {
+                group.shared.abort();
             }
         }
     }
@@ -254,6 +378,8 @@ impl<T> Drop for GoSet<T> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    use tokio::sync::oneshot;
 
     use super::*;
 

@@ -238,18 +238,22 @@ fn count(cluster_info: &[ClusterServer], ty: &str) -> usize {
 /// Go `timePointValue`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimePointValue {
+    /// Go `tp`.
     pub tp: DateTime<Utc>,
+    /// Go `val`.
     pub val: f64,
 }
 
 /// Go `timeSeriesValues`.
 #[derive(Debug, Default)]
 pub struct TimeSeriesValues {
+    /// Go `vals`.
     pub vals: Vec<TimePointValue>,
     idx: usize,
 }
 
 impl TimeSeriesValues {
+    /// A cursor over `vals` from its first point.
     #[must_use]
     pub fn new(vals: Vec<TimePointValue>) -> Self {
         Self { vals, idx: 0 }

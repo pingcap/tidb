@@ -193,6 +193,7 @@ pub enum DdlStmt {
     CreateTable(Box<CreateTableStmt>),
     /// A `CREATE [OR REPLACE] VIEW` statement.
     CreateView(Box<CreateViewStmt>),
+    /// An `ALTER VIEW` statement.
     AlterView(Box<crate::ddl::AlterViewStmt>),
     /// A standalone `CREATE [UNIQUE] INDEX` statement.
     CreateIndex(Box<CreateIndexStmt>),

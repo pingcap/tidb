@@ -22,7 +22,6 @@ use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::constant::{Constant, ParamMarker};
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
 use tidb_planner_core_operator_physicalop::*;
@@ -1062,6 +1061,36 @@ fn resolve_indices_restores_tree_and_stops_after_first_child_error() {
 }
 
 #[test]
+fn table_scan_resolve_indices_binds_late_materialization_filter_condition() {
+    // Go PhysicalTableScan.ResolveIndicesItself binds
+    // LateMaterializationFilterCondition against the scan's pruned schema so
+    // TiFlash receives 0-based scan column offsets rather than original table
+    // schema offsets (which would fail with "Column index out of bound").
+    let mut table_scan = scan(1, &[3, 4]);
+    let PhysicalPlan::TableScan(op) = &mut table_scan else {
+        panic!("expected PhysicalTableScan");
+    };
+    let mut filter_col = Column::new(3, FieldType::new(FieldTypeCode::LongLong));
+    filter_col.index = 2; // original table column offset before pruning
+    op.late_materialization_filter_condition
+        .push(Expression::Column(filter_col));
+
+    table_scan.resolve_indices().unwrap();
+
+    let PhysicalPlan::TableScan(op) = &table_scan else {
+        panic!("expected PhysicalTableScan");
+    };
+    let Expression::Column(resolved_col) = &op.late_materialization_filter_condition[0] else {
+        panic!("expected column expression");
+    };
+    assert_eq!(
+        resolved_col.index, 0,
+        "late_materialization_filter_condition column must resolve to pruned scan schema offset 0"
+    );
+    table_scan.dismantle();
+}
+
+#[test]
 fn index_merge_resolve_indices_binds_virtual_columns_with_and_without_table_plan() {
     // Go PhysicalIndexMergeReader.ResolveIndices binds the table plan's
     // virtual expressions (or the reader's for an index-only merge) against
@@ -1719,7 +1748,7 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection};
     use tidb_datatype::Datum;
     use tidb_expr::column::Column;
-    use tidb_expr::expression::{Constant, Expression, ScalarFunction};
+    use tidb_expr::expression::{Constant, Expression};
     use tidb_expr::schema::Schema;
 
     let allocator = PlanIdAllocator::new();

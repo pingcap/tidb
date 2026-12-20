@@ -64,18 +64,21 @@ pub trait CatalogFollowing {
 /// One statement's transaction context: see
 /// [`StatementLifecycle::begin_statement_scope`].
 pub struct StatementScope {
+    /// The statement's read TS.
     pub read_ts: transactions::StatementReadTs,
+    /// Whether the statement runs in autocommit.
     pub autocommit: bool,
 }
 
 pub use tidb_executor::adapter::PessimisticStep;
 
+/// A read statement's open transaction state, until
+/// [`StatementLifecycle::end_read_statement`].
 pub struct ReadStatement {
     _pin: Box<dyn Send>,
     read_ts: transactions::StatementReadTs,
     savepoint: BufferCheckpoint,
     autocommit: bool,
-    resource_group: String,
 }
 
 impl ReadStatement {
@@ -272,14 +275,10 @@ impl StatementLifecycle<'_> {
             self.session
                 .finish_statement_fair_locking(&observation, outcome.is_ok());
             if observation.lock_keys > 0 {
-                tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT
-                    .with_label_values(&[] as &[&str])
-                    .observe(observation.lock_keys as f64);
+                tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT.observe(observation.lock_keys as f64);
             }
             if observation.retries > 0 {
-                tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT
-                    .with_label_values(&[] as &[&str])
-                    .observe(observation.retries as f64);
+                tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT.observe(observation.retries as f64);
             }
         }
         if outcome.is_err()
@@ -575,6 +574,7 @@ impl StatementLifecycle<'_> {
         Ok(())
     }
 
+    /// The snapshot a read statement of `shape` reads through.
     pub fn open_read_snapshot(
         &mut self,
         shape: StatementReadShape,
@@ -678,6 +678,7 @@ impl StatementLifecycle<'_> {
         let _ = self.txn.enter_new_txn(self.session, &request, inputs);
     }
 
+    /// Begins a read statement of `shape` in `resource_group`.
     pub fn begin_read_statement(
         &mut self,
         shape: StatementReadShape,
@@ -709,7 +710,6 @@ impl StatementLifecycle<'_> {
             read_ts: scope.read_ts,
             savepoint: self.txn.buffer().checkpoint(),
             autocommit: scope.autocommit,
-            resource_group: resource_group.to_owned(),
         };
         let setup = self
             .enter_implicit_transaction(false, false, resource_group, &statement.read_ts)
@@ -725,6 +725,7 @@ impl StatementLifecycle<'_> {
         Ok(statement)
     }
 
+    /// Ends `statement`, committing an autocommit transaction when `success`.
     pub fn end_read_statement(
         &mut self,
         statement: ReadStatement,
@@ -832,6 +833,7 @@ impl StatementLifecycle<'_> {
         Ok(())
     }
 
+    /// Commits the explicit transaction (`COMMIT`).
     pub fn commit_explicit(&mut self) -> Result<(), SqlQueryError> {
         // Go rebinds a dropped group for COMMIT too, before it runs.
         let group = self.session.active_resource_group().to_owned();

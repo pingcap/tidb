@@ -175,40 +175,58 @@ pub struct SqlBindPlan {
 /// Go `LoadDataOpt`: an option after expression rewriting.
 #[derive(Clone, Debug)]
 pub struct LoadDataOpt {
+    /// Go `Name`.
     pub name: String,
+    /// Go `Value`.
     pub value: Option<Expression>,
 }
 
 /// Go `ImportInto` (`pkg/planner/core/common_plans.go`).
 #[derive(Clone, Debug)]
 pub struct ImportInto {
+    /// Go `Table`.
     pub table: tidb_resolve::TableNameW,
+    /// Go `ColumnAssignments`.
     pub column_assignments: Vec<tidb_ast::Assignment>,
+    /// Go `ColumnsAndUserVars`.
     pub columns_and_user_vars: Vec<tidb_ast::ColumnOrUserVar>,
+    /// Go `Path`.
     pub path: String,
+    /// Go `Format`.
     pub format: Option<String>,
+    /// Go `Options`.
     pub options: Vec<LoadDataOpt>,
+    /// Go `GenCols`.
     pub gen_cols: Vec<Expression>,
+    /// Go `Stmt`.
     pub stmt: String,
     /// Logical while building, physical before the executor receives it.
     pub select_plan: Option<Box<Plan>>,
+    /// The statement's result schema.
     pub schema: Schema,
+    /// The result columns' names.
     pub names: Vec<FieldName>,
 }
 
 /// Go master `DryRunRefreshMaterializedView`: a refresh dry-run statement.
 #[derive(Clone, Debug)]
 pub struct DryRunRefreshMaterializedView {
+    /// Go `Statement`.
     pub statement: tidb_ast::RefreshMaterializedViewStmt,
+    /// The statement's result schema.
     pub schema: Schema,
+    /// The result columns' names.
     pub names: Vec<FieldName>,
 }
 
 /// Go master `ProfileRefreshMaterializedView`: a refresh profile statement.
 #[derive(Clone, Debug)]
 pub struct ProfileRefreshMaterializedView {
+    /// Go `Statement`.
     pub statement: tidb_ast::RefreshMaterializedViewStmt,
+    /// The statement's result schema.
     pub schema: Schema,
+    /// The result columns' names.
     pub names: Vec<FieldName>,
 }
 

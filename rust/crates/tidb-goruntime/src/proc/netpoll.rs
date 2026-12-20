@@ -704,6 +704,10 @@ mod tests {
     /// choosing, and runs beside the goroutines when that is another one).
     fn order_of_goroutines_and_their_transport(goroutines: usize) -> Vec<&'static str> {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // The worker's own order is what these tests check: an idle worker
+        // would otherwise take the waiting transport after 10 us, as
+        // designed. (Process-wide: nextest runs each test alone.)
+        super::super::IO_STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (done, finished) = mpsc::channel();
         let log = Arc::clone(&order);

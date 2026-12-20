@@ -663,15 +663,29 @@ impl crate::txn_manager::SchemaPins for NodeSchemaPins {
 /// What a commit reads off this node: the schema lease checker, the binding
 /// cache and the catalog a write-conflict message is rewritten against.
 struct NodeCommitHooks {
-    /// Go `domain.BindingHandle()`, read at commit.
-    bindings: tidb_domain_core::domain::BindingHandleSlot,
-    schema_validator: Option<Arc<SchemaValidator>>,
+    /// What every statement's hooks share: cloned from the node once per
+    /// session, so building a statement's hooks takes no node-wide count.
+    shared: Arc<NodeCommitShared>,
     schema_version: i64,
     catalog: crate::SharedCatalog,
+}
+
+/// The node's half of a session's [`NodeCommitHooks`].
+pub(crate) struct NodeCommitShared {
+    /// Go `domain.BindingHandle()`, read at commit.
+    pub(crate) bindings: tidb_domain_core::domain::BindingHandleSlot,
+    pub(crate) schema_validator: Option<Arc<SchemaValidator>>,
     /// The node's MDL record and this connection's key in it, where the
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
-    schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
-    connection_id: u64,
+    pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    pub(crate) connection_id: u64,
+}
+
+impl NodeCommitHooks {
+    /// The hooks of one statement over `shared`.
+    pub(crate) fn boxed(shared: &Arc<NodeCommitShared>, schema_version: i64, catalog: crate::SharedCatalog) -> Box<dyn CommitHooks> {
+        Box::new(Self { shared: Arc::clone(shared), schema_version, catalog })
+    }
 }
 
 impl CommitHooks for NodeCommitHooks {
@@ -708,7 +722,7 @@ impl CommitHooks for NodeCommitHooks {
             skipped.sort_unstable();
             skipped.dedup();
         }
-        self.schema_validator.as_ref().map(|validator| {
+        self.shared.schema_validator.as_ref().map(|validator| {
             Arc::new(
                 tidb_domain_core::domain::schema_lease::SessionSchemaLeaseChecker::new(
                     Arc::clone(validator),
@@ -720,18 +734,18 @@ impl CommitHooks for NodeCommitHooks {
     }
 
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        self.schema_pins.skipped_mdl_tables(self.connection_id)
+        self.shared.schema_pins.skipped_mdl_tables(self.shared.connection_id)
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
-        self.bindings
+        self.shared.bindings
             .get()
             .is_some_and(|bindings| bindings.has_changes(buffer))
     }
 
     fn refresh_committed_bindings(&self, changed: bool) {
         if changed {
-            if let Some(bindings) = self.bindings.get() {
+            if let Some(bindings) = self.shared.bindings.get() {
                 if let Err(error) = bindings.reload(false) {
                     // The commit succeeded. Retain the last image and let the
                     // lease worker retry; never replay a committed statement.
@@ -785,6 +799,7 @@ impl<'s> ClusterServerSession<'s> {
         self.lifecycle().retry_after_query_error(error)
     }
 
+    /// The statement lifecycle over this session and its node.
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
         let hooks = self.commit_hooks();
         let node = &mut *self.node;
@@ -1258,6 +1273,18 @@ impl<'s> ClusterServerSession<'s> {
         };
         match control {
             Some(TransactionControl::Commit) => {
+                // Go `allowInReadOnlyMode` (`CommitStmt` case): reject a
+                // non-read-only commit under global read-only mode and roll
+                // back the transaction.
+                if self.node.txn.has_pending_writes() && self.session.is_restricted_by_read_only_mode() {
+                    drop(simple_exec.take());
+                    let _ = self.discard_explicit();
+                    self.session.refresh_process_status();
+                    return Err(
+                        tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE)
+                            .into(),
+                    );
+                }
                 // Go `executeCommit` only leaves the transaction; `finishStmt`
                 // then commits it under `session.CommitTxn`, and
                 // `doCommitWithRetry` opens its region only over a valid
@@ -1356,28 +1383,6 @@ impl<'s> ClusterServerSession<'s> {
             crate::domain::pipeline_session::MaterializedResultSetSource::new(columns, result_rows)
                 .with_write_chunk(chunk, field_types),
         )))
-    }
-
-    /// The unguarded rebuild: `BEGIN` calls this directly because the session
-    /// already reports in-transaction by the time the transaction opens, and
-    /// Go pins the LATEST schema at transaction start
-    /// (`domain.GetSnapshotInfoSchema(startTS)`) — a table committed before
-    /// `BEGIN` is visible to every statement of the new transaction.
-    #[cfg(test)]
-    fn rebuild_catalog_now(&mut self) {
-        self.node.follower.rebuild(&mut self.session);
-    }
-
-    /// Go `Compile` then `executorBuilder.build`: the plan the statement
-    /// compiles to (preprocess, `PlanBuilder.Build`, `CheckPrivilege`) picks
-    /// the executor this node runs it with ([`Self::route_for`]).
-    fn compile_route(&mut self, stmt: &tidb_ast::Stmt) -> Result<StatementRoute, SqlQueryError> {
-        self.session.restore_statement_variables();
-        let executor = self
-            .session
-            .compile_statement(stmt)
-            .map_err(map_error)?;
-        self.route_for(stmt, &executor)
     }
 
     /// The executor this node runs a compiled statement with: the job-running
@@ -1946,6 +1951,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
 /// Go `QueryCtx`'s steps that run on the store, behind the server's driver
 /// for [`Session`].
 impl<'s> ClusterServerSession<'s> {
+    /// Go `QueryCtx.ExecuteStmt`: runs `stmt`, returning its result set when it
+    /// has rows.
     pub fn execute_stmt(
         mut self,
         sql: &str,
@@ -2003,6 +2010,9 @@ impl<'s> ClusterServerSession<'s> {
             // refuses the LOAD DATA before its executor asks for the file.
             self.session
                 .validate_statement_read_only_in_staleness(stmt)
+                .map_err(map_error)?;
+            self.session
+                .validate_statement_read_only_mode(stmt)
                 .map_err(map_error)?;
             self.accept_local_infile_parsed(sql, stmt)?;
             self.node.parked_local_infile = Some(ParkedLocalInfile {
@@ -2135,6 +2145,7 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
+    /// Finishes the parked `LOAD DATA LOCAL` with the file `data` the client sent.
     pub fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             SqlQueryError::unknown("statement did not request a client-local file")
@@ -2143,12 +2154,14 @@ impl<'s> ClusterServerSession<'s> {
         Ok(())
     }
 
+    /// Go `QueryCtx.SetCurrentDB` (`COM_INIT_DB`).
     pub fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
         self.rebuild_catalog_if_stale();
         self.session.select_database(name).map_err(map_error)
     }
 
 
+    /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
         // Transaction control carries no markers and answers with no columns,
         // so there is nothing to probe -- and probing it would RUN it, which
@@ -2249,6 +2262,8 @@ impl<'s> ClusterServerSession<'s> {
     }
 
 
+    /// Go `QueryCtx.ExecuteStmt` of a prepared statement with its parameter
+    /// `values`.
     pub fn execute_general(
         mut self,
         statement: &PreparedGeneral,
@@ -2281,6 +2296,23 @@ impl<'s> ClusterServerSession<'s> {
             self.session
                 .validate_execute_read_only_in_staleness(prepared)
                 .map_err(map_error)?;
+        }
+        // Go `planner.Optimize` -> `allowInReadOnlyMode` for binary-protocol
+        // prepared statements (including plan-cache hits).
+        if self.session.is_restricted_by_read_only_mode() {
+            let parsed;
+            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+                Some(retained) => Some(retained),
+                None => {
+                    parsed = (*self.session).parse_statement(statement.sql()).ok();
+                    parsed.as_ref()
+                }
+            };
+            if let Some(prepared) = prepared {
+                self.session
+                    .validate_statement_read_only_mode(prepared)
+                    .map_err(map_error)?;
+            }
         }
         let process_statement = self
             .session
@@ -2741,10 +2773,14 @@ impl<'s> ClusterServerSession<'s> {
                 self.node.ok_packet = outcome;
                 GeneralExecuteOutcome::Write(outcome)
             }
-            StmtOutput::Done(_) => GeneralExecuteOutcome::Write(WriteOutcome {
-                affected_rows: 0,
-                last_insert_id: 0,
-            }),
+            StmtOutput::Done(_) => {
+                let outcome = WriteOutcome {
+                    affected_rows: 0,
+                    last_insert_id: self.session.statement_insert_id(),
+                };
+                self.node.ok_packet = outcome;
+                GeneralExecuteOutcome::Write(outcome)
+            }
         })
     }
 }
@@ -3004,6 +3040,10 @@ impl<'s> ClusterServerSession<'s> {
         self
             .session
             .validate_statement_read_only_in_staleness(stmt)
+            .map_err(map_error)?;
+        self
+            .session
+            .validate_statement_read_only_mode(stmt)
             .map_err(map_error)?;
         self
             .session

@@ -212,7 +212,7 @@ fn test_sql_read_backs_off_when_tikv_ignores_lock_hint() {
         };
         client
             .table_id
-            .store(table.meta().read().id, Ordering::SeqCst);
+            .store(table.read_meta().id, Ordering::SeqCst);
         client.armed.store(true, Ordering::SeqCst);
         // Go `context.WithValue(ctx, clientutil.ExecDetailsKey, detail)`.
         let detail = Arc::new(tikv_client::util::ExecDetails::default());

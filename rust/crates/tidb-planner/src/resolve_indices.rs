@@ -102,7 +102,8 @@ fn bind_aggregation(
     bind_exprs(group_by, schema)
 }
 
-// Selection alone permits Go's duplicate virtual-expression fallback.
+// Selection and TableScan late-materialization filters permit Go's duplicate
+// virtual-expression fallback.
 fn bind_virtual(expr: &mut Expression, schema: &Schema) -> bool {
     match expr {
         Expression::Column(column) => {
@@ -594,6 +595,13 @@ impl ResolveIndicesItself for PhysicalPlan {
                     .ok_or_else(|| PlanError::internal("TableScan has no schema"))?;
                 for (index, column) in schema.columns.iter_mut().enumerate() {
                     column.index = index as i64;
+                }
+                for expr in &mut op.late_materialization_filter_condition {
+                    if let Err(error) = bind(expr, &schema) {
+                        if !bind_virtual(expr, &schema) {
+                            return Err(error);
+                        }
+                    }
                 }
                 op.base.base.set_schema(Some(schema));
             }

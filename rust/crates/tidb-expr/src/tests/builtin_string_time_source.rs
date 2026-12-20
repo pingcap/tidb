@@ -23,13 +23,12 @@
 
 use super::*;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
 use crate::time_fn;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Barrier;
-use tidb_ast::{CiString, QueryStmt, SelectField, Stmt};
+use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, MySqlDuration, SessionTimeZone, Time, TimeType};
 
 /// A [`Columns`] stub modeling the statement state Go's packet-sig tests

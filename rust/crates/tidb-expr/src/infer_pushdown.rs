@@ -1228,7 +1228,6 @@ mod push_down_admission_tests {
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use crate::column::Column;
     use crate::constant::Constant;
-    use crate::scalar_function::ScalarFunction;
 
     /// Go `NewFunctionBase`: the function its class builds, unfolded.
     fn func(name: &str, args: Vec<Expression>) -> Expression {

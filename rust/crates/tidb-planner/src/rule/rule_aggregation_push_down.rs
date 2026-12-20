@@ -1114,10 +1114,8 @@ mod tests {
     use tidb_planner_core_operator_logicalop::LogicalPartitionUnionAll;
     use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_property::stats_info::StatsInfo;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
     use tidb_expression_aggregation::BaseFuncDesc;
-    use tidb_expr::expression::ScalarFunction;
 
     fn column(id: i64) -> Column {
         Column::new(id, FieldType::new(FieldTypeCode::LongLong))

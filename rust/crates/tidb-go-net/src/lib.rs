@@ -14,11 +14,11 @@
 
 //! Go `net`'s host:port helpers (`net/ipsock.go`).
 
-/// Joins a host and a preformatted port using Go's `net.JoinHostPort` rules.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Joins a host and a preformatted port using Go's `net.JoinHostPort` rules.
 #[inline]
 #[must_use]
 pub fn join_host_port_str(host: &str, port: &str) -> String {

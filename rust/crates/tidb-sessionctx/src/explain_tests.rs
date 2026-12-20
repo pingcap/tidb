@@ -25,7 +25,6 @@ mod tests {
     fn dynamic_constants_use_go_explain_and_string_semantics() {
         use tidb_datatype::Datum;
         use tidb_expr::constant::{Constant, ParamMarker};
-        use tidb_expr::scalar_function::ScalarFunction;
         let ctx = crate::StmtContext::default()
             .with_prepared_params(vec![Datum::new_string_datum("current")].into());
         let mut parameter = Constant::new(

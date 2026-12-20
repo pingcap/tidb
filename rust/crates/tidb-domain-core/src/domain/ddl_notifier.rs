@@ -93,11 +93,13 @@ impl NotifierSession for ClusterNotifierSession {
     }
 }
 
+/// The domain's system sessions as the DDL notifier's session pool.
 pub struct ClusterNotifierSessionPool {
     pool: Arc<crate::sys_session::DomainSysSessionPool>,
 }
 
 impl ClusterNotifierSessionPool {
+    /// The pool over `pool`'s sessions.
     pub fn new(pool: Arc<crate::sys_session::DomainSysSessionPool>) -> Self {
         Self { pool }
     }

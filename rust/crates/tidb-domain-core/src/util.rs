@@ -14,10 +14,12 @@
 
 //! Small SQL helpers the domain's workers share.
 
+/// `value` as a single-quoted SQL string literal.
 pub fn sql_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// Go `isAnalyzeTableSQL`.
 pub fn is_analyze_table_sql(sql: &str) -> bool {
     tidb_parser::normalize_digest(sql)
         .0

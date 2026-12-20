@@ -41,27 +41,54 @@ pub struct ProbeWorkerPorts {
 /// of `spin_loop` on this class of CPU, with a `yield_now` every 64 rounds.
 const RECEIVE_SPIN_ROUNDS: u32 = 512;
 
+/// What a probe worker or the fetcher reports to the coordinator.
 pub enum ProbeWorkerEvent {
     /// Fully consumed input allocation, reset and ready for the fetcher.
-    Input { worker_id: usize, chunk: Chunk },
+    Input {
+        /// The worker.
+        worker_id: usize,
+        /// The emptied chunk.
+        chunk: Chunk,
+    },
     /// Full output, or the final partial output at the end of a stage.
-    Output { worker_id: usize, chunk: Chunk },
+    Output {
+        /// The worker.
+        worker_id: usize,
+        /// The joined rows.
+        chunk: Chunk,
+    },
     /// No more probe input remains; used flags are final only after every worker
     /// reports this event. The coordinator then releases `scan_ready`.
     ProbeDone {
+        /// The worker.
         worker_id: usize,
+        /// Whether the worker scans the build side afterwards.
         scan_required: bool,
     },
     /// Both probe and any post-barrier scan have finished.
-    Done { worker_id: usize, collisions: u64 },
+    Done {
+        /// The worker.
+        worker_id: usize,
+        /// The hash collisions the worker met.
+        collisions: u64,
+    },
     /// Terminal error, retaining SQL/expression identity across the queue.
-    Error { worker_id: usize, error: ExecError },
+    Error {
+        /// The worker.
+        worker_id: usize,
+        /// The error.
+        error: ExecError,
+    },
     /// Terminal error raised by the Go-equivalent probe-side fetcher.
-    FetcherError { error: ExecError },
+    FetcherError {
+        /// The error.
+        error: ExecError,
+    },
     /// The probe source returned an empty chunk and will send no more input.
     FetcherDone,
 }
 
+/// Go `ProbeWorkerV2`: probes its share of the probe side.
 pub struct ProbeWorkerV2 {
     worker_id: usize,
     input: Receiver<Chunk>,
@@ -185,10 +212,12 @@ impl ProbeWorkerV2 {
         }
     }
 
+    /// Probes until the input ends.
     pub fn run(self, probe: &mut dyn ProbeV2, memory: &StatementMemory) {
         self.run_mode(probe, memory, None);
     }
 
+    /// Probes the restored partition in `disk`.
     pub fn run_restored(
         self,
         probe: &mut dyn ProbeV2,

@@ -30,7 +30,7 @@ pub(crate) fn advise_optimize_with_plan(
         return;
     };
     if advisor.advise_optimize_with_plan(plan, insert_replace_or_on_duplicate) {
-        crate::statement_store(ctx).set_check_ts_in_write_stmt(true);
+        crate::statement_store_ref(ctx).set_check_ts_in_write_stmt(true);
     }
     if advisor.optimize_with_max_ts() {
         ctx.set_priority_high_if_no_priority();

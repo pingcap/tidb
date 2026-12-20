@@ -15,6 +15,8 @@
 //! The node's GC sessions (Go `session.CreateSession` for the GC worker)
 //! against an embedded store.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

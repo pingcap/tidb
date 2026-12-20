@@ -624,7 +624,6 @@ mod skyline_tests {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
         let ty = FieldType::new(FieldTypeCode::LongLong);
         let a = Column::new(1, ty.clone());

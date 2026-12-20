@@ -942,6 +942,62 @@ fn v2_diff_images_keep_each_table_change_version() {
     assert!(historical.table_item_by_name("testDB", "renamed").is_some());
 }
 
+/// Go `Builder.ApplyDiff` never re-runs `initVirtualTables`: diff reloads must
+/// not insert fresh copies of `information_schema`/`performance_schema`/
+/// `metrics_schema` virtual tables into `Data.by_name`/`Data.by_id` on every
+/// schema version (which otherwise leaks ~1,800 BTree entries per DDL).
+#[test]
+fn v2_diff_does_not_reinsert_special_db_tables_per_version() {
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    let tbl = table(10, "t1");
+    store.tables.lock().unwrap().insert((1, 10), tbl.clone());
+    let mut current = build_catalog(data.clone(), store.clone(), 2, vec![tbl.info.clone()], vec![]);
+
+    let special_table_id = current
+        .v2()
+        .unwrap()
+        .table_by_name("information_schema", "tables", None)
+        .expect("information_schema.tables present after full load")
+        .info
+        .read()
+        .id;
+    let (before_by_name, before_by_id) = {
+        let idx = data.indexes.read().unwrap();
+        assert!(
+            idx.specials.contains_key("information_schema"),
+            "special DB must be registered on full load"
+        );
+        (idx.by_name.0.len(), idx.by_id.0.len())
+    };
+
+    for ver in 3..=7 {
+        let mut staged = current
+            .metadata_copy_for_diff(Some((&Default::default(), &Default::default())))
+            .unwrap();
+        staged.set_schema_meta_version(ver);
+        staged.init_with_db_infos_v2(data.clone(), store.clone(), 1024);
+        current = staged;
+    }
+
+    let (after_by_name, after_by_id) = {
+        let idx = data.indexes.read().unwrap();
+        (idx.by_name.0.len(), idx.by_id.0.len())
+    };
+    assert_eq!(
+        after_by_name, before_by_name,
+        "diff reloads must not add duplicate special DB entries to by_name"
+    );
+    assert_eq!(
+        after_by_id, before_by_id,
+        "diff reloads must not add duplicate special DB entries to by_id"
+    );
+
+    let reader = current.v2().unwrap();
+    assert!(reader.table_by_name("information_schema", "tables", None).is_ok());
+    assert!(reader.table_by_id(special_table_id, None).is_some());
+}
+
 /// Go `internal.Sizeof`: unused slice capacity and shared pointee identity
 /// affect entry charges; serialized field names do not describe allocations.
 #[test]
@@ -1002,7 +1058,7 @@ fn v2_sequence_snapshot_loads_sequences_lazily() {
         },
     );
     let schema = build_catalog(data, store.clone(), 2, vec![GoShared::new(info)], vec![]);
-    let snapshot = crate::sequence::SequenceSnapshot::new(&schema, "testDB");
+    let snapshot = crate::sequence::SequenceSnapshot::new(&schema, Some("testDB".into()));
     assert!(store.reads.lock().unwrap().is_empty());
     assert_eq!(
         snapshot
@@ -1239,10 +1295,11 @@ fn v2_loads_intermediate_table_states_but_plans_only_public_tables() {
 
 /// A V2 image builds its planner image (memory schemas, local temporary
 /// tables) once and shares it across statements, as Go plans every statement
-/// against the one immutable `InfoSchema` of a version; only the lazily
-/// converted stored tables are per statement. Rebuilding the image per
-/// statement made every internal statement slow enough to miss Go's 100 ms
-/// stats sync-load wait.
+/// against the one immutable `InfoSchema` of a version. Rebuilding the image
+/// per statement made every internal statement slow enough to miss Go's
+/// 100 ms stats sync-load wait. The lazily converted stored tables are
+/// shared too: a statement reuses a conversion while the V2 table cache
+/// holds its table.
 #[test]
 fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     use crate::table_source::TableSource;
@@ -1265,7 +1322,7 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
     let first = schema.planner_schema_view();
     let second = schema.planner_schema_view();
     assert!(first.shares_image_with(&second));
-    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&first, &second), "statements share the lazy layer");
     for _ in 0..2 {
         assert!(schema
             .planner_catalog("testDB", None)
@@ -1273,6 +1330,68 @@ fn v2_statements_share_the_planner_image_and_resolve_stored_tables_lazily() {
             .unwrap()
             .is_some());
     }
+}
+
+/// The clones of one V2 reader share its pins: a table one statement looked
+/// up is not read from storage again by the next statement's clone while the
+/// table cache holds it, and each clone's first use of it is a cache hit, as
+/// Go's per-statement `TableByName` is.
+#[test]
+fn reader_clones_share_pins_while_the_table_is_cached() {
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(data.clone(), store.clone(), 1 << 20);
+    for _ in 0..3 {
+        let statement = schema.clone();
+        let hits = data.table_cache.status().hits;
+        assert!(statement.try_get_in("testDB", "test").unwrap().is_some());
+        assert!(statement.try_get_in("testDB", "test").unwrap().is_some());
+        assert!(data.table_cache.status().hits <= hits + 1, "one cache lookup per clone");
+    }
+    assert_eq!(store.reads.lock().unwrap().len(), 1, "loaded once for every clone");
+}
+
+/// A conversion is reused only while the V2 table cache holds its table, as
+/// Go's `TableByName` reads that cache every statement: a hit reads storage
+/// once, and a table the cache dropped is loaded again (here it fails, as
+/// Go's load of a vanished snapshot does). A layer that has converted
+/// `SHARED_LAZY_TABLES` tables hands later statements a fresh one.
+#[test]
+fn shared_planner_conversions_follow_the_v2_table_cache() {
+    use crate::table_source::TableSource;
+    let data = Arc::new(Data::new());
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(data.clone(), store.clone(), 1 << 20);
+    let find = |schema: &crate::SessionExtendedInfoSchema| {
+        schema.planner_catalog("testDB", None).try_find_table("testDB", "test").map(|table| table.is_some())
+    };
+    for _ in 0..3 {
+        assert_eq!(find(&schema), Ok(true));
+    }
+    assert_eq!(store.reads.lock().unwrap().len(), 1, "loaded once, then reused while cached");
+    let hits = data.table_cache.status().hits;
+    assert_eq!(find(&schema), Ok(true));
+    assert_eq!(data.table_cache.status().hits, hits + 1, "a reuse is a cache hit, as Go's lookup");
+    data.table_cache.purge();
+    assert_eq!(find(&schema), Ok(true));
+    assert_eq!(store.reads.lock().unwrap().len(), 2, "a dropped table is loaded again");
+    store.tables.lock().unwrap().remove(&(1, 10));
+    data.table_cache.purge();
+    assert!(find(&schema).is_err(), "and its load error is the statement's");
+
+    let view = schema.planner_schema_view();
+    view.lazy.as_ref().unwrap().converted.store(crate::planner_view::SHARED_LAZY_TABLES, Ordering::Relaxed);
+    assert!(!Arc::ptr_eq(&view, &schema.planner_schema_view()), "a full layer is replaced");
 }
 
 /// Clones taken before the planner image is built share its cell: the
@@ -1304,6 +1423,65 @@ fn clones_build_the_planner_image_once_and_a_mutated_clone_rebuilds_it() {
     assert!(writer.get_mut_in("testDB", "test").is_some());
     assert!(!writer.planner_schema_view().shares_image_with(&built), "a mutated clone rebuilds");
     assert!(statement.planner_schema_view().shares_image_with(&built));
+}
+
+/// Regression test for same-worker goroutine deadlock on `planner_view`:
+/// `build_planner_schema_view` acquires goroutine-aware `memory_planner_part`
+/// (`tidb_goruntime::sync::Mutex`), so a goroutine initializing `planner_view`
+/// can suspend while holding the `OnceLock` initialization slot. If a second
+/// goroutine on the SAME worker calls `planner_schema_view()` concurrently,
+/// `std::sync::OnceLock` blocks the OS worker thread in `futex_wait` and
+/// prevents the first goroutine from ever resuming.
+#[test]
+fn planner_schema_view_does_not_deadlock_same_worker_goroutines() {
+    use std::time::Duration;
+
+    let store = Arc::new(Store::default());
+    store
+        .tables
+        .lock()
+        .unwrap()
+        .insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
+        vec![GoShared::new(db)],
+        vec![],
+        vec![],
+        2,
+    );
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(Arc::new(Data::new()), store, 1 << 20);
+
+    // Hold `memory_planner_part` from an external OS thread so the first
+    // goroutine enters `planner_view.get_or_init` and then suspends on the
+    // goroutine-aware mutex, letting the second goroutine on the SAME worker
+    // contend on `planner_view`.
+    let memory_lock = Arc::clone(&schema.schema.memory_planner_part);
+    let held = memory_lock.lock().unwrap();
+
+    let s1 = schema.clone();
+    let s2 = schema.clone();
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
+    let _driver = tidb_goruntime::proc::spawn(8 << 20, move || {
+        let g1 = tidb_goruntime::proc::spawn_local(8 << 20, move || s1.planner_schema_view())
+            .expect("spawn g1");
+        let g2 = tidb_goruntime::proc::spawn_local(8 << 20, move || s2.planner_schema_view())
+            .expect("spawn g2");
+        let v1 = g1.join().expect("g1 join");
+        let v2 = g2.join().expect("g2 join");
+        assert!(v1.shares_image_with(&v2));
+        let _ = done_tx.send(());
+    })
+    .expect("spawn driver");
+
+    // Give both local goroutines time to reach `planner_view` / `memory_planner_part`.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(held);
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("same-worker goroutines deadlocked initializing planner_schema_view");
 }
 
 /// Go hands every reader the same `InfoSchema`: a reader's handle shares the
@@ -1363,7 +1541,7 @@ fn update_table_info_swaps_one_table_and_keeps_the_pinned_version() {
     assert!(schema.update_table_info("testdb", "T", revised(1)));
     let (version, metadata) = (schema.schema_meta_version(), schema.schema_version());
     let revision = |schema: &crate::SessionExtendedInfoSchema| match schema.get_in("testDB", "t") {
-        Some(TableEntry::Kv(table)) => table.meta().read().revision,
+        Some(TableEntry::Kv(table)) => table.read_meta().revision,
         _ => panic!("the table is in the image"),
     };
     assert_eq!(revision(&schema), 1);

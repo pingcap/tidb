@@ -47,6 +47,7 @@ pub trait DomainSessions {
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError>;
 
+    /// Opens a session in `context` on this domain.
     fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError>;
 
     /// [`Self::open_session`] over the given transactions and buffer.
@@ -302,19 +303,13 @@ impl DomainSessions for Domain {
                 loaded.skipped_tables().to_vec(),
             ),
             commit_hooks: Box::new({
-                let bindings = self.binding_handle_slot();
-                let schema_validator = self.schema_validator.clone();
-                let schema_pins = Arc::clone(&self.schema_pins);
-                move |session, schema_version| {
-                    Box::new(NodeCommitHooks {
-                        bindings: bindings.clone(),
-                        schema_validator: schema_validator.clone(),
-                        schema_version,
-                        catalog: session.shared_catalog(),
-                        schema_pins: Arc::clone(&schema_pins),
-                        connection_id,
-                    })
-                }
+                let shared = Arc::new(super::NodeCommitShared {
+                    bindings: self.binding_handle_slot(),
+                    schema_validator: self.schema_validator.clone(),
+                    schema_pins: Arc::clone(&self.schema_pins),
+                    connection_id,
+                });
+                move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, session.shared_catalog())
             }),
             buffer: buffer.clone(),
             connection_id: connection_id,

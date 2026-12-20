@@ -41,6 +41,8 @@ mod cgroup;
 mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;
+#[cfg(feature = "lock-count")]
+pub use golock::count as lock_count;
 #[allow(unsafe_code)]
 pub mod chan;
 pub mod recovered;

@@ -53,7 +53,9 @@
 //! need a human to notice it against `pkg/parser/misc.go`'s `tokenMap`.
 
 /// RESERVED_KEYWORDS: 236 keywords, sorted for binary search. Derived from
-/// `pkg/parser/reserved_words.go` — see this module's own doc.
+/// `pkg/parser/reserved_words.go` — see this module's own doc. A source list
+/// of the generated `keyword_ids`, which only the tests read.
+#[cfg(test)]
 pub static RESERVED_KEYWORDS: &[&str] = &[
     "ADD",
     "ALL",

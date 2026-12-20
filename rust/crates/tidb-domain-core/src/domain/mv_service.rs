@@ -44,7 +44,8 @@ pub(crate) struct MvServiceState {
     /// The DDL handler Go's `RegisterMVService` registers on the notifier;
     /// the notifier, also built on first use, takes it from here.
     ddl_handler: (tidb_ddl_notifier::HandlerId, tidb_ddl_notifier::Handler),
-    ddl_notify_tx: Sender<()>,
+    /// Keeps `ddl_notify_rx` connected while the handler's clone comes and goes.
+    _ddl_notify_tx: Sender<()>,
     ddl_notify_rx: Receiver<()>,
     cancel: CancelFunc,
 }
@@ -138,7 +139,7 @@ impl Domain {
             );
             register_mv_service_sysvar_hooks(&self.global_vars, &service);
             let ddl_handler = ddl_handler.expect("RegisterMVService registers its DDL handler");
-            MvServiceState { service, ddl_handler, ddl_notify_tx, ddl_notify_rx, cancel }
+            MvServiceState { service, ddl_handler, _ddl_notify_tx: ddl_notify_tx, ddl_notify_rx, cancel }
         })
     }
 

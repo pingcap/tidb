@@ -117,6 +117,7 @@ impl<T> GoShared<T> {
 
     /// Reads the pointee. Go mutexes do not poison after a panic, so recover
     /// the inner guard when Rust's lock reports poisoning.
+    #[track_caller]
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
         self.0
             .read()
@@ -124,6 +125,7 @@ impl<T> GoShared<T> {
     }
 
     /// Mutates the pointee through every shallow alias.
+    #[track_caller]
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         self.0
             .write()

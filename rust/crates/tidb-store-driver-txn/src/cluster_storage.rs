@@ -170,13 +170,6 @@ impl NativeMemBuffer {
             None => f(self.local.get_or_init(new_local_memdb)),
         }
     }
-    fn iter(
-        &self,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
-    ) -> Box<dyn tikv_client::transaction::unionstore::KvIterator> {
-        self.read(|b| b.iter(start, end))
-    }
     fn iter_with_flags(
         &self,
         start: Option<&[u8]>,
@@ -184,6 +177,7 @@ impl NativeMemBuffer {
     ) -> Box<dyn tikv_client::transaction::unionstore::KvIterator> {
         self.read(|b| b.iter_with_flags(start, end))
     }
+    #[cfg(test)]
     fn stages(&self) -> Vec<tikv_client::transaction::arena::MemdbCheckpoint> {
         self.try_read(|b| b.stages()).unwrap_or_default()
     }
@@ -830,8 +824,22 @@ impl MutationBuffer {
             .map(|(k, v, _)| (k, v))
             .collect()
     }
-    /// Lists staged keys without copying their values. This is used by the
-    /// native transaction commit path for schema-lease table identification.
+
+    /// Each staged key that has a value, read in place in the MemDB
+    /// (no copy of the keys).
+    pub fn for_each_staged_key(&self, mut visit: impl FnMut(&[u8])) {
+        let state = self.state();
+        let mut iter = state.memdb.iter_with_flags(None, None);
+        while iter.valid() {
+            if iter.has_value() {
+                visit(iter.key());
+            }
+            iter.next().expect("MemDB iteration is local");
+        }
+    }
+
+    /// The staged keys that have a value, copied out, without their values.
+    /// The commit reads them in place ([`Self::for_each_staged_key`]).
     pub fn staged_keys(&self) -> Vec<Key> {
         let state = self.state();
         let mut iter = state.memdb.iter_with_flags(None, None);
@@ -957,6 +965,7 @@ impl MutationBuffer {
         self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
+    #[track_caller]
     fn state(&self) -> Arc<BufferState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1178,6 +1187,7 @@ impl SwappableSnapshot {
     }
 
     /// The bound snapshot, if any.
+    #[track_caller]
     fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
         self.bound
             .read()
@@ -1480,6 +1490,8 @@ struct ClusterTableStorageShared {
     read_view_slot: Option<Arc<SwappableSnapshot>>,
 }
 
+/// A table's storage over the session transaction: reads through its
+/// snapshot and staged writes, writes into its MemBuffer.
 #[derive(Clone, Debug)]
 pub struct ClusterTableStorage {
     shared: Arc<ClusterTableStorageShared>,

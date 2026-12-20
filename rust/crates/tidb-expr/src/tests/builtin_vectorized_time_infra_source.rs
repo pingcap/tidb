@@ -29,9 +29,7 @@ use crate::column::Column;
 use crate::constant::Constant;
 use crate::evaluator::{vectorizable, EvaluatorSuite};
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
 use std::cell::RefCell;
-use tidb_ast::CiString;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, MySqlDuration, Time, TimeType};
 

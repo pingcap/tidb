@@ -632,7 +632,7 @@ pub async fn wait_reservations(
     let _ = fail::eval("waitReservationsBeforeSelect", |_| ());
     guard.armed = true;
     tokio::select! {
-        _ = tokio::time::sleep(longest_delay_duration) => {
+        _ = crate::go::transport::sleep(longest_delay_duration) => {
             // We can proceed.
             guard.armed = false;
             (longest_delay_duration, Ok(()))

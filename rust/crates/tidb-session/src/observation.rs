@@ -22,7 +22,6 @@ use crate::*;
 use tidb_executor::exec_stmt_observation::{
     ExecStmtObservation as _, StatementObservation, StatementPhases,
 };
-use tidb_topsql_stmtstats::StatementObserver;
 
 
 
@@ -76,12 +75,15 @@ pub(crate) fn observe_statement_tables_in<'a>(
         if db.is_empty() && table.is_empty() {
             continue;
         }
-        let entry = tidb_stmtsummary::statement_summary::TableEntry {
-            db: db.to_owned(),
-            table: table.to_owned(),
-        };
-        if !tables.contains(&entry) {
-            tables.push(entry);
+        // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
+        if !tables
+            .iter()
+            .any(|entry: &tidb_stmtsummary::statement_summary::TableEntry| entry.db == db && entry.table == table)
+        {
+            tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+                db: db.to_owned(),
+                table: table.to_owned(),
+            });
         }
     }
     phases
@@ -359,11 +361,18 @@ impl Session {
         // statement's group and plan digest complete them once it is planned.
         // Go `SessionVars.StartTime`, which `DeriveChecker` receives too.
         let start_time = chrono::Utc::now();
-        self.statement_runaway = Arc::new(tidb_sessionctx::StatementRunaway::new(
+        let runaway = tidb_sessionctx::StatementRunaway::new(
             Arc::clone(&normalized),
             digest.shared_str(),
             self.runaway_deriver(&text, start_time),
-        ));
+        );
+        match Arc::get_mut(&mut self.statement_runaway) {
+            Some(slot) => *slot = runaway,
+            None => self.statement_runaway = Arc::new(runaway),
+        }
+        // The previous statement's per-statement state, reset in place where
+        // nothing else holds it any more.
+        let mut spent = self.statement_handles.spent_observation.take();
         self.statement_observation = Some(StatementObservation {
             sql: shared_sql,
             text,
@@ -379,10 +388,9 @@ impl Session {
             original_table_hints: Vec::new(),
             binding: Default::default(),
             kv_exec_counter: Default::default(),
-            cop_stats: Arc::new(
-                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
-                    &ru_details,
-                )),
+            cop_stats: reset_or_new(
+                spent.as_mut().map(|spent| &mut spent.cop_stats),
+                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(&ru_details)),
             ),
             ru_details,
             exec_details,
@@ -390,11 +398,14 @@ impl Session {
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: Arc::new(Mutex::new(StatementPhases {
-                parse,
-                parse_before_start: parse,
-                ..StatementPhases::default()
-            })),
+            phases: reset_or_new(
+                spent.as_mut().map(|spent| &mut spent.phases),
+                Mutex::new(StatementPhases {
+                    parse,
+                    parse_before_start: parse,
+                    ..StatementPhases::default()
+                }),
+            ),
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();
@@ -431,7 +442,7 @@ impl Session {
             &observation.exec_details,
             &observation.normalized,
             &observation.digest,
-            Some(Arc::clone(&self.process_plan_info)),
+            Some(&self.process_plan_info),
         );
     }
 
@@ -445,24 +456,37 @@ impl Session {
         exec_details: &Arc<tikv_client::util::ExecDetails>,
         normalized: &str,
         digest: &tidb_parser::Digest,
-        plan: Option<Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
+        plan: Option<&Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
     ) {
         // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
         // Shared: the digest is one reference, not a copy per tagger.
-        let sql_digest = (!normalized.is_empty()).then(|| digest.clone());
-        // Go `keyspace.GetKeyspaceNameBytesBySettings()`, for the session's
-        // keyspace.
+        let sql_digest = (!normalized.is_empty()).then_some(digest);
         let keyspace = self.keyspace_context();
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
-        let tagger: Arc<dyn tidb_kv::StatementTagger> = Arc::new(SessionStatementTagger {
-            keyspace: Arc::clone(&keyspace),
-            sql_digest,
-            plan: plan.as_ref().map(Arc::downgrade),
-        });
-        let keyspace_name = keyspace.name().to_owned();
+        // A tagger holds nothing but these values (the plan digest is read
+        // from the session's cell when a request is tagged), so the one the
+        // previous statement with the same digest published serves again.
+        let tagger: Arc<dyn tidb_kv::StatementTagger> = {
+            let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
+            let slot = &mut taggers[usize::from(plan.is_some())];
+            match slot {
+                Some(tagger) if Arc::ptr_eq(&tagger.keyspace, &keyspace) && tagger.sql_digest.as_ref() == sql_digest => {
+                    Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>
+                }
+                _ => {
+                    let tagger = Arc::new(SessionStatementTagger {
+                        keyspace: Arc::clone(&keyspace),
+                        sql_digest: sql_digest.cloned(),
+                        plan: plan.map(Arc::downgrade),
+                    });
+                    *slot = Some(Arc::clone(&tagger));
+                    tagger
+                }
+            }
+        };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
         // activation.
@@ -470,28 +494,54 @@ impl Session {
         let user_source = !self.vars.restricted_sql && !source_type.is_empty();
         // Go `newLockCtx`: `seVars.EnableSharedLockUpgrade`.
         let allow_shared_lock_upgrade = self.vars.enable_shared_lock_upgrade();
+        let killed = &self.sql_killer().signal;
+        let lock_expired = self.txn_ctx.as_ref().map(|ctx| &ctx.lock_expire);
+        let caller_context = tikv_client::trace::current_trace_context();
+        // Every field is the statement's own, assigned in place: a handle
+        // the previous statement already published is kept, not recounted.
         self.statement_kv_context.update(|context| {
-            let request_source_type = user_source.then(|| source_type.clone());
-            *context = tidb_kv::StatementKvContext {
-                caller_context: Some(tikv_client::trace::current_trace_context()),
-                session_id: self.vars.connection_id,
-                killed: Some(Arc::clone(&self.sql_killer().signal)),
-                lock_expired: self.txn_lock_expire(),
-                lock_wait_start: None,
-                max_execution_deadline: None,
-                ru_details: Some(Arc::clone(ru_details)),
-                exec_details: Some(Arc::clone(exec_details)),
-                txn_start_ts: None,
-                resource_group_tagger: Some(Arc::clone(&tagger)),
-                pessimistic_lock_resource_group_tagger: Some(tagger),
-                commit_details: Some(Arc::clone(&self.statement_commit_details)),
+            let tidb_kv::StatementKvContext {
+                caller_context: context_caller,
+                session_id,
+                killed: context_killed,
+                lock_expired: context_lock_expired,
+                lock_wait_start,
+                max_execution_deadline,
+                ru_details: context_ru,
+                exec_details: context_exec,
+                txn_start_ts,
+                resource_group_tagger,
+                pessimistic_lock_resource_group_tagger,
+                commit_details,
                 request_source_type,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
-                resource_group_name: None,
+                resource_group_name,
                 keyspace_name,
-                allow_shared_lock_upgrade,
-            };
+                allow_shared_lock_upgrade: context_shared_lock_upgrade,
+            } = context;
+            *context_caller = Some(caller_context);
+            *session_id = self.vars.connection_id;
+            keep_or_set(context_killed, Some(killed));
+            keep_or_set(context_lock_expired, lock_expired);
+            *lock_wait_start = None;
+            *max_execution_deadline = None;
+            keep_or_set(context_ru, Some(ru_details));
+            keep_or_set(context_exec, Some(exec_details));
+            *txn_start_ts = None;
+            keep_or_set(resource_group_tagger, Some(&tagger));
+            keep_or_set(pessimistic_lock_resource_group_tagger, Some(&tagger));
+            keep_or_set(commit_details, Some(&self.statement_commit_details));
+            match (user_source, request_source_type.as_ref()) {
+                (true, Some(current)) if current == source_type => {}
+                (true, _) => *request_source_type = Some(source_type.clone()),
+                (false, _) => *request_source_type = None,
+            }
+            *resource_group_name = None;
+            if keyspace_name != keyspace.name() {
+                keyspace.name().clone_into(keyspace_name);
+            }
+            *context_shared_lock_upgrade = allow_shared_lock_upgrade;
         });
     }
 
@@ -633,7 +683,7 @@ impl Session {
             observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
+                guard.retarget_statement_digest(observation.digest.as_str());
             }
         }
         self.publish_statement_kv_context();
@@ -742,7 +792,7 @@ impl Session {
             // statement's secure text once its node is known.
             observation.secure_text = statement_secure_text(stmt, &observation.text);
             if let (Some(text), Some(process)) = (&observation.secure_text, &self.process) {
-                process.registry().redact_statement_info(process.id(), text);
+                process.redact_statement_info(text);
             }
         }
     }
@@ -871,14 +921,28 @@ impl Session {
     ) {
         self.publish_statement_observation_inner(succeeded, affected_rows, result_rows, error);
         // Go `LazyInfo` renders the plan's encodings only while the
-        // statement finishes (the summary and the slow log, just
-        // published): the process row's source, which holds the statement's
-        // context, goes with them, rather than keeping that context (and its
-        // cached slot) for two more statements.
-        self.process_plan_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .plan_source = None;
+        // statement finishes (the summary, the slow log and the statement's
+        // RU, just published), and the `ExecStmt` holding the plan goes with
+        // it: what remains is the process row's plan (`SetProcessInfo`'s,
+        // none for a binary EXECUTE). The statement's own references go now,
+        // freed once the response is written, so they neither keep the
+        // statement's context (and its cached slot) for two more statements
+        // nor share a cached plan the next execution rebuilds in place (Go
+        // `RebuildPlan4CachedPlan`), which would copy it.
+        // The source goes now (the next statement resets its pooled context
+        // in place only once no renderer shares it); the plan and runtime
+        // statistics, possibly the last references to a tree, are freed
+        // once the response is written.
+        let (plan, runtime_stats) = {
+            let mut cell = self
+                .process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.plan_source = None;
+            (cell.stmt_plan.take(), cell.stmt_runtime_stats_coll.take())
+        };
+        self.statement_handles.deferred_plans.push(plan);
+        self.statement_handles.deferred_plans.push(runtime_stats);
     }
 
     fn publish_statement_observation_inner(
@@ -892,9 +956,33 @@ impl Session {
         let Some(observation) = self.statement_observation.take() else {
             return;
         };
+        self.publish_observation_records(&observation, detached, succeeded, affected_rows, result_rows, error);
+        // The statement is over: its privilege check's slot lets go of its
+        // phases, and the next statement resets them in place once nothing
+        // else holds them (Go resets its cached `StmtCtx`).
+        *self
+            .privilege_extras
+            .statement_phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.statement_handles.spent_observation = Some(crate::SpentObservation {
+            phases: observation.phases,
+            cop_stats: observation.cop_stats,
+        });
+    }
+
+    fn publish_observation_records(
+        &mut self,
+        observation: &StatementObservation,
+        detached: bool,
+        succeeded: bool,
+        affected_rows: u64,
+        result_rows: i64,
+        error: Option<String>,
+    ) {
         if self.session_extensions.has_stmt_event_listeners() {
             self.extension_statement = Some(crate::extension::StatementFacts::from_observation(
-                &observation,
+                observation,
                 self.prepared_params.as_deref().unwrap_or_default(),
                 affected_rows,
             ));
@@ -908,7 +996,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            observation.cop_stats.merge_commit_details(&commit_details);
+            observation.cop_stats.merge_commit_details(commit_details);
         }
         observation.cop_stats.with_exec_details(|details| match details {
             Some(details) => {
@@ -944,7 +1032,7 @@ impl Session {
         let compiled = phases.compile_finished || phases.execution_started;
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
-            &observation,
+            observation,
             &mut phases,
             elapsed,
             succeeded,
@@ -954,7 +1042,7 @@ impl Session {
         );
         // Go `runStmt`'s `logStmt`, which only a compiled statement reaches.
         if compiled {
-            self.log_stmt(&observation);
+            self.log_stmt(observation);
         }
     }
 }
@@ -1438,8 +1526,8 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         std::borrow::Cow::Borrowed(self.current_identity().map_or("", |(user, _)| user))
     }
 
-    fn process_plan_info_cell(&self) -> Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
-        Arc::clone(&self.process_plan_info)
+    fn process_plan_info_cell(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+        &self.process_plan_info
     }
 }
 
@@ -1457,7 +1545,7 @@ mod plan_cell_lifetime_tests {
         let mut session = crate::Session::new();
         session.run("create table plan_cell (a int, b int)").unwrap();
         session.run("select a from plan_cell where b > 1 order by a").unwrap();
-        let cell = std::sync::Arc::downgrade(&session.process_plan_info_cell());
+        let cell = std::sync::Arc::downgrade(session.process_plan_info_cell());
         drop(session);
         assert!(cell.upgrade().is_none(), "the dropped session's plan cell is still referenced");
     }
@@ -1568,7 +1656,7 @@ where
             }
             tidb_executor::exec_stmt_observation::TopProfilingPlan {
                 is_fast_plan: plan.is_fast_plan,
-                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { Arc::default() },
+                normalized_plan: if top_profiling { Arc::clone(&plan.normalized_plan) } else { tidb_hack::shared::empty_str() },
                 plan_digest: Arc::clone(&plan.plan_digest),
             }
         };
@@ -1623,7 +1711,7 @@ where
 
 /// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
 /// keyspace, SQL digest and plan digest.
-struct SessionStatementTagger {
+pub(crate) struct SessionStatementTagger {
     /// The session's keyspace (Go `GetKeyspaceNameBytesBySettings`), which a
     /// multi-keyspace node does not share between its tenants.
     keyspace: Arc<tidb_keyspace::KeyspaceContext>,
@@ -1668,5 +1756,29 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());
         tagger.encode_tag_with_key(key)
+    }
+}
+
+/// Sets `slot` to `value`, keeping the handle it holds when it is the same
+/// one.
+fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
+    match (slot.as_ref(), value) {
+        (Some(current), Some(value)) if Arc::ptr_eq(current, value) => {}
+        _ => *slot = value.map(Arc::clone),
+    }
+}
+
+/// `value` in the previous statement's allocation when nothing else holds it
+/// (Go resets its cached `StmtCtx`), else in a new one.
+fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
+    match previous {
+        Some(previous) => match Arc::get_mut(previous) {
+            Some(slot) => {
+                *slot = value;
+                Arc::clone(previous)
+            }
+            None => Arc::new(value),
+        },
+        None => Arc::new(value),
     }
 }

@@ -301,6 +301,6 @@ pub(crate) async fn eventually(
         if Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(tick).await;
+        crate::go::transport::sleep(tick).await;
     }
 }

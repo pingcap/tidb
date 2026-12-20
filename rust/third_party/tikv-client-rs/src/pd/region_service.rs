@@ -289,7 +289,7 @@ impl RegionService {
             } else {
                 timeout
             };
-            let result = tokio::time::timeout(budget, async {
+            let result = crate::go::transport::timeout(budget, async {
                 let channel = channel(candidate.member.endpoint.clone()).await?;
                 super::service_discovery::health_check(channel, budget).await
             })

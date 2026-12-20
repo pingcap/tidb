@@ -215,6 +215,7 @@ impl HashJoinSpill {
     pub fn probe_field_types(&self) -> &[FieldType] {
         &self.probe_types
     }
+    /// The build side's spill layout.
     pub fn build_field_types(&self) -> &[FieldType] {
         &self.build_types
     }

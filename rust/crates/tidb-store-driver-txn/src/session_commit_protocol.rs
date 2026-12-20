@@ -28,7 +28,9 @@ use tidb_vardef::global_sysvar_initial::{
 /// interruptible request (`Backoffer.CheckKilled`).
 #[derive(Clone)]
 pub struct KvKillSignal {
+    /// Go `KVVars.Killed`.
     pub killed: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Go `KVVars.KillSignalHandler`.
     pub handler: std::sync::Arc<dyn tikv_client::kv::KillSignalHandler>,
 }
 
@@ -80,10 +82,12 @@ pub struct SessionTransactionOptions {
     /// Go `SessionVars.KVVars` (`txn.SetVars`): `tidb_backoff_lock_fast`
     /// and `tidb_backoff_weight`, which scale the client's backoffs.
     pub backoff_lock_fast: i32,
+    /// Go `KVVars.BackOffWeight`.
     pub backoff_weight: i32,
     /// Go `KVVars.DisableTxnFile` (`!tidb_enable_txn_file`) and
     /// `KVVars.TxnFileMinMutationSize` (`tidb_txn_file_min_mutation_size`).
     pub disable_txn_file: bool,
+    /// Go `KVVars.TxnFileMinMutationSize`.
     pub txn_file_min_mutation_size: u64,
     /// Go `SessionVars.KVVars`' kill half (`Killed`, `KillSignalHandler`).
     /// `None` for a transaction no SQL session owns.

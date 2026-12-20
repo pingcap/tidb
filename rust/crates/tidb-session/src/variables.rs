@@ -127,12 +127,39 @@ impl Visitor for VariableBinder<'_> {
     }
 }
 
+/// Whether [`Session::bind_variables`] would rewrite `stmt`: it replaces
+/// every `@@var` read, and nothing else, over the same walk.
+pub(crate) fn binds_system_variables(stmt: &mut Stmt) -> bool {
+    struct Finder(bool);
+    impl Visitor for Finder {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            if node.downcast_mut::<tidb_ast::Expr>().is_some_and(|expr| matches!(expr, tidb_ast::Expr::SysVar { .. })) {
+                self.0 = true;
+            }
+            self.0
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    match stmt {
+        Stmt::Query(query) => {
+            query.accept(&mut finder);
+        }
+        Stmt::Dml(dml) => {
+            dml.accept(&mut finder);
+        }
+        _ => {}
+    }
+    finder.0
+}
+
 /// Maps a variable error onto the driver error the wire layer renders.
 pub(crate) fn var_error(error: VarError) -> DriverError {
     DriverError::from(error)
 }
-
-pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 
 impl Session {
     /// Go session.SetGlobalSysVar notifies after validation/hooks and before
@@ -555,7 +582,7 @@ impl Session {
         // `gorun`).
         if let tidb_ast::Expr::Column(path) = bound {
             if let [word] = path.as_slice() {
-                return Ok(Datum::new_string_datum(word.as_str().clone()));
+                return Ok(Datum::new_string_datum(word.as_str()));
             }
         }
         // Go SetExecutor evaluates constants directly, without allocating a

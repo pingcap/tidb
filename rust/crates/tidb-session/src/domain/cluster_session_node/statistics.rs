@@ -220,7 +220,6 @@ pub(super) fn analyze_service_over(
     let stats_usage = Arc::clone(&domain.stats_usage);
     let catalog = Arc::clone(&domain.catalog);
     let stats = Arc::clone(&domain.stats);
-    let global_vars = domain.global_vars.clone();
     let approximate_table_counts = Arc::clone(&domain.approximate_table_counts);
     let session_pool = domain
         .binding_session_factory
@@ -235,7 +234,6 @@ pub(super) fn analyze_service_over(
             stats_usage: Arc::clone(&stats_usage),
             catalog: Arc::clone(&catalog),
             stats: Arc::clone(&stats),
-            global_vars: global_vars.clone(),
             analyze: Arc::clone(&analyze),
             approximate_table_counts: Arc::clone(&approximate_table_counts),
             session_pool: session_pool.clone(),
@@ -256,7 +254,6 @@ pub(super) fn stats_statement_service(
     let stats_usage = Arc::clone(&domain.stats_usage);
     let catalog = Arc::clone(&domain.catalog);
     let stats = Arc::clone(&domain.stats);
-    let global_vars = domain.global_vars.clone();
     let analyze = super::node_services(domain).analyze();
     let session_pool = domain
         .binding_session_factory
@@ -269,7 +266,6 @@ pub(super) fn stats_statement_service(
             stats_usage: Arc::clone(&stats_usage),
             catalog: Arc::clone(&catalog),
             stats: Arc::clone(&stats),
-            global_vars: global_vars.clone(),
             analyze: Arc::clone(&analyze),
             session_pool: session_pool.clone(),
         }) as Box<dyn tidb_executor::stats_exec::StatsStatementService>
@@ -287,7 +283,6 @@ struct ClusterAnalyzeService {
     stats_usage: Arc<tidb_stats_handle_usage::StatsUsageHandle>,
     catalog: Arc<super::InfoCache>,
     stats: Arc<super::SharedStats>,
-    global_vars: crate::GlobalSysvars,
     analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
     approximate_table_counts: Arc<super::ClusterApproximateTableCountProvider>,
     /// Go `statsHandle.SPool()`: the analyze jobs' statements run on it.
@@ -300,7 +295,6 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
             self.stats_usage.as_ref(),
             self.catalog.as_ref(),
             self.stats.as_ref(),
-            &self.global_vars,
             &tidb_domain_core::sys_session::StatsPool {
                 session_pool: self.session_pool.as_ref(),
             },
@@ -376,7 +370,6 @@ struct ClusterStatsStatementService {
     stats_usage: Arc<tidb_stats_handle_usage::StatsUsageHandle>,
     catalog: Arc<super::InfoCache>,
     stats: Arc<super::SharedStats>,
-    global_vars: crate::GlobalSysvars,
     analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
     /// Go `statsHandle.SPool()`: the sessions `statsLockImpl` runs its
     /// statements on.
@@ -440,7 +433,6 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
             self.stats_usage.as_ref(),
             self.catalog.as_ref(),
             self.stats.as_ref(),
-            &self.global_vars,
             &tidb_domain_core::sys_session::StatsPool {
                 session_pool: self.session_pool.as_ref(),
             },

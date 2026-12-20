@@ -92,9 +92,8 @@ pub fn reset_not_null_flag(schema: &mut tidb_expr::schema::Schema, start: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-    use tidb_expr::expression::{Column, Constant, ScalarFunction};
+    use tidb_expr::expression::{Column, Constant};
 
     /// The nullified column `a`.
     const A: i64 = 1;

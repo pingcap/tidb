@@ -278,7 +278,7 @@ impl<T> Fetching<'_, T> {
             return Ok(());
         }
         if controller.requests.len() < controller.best_batch_size {
-            let timer = tokio::time::sleep(max_batch_wait);
+            let timer = crate::go::transport::sleep(max_batch_wait);
             tokio::pin!(timer);
             while controller.requests.len() < controller.best_batch_size {
                 tokio::select! {

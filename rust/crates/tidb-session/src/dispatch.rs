@@ -182,7 +182,6 @@ pub(crate) struct CompiledDml {
 /// whose pessimistic retry opens the same plan again.
 pub(crate) struct CompiledQuery {
     stmt: Stmt,
-    current_db: String,
     physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
@@ -667,6 +666,7 @@ impl Session {
         )
     }
 
+    /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
         let stmt = self.parse_at_statement_boundary(sql)?;
         self.execute_parsed_statement(sql, stmt, None)
@@ -784,30 +784,6 @@ impl Session {
         let result =
             self.prepare_bound_execution(prepared.sql(), stmt, prepared.privilege_requests());
         self.return_opened_record_set(result)
-    }
-
-    pub(crate) fn execute_prepared_select(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-    ) -> Result<StmtOutput, DriverError> {
-        self.execute_prepared_select_internal(execution, sql, privilege_requests, false)
-            .map(|(output, _)| output)
-    }
-
-    pub(crate) fn execute_prepared_select_internal(
-        &mut self,
-        execution: &tidb_executor::PlanCacheExecution,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        capture_authority: bool,
-    ) -> Result<(StmtOutput, Option<crate::ResultMaterializationAuthority>), DriverError> {
-        self.run_with_columns_using(sql, capture_authority, |session| {
-            session
-                .prepare_cached_select_execution(execution, sql, privilege_requests)?
-                .collect(session)
-        })
     }
 
     /// Opens the retained prepared plan without collecting its query results.
@@ -1077,12 +1053,19 @@ impl Session {
                 // Without SEM the funnel's steps before its walk change
                 // nothing, so it compiles the staged statement itself rather
                 // than a copy it would replace.
+                let mut kept = None;
                 let compiled = match staged {
-                    Some((walked, scan)) if !tidb_sem_v2::is_enabled() => {
+                    Some((walked, scan, recycle)) if !tidb_sem_v2::is_enabled() => {
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
+                        // The funnel compiles this tree itself and can hand
+                        // it back.
+                        if recycle.is_some() {
+                            self.statement_handles.returned_statement = crate::ReturnedStatement::Wanted;
+                            kept = recycle;
+                        }
                         walked
                     }
-                    Some((walked, scan)) => {
+                    Some((walked, scan, _)) => {
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
                         statement.clone()
                     }
@@ -1096,6 +1079,13 @@ impl Session {
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.staged_preprocess = None;
+                if let crate::ReturnedStatement::Returned(tree) =
+                    std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off)
+                {
+                    if let Some((kept, params)) = kept {
+                        kept.put_back(tree, params);
+                    }
+                }
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
                     (&output, statement)
@@ -1142,21 +1132,23 @@ impl Session {
         slot: &tidb_planner_core_operator_physicalop::ExecMemo,
         statement: &Stmt,
         parameters: &[tidb_datatype::Datum],
-    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
+    ) -> Option<(Stmt, tidb_planner::preprocess::PreprocessorReturn, Option<KeptDmlTree>)> {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
-                let mut walked = kept.walked.clone();
-                if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters).is_ok() {
-                    return Some((
-                        walked,
-                        tidb_planner::preprocess::PreprocessorReturn {
-                            table_names: kept.table_names.clone(),
-                            has_as_of: kept.has_as_of,
-                            ignore_calc_found_rows: kept.ignore_calc_found_rows,
-                            ..Default::default()
-                        },
-                    ));
+                let (mut walked, params) = kept.tree();
+                let bound = match &params {
+                    Some(params) => params.bind(parameters),
+                    None => tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters),
+                };
+                if bound.is_ok() {
+                    let scan = tidb_planner::preprocess::PreprocessorReturn {
+                        table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
+                        has_as_of: kept.has_as_of,
+                        ignore_calc_found_rows: kept.ignore_calc_found_rows,
+                        ..Default::default()
+                    };
+                    return Some((walked, scan, kept.recyclable.then_some((kept, params))));
                 }
                 return None;
             }
@@ -1165,24 +1157,29 @@ impl Session {
         // the one it would have walked.
         let mut walked = statement.clone();
         let _ = tidb_planner::optimize::filter_sem_restricted_hints(&mut walked);
-        let Ok(scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
+        let Ok(mut scan) = tidb_planner::preprocess::preprocess(&mut walked, &*self) else {
             // The funnel walks it again and reports the error.
             return None;
         };
+        let mut kept = None;
         if scan.noop_warnings.is_empty() && scan.readonly_user_vars.is_empty() {
             let mut rebound = walked.clone();
             if tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut rebound, parameters).is_ok() {
-                slot.set(std::sync::Arc::new(CachedDmlPreprocess {
+                let entry = std::sync::Arc::new(CachedDmlPreprocess {
                     generation,
                     current_db: self.vars.current_db.clone(),
                     walked: walked.clone(),
-                    table_names: scan.table_names.clone(),
+                    table_names: scan.table_names.share(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
-                }));
+                    recyclable: !crate::variables::binds_system_variables(&mut rebound),
+                    spare: std::sync::Mutex::new(None),
+                });
+                slot.set(std::sync::Arc::clone(&entry));
+                kept = entry.recyclable.then_some((entry, None));
             }
         }
-        Some((walked, scan))
+        Some((walked, scan, kept))
     }
 
     /// Records one cached point read's table on the transaction's metadata-
@@ -1229,8 +1226,9 @@ impl Session {
         };
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
             // Go `handleTableName` binds PURGE MATERIALIZED VIEW LOG's
-            // target like any table name the statement writes.
-            let mut names = names.to_vec();
+            // target like any table name the statement writes. Every other
+            // statement records the names as given, without a copy.
+            let mut names = std::borrow::Cow::Borrowed(names);
             if let Stmt::Admin(admin) = stmt {
                 if let tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) = admin.as_ref() {
                     let (db, table) = match purge.table.as_slice() {
@@ -1238,14 +1236,12 @@ impl Session {
                         [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
-                    names.push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    names.to_mut().push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
                 }
             }
-            self.record_mdl_named_tables(&names)?;
-            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`).
-            if !stmt.is_read_only(true) {
-                self.record_mdl_implicit_mlogs(&names)?;
-            }
+            // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write
+            // also pins each written table's implicit MLog.
+            self.record_mdl_named_tables(&names, !stmt.is_read_only(true))?;
         }
         Ok(())
     }
@@ -1283,13 +1279,10 @@ impl Session {
             return self.record_mdl_related_tables(template, &names);
         }
         let mut stmt = template.clone();
-        let names: std::sync::Arc<[(String, String)]> = tidb_planner::preprocess::preprocess(
-            &mut stmt,
-            &*self,
-        )
-        .map_err(tidb_executor::driver::planner_error_to_driver)?
-        .table_names
-        .into();
+        let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+            .map_err(tidb_executor::driver::planner_error_to_driver)?
+            .table_names
+            .share();
         if let Some(kept) = kept {
             kept.set(schema_version, std::sync::Arc::clone(&names));
         }
@@ -1314,14 +1307,19 @@ impl Session {
             crate::MdlStatementLocks::Off
         };
         if self.mdl_statement_locks != crate::MdlStatementLocks::Off {
-            return self.record_mdl_named_tables(names);
+            return self.record_mdl_named_tables(names, false);
         }
         Ok(false)
     }
 
     /// The preprocessor's half: each name the statement writes, as its own
     /// stored object.
-    fn record_mdl_named_tables(&mut self, names: &[(String, String)]) -> Result<bool, DriverError> {
+    ///
+    /// With `implicit_mlogs` (a statement that writes), each locked table's
+    /// implicit MLog is pinned after the named tables, as Go's
+    /// `tryLockMDLAndUpdateSchemaIfNecessary` does with the table it just
+    /// resolved (see [`Self::implicit_mlog_of`]).
+    fn record_mdl_named_tables(&mut self, names: &[(String, String)], implicit_mlogs: bool) -> Result<bool, DriverError> {
         let Some(sink) = self.mdl_related_tables.clone() else {
             return Ok(false);
         };
@@ -1343,6 +1341,7 @@ impl Session {
             }
         };
         let mut updated = false;
+        let mut mlogs = Vec::new();
         let mode = self.mdl_statement_locks;
         for (db, table) in names {
             let db = if db.is_empty() { &current_db } else { db };
@@ -1380,14 +1379,21 @@ impl Session {
                     };
                     sink.record_table(table_id, version);
                     if let Some(process) = &self.process {
-                        process
-                            .registry()
-                            .transaction_related_table(process.id(), table_id);
+                        process.transaction_related_table(table_id);
+                    }
+                    if let (true, Some(latest)) = (implicit_mlogs, &latest_info_schema) {
+                        if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {
+                            mlogs.push((db.to_owned(), mlog_name));
+                        }
                     }
                 }
                 Some(None) => {}
                 None => sink.record_unresolved(),
             }
+        }
+        drop(catalog);
+        if !mlogs.is_empty() {
+            self.record_mdl_named_tables(&mlogs, false)?;
         }
         Ok(updated)
     }
@@ -1398,61 +1404,50 @@ impl Session {
     /// the schema protected by MDL until the transaction ends." A public
     /// base table's log, the transaction schema's or else the latest one's,
     /// goes through the same lock and schema update as a named table.
-    fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
-        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
-            return Ok(());
+    ///
+    /// The base table is the one the lock just resolved (Go's `tbl`, which
+    /// the session catalog now holds: the transaction's table, or the latest
+    /// one swapped in at its first use), not a second lookup by name.
+    fn implicit_mlog_of(
+        catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
+        latest: &dyn crate::LatestInfoSchema,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<String>, DriverError> {
+        let Some(tidb_infoschema::TableEntry::Kv(base)) = catalog.get_in(db, table) else {
+            return Ok(None);
         };
-        if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
-            return Ok(());
-        }
-        let latest = latest.latest();
-        let current_db = self.current_database().to_owned();
-        let mut mlogs = Vec::new();
-        {
-            let Ok(mut catalog) = self.lock_catalog() else {
-                return Ok(());
-            };
-            for (db, table) in names {
-                let db = if db.is_empty() { &current_db } else { db };
-                let Some((_, info)) = latest.table_info_by_name(db, table) else {
-                    continue;
-                };
-                let (mlog_id, base_name, base_id) = {
-                    let info = info.read();
-                    if info.state != tidb_model::SchemaState::PUBLIC {
-                        continue;
-                    }
-                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
-                    (mlog_id, info.name.original().to_owned(), info.id)
-                };
-                if mlog_id == 0 {
-                    continue;
-                }
-                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
-                let mlog_name = match catalog.table_by_id(mlog_id) {
-                    Some((_, mlog)) => name_of(mlog),
-                    None => {
-                        // "The base table may have been upgraded to include a
-                        // MLog that was created after this transaction's
-                        // original InfoSchema."
-                        let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
-                            return Err(DriverError::unsupported(format!(
-                                "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
-                            )));
-                        };
-                        let mlog_name = name_of(mlog);
-                        if let Some(entry) =
-                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
-                        {
-                            catalog.update_table_info(mlog_db, &mlog_name, entry);
-                        }
-                        mlog_name
-                    }
-                };
-                mlogs.push((db.to_owned(), mlog_name));
+        let (base_name, base_id, mlog_id) = {
+            let info = base.read_meta();
+            let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+            if info.state != tidb_model::SchemaState::PUBLIC || mlog_id == 0 {
+                return Ok(None);
             }
-        }
-        self.record_mdl_named_tables(&mlogs).map(drop)
+            (info.name.original().to_owned(), info.id, mlog_id)
+        };
+        let name_of = |table: &tidb_table::tables::TableCommon| table.read_meta().name.lowercase().to_owned();
+        let mlog_name = match catalog.table_by_id(mlog_id) {
+            Some((_, mlog)) => name_of(mlog),
+            None => {
+                // "The base table may have been upgraded to include a
+                // MLog that was created after this transaction's
+                // original InfoSchema."
+                let latest = latest.latest();
+                let Some((mlog_db, mlog)) = latest.table_by_id(mlog_id) else {
+                    return Err(DriverError::unsupported(format!(
+                        "cannot get materialized view log table id={mlog_id} (base={base_name} id={base_id})"
+                    )));
+                };
+                let mlog_name = name_of(mlog);
+                if let Some(entry) =
+                    latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
+                {
+                    catalog.update_table_info(mlog_db, &mlog_name, entry);
+                }
+                mlog_name
+            }
+        };
+        Ok(Some(mlog_name))
     }
 
     /// Runs a statement whose table refs carry `AS OF TIMESTAMP`, against
@@ -1710,6 +1705,7 @@ impl Session {
         self.stmt_ctx_shared
             .set_preserve_found_rows(preserve_found_rows(&stmt));
         self.check_sem_stmt(sql, &stmt)?;
+        self.validate_statement_read_only_mode(&stmt)?;
         for warning in tidb_planner::optimize::filter_sem_restricted_hints(&mut stmt) {
             self.append_warning(WarningLevel::Warning, 1105, warning);
         }
@@ -1932,6 +1928,7 @@ impl Session {
                 if matches!(dml.as_ref(), DmlStmt::Insert(_)) {
                     self.vars.statement_insert_id = ctx
                         .published_last_insert_id()
+                        .filter(|&id| id > 0)
                         .unwrap_or_else(|| ctx.given_insert_id());
                 }
                 self.statement_message = ctx.message();
@@ -1984,6 +1981,7 @@ impl Session {
                 // -- otherwise.
                 self.vars.statement_insert_id = ctx
                     .published_last_insert_id()
+                    .filter(|&id| id > 0)
                     .unwrap_or_else(|| ctx.given_insert_id());
                 // Go `InsertExec.setMessage`'s `Records: ...` text.
                 self.statement_message = ctx.message();
@@ -2045,7 +2043,6 @@ impl Session {
         Ok((
             CompiledQuery {
                 stmt,
-                current_db,
                 physical: std::sync::Arc::new(physical),
                 stmt_hints,
                 warnings_start,
@@ -2327,6 +2324,13 @@ impl Session {
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
+        // A cached DML execution's tree, which reaches the DML arm below
+        // unchanged and goes back to its plan from there.
+        let recycle = dml_plan.is_some()
+            && matches!(
+                std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off),
+                crate::ReturnedStatement::Wanted
+            );
         self.set_statement_arbitration_key(sql);
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
@@ -2709,6 +2713,7 @@ impl Session {
                         // cell this reads -- one channel, two readers.
                         self.vars.statement_insert_id = ctx
                             .published_last_insert_id()
+                            .filter(|&id| id > 0)
                             .unwrap_or_else(|| ctx.given_insert_id());
                         // Go `InsertExec.setMessage`'s `Records: ...` text.
                         self.statement_message = ctx.message();
@@ -2888,11 +2893,68 @@ impl Session {
                 variant_name(&**session)
             ))),
         };
+        if recycle {
+            self.statement_handles.returned_statement = crate::ReturnedStatement::Returned(stmt);
+        }
         output.map(PendingExecution::Complete)
     }
 }
 
 impl Session {
+    /// Whether cluster read-only mode (`tidb_restricted_read_only` or
+    /// `tidb_super_read_only`) restricts writes on this session
+    /// (Go `planner.Optimize` / `session.CommitTxn`).
+    #[must_use]
+    pub fn is_restricted_by_read_only_mode(&self) -> bool {
+        if self.vars.restricted_sql
+            || (!self.vars.restricted_read_only() && !self.vars.super_read_only())
+        {
+            return false;
+        }
+        // Go `allowInReadOnlyMode` / `CommitTxn`: without a privilege manager
+        // (in-process bootstrap/test sessions) or when the user holds explicit
+        // `RESTRICTED_REPLICA_WRITER_ADMIN`, read-only mode does not block.
+        if self.privilege_context().is_none() || self.has_explicit_replica_writer_admin() {
+            return false;
+        }
+        true
+    }
+
+    /// Go `planner.Optimize` -> `allowInReadOnlyMode` (`pkg/planner/optimize.go:147,424`).
+    pub fn validate_statement_read_only_mode(&self, stmt: &Stmt) -> Result<(), DriverError> {
+        if !self.is_restricted_by_read_only_mode() {
+            return Ok(());
+        }
+        let allowed = match stmt {
+            Stmt::Session(session) => match session.as_ref() {
+                tidb_ast::SessionStmt::Set(_)
+                | tidb_ast::SessionStmt::Use(_)
+                | tidb_ast::SessionStmt::Prepare { .. }
+                | tidb_ast::SessionStmt::Begin(_)
+                | tidb_ast::SessionStmt::Rollback { .. }
+                | tidb_ast::SessionStmt::Commit(_) => true,
+                tidb_ast::SessionStmt::Execute { name, .. } => self
+                    .prepared_statements
+                    .get(name)
+                    .is_some_and(|prepared| prepared.statement.is_read_only(false)),
+                _ => false,
+            },
+            Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::AnalyzeTable(_)
+                | tidb_ast::AdminStmt::CreateBinding(_)
+                | tidb_ast::AdminStmt::DropBinding(_) => true,
+                _ => stmt.is_read_only(false),
+            },
+            _ => stmt.is_read_only(false),
+        };
+        if !allowed {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE.gen_with_stack_by_args(&[]),
+            ));
+        }
+        Ok(())
+    }
+
     /// Go `NeedSetRCCheckTSFlag`, which `PessimisticRCTxnContextProvider`
     /// asks at statement start: a user connection's read-only statement,
     /// not a retry, inside a transaction, with `tidb_rc_read_check_ts` on.
@@ -2974,15 +3036,8 @@ impl Session {
         // Go `IsAutoCommitTxn`.
         let auto_commit_txn = self.is_autocommit() && !self.in_transaction();
         self.stmt_txn_plan_advisor = (self.historical_read_ts().is_none() && !self.txn_is_stale_read())
-            .then(|| provider.plan_advisor(self.retrying, self.rc_write_check_ts(), auto_commit_txn))
+            .then(|| provider.plan_advisor(self.retrying, self.vars.rc_write_check_ts(), auto_commit_txn))
             .flatten();
-    }
-
-    /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
-    pub(crate) fn rc_write_check_ts(&self) -> bool {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_RC_WRITE_CHECK_TS)
-            .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
     /// The running statement's next execution is a retry of it (Go
@@ -3018,11 +3073,7 @@ impl Session {
     }
 
     pub(crate) fn external_timestamp_read_enabled(&self) -> bool {
-        !self.vars.restricted_sql
-            && self
-                .vars
-                .system_value("tidb_enable_external_ts_read")
-                .is_ok_and(|v| v == "ON")
+        !self.vars.restricted_sql && self.vars.enable_external_ts_read()
     }
 
     pub(crate) fn external_read_ts(&self) -> Result<Option<u64>, DriverError> {
@@ -3329,7 +3380,60 @@ struct CachedDmlPreprocess {
     generation: u64,
     current_db: String,
     walked: Stmt,
-    table_names: Vec<(String, String)>,
+    table_names: std::sync::Arc<[(String, String)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
+    /// Whether the funnel leaves the walked tree as it is handed it, so an
+    /// execution's bound tree can serve the next execution: it rewrites only
+    /// `@@var` reads ([`crate::variables::binds_system_variables`]).
+    recyclable: bool,
+    /// The tree the last execution handed back, rebound by the next one
+    /// instead of a copy of [`Self::walked`] (Go rebinds its one
+    /// `PlanCacheStmt.PreparedAst` in place), with its markers (Go
+    /// `PlanCacheStmt.Params`), which the rebind sets without a walk.
+    spare: std::sync::Mutex<Option<(Stmt, tidb_planner::plan_cache::PlanCacheParams)>>,
+}
+
+/// A cached DML execution's tree goes back to its entry
+/// ([`CachedDmlPreprocess::put_back`]) with its markers, when the bind
+/// collected them.
+type KeptDmlTree = (std::sync::Arc<CachedDmlPreprocess>, Option<tidb_planner::plan_cache::PlanCacheParams>);
+
+#[cfg(test)]
+thread_local! {
+    /// The cached DML executions on this thread that rebound the previous
+    /// execution's tree ([`CachedDmlPreprocess::tree`]).
+    pub(crate) static REBOUND_DML_TREES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Off: every execution copies the kept tree, as before recycling.
+    pub(crate) static REBIND_DML_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+impl CachedDmlPreprocess {
+    /// The tree an execution rebinds: the spare one, or a copy of the walked
+    /// one; with its markers when the tree is kept for the next execution
+    /// (a copy bound once is bound by a walk).
+    fn tree(&self) -> (Stmt, Option<tidb_planner::plan_cache::PlanCacheParams>) {
+        let recyclable = self.recyclable;
+        #[cfg(test)]
+        let recyclable = recyclable && REBIND_DML_TREES.with(std::cell::Cell::get);
+        let spare = recyclable.then(|| self.spare.try_lock().ok()?.take()).flatten();
+        #[cfg(test)]
+        REBOUND_DML_TREES.with(|count| count.set(count.get() + u64::from(spare.is_some())));
+        match spare {
+            Some((tree, params)) => (tree, Some(params)),
+            None => {
+                let mut tree = self.walked.clone();
+                let params = recyclable.then(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
+                (tree, params)
+            }
+        }
+    }
+
+    /// Keeps an execution's tree, and its markers, for the next one.
+    fn put_back(&self, mut tree: Stmt, params: Option<tidb_planner::plan_cache::PlanCacheParams>) {
+        if let Ok(mut spare) = self.spare.try_lock() {
+            let params = params.unwrap_or_else(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
+            *spare = Some((tree, params));
+        }
+    }
 }

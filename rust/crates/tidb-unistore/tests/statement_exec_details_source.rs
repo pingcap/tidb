@@ -22,6 +22,7 @@
 //! derived with `tikv.TxnStartKey()`).
 
 #![allow(missing_docs)]
+#![recursion_limit = "256"]
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! All `tidb-copr` integration tests in one process.
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

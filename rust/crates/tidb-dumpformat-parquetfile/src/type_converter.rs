@@ -48,6 +48,8 @@ pub(crate) enum LogicalType {
     Uuid,
     Interval,
     Float16,
+    // Go's parser names it; no Rust reader path decodes a VARIANT column.
+    #[allow(dead_code)]
     Variant,
     /// Go `UnknownLogicalType`: a type the reader does not know.
     Unknown(String),

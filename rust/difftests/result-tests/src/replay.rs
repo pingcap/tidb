@@ -199,7 +199,6 @@ pub fn run_topics_in_parallel<R: Send>(
             (std::thread::available_parallelism().map_or(2, usize::from) / 2).max(1)
         })
         .min(topics.len().max(1));
-    let dir = integrationtest_dir();
     let mut order: Vec<usize> = (0..topics.len()).collect();
     order.sort_by_key(|index| {
         std::cmp::Reverse(

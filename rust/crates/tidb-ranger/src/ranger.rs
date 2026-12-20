@@ -965,7 +965,6 @@ fn format_go_scientific(rendered: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_expr::scalar_function::ScalarFunction;
 
     fn int_col(unique_id: i64) -> Expression {
         Expression::Column(tidb_expr::column::Column::new(

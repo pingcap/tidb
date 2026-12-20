@@ -32,9 +32,13 @@ use tidb_driver_error::DriverError;
 use tidb_table::tables::{TableCommon, TableHandle};
 use tidb_hack::GoCaseCompare;
 
+/// The output of a fast point-get plan: which table columns it returns and
+/// under what names.
 #[derive(Clone, Debug)]
 pub struct FastPointOutput {
+    /// The returned columns' offsets in the table.
     pub offsets: Vec<usize>,
+    /// The returned columns' names and types.
     pub columns: Vec<(String, FieldType)>,
     /// The table's visible name (its alias when it has one): every output
     /// column's `TableAsName`.
@@ -515,7 +519,7 @@ fn build_fast_point_physical_plan(
     // decline a table with any generated or non-public column -- an
     // expression index's hidden column included; the ordinary planner builds
     // its point read.
-    if table.meta().read().columns.iter_deref().any(|column| {
+    if table.read_meta().columns.iter_deref().any(|column| {
         let column = column.read();
         column.is_generated() || column.state != tidb_model::SchemaState::PUBLIC
     }) {
@@ -541,7 +545,7 @@ fn build_fast_point_physical_plan(
     let schema = fast_point_schema(table, &output);
     // Go `buildSchemaFromFields`' names, which the point plan carries as its
     // `OutputNames` (the result set's field origins).
-    let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
+    let names = fast_point_output_names(table, &output, database, table.read_meta().name.original());
 
     let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
@@ -899,6 +903,8 @@ pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
     &path[path.len().saturating_sub(2)..]
 }
 
+/// The output a fast point-get of `select` returns, when its fields are
+/// plain columns of the scope's table.
 pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
     let fields = select.fields.fields();
@@ -991,6 +997,7 @@ fn point_get_consumes_where(
     )
 }
 
+/// Whether the point-get key consumes the whole `where_clause`.
 pub fn point_get_predicate_is_consumed(
     where_clause: Option<&tidb_ast::Expr>,
     table: &TableCommon,
@@ -1216,6 +1223,8 @@ fn batch_key_value(
     }
 }
 
+/// Go `tryWhereIn2BatchPointGet`: a batch point-get plan for `select` over
+/// `table`, when its predicate is an IN over a unique key.
 pub fn try_batch_point_get_stmt(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,
@@ -1642,18 +1651,20 @@ fn point_equal_pairs_visiting(
             // every other shape must resolve to a constant exactly as
             // [`get_name_value_pairs`] demands — anything needing evaluation
             // against a row is not a point-get key.
-            let (value, marker) = if let Expr::ParamMarker {
-                order,
-                in_execute,
-                value,
-                ..
-            } = unparenthesized(value_expr)
-            {
-                let value = value.as_ref().and_then(|value| value.downcast_ref::<Datum>());
-                let datum = match (params.get(*order), in_execute, value) {
-                    (Some(datum), _, _) => datum.clone(),
-                    (None, true, Some(datum)) => datum.clone(),
-                    _ => return false,
+            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = unparenthesized(value_expr) {
+                let datum = match params.get(*order) {
+                    Some(datum) => datum.clone(),
+                    None => match state.read(|state| {
+                        state
+                            .value
+                            .as_ref()
+                            .and_then(|value| value.downcast_ref::<Datum>())
+                            .filter(|_| state.in_execute)
+                            .cloned()
+                    }) {
+                        Some(datum) => datum,
+                        None => return false,
+                    },
                 };
                 (datum, Some(*order))
             } else {
@@ -2073,15 +2084,15 @@ pub fn eval_limit_bound(expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         tidb_ast::Expr::Int(text) => text
             .parse::<u64>()
             .map_err(|_| DriverError::unsupported("LIMIT bound must be a non-negative integer")),
-        tidb_ast::Expr::ParamMarker {
-            value: Some(value), ..
-        } => match value.downcast_ref::<Datum>() {
-            Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-            Some(Datum::UInt(value)) => Ok(*value),
-            _ => Err(DriverError::unsupported(
-                "LIMIT bound must be an integer literal",
-            )),
-        },
+        tidb_ast::Expr::ParamMarker { state, .. } => state.read(|state| {
+            match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
+                Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
+                Some(Datum::UInt(value)) => Ok(*value),
+                _ => Err(DriverError::unsupported(
+                    "LIMIT bound must be an integer literal",
+                )),
+            }
+        }),
         _ => Err(DriverError::unsupported(
             "LIMIT bound must be an integer literal",
         )),

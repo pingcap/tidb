@@ -5664,7 +5664,7 @@ fn truncate_table_runs_as_a_persisted_job_like_go() {
 #[test]
 fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
     let (stack, _users) = cop_backed_stack();
-    let mut opened = stack
+    let opened = stack
         .factory
         .open_storage_session(141)
         .expect("storage session");
@@ -6530,7 +6530,6 @@ fn table_sizes_are_read_per_statement_not_from_a_process_cache() {
 #[test]
 fn a_ttl_session_reports_its_last_statements_affected_rows() {
     use tidb_ttl::session::Session as _;
-    use tidb_ttl_ttlworker::SessionVars as _;
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
@@ -6691,7 +6690,6 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        use tikv_client::proto::kvrpcpb;
         if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
             recorded
                 .lock()

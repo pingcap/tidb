@@ -37,7 +37,9 @@
 //! backend still needs.
 
 pub mod auto_increment;
+/// Go `AUTO_RANDOM` ID allocation.
 pub mod auto_random;
+/// Go `cachedTable`: a table whose rows are cached under a read lease.
 pub mod cache;
 pub mod index_entries;
 pub mod mutation_checker;
@@ -493,6 +495,10 @@ struct TableDerived {
     /// The public columns' types as shared handles (a plan column's type,
     /// Go `Column.RetType` = `&col.FieldType`).
     public_column_types: OnceLock<Arc<[tidb_datatype::SharedFieldType]>>,
+    /// A new-format row's decoder columns and handle column ids, for
+    /// [`PointRowDecoder`] (Go's `NewRowDecoder` inputs, read from the
+    /// columns once per table rather than once per read).
+    point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
@@ -664,9 +670,13 @@ pub struct TableCommon {
 /// Go point readers retain encoded values until Next decodes them. The batch
 /// owns the storage result once; duplicate handles borrow the same bytes.
 pub enum PointReadValues {
+    /// One point read's value.
     Single(Option<Vec<u8>>),
+    /// A batch point read's values.
     Batch {
+        /// Each handle's record key, `None` for a skipped handle.
         keys: Vec<Option<Key>>,
+        /// The values the batch read, by key.
         values: std::collections::HashMap<Key, Vec<u8>>,
     },
 }
@@ -675,11 +685,12 @@ pub enum PointReadValues {
 /// like Go NewRowDecoder. Mixed old/new rows initialize each path at most once.
 pub struct PointRowDecoder {
     ordinary_columns: bool,
-    v2: Option<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>,
+    v2: Option<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     general: Option<RowDecoder>,
 }
 
 impl PointRowDecoder {
+    /// A decoder for `table`'s rows.
     pub fn new(table: &TableCommon) -> Self {
         Self {
             ordinary_columns: !table
@@ -691,6 +702,7 @@ impl PointRowDecoder {
         }
     }
 
+    /// Decodes the point-read row `entry` of `handle`.
     pub fn decode(
         &mut self,
         table: &TableCommon,
@@ -699,7 +711,7 @@ impl PointRowDecoder {
         context: &RowDecodeContext,
     ) -> Result<Vec<Datum>, KvTableError> {
         if tidb_rowcodec::is_new_format(entry) && self.ordinary_columns {
-            let (columns, handle_column_ids) = self.v2.get_or_insert_with(|| {
+            let v2 = self.v2.get_or_insert_with(|| Arc::clone(table.derived.point_v2.get_or_init(|| {
                 let columns = table
                     .public_columns
                     .iter()
@@ -727,8 +739,9 @@ impl PointRowDecoder {
                     )
                     .filter_map(|offset| table.public_columns.get(offset).map(|column| column.read().id))
                     .collect();
-                (columns, ids)
-            });
+                Arc::new((columns, ids))
+            })));
+            let (columns, handle_column_ids) = &**v2;
             let codec_handle = match handle {
                 TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
                 TableHandle::Common(encoded) => {
@@ -788,6 +801,7 @@ impl PointRowDecoder {
 }
 
 impl PointReadValues {
+    /// The value of the handle at `index`.
     pub fn get(&self, index: usize) -> Option<&[u8]> {
         match self {
             Self::Single(value) => (index == 0).then_some(value.as_deref()).flatten(),
@@ -799,6 +813,7 @@ impl PointReadValues {
         }
     }
 
+    /// Whether no value was read.
     #[cfg(any(test, feature = "test-util"))]
     pub fn is_empty(&self) -> bool {
         match self {
@@ -849,7 +864,9 @@ fn read_stored_record(
 /// Go's duplicate-check path retains both instead of reading the same key again.
 #[derive(Debug)]
 pub struct RowConflict {
+    /// The conflicting row's handle.
     pub handle: TableHandle,
+    /// The constraint error the conflict reports.
     pub error: KvTableError,
     /// Whether the candidate's own record key collided (Go's
     /// `toBeCheckedRow.handleKey`) rather than one of its unique keys; REPLACE
@@ -1148,6 +1165,7 @@ impl TableCommon {
         self.columns.len() != self.public_columns.len()
     }
 
+    /// The table's indexes, writable.
     pub fn indexes_mut(&mut self) -> &mut Vec<Index> {
         std::sync::Arc::make_mut(&mut self.indexes)
     }
@@ -1848,6 +1866,7 @@ impl TableCommon {
         }
     }
 
+    /// The `_tidb_rowid` allocator (the auto-ID one when they are shared).
     pub fn row_id_allocator(&self) -> &AutoIdAllocator {
         self.row_id.as_ref().unwrap_or_else(|| self.auto_id())
     }
@@ -3692,6 +3711,7 @@ impl TableCommon {
         self.partial_index_conditions.contains_key(&index_id)
     }
 
+    /// Whether `row` satisfies `index`'s partial-index condition.
     pub fn index_condition_holds(
         &self,
         index: &Index,
@@ -3793,6 +3813,7 @@ impl TableCommon {
         self.mv_key_part_sources.insert(index_id, source);
     }
 
+    /// The indexes the planner may use: the visible ones.
     pub fn plan_indexes(&self) -> impl Iterator<Item = &Index> {
         self.indexes.iter().filter(|index| !index.read().invisible)
     }
@@ -4323,6 +4344,7 @@ impl TableCommon {
         Ok(Some(self.decode_row_entry(handle, &entry, context)?))
     }
 
+    /// Decodes the record value `entry` of `handle`.
     pub fn decode_row_entry(
         &self,
         handle: &TableHandle,
@@ -4629,11 +4651,9 @@ impl TableCommon {
         // when the update changes a partitioning column -- into a different
         // partition. Both are the same move, because both change the record
         // KEY, so the old key is removed whenever the new one differs from it
-        // and there is no "did the partition change" branch.
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            new_physical_id,
-            &new_handle.record_handle(),
-        ));
+        // and there is no "did the partition change" branch. It is the
+        // destination key encoded above.
+        let key = destination_key;
         let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key)
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
@@ -5034,7 +5054,7 @@ pub fn hypo_table(
     database: &str,
     table: &TableCommon,
 ) -> Option<TableCommon> {
-    let (info, _) = hypo.table_info_for(database, &table.meta().read());
+    let (info, _) = hypo.table_info_for(database, &table.read_meta());
     crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
 }
 
@@ -5048,7 +5068,7 @@ pub fn hypo_kv_indexes(
     database: &str,
     table: &TableCommon,
 ) -> Vec<Index> {
-    let (info, indexes) = hypo.table_info_for(database, &table.meta().read());
+    let (info, indexes) = hypo.table_info_for(database, &table.read_meta());
     let hypo_table = info.and_then(|info| {
         crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
     });

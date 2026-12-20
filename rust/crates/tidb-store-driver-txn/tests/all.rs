@@ -14,6 +14,8 @@
 
 //! All topology-independent `tidb-store-driver-txn` integration tests in one process.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

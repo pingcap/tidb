@@ -673,12 +673,15 @@ impl<S: StoreClient> TxnShared<S> {
 /// keep the current one (`optimizeForNotFetchingLatestTS`).
 pub type ForUpdateTsSource = Arc<dyn Fn() -> Result<Option<u64>, String> + Send + Sync>;
 
+/// The open transaction is boxed where it opens, so the commit takes it out
+/// of the shared state ([`SessionTransaction::commit_with`]) by moving a
+/// pointer while readers see `Finished`.
 enum SessionTransactionState<S: StoreClient> {
-    Optimistic(TikvTxn<S>),
+    Optimistic(Box<TikvTxn<S>>),
     /// A transaction in pessimistic mode (Go's `onTxnActiveFunc` sets
     /// `kv.Pessimistic` when the transaction activates).
     Pessimistic {
-        transaction: TikvTxn<S>,
+        transaction: Box<TikvTxn<S>>,
     },
     Finished,
 }
@@ -819,6 +822,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         }
     }
 
+    /// Go `txn.SetOption(kv.ResourceGroupName, name)`.
     pub fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self
             .shared.state
@@ -827,7 +831,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Optimistic(transaction)
             | SessionTransactionState::Pessimistic { transaction, .. } => {
-                tidb_kv::set_txn_resource_group(transaction, name);
+                tidb_kv::set_txn_resource_group(&mut **transaction, name);
             }
             SessionTransactionState::Finished => {
                 return Err(invalid_txn());
@@ -873,7 +877,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -918,7 +922,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -941,7 +945,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         Ok(Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(transaction)),
+            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
             timeout,
             pessimistic: false,
@@ -965,7 +969,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction,
+                transaction: Box::new(transaction),
             }),
             start_ts,
             timeout,
@@ -994,7 +998,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction,
+                transaction: Box::new(transaction),
             }),
             start_ts,
             timeout,
@@ -1304,14 +1308,22 @@ impl<S: StoreClient> SessionTransaction<S> {
         buffer: &MutationBuffer,
         extra: Vec<BufferMutation>,
     ) -> Result<u64, LockSqlError> {
-        let staged_keys = buffer.staged_keys();
-        let schema_lease = schema_lease_for_keys(
-            self.schema_lease_checker.clone(),
-            staged_keys
-                .iter()
-                .map(Key::as_bytes)
-                .chain(extra.iter().map(BufferMutation::key)),
-        );
+        // The staged keys' tables, read in the MemDB where they are: the
+        // keys are not copied out for it.
+        let schema_lease = self.schema_lease_checker.clone().map(|checker| {
+            let mut related_physical_table_ids = Vec::new();
+            let mut note = |key: &[u8]| {
+                let id = tidb_tablecodec::table_key::decode_table_id(key);
+                if id > 0 {
+                    related_physical_table_ids.push(id);
+                }
+            };
+            buffer.for_each_staged_key(&mut note);
+            extra.iter().map(BufferMutation::key).for_each(note);
+            related_physical_table_ids.sort_unstable();
+            related_physical_table_ids.dedup();
+            SchemaLease { checker, related_physical_table_ids }
+        });
         if buffer.is_empty() && extra.is_empty() {
             let mut state = self
                 .shared.state
@@ -1929,26 +1941,6 @@ pub fn physical_table_ids(mutations: &[BufferMutation]) -> Vec<i64> {
     ids
 }
 
-/// Builds the same schema-lease table set from a native MemDB without
-/// cloning its row/index values.
-fn schema_lease_for_keys<'a>(
-    checker: Option<Arc<dyn SchemaLeaseChecker>>,
-    keys: impl Iterator<Item = &'a [u8]>,
-) -> Option<SchemaLease> {
-    checker.map(|checker| {
-        let mut related_physical_table_ids: Vec<i64> = keys
-            .map(tidb_tablecodec::table_key::decode_table_id)
-            .filter(|id| *id > 0)
-            .collect();
-        related_physical_table_ids.sort_unstable();
-        related_physical_table_ids.dedup();
-        SchemaLease {
-            checker,
-            related_physical_table_ids,
-        }
-    })
-}
-
 /// Go session's commit error as the SQL error it reports:
 /// `handleAssertionFailure`, then `terror.ToSQLError`. A write conflict keeps
 /// its retry arguments.
@@ -1976,7 +1968,7 @@ fn storage_sql_error(error: StorageError) -> LockSqlError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    
 
     // Go `tikvTxn.Commit`'s error (`extractKeyErr`) through the session's
     // `handleAssertionFailure` and `ToSQLError`.
@@ -2075,29 +2067,6 @@ mod tests {
             snapshot.start_ts, 10,
             "transaction identity remains unchanged"
         );
-    }
-
-    #[derive(Debug)]
-    struct MapSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
-
-    impl ClusterSnapshot for MapSnapshot {
-        fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-            Ok(self.0.get(key.as_bytes()).cloned())
-        }
-
-        fn scan(
-            &self,
-            start: &Key,
-            end: &Key,
-            limit: Option<usize>,
-        ) -> Result<SnapshotPairs, StorageError> {
-            Ok(self
-                .0
-                .range(start.as_bytes().to_vec()..end.as_bytes().to_vec())
-                .take(limit.unwrap_or(usize::MAX))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect())
-        }
     }
 
     /// A statement read runs under the statement's call context, with no

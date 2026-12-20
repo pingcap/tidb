@@ -58,7 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -142,7 +142,67 @@ pub fn receipt_of(snapshot: &StatsSnapshot) -> StatsReceipt {
 /// Go's statistics cache plus a statement-facing index of its table objects.
 pub struct SharedStats {
     cache: StatsCacheImpl,
-    published: RwLock<Arc<StatsSnapshot>>,
+    published: Published,
+}
+
+/// The snapshot statements read: loaded without a lock or a reference
+/// count shared by every core (every statement's plan-cache check reads it),
+/// replaced by one writer at a time.
+struct Published {
+    current: arc_swap::ArcSwap<StatsSnapshot>,
+    writer: Mutex<()>,
+}
+
+/// A writer's view of the snapshot in force: assigning a new one publishes
+/// it when the writer lets go.
+struct PublishedWrite<'a> {
+    _writer: tidb_goruntime::sync::MutexGuard<'a, ()>,
+    snapshot: Arc<StatsSnapshot>,
+    cell: &'a arc_swap::ArcSwap<StatsSnapshot>,
+}
+
+impl Published {
+    fn new(snapshot: Arc<StatsSnapshot>) -> Self {
+        Self { current: arc_swap::ArcSwap::new(snapshot), writer: Mutex::new(()) }
+    }
+
+    /// The writer's lock, as `RwLock::write` returned it (a poisoned lock
+    /// still yields the writer).
+    fn write(&self) -> std::sync::LockResult<PublishedWrite<'_>> {
+        let (writer, poisoned) = match self.writer.lock() {
+            Ok(writer) => (writer, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        let write = PublishedWrite { _writer: writer, snapshot: self.current.load_full(), cell: &self.current };
+        if poisoned {
+            Err(std::sync::PoisonError::new(write))
+        } else {
+            Ok(write)
+        }
+    }
+}
+
+impl std::ops::Deref for PublishedWrite<'_> {
+    type Target = Arc<StatsSnapshot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
+impl std::ops::DerefMut for PublishedWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.snapshot
+    }
+}
+
+impl Drop for PublishedWrite<'_> {
+    fn drop(&mut self) {
+        // Under the writer's lock: the next writer starts from this one.
+        if !Arc::ptr_eq(&self.cell.load(), &self.snapshot) {
+            self.cell.store(Arc::clone(&self.snapshot));
+        }
+    }
 }
 
 impl std::fmt::Debug for SharedStats {
@@ -170,7 +230,7 @@ impl SharedStats {
         });
         let result = Self {
             cache,
-            published: RwLock::new(Arc::new(snapshot)),
+            published: Published::new(Arc::new(snapshot)),
         };
         result.publish_cache_objects();
         Ok(result)
@@ -180,10 +240,13 @@ impl SharedStats {
     /// panicking publisher cannot leave the node unable to plan queries.
     #[must_use]
     pub fn load(&self) -> Arc<StatsSnapshot> {
-        match self.published.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
-        }
+        self.published.current.load_full()
+    }
+
+    /// `f` over the loaded table `physical_id` of the snapshot in force,
+    /// borrowed: no reference to the snapshot or the table is taken.
+    pub fn with_loaded_table<R>(&self, physical_id: i64, f: impl FnOnce(&Arc<Table>) -> R) -> Option<R> {
+        self.published.current.load().get(&physical_id).and_then(TableStatsState::loaded).map(f)
     }
 
     /// Go `StatsCache.WaitForAsyncUpdates`: the cache's buffered admissions
@@ -398,6 +461,7 @@ impl SharedStats {
         self.update_item(table_id, empty, table_info)
     }
 
+    /// Installs one loaded item's statistics into table `table_id`'s entry.
     pub fn update_item(
         &self,
         table_id: i64,
@@ -1016,6 +1080,7 @@ fn run_one_stats_reload_pass(
 #[cfg(test)]
 mod tests {
     use tidb_goruntime::chan as mpsc;
+    use tidb_goruntime::sync::RwLock;
     use std::time::Instant;
 
     use tidb_stats::histogram::Histogram;
@@ -1023,6 +1088,26 @@ mod tests {
     use tidb_stats_handle_cache::StatsMetaRow;
 
     use super::*;
+
+    /// Readers see the snapshot in force until a writer lets go of the one
+    /// it assigned, then that one, as under the lock they replaced; a writer
+    /// that assigns nothing publishes nothing.
+    #[test]
+    fn a_writer_publishes_its_snapshot_when_it_lets_go() {
+        let published = Published::new(Arc::new(StatsSnapshot::new()));
+        let first = published.current.load_full();
+        {
+            let mut writer = published.write().unwrap();
+            let mut next = writer.as_ref().clone();
+            next.insert(7, TableStatsState::Pseudo);
+            *writer = Arc::new(next);
+            assert!(Arc::ptr_eq(&published.current.load_full(), &first), "not before the writer lets go");
+        }
+        let second = published.current.load_full();
+        assert!(second.contains_key(&7));
+        drop(published.write().unwrap());
+        assert!(Arc::ptr_eq(&published.current.load_full(), &second), "an untouched writer publishes nothing");
+    }
 
     #[test]
     fn initialization_releases_consumers_after_publication_and_after_errors() {

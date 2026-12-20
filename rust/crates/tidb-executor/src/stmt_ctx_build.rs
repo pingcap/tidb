@@ -76,6 +76,10 @@ pub struct StatementVarSnapshot {
     connection_charset: std::sync::Arc<str>,
     connection_collation: std::sync::Arc<str>,
     default_collation_for_utf8mb4: std::sync::Arc<str>,
+    /// The session scope this generation's statements share (see
+    /// [`tidb_sessionctx::StmtSessionScope`]), built by the first statement
+    /// that needs it.
+    session_scope: std::sync::OnceLock<Arc<tidb_sessionctx::StmtSessionScope>>,
     allow_write_row_id: bool,
     sysdate_is_now: bool,
     timestamp: Option<f64>,
@@ -148,6 +152,8 @@ pub struct StatementVarSnapshot {
     hashagg_final_concurrency: usize,
     ddl_cdc_write_source: u64,
     ddl_reorg_priority: i64,
+    /// The alias DDL jobs record for the
+    /// session (`tidb_ddl_session_alias`).
     pub ddl_session_alias: String,
     arbitrator_wait_averse: Option<bool>,
     arbitrator_reserved: i64,
@@ -156,7 +162,9 @@ pub struct StatementVarSnapshot {
     /// `EnabledRateLimitAction`); parsed once per variable-table generation
     /// like every other field here.
     pub redact_sql: tidb_parser::RedactMode,
+    /// Go `SessionVars.AnalyzeVersion` (`tidb_analyze_version`).
     pub analyze_version: i64,
+    /// Go `SessionVars.EnableRateLimitAction` (`tidb_enable_rate_limit_action`).
     pub rate_limit_action: bool,
     /// Go `SessionVars.LockWaitTimeout` (`innodb_lock_wait_timeout`, in
     /// seconds), which every pessimistic lock request reads.
@@ -370,6 +378,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
+    /// The planner's cost environment for a statement under `mem_quota`,
+    /// shared while the session's variables are unchanged.
     fn optimizer_cost_env(
         &self,
         mem_quota: i64,
@@ -630,6 +640,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         authority.with_current_tso(self.result_read_tso())
     }
 
+    /// The TSO a statement's result reads at: the pinned snapshot, else the
+    /// current one.
     fn result_read_tso(&self) -> crate::CurrentTso {
         if let Some(ts) = &self.statement_snapshot_ts() {
             let read = crate::CurrentTso::default();
@@ -640,6 +652,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
     }
 
+    /// Configures the session's statement memory for one statement and returns
+    /// the authority its result is materialized under.
     fn build_statement_result_authority(
         &self,
         snapshot: &StatementVarSnapshot,
@@ -762,7 +776,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let snapshot = |catalog: &crate::SessionExtendedInfoSchema| {
             Arc::new(tidb_infoschema::SequenceSnapshot::new(
                 catalog,
-                &self.session_vars().current_db,
+                self.current_db_shared(),
             ))
         };
         // The statement itself reports a poisoned catalog.
@@ -811,6 +825,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt
     }
 
+    /// Parses `sql` with the session's parser configuration.
     fn parse(&self, sql: &str) -> Result<tidb_ast::Stmt, DriverError> {
         self.parse_with_config(sql, self.session_vars().build_parser_config())
     }
@@ -831,6 +846,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         )
     }
 
+    /// Parses `sql` with `config`.
     fn parse_with_config(
         &self,
         sql: &str,
@@ -1069,6 +1085,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .unwrap_or(0)
     }
 
+    /// The statement context for a statement (`is_dml` for DML).
     fn statement_context(&self, is_dml: bool) -> crate::StmtContext {
         self.statement_context_ignoring(is_dml, false)
     }
@@ -1103,6 +1120,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         ctx
     }
 
+    /// The latest index schema for statements that read indexes as of now,
+    /// with the session's hypothetical indexes added.
     fn latest_index_schema_snapshot(
         &self,
     ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
@@ -1110,12 +1129,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         for (_, _, table) in self.local_temporary_tables_ref() {
             Arc::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
-                table.meta().read().indices.iter_deref().collect(),
+                table.read_meta().indices.iter_deref().collect(),
             );
         }
         Some(schema)
     }
 
+    /// The statement context of an UPDATE's read, which ignores errors when
+    /// `ignore_err`.
     fn statement_context_for_update_read(
         &self,
         ignore_err: bool,
@@ -1222,6 +1243,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .and_then(|value| crate::BlockEncryptionMode::parse(&value))
                 .unwrap_or_default();
         let mut snapshot = StatementVarSnapshot {
+            session_scope: std::sync::OnceLock::new(),
             stmt_vars: Arc::default(),
             generation,
 
@@ -1647,6 +1669,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         snapshot
     }
 
+    /// The statement context for a statement, which ignores errors when
+    /// `ignore_err` (Go `StmtCtx` under `UPDATE IGNORE` and friends).
     fn statement_context_ignoring(
         &self,
         is_dml: bool,
@@ -1724,17 +1748,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // An internal statement (`InRestrictedSQL`) runs in Go in a session
         // of its own that no connection installs an allocator into.
         let allocator = (!self.session_vars().restricted_sql)
-            .then(|| self.chunk_allocator())
-            .flatten()
-            .map(|allocator| {
-                let allocator = tidb_chunk::alloc::new_sync_allocator(allocator);
-                match self.use_chunk_alloc_flag() {
-                    Some(flag) => Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(allocator, move || {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    })) as Arc<dyn tidb_chunk::alloc::Allocator>,
-                    None => Arc::new(allocator) as Arc<dyn tidb_chunk::alloc::Allocator>,
-                }
-            });
+            .then(|| self.statement_chunk_pool_allocator())
+            .flatten();
         ctx = match self.chunk_pool_valid().filter(|_| !self.session_vars().restricted_sql) {
             Some(valid) => ctx.with_session_chunk_alloc(valid, allocator),
             None => ctx.with_statement_chunk_alloc(reuse_chunk, allocator),
@@ -1768,6 +1783,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         }
     }
 
+    /// Go `ResetContextOfStmt`'s statement context built from the session's
+    /// variables.
     fn session_statement_context(
         &self,
         is_dml: bool,
@@ -1789,9 +1806,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let string_type_flags = snapshot
             .string_type_flags
             .with_skip_utf8mb4_check(!check_mb4);
-        let connection_charset = snapshot.connection_charset.clone();
-        let connection_collation = snapshot.connection_collation.clone();
-        let default_collation_for_utf8mb4 = snapshot.default_collation_for_utf8mb4.clone();
         let zone = snapshot.time_zone.clone();
         let sql_mode = snapshot.sql_mode;
         let stats_load_sync_wait_ms = snapshot.stats_load_sync_wait_ms;
@@ -1843,16 +1857,18 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         // Go's TiFlash fallback re-runs a statement with TiFlash deleted from
         // `IsolationReadEngines`.
-        let isolation_read_engines: Arc<str> = if self.tiflash_fallback() {
-            snapshot
-                .isolation_read_engines
-                .split(',')
-                .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
-                .collect::<Vec<_>>()
-                .join(",")
-                .into()
+        let fallback_isolation_read_engines: Option<Arc<str>> = if self.tiflash_fallback() {
+            Some(
+                snapshot
+                    .isolation_read_engines
+                    .split(',')
+                    .filter(|engine| !engine.trim().eq_ignore_ascii_case("tiflash"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            )
         } else {
-            Arc::clone(&snapshot.isolation_read_engines)
+            None
         };
         let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
         let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
@@ -1907,12 +1923,42 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
         let privilege_checks = self.statement_privilege_checks();
+        // The session scope: this generation's handle while the statement's
+        // resource group and engines are the ones it was built with (one
+        // reference count, not one per value), else a new one.
+        let resource_group = self.active_resource_group();
+        let fresh_scope = |isolation_read_engines: Arc<str>| {
+            Arc::new(tidb_sessionctx::StmtSessionScope {
+                tiflash_compute_dispatch_policy: Arc::clone(&snapshot.extra.tiflash_compute_dispatch_policy),
+                resource_group_name: match resource_group {
+                    "default" => tidb_sessionctx::default_resource_group_name(),
+                    name => name.into(),
+                },
+                isolation_read_engines,
+                connection_charset: Arc::clone(&snapshot.connection_charset),
+                connection_collation: Arc::clone(&snapshot.connection_collation),
+                default_collation_for_utf8mb4: Arc::clone(&snapshot.default_collation_for_utf8mb4),
+            })
+        };
+        let scope = match fallback_isolation_read_engines {
+            Some(engines) => fresh_scope(engines),
+            None => {
+                let shared = snapshot
+                    .session_scope
+                    .get_or_init(|| fresh_scope(Arc::clone(&snapshot.isolation_read_engines)));
+                if &*shared.resource_group_name == resource_group {
+                    Arc::clone(shared)
+                } else {
+                    fresh_scope(Arc::clone(&snapshot.isolation_read_engines))
+                }
+            }
+        };
         let session_state = crate::StmtContextSessionState {
             mpp_query_info: Arc::clone(&self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
-            tiflash_compute_dispatch_policy: snapshot.extra.tiflash_compute_dispatch_policy.clone(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
+            kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
             breakpoint_notify_func: self.breakpoint_notify_func(),
             current_tso: self.current_tso(),
@@ -1927,15 +1973,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             txn_store: self.txn_store(),
             shared: Arc::clone(self.stmt_ctx_shared()),
             sequences: Some(self.sequence_snapshot()),
-            resource_group_name: match self.active_resource_group() {
-                "default" => tidb_sessionctx::default_resource_group_name(),
-                name => name.into(),
-            },
-            isolation_read_engines,
+            scope,
             select_limit: snapshot.select_limit,
-            connection_charset,
-            connection_collation,
-            default_collation_for_utf8mb4,
             dynamic_privilege: privilege_checks.dynamic,
             schema_read_only_write: privilege_checks.schema_read_only_write,
             sequence_read_only_check: self.sequence_read_only_check(),
@@ -2002,13 +2041,11 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
-                    .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
+                    .refresh_pushdown_blacklists(self.pushdown_blacklists())
                     .with_resource_group_runtime_state(self.resource_group_runtime_state())
                     .with_ru_version_provider(self.ru_version_provider())
-                    .with_statement_hooks(self.statement_hooks())
                     .with_request_source(session_request_source(self.session_vars()))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
-                    .with_cop_response_sink(cop_response_sink.clone())
                     .with_keys_read(crate::KeysReadBudget::new(
                         Arc::clone(&self.statement_keys_read_ref()),
                         self.session_vars().max_keys_read(*self.statement_in_select_ref()),
@@ -2128,7 +2165,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
             })
-            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()));
+            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
+            .with_statement_hooks(self.statement_hooks())
+            .with_cop_response_sink(cop_response_sink.clone());
             // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
             // which Rust runs as a projection query:
             // `WithIgnoreTruncateErr(true)`, so a truncation in its
@@ -2165,16 +2204,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 // concurrency, store batch size, rate-limit action and TiFlash
                 // replica read, for every statement's plan and requests, a
                 // write's read among them.
-                .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
+                .refresh_pushdown_blacklists(self.pushdown_blacklists())
                 
                 
                 
                 
                 .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                .with_statement_hooks(self.statement_hooks())
                 .with_request_source(session_request_source(self.session_vars()))
                 .with_kv_exec_counter(self.statement_kv_exec_counter())
-                .with_cop_response_sink(cop_response_sink.clone())
                 .with_keys_read(crate::KeysReadBudget::new(
                     Arc::clone(&self.statement_keys_read_ref()),
                     self.session_vars().max_keys_read(*self.statement_in_select_ref()),
@@ -2357,6 +2394,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         })
         .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
+        .with_statement_hooks(self.statement_hooks())
+        .with_cop_response_sink(cop_response_sink.clone())
     }
 
     /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.
@@ -2394,10 +2433,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         row_encoding_config_from(self.session_vars(), &snapshot)
     }
 
+    /// Go `SessionVars.LockUnchangedKeys` (`tidb_lock_unchanged_keys`).
     fn lock_unchanged_keys(&self) -> bool {
         self.statement_var_snapshot().extra.lock_unchanged_keys
     }
 
+    /// Whether `tidb_placement_mode` is `IGNORE`.
     fn placement_mode_ignore(&self) -> bool {
         self.statement_var_snapshot().extra.placement_mode_ignore
     }
@@ -2437,6 +2478,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(published) = published {
             self.session_vars_mut().last_insert_id = published;
+            // Go `session.LastInsertID()` returns `StmtCtx.LastInsertID` when
+            // non-zero for every statement kind (e.g. `UPDATE ... SET x =
+            // LAST_INSERT_ID(...)` or `DO LAST_INSERT_ID(...)`), falling back
+            // to `StmtCtx.InsertID` (explicit auto-inc) otherwise.
+            if published > 0 {
+                self.session_vars_mut().statement_insert_id = published;
+            }
         }
         // Go `recordSet.Next` at EOF: the count `SetFoundRows` published (a
         // `SQL_CALC_FOUND_ROWS` total), else the rows returned, unless the
@@ -2475,9 +2523,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
 impl<T: crate::stmt_ctx_build::StmtCtxSession> ResetContextOfStmt for T {}
 
+/// How a statement completed: the rows it returned, the rows it affected, or
+/// neither.
 pub enum StatementCompletion {
+    /// A query; the count of rows returned when known.
     Rows(Option<u64>),
+    /// A write; the affected rows.
     Affected(u64),
+    /// Any other statement.
     Done,
 }
 
@@ -2636,11 +2689,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
         None
     }
-    /// Go `clientConn.chunkAlloc` as `SetAlloc` installs it: the session's
-    /// reusable chunk allocator, or none for a session without one.
-    fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
-        None
-    }
     /// Go `SessionVars.chunkPool`'s validity for the running statement, set
     /// at the statement's `SetAlloc` and cleared by its planning.
     fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -2651,9 +2699,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<StatementChunkPool>>>> {
         None
     }
-    /// Go `StmtCtx.useChunkAlloc`, which the hook `SetAlloc` wraps the
-    /// allocator in sets (`SetUseChunkAlloc`).
-    fn use_chunk_alloc_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    /// Go `SessionVars.SetAlloc`'s pool for the statement starting now:
+    /// `NewReuseHookAllocator(NewSyncAllocator(alloc), SetUseChunkAlloc)`
+    /// over the connection's chunk allocator, or none for a session without
+    /// one. Go builds it per statement; a session may keep one and re-arm
+    /// its hook instead.
+    fn statement_chunk_pool_allocator(&self) -> Option<Arc<dyn tidb_chunk::alloc::Allocator>> {
         None
     }
     /// The slot the session's writer takes a result's write chunk from when
@@ -2692,6 +2743,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn pushdown_blacklists(&self) -> &crate::blacklist::PushdownBlacklists;
     /// Go `SessionVars.HypoIndexes`.
     fn hypo_indexes(&self) -> Arc<HypoIndexes>;
+    /// Whether the statement reads at a pinned snapshot (`tidb_snapshot`).
     fn has_statement_snapshot(&self) -> bool;
     /// The pinned snapshot timestamp (`tidb_snapshot`) the statement reads at.
     fn statement_snapshot_ts(&self) -> Option<u64>;

@@ -71,6 +71,8 @@ enum FetchResult {
     Closed,
 }
 
+/// Go hash join v2's probe stage: the fetcher and probe workers, and the
+/// events they report.
 pub struct ProbeStage {
     events: Receiver<ProbeWorkerEvent>,
     close_signal: Option<Sender<()>>,
@@ -110,6 +112,7 @@ impl ProbeStage {
         Self::new_with_spill(source, output, build, memory, false, false, None, run)
     }
 
+    /// Starts the probe stage, spilling probe rows when `spill` is set.
     pub fn new_with_spill<F>(
         source: &mut Option<Box<dyn Executor>>,
         output: &ExecutorMeta,
@@ -266,6 +269,7 @@ impl ProbeStage {
         Ok(stage)
     }
 
+    /// Go `shouldLimitProbeFetchSize`.
     pub fn should_limit_fetch_size(join_type: JoinType, right_build: bool) -> bool {
         matches!(
             (join_type, right_build),
@@ -467,10 +471,12 @@ impl ProbeStage {
         error.map_or(Ok(()), Err)
     }
 
+    /// The hash collisions the workers met.
     pub fn collisions(&self) -> u64 {
         self.collisions
     }
 
+    /// Whether the stage finished.
     pub fn is_finished(&self) -> bool {
         self.finished
     }

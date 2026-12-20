@@ -187,12 +187,22 @@ impl CachedRegion {
     }
 
     /// Source `Region.setSyncFlags`.
+    /// Like the source, a flag already set is not written again.
     fn set_sync_flags(&self, flags: u8) {
-        self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        if self.sync_flags.load(Ordering::Acquire) & flags != flags {
+            self.sync_flags.fetch_or(flags, Ordering::AcqRel);
+        }
     }
 
     /// Source `Region.resetSyncFlags`: clears `flags`, returning those set.
+    ///
+    /// Like the source, it reads first and writes only when one of `flags`
+    /// is set: every cached lookup calls it, and an unconditional write made
+    /// each lookup take the region's line from every other thread.
     fn take_sync_flags(&self, flags: u8) -> u8 {
+        if self.sync_flags.load(Ordering::Acquire) & flags == 0 {
+            return 0;
+        }
         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
     }
 
@@ -1823,8 +1833,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 None
             }
         };
-        // Keep the cache-hit path allocation-free; only a PD load needs its
-        // own cancellation state and retry accounting.
+        // client-go `findRegionByKey`: a cached region has answered above.
+        // The PD load (`loadRegion`) is a future of its own behind one box,
+        // so a caller that awaits this lookup inline (every routed request,
+        // every key group) carries a pointer for the load, not its whole
+        // state: the retry budget, the PD call and the cache insert.
+        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+    }
+
+    /// client-go `findRegionByKey`'s miss: load the region from PD, or
+    /// reload one flagged for it (`reload`), and cache the answer.
+    async fn load_region_by_key(
+        &self,
+        key: &Key,
+        reload: Option<(RegionVerId, RegionWithLeader)>,
+        backoffer: Option<&mut RetryBackoffer>,
+    ) -> Result<RegionWithLeader> {
+        // Only a PD load needs its own cancellation state and retry
+        // accounting.
         let mut default_backoffer;
         let backoffer = match backoffer {
             Some(backoffer) => backoffer,
@@ -2107,7 +2133,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 StoreResolveState::Unresolved => {}
             }
         }
-        self.read_through_store_by_id(id)
+        // The PD load is the cold path: behind one box, its future is not part
+        // of every routed request's (the route functions await this inline).
+        Box::pin(self.read_through_store_by_id(id))
             .await?
             .ok_or_else(|| store_tombstone_error(id))
     }
@@ -3576,12 +3604,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ver_id: &RegionVerId,
         store_id: StoreId,
     ) -> Result<(Option<StoreLiveness>, bool)> {
+        if let Some(state) = self.cached_leader_store_state(ver_id, store_id) {
+            return state;
+        }
+        self.shared_store_by_id(store_id).await?;
+        Ok((
+            self.store_liveness(store_id),
+            self.store_epoch_is_stale(ver_id, store_id),
+        ))
+    }
+
+    /// [`Self::leader_store_state`] from the store cache alone: `None` when
+    /// the store is not resolved there (the caller loads it).
+    pub(crate) fn cached_leader_store_state(
+        &self,
+        ver_id: &RegionVerId,
+        store_id: StoreId,
+    ) -> Option<Result<(Option<StoreLiveness>, bool)>> {
         let expected = self
             .read_regions()
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
-        if let Some(state) = self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
+        self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
             match store.resolve_state() {
                 StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
                     Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
@@ -3590,14 +3635,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
                 StoreResolveState::Unresolved => None,
             }
-        }) {
-            return state;
-        }
-        self.shared_store_by_id(store_id).await?;
-        Ok((
-            self.store_liveness(store_id),
-            self.store_epoch_is_stale(ver_id, store_id),
-        ))
+        })
     }
 
     /// What a route to `target_peer` records about its store, under one
@@ -3610,33 +3648,39 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         target_peer: &metapb::Peer,
         self_zone_label: &str,
     ) -> Result<RouteTarget> {
-        {
-            let stores = self.store_cache.read().unwrap();
-            if let Some(store) = stores.get(&target_peer.store_id) {
-                match store.resolve_state() {
-                    StoreResolveState::Resolved | StoreResolveState::NeedCheck => {
-                        return Ok(RouteTarget {
-                            store_id: store.meta.id,
-                            address: crate::store::StoreAddr::new(&store.meta.address),
-                            endpoint_type: store.endpoint_type,
-                            access_location: crate::store::zone_access_location(
-                                self_zone_label,
-                                &store.zone_label,
-                            ),
-                            health_status: Some(store.health_status.clone()),
-                            token_count: store.token_count.clone(),
-                            access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
-                        });
-                    }
-                    StoreResolveState::Tombstone => {
-                        return Err(store_tombstone_error(target_peer.store_id))
-                    }
-                    StoreResolveState::Unresolved => {}
-                }
-            }
+        if let Some(target) = self.cached_route_target(region, target_peer, self_zone_label) {
+            return target;
         }
         let store = self.shared_store_by_id(target_peer.store_id).await?;
         Ok(self.route_target_of(region, target_peer, &store, self_zone_label))
+    }
+
+    /// [`Self::route_target`] from the store cache alone: `None` when the
+    /// store is not resolved there (the caller loads it).
+    pub(crate) fn cached_route_target(
+        &self,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+        self_zone_label: &str,
+    ) -> Option<Result<RouteTarget>> {
+        let stores = self.store_cache.read().unwrap();
+        let store = stores.get(&target_peer.store_id)?;
+        match store.resolve_state() {
+            StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok(RouteTarget {
+                store_id: store.meta.id,
+                address: crate::store::StoreAddr::new(&store.meta.address),
+                endpoint_type: store.endpoint_type,
+                access_location: crate::store::zone_access_location(
+                    self_zone_label,
+                    &store.zone_label,
+                ),
+                health_status: Some(store.health_status.clone()),
+                token_count: store.token_count.clone(),
+                access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
+            })),
+            StoreResolveState::Tombstone => Some(Err(store_tombstone_error(target_peer.store_id))),
+            StoreResolveState::Unresolved => None,
+        }
     }
 
     /// [`Self::route_target`] for a store the caller already holds.
@@ -5315,6 +5359,81 @@ mod test {
         assert!(Arc::ptr_eq(&first, &second));
         first.fetch_add(1, SeqCst);
         assert_eq!(second.load(SeqCst), 1);
+        Ok(())
+    }
+
+    /// The leader route as a plain function (client-go
+    /// `GetTiKVRPCContext`) is the route `route_replica` builds for the same
+    /// input, and it declines every input `route_replica` routes otherwise.
+    #[tokio::test]
+    async fn a_cached_leader_route_is_route_replicas_leader_route() -> Result<()> {
+        use crate::pd::{PdClient as _, ReplicaRouting as _};
+        let pd = Arc::new(MockRetryClient::default());
+        let mut cached = region(1, vec![], vec![]);
+        cached.leader = cached.region.peers.first().cloned();
+        pd.regions.lock().await.insert(1, cached);
+        let client =
+            crate::pd::PdRpcClient::new_with_pd_client(crate::Config::default(), crate::mock::MockKvConnect, pd, false)
+                .await?;
+        let region = client.region_for_key(&vec![1].into()).await?;
+        let state = crate::locate::ReplicaSelectorState::default();
+        let leader = crate::ReplicaReadConfig::default();
+        // The first route resolves the store and dials it; the fast path
+        // needs both cached.
+        let slow = client.route_replica(region.clone(), &leader, &state, false).await?;
+        let fast = client
+            .cached_leader_route(region.clone(), &leader, &state, false)
+            .unwrap_or_else(|_| panic!("a cached leader route is taken"));
+        assert_eq!(fast.target, slow.target);
+        assert_eq!(fast.target_peer, slow.target_peer);
+        assert_eq!(fast.physical_store_id, slow.physical_store_id);
+        assert!(fast.physical_endpoint_type == slow.physical_endpoint_type);
+        assert_eq!(fast.access_index, slow.access_index);
+        assert_eq!(fast.forwarded_host, slow.forwarded_host);
+        assert_eq!(fast.stale_read, slow.stale_read);
+        assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
+        assert_eq!(fast.busy_threshold_disabled, slow.busy_threshold_disabled);
+        assert_eq!(fast.force_leader_read, slow.force_leader_read);
+        assert_eq!(fast.source_leader_read, slow.source_leader_read);
+        assert_eq!(fast.restores_suspect_leader, slow.restores_suspect_leader);
+        assert_eq!(fast.record_client_side_slow_score, slow.record_client_side_slow_score);
+        assert_eq!(fast.resource_control_replica_number, slow.resource_control_replica_number);
+        assert!(fast.resource_control_access_location == slow.resource_control_access_location);
+        assert!(Arc::ptr_eq(&fast.client, &slow.client));
+        assert!(Arc::ptr_eq(
+            fast.store_token_count.as_ref().unwrap(),
+            slow.store_token_count.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(fast.health_status.as_ref().unwrap(), slow.health_status.as_ref().unwrap()));
+        assert!(fast.region_with_leader == slow.region_with_leader);
+
+        // Inputs route_replica sends elsewhere: a stale read, a follower or
+        // mixed read, a busy-threshold read.
+        let stale = crate::ReplicaReadConfig { stale_read: true, ..Default::default() };
+        assert!(client.cached_leader_route(region.clone(), &stale, &state, true).is_err());
+        let follower = crate::ReplicaReadConfig {
+            read_type: crate::ReplicaReadType::Follower,
+            ..Default::default()
+        };
+        assert!(client.cached_leader_route(region.clone(), &follower, &state, true).is_err());
+        // A busy-threshold read on a leader that is not busy falls through
+        // route_replica's busy branch to the leader: the same route.
+        let busy = crate::ReplicaReadConfig { busy_threshold_ms: 50, ..Default::default() };
+        let slow = client.route_replica(region.clone(), &busy, &state, true).await?;
+        let fast = client
+            .cached_leader_route(region.clone(), &busy, &state, true)
+            .unwrap_or_else(|_| panic!("a leader that is not busy is routed directly"));
+        assert_eq!(fast.target_peer, slow.target_peer);
+        assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
+        assert_eq!(fast.busy_threshold_disabled, slow.busy_threshold_disabled);
+        // A leader whose store reports a long wait is the busy branch's.
+        let leader_store = region.leader.as_ref().unwrap().store_id;
+        client.record_server_load(leader_store, 1_000);
+        assert_eq!(
+            client.cached_leader_route(region.clone(), &busy, &state, true).is_err(),
+            !cfg!(feature = "nextgen"),
+            "a busy leader takes the busy branch (NextGen disables it)"
+        );
         Ok(())
     }
 

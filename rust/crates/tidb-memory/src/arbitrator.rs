@@ -1248,7 +1248,9 @@ pub struct MemArbitrator {
     pub(crate) cleanup_fifo: Mutex<WrapList<Arc<RootPoolEntry>>>,
     pub(crate) tasks: Mutex<Tasks>,
     pub(crate) waiting_alloc: AtomicI64,
-    pub(crate) digest_shards: Mutex<Vec<Arc<DigestShard>>>,
+    /// Go `digestProfileCache.shards`: replaced whole by a reset, read by
+    /// every statement without a lock.
+    pub(crate) digest_shards: arc_swap::ArcSwap<Vec<Arc<DigestShard>>>,
     pub(crate) digest_shards_mask: AtomicU64,
     pub(crate) digest_num: AtomicI64,
     pub(crate) digest_limit: AtomicI64,
@@ -1375,7 +1377,7 @@ impl MemArbitrator {
             cleanup_fifo: Mutex::new(cleanup),
             tasks: Mutex::new(tasks),
             waiting_alloc: AtomicI64::new(0),
-            digest_shards: Mutex::new(Vec::new()),
+            digest_shards: arc_swap::ArcSwap::from_pointee(Vec::new()),
             digest_shards_mask: AtomicU64::new(0),
             digest_num: AtomicI64::new(0),
             digest_limit: AtomicI64::new(0),

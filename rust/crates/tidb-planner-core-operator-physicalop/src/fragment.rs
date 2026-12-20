@@ -142,10 +142,8 @@ impl PhysicalPlan {
 /// Go `cteGroupInFragment`: one shared CTE's producer, its sink, and the
 /// tasks and fragments generated for that sink (once, for every reader).
 struct CteGroupInFragment {
-    /// Go `CTEStorage`: the producer's plan (the storage's one child) and
-    /// the storage's statistics.
+    /// Go `CTEStorage`: the producer's plan (the storage's one child).
     storage_child: PhysicalPlan,
-    storage_stats: Option<tidb_planner_property::stats_info::StatsInfo>,
     /// Go `StorageSink`.
     storage_sink: PhysicalPlan,
     /// Go `StorageTasks`.
@@ -228,14 +226,13 @@ fn untwist_plan_and_remove_union_all<'a>(
                 let cte_sink = crate::PhysicalCTESink::new(
                     plan_ids,
                     cte_storage.cte.read().unwrap().id_for_storage,
-                    storage_stats.clone(),
+                    storage_stats,
                     storage_child.clone(),
                 );
                 cte_groups.insert(
                     cte_storage.cte.read().unwrap().id_for_storage,
                     CteGroupInFragment {
                         storage_child: storage_child.clone(),
-                        storage_stats,
                         storage_sink: PhysicalPlan::CTESink(crate::PlanBox::new(cte_sink)),
                         storage_tasks: Vec::new(),
                         storage_fragments: None,

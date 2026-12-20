@@ -58,6 +58,8 @@ pub trait ClusterSysvarWriter: Send + Sync {
     fn begin(&self) -> Result<Box<dyn PendingSysvarChange>, String>;
 }
 
+/// One global sysvar assignment, run against a copy of the node's cache
+/// before it commits.
 pub trait PendingSysvarChange {
     /// The copy of the cache the assignment runs against (Go `Validate` and
     /// `SetGlobalFromHook`).
@@ -172,6 +174,8 @@ impl SysvarPublicationFence {
         true
     }
 
+    /// Publishes the instance-scoped changes a committed local assignment made,
+    /// once its commit TSO `commit_ts` is known.
     pub fn publish_local_after_commit_with_read(
         &self,
         live: &GlobalSysvars,
@@ -253,7 +257,7 @@ impl SysvarPublicationFence {
     }
 }
 
-pub fn publish_instance_changes(
+fn publish_instance_changes(
     state: &mut SysvarPublicationState,
     live: &GlobalSysvars,
     scratch: &GlobalSysvars,
@@ -281,7 +285,7 @@ pub fn publish_instance_changes(
     }
 }
 
-pub fn remember_local_commits(
+fn remember_local_commits(
     state: &mut SysvarPublicationState,
     changed: &[String],
     commit_ts: Option<u64>,

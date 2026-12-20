@@ -49,6 +49,7 @@ pub const COM_STMT_FETCH: u8 = 0x1c;
 /// MySQL command byte for changing connection options.
 /// MySQL command byte for shutting the server down (`SHUTDOWN` query).
 pub const COM_SHUTDOWN: u8 = 0x08;
+/// MySQL command byte for setting a connection option (`COM_SET_OPTION`).
 pub const COM_SET_OPTION: u8 = 0x1b;
 /// MySQL command byte for resetting a connection.
 pub const COM_RESET_CONNECTION: u8 = 0x1f;

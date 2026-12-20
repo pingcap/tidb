@@ -1350,7 +1350,7 @@ fn truncate_partition_with_global_index() {
         }
         let mut tk1 = tk1.lock().unwrap();
         tk1.must_exec("use test");
-        let mut push = |label, value| record.lock().unwrap().push((state, label, value));
+        let push = |label, value| record.lock().unwrap().push((state, label, value));
         push("batch plan", plan_of(&mut tk1, "select * from test_global where b in (1,15)"));
         push("b = 15", observe(&mut tk1, "select * from test_global where b = 15"));
         push("b in (15)", observe(&mut tk1, "select * from test_global where b in (15)"));
@@ -1442,7 +1442,7 @@ fn global_index_reader_in_drop_partition() {
         }
         let mut tk1 = tk1.lock().unwrap();
         tk1.must_exec("use test");
-        let mut push = |label, value| record.lock().unwrap().push((SchemaState::DELETE_ONLY, label, value));
+        let push = |label, value| record.lock().unwrap().push((SchemaState::DELETE_ONLY, label, value));
         push("index scan", observe(&mut tk1, "select b from test_global use index(idx_b)"));
         push("batch plan", plan_of(&mut tk1, "select * from test_global where b in (1,11)"));
         push("b in (1,11)", observe(&mut tk1, "select * from test_global where b in (1,11)"));

@@ -603,3 +603,22 @@ fn update_of_a_sequence_names_an_unknown_column() {
         (1054, "Unknown column 'minvalue' in 'field list'".to_owned())
     );
 }
+
+/// Go's sequence builtins lowercase the current database where they resolve
+/// a bare name (`strings.ToLower(ctx.CurrentDB())`): a session whose current
+/// database is spelled in capitals finds its sequence, and an error names
+/// the database in lower case.
+#[test]
+fn a_bare_sequence_name_resolves_under_a_capitalized_current_database() {
+    let mut session = Session::new();
+    session.run("create database SeqCase").unwrap();
+    session.run("use SeqCase").unwrap();
+    session.run("create sequence s").unwrap();
+    assert_eq!(scalar(&mut session, "select nextval(s)"), "1");
+    assert_eq!(scalar(&mut session, "select lastval(s)"), "1");
+    assert_eq!(scalar(&mut session, "select setval(s, 10)"), "10");
+    assert_eq!(scalar(&mut session, "select nextval(s)"), "11");
+    let (code, message) = error_of(&mut session, "select nextval(missing)");
+    assert_eq!(code, 1146);
+    assert_eq!(message, "Table 'seqcase.missing' doesn't exist");
+}

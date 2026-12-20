@@ -30,7 +30,7 @@
 
 use std::fmt;
 use tidb_planner_core_operator_physicalop::range_rebuild::{
-    PointConstantsRebuild, PointRangeRebuild,
+    PointConstantsRebuild, PointKeyConstant, PointRangeRebuild,
 };
 use tidb_sessionctx::StmtContext;
 
@@ -595,15 +595,16 @@ fn rebuild_table_scan(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     let plan_id = scan.base.base.id();
+    // Read through Go's shared pointer: the rebuild only reads the table's
+    // metadata, which every execute would otherwise copy whole.
     let table = scan
         .table
-        .as_ref()
+        .clone()
         .ok_or(PlanCacheRebuildError::InvalidMetadata {
             plan_id,
             detail: "table scan has no table",
-        })?
-        .read()
-        .clone();
+        })?;
+    let table = table.read();
     bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base
@@ -789,8 +790,7 @@ fn rebuild_point_ranges(
     if let PointRangeRebuild::Constants(constants) = rebuild {
         // A batch may read fewer distinct keys than it planned; Go keeps the
         // repeats in the plan and its executor reads each key once.
-        *ranges = rebuild_point_constants(constants, plan_id, context)?;
-        return Ok(());
+        return rebuild_point_constants_into(constants, plan_id, context, ranges);
     }
     let original = ranges.clone();
     let rebuilt = match rebuild {
@@ -1183,6 +1183,80 @@ impl RebuildPlanForCache for PhysicalPlan {
 
 /// Go `convertConstant2Datum` over every parameter part, giving the
 /// closed point ranges this execution reads.
+/// Go `rebuildRange`'s `PointGetPlan` case: the key the execute's
+/// parameters name, written over the plan's own ranges (Go sets `x.Handle`
+/// / `x.IndexValues` in place). The ranges are only ever this rebuild's
+/// output, so a plan whose ranges already have the constants' shape is
+/// rewritten without building any; a batch that may drop repeated keys is
+/// built afresh.
+fn rebuild_point_constants_into(
+    constants: &PointConstantsRebuild,
+    plan_id: i32,
+    context: &CachedPlanRebuildContext<'_>,
+    ranges: &mut Ranges,
+) -> Result<(), PlanCacheRebuildError> {
+    let in_place = !(constants.handle_batch && constants.rows.len() > 1)
+        && ranges.len() == constants.rows.len()
+        && ranges.iter().zip(&constants.rows).all(|(range, row)| {
+            range.low_val.len() == row.len() && range.high_val.len() == row.len() && range.collators.len() == row.len()
+        });
+    if !in_place {
+        *ranges = rebuild_point_constants(constants, plan_id, context)?;
+        return Ok(());
+    }
+    for (range, row) in ranges.iter_mut().zip(&constants.rows) {
+        check_point_row(row, constants, plan_id)?;
+        for (column, (part, field_type)) in row.iter().zip(&constants.field_types).enumerate() {
+            let value = point_key_part(part, field_type, constants, row.len(), context)?;
+            range.high_val[column] = value.clone();
+            range.low_val[column] = value;
+        }
+        range.collators.fill(tidb_charset::Collation::Binary);
+        range.low_exclude = false;
+        range.high_exclude = false;
+    }
+    Ok(())
+}
+
+fn check_point_row(
+    row: &[PointKeyConstant],
+    constants: &PointConstantsRebuild,
+    plan_id: i32,
+) -> Result<(), PlanCacheRebuildError> {
+    if row.len() != constants.field_types.len() {
+        return Err(PlanCacheRebuildError::InvalidMetadata {
+            plan_id,
+            detail: "point key constants and their column types must be aligned",
+        });
+    }
+    Ok(())
+}
+
+/// One column of a point key: the plan's constant, or the parameter its
+/// marker names converted to the column's type (a batch's unsigned handle
+/// read as the signed handle it encodes).
+fn point_key_part(
+    part: &PointKeyConstant,
+    field_type: &tidb_parser_types::field_type::FieldType,
+    constants: &PointConstantsRebuild,
+    row_len: usize,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Result<Datum, PlanCacheRebuildError> {
+    let Some(order) = part.marker else {
+        return Ok(part.value.clone());
+    };
+    let parameter = context
+        .parameters
+        .get(order)
+        .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
+    let value = crate::point_get_value::point_get_value(field_type, parameter)
+        .ok_or(PlanCacheRebuildError::ConstantChanged)?;
+    Ok(match (constants.handle_batch, value) {
+        (true, Datum::UInt(handle)) if row_len == 1 => Datum::Int(handle as i64),
+        (_, value) => value,
+    })
+}
+
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,
@@ -1190,28 +1264,10 @@ fn rebuild_point_constants(
 ) -> Result<Ranges, PlanCacheRebuildError> {
     let mut keys: Vec<Vec<Datum>> = Vec::with_capacity(constants.rows.len());
     for row in &constants.rows {
-        if row.len() != constants.field_types.len() {
-            return Err(PlanCacheRebuildError::InvalidMetadata {
-                plan_id,
-                detail: "point key constants and their column types must be aligned",
-            });
-        }
+        check_point_row(row, constants, plan_id)?;
         let mut key = Vec::with_capacity(row.len());
         for (part, field_type) in row.iter().zip(&constants.field_types) {
-            let Some(order) = part.marker else {
-                key.push(part.value.clone());
-                continue;
-            };
-            let parameter = context
-                .parameters
-                .get(order)
-                .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
-            let value = crate::point_get_value::point_get_value(field_type, parameter)
-                .ok_or(PlanCacheRebuildError::ConstantChanged)?;
-            key.push(match (constants.handle_batch, value) {
-                (true, Datum::UInt(handle)) if row.len() == 1 => Datum::Int(handle as i64),
-                (_, value) => value,
-            });
+            key.push(point_key_part(part, field_type, constants, row.len(), context)?);
         }
         if constants.handle_batch && keys.contains(&key) {
             continue;

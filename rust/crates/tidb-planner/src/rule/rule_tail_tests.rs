@@ -28,13 +28,11 @@ use tidb_planner_property::ColumnSortItem;
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
-use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{BaseFuncDesc, ByItems, WindowFuncDesc};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
 use tidb_planner_core_base::PlanIdAllocator;

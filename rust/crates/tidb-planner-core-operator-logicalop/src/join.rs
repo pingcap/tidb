@@ -1486,9 +1486,6 @@ impl LogicalJoin {
     }
 }
 
-/// Go `LogicalJoin.outerJoinPropConst`'s `expression.PropConstForOuterJoin`
-/// call, with its statement side effect.
-#[must_use]
 /// Go `expression.PropagateConstant(ctx, nil, conditions...)` under the
 /// rule context.
 #[must_use]
@@ -1500,6 +1497,9 @@ pub fn propagate_constant(ctx: &super::plan_context::RuleContext<'_>, conditions
     outcome.conditions
 }
 
+/// Go `LogicalJoin.outerJoinPropConst`'s `expression.PropConstForOuterJoin`
+/// call, with its statement side effect.
+#[must_use]
 pub fn propagate_constant_for_outer_join(
     ctx: &super::plan_context::RuleContext<'_>,
     join_conditions: Vec<Expression>,

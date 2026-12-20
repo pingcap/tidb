@@ -73,7 +73,9 @@ pub trait RuCollector: Send + Sync {
 /// sessions before calling into them.
 pub struct Aggregator {
     running: AtomicBool,
-    ru_version_provider: Mutex<Option<Arc<dyn RuVersionProvider>>>,
+    /// Go's plain `ruVersionProvider` field, bound at setup and read by
+    /// every statement: read without a lock or a reference-count write.
+    ru_version_provider: arc_swap::ArcSwapOption<Arc<dyn RuVersionProvider>>,
     stats_set: Mutex<IndexMap<usize, Arc<StatementStats>>>,
     collectors: Mutex<Vec<Arc<dyn Collector>>>,
     ru_collectors: Mutex<Vec<Arc<dyn RuCollector>>>,
@@ -98,7 +100,7 @@ impl Aggregator {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             running: AtomicBool::new(false),
-            ru_version_provider: Mutex::new(None),
+            ru_version_provider: arc_swap::ArcSwapOption::empty(),
             stats_set: Mutex::new(IndexMap::new()),
             collectors: Mutex::new(Vec::new()),
             ru_collectors: Mutex::new(Vec::new()),
@@ -119,24 +121,18 @@ impl Aggregator {
 
     /// Go `aggregator.setRUVersionProvider`.
     pub fn set_ru_version_provider(&self, provider: Option<Arc<dyn RuVersionProvider>>) {
-        *self
-            .ru_version_provider
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = provider;
+        self.ru_version_provider.store(provider.map(Arc::new));
     }
 
     /// The currently bound provider, Go's `m.ruVersionProvider` field read.
     #[must_use]
     pub fn ru_version_provider(&self) -> Option<Arc<dyn RuVersionProvider>> {
-        self.ru_version_provider
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ru_version_provider.load().as_deref().cloned()
     }
 
     /// Go `aggregator.currentRUVersion`.
     pub fn current_ru_version(&self) -> RuVersion {
-        match self.ru_version_provider() {
+        match self.ru_version_provider.load().as_deref() {
             Some(provider) => normalize_ru_version(provider.get_ru_version()),
             None => default_ru_version(),
         }
@@ -414,7 +410,9 @@ pub fn bind_ru_version_provider(provider: Option<Arc<dyn RuVersionProvider>>) {
 /// `rmclient.DefaultRUVersion` without one.
 pub fn bound_ru_version() -> RuVersion {
     global_aggregator()
-        .ru_version_provider()
+        .ru_version_provider
+        .load()
+        .as_deref()
         .map_or_else(default_ru_version, |provider| provider.get_ru_version())
 }
 

@@ -721,8 +721,8 @@ mod deferred_function_tests {
     use tidb_exprctx::Columns;
     use super::*;
     use tidb_exprctx::context::NoColumns;
-    use crate::expression::{Expression, ScalarFunction};
-    use tidb_ast::CiString;
+    use crate::expression::Expression;
+    
     use tidb_datatype::FieldType;
 
     /// A context whose statement clock the test pins, so NOW() evaluations

@@ -39,6 +39,7 @@ use tonic::{body::Body, Status};
 pub(super) fn install() {
     transport::install(Transport {
         connect: |settings| Box::pin(connect(settings)),
+        dial: |origin| Box::pin(dial(origin)),
         spawn: proc::spawn_io,
         background: || {
             proc::background_runtime()
@@ -47,6 +48,38 @@ pub(super) fn install() {
         },
         sleep: proc::sleep_on_worker,
     });
+}
+
+/// A socket of this runtime's poller to `origin`'s host and port, for the
+/// channels tonic drives itself (the PD client's).
+async fn dial(origin: Uri) -> std::io::Result<Box<dyn transport::Io>> {
+    let host = origin
+        .host()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing host"))?
+        .trim_matches(['[', ']']);
+    let port = origin.port_u16().unwrap_or(if origin.scheme_str() == Some("https") { 443 } else { 80 });
+    Ok(Box::new(open_socket(host, port).await?))
+}
+
+/// Connects to `host:port`; only name resolution uses the background
+/// blocking pool.
+async fn open_socket(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return TcpStream::connect(SocketAddr::new(ip, port)).await;
+    }
+    let name = host.to_owned();
+    let addrs = proc::background_runtime()?
+        .spawn_blocking(move || (name, port).to_socket_addrs())
+        .await
+        .map_err(std::io::Error::other)??;
+    let mut result = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses for host"));
+    for addr in addrs {
+        result = TcpStream::connect(addr).await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Status {
@@ -124,29 +157,7 @@ impl Dialer {
             .origin
             .port_u16()
             .unwrap_or(if self.tls.is_some() { 443 } else { 80 });
-        let socket = match host.parse::<IpAddr>() {
-            Ok(ip) => TcpStream::connect(SocketAddr::new(ip, port))
-                .await
-                .map_err(unavailable)?,
-            Err(_) => {
-                // Only name resolution uses the background blocking pool.
-                let name = host.to_owned();
-                let addrs = proc::background_runtime()
-                    .map_err(unavailable)?
-                    .spawn_blocking(move || (name, port).to_socket_addrs())
-                    .await
-                    .map_err(unavailable)?
-                    .map_err(unavailable)?;
-                let mut result = Err(Status::unavailable("no addresses for TiKV host"));
-                for addr in addrs {
-                    result = TcpStream::connect(addr).await.map_err(unavailable);
-                    if result.is_ok() {
-                        break;
-                    }
-                }
-                result?
-            }
-        };
+        let socket = open_socket(host, port).await.map_err(unavailable)?;
         if let Some(tls) = &self.tls {
             let name = ServerName::try_from(host.to_owned()).map_err(unavailable)?;
             let stream = tls.connect(name, socket).await.map_err(unavailable)?;
@@ -563,6 +574,53 @@ mod tests {
         (addr, peer)
     }
 
+    /// The PD client's setup: a channel tonic drives itself, on a socket of
+    /// this runtime's poller ([`dial`]) with its connection task on the
+    /// workers, from a thread with no tokio runtime entered. Its readiness
+    /// then comes from the workers' selectors, not from a reactor thread.
+    #[test]
+    fn a_tonic_channel_runs_on_this_runtimes_sockets() {
+        #[derive(Clone)]
+        struct Dial;
+        impl tonic::codegen::Service<Uri> for Dial {
+            type Response = hyper_util::rt::TokioIo<Box<dyn transport::Io>>;
+            type Error = std::io::Error;
+            type Future = futures::future::BoxFuture<'static, std::io::Result<Self::Response>>;
+            fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, origin: Uri) -> Self::Future {
+                Box::pin(async move { dial(origin).await.map(hyper_util::rt::TokioIo::new) })
+            }
+        }
+        #[derive(Clone)]
+        struct OnWorkers;
+        impl hyper::rt::Executor<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> for OnWorkers {
+            fn execute(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+                proc::spawn_io_shared(future);
+            }
+        }
+        let (addr, peer) = peer(None);
+        proc::block_on_until(
+            async {
+                let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                    .unwrap()
+                    .executor(OnWorkers)
+                    .connect_with_connector(Dial)
+                    .await
+                    .unwrap();
+                let mut client = TikvClient::new(Channel::from(channel));
+                for key in [b"one".as_slice(), b"two"] {
+                    let get = GetRequest { key: key.to_vec(), ..Default::default() };
+                    assert_eq!(client.kv_get(get).await.unwrap().into_inner().value, key);
+                }
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("the call over a dialed socket stalled");
+        drop(peer);
+    }
+
     #[test]
     fn tikv_rpc_stream_and_deadline_from_a_thread_without_tokio() {
         // Only the peer runs on Tokio. The caller has no entered runtime,
@@ -681,6 +739,9 @@ mod tests {
         stop.send(()).unwrap();
         // One store connection plus one worker connection for both Gets.
         assert_eq!(peer.join().unwrap(), 2);
+        // The worker's pool writes its batch stream on the connection
+        // itself (a raw stream), not through tonic's.
+        assert_eq!(tikv_client::raw_batch_streams_opened(), 1);
     }
 
     #[test]

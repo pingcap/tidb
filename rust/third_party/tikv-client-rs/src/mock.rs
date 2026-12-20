@@ -306,58 +306,62 @@ impl PdClient for MockPdClient {
         Ok(RegionStore::new(region, Arc::new(self.client.clone())))
     }
 
-    async fn map_region_to_store_with_replica(
+    fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        config: crate::ReplicaReadConfig,
-        _selector_state: crate::locate::ReplicaSelectorState,
+        config: &crate::ReplicaReadConfig,
+        _selector_state: &crate::locate::ReplicaSelectorState,
         _is_read_request: bool,
-    ) -> Result<RegionStore> {
-        if config.stale_read
-            || matches!(
-                config.read_type,
-                crate::ReplicaReadType::Follower | crate::ReplicaReadType::Mixed
-            )
-        {
-            let leader_id = region.leader.as_ref().map(|peer| peer.id);
-            if let Some(follower) = region
-                .region
-                .peers
-                .iter()
-                .find(|peer| Some(peer.id) != leader_id)
-                .cloned()
+    ) -> impl std::future::Future<Output = Result<RegionStore>> + Send {
+        async move {
+            if config.stale_read
+                || matches!(
+                    config.read_type,
+                    crate::ReplicaReadType::Follower | crate::ReplicaReadType::Mixed
+                )
             {
-                return Ok(RegionStore::new(region, Arc::new(self.client.clone()))
-                    .with_target_peer(follower)
-                    .with_stale_read(config.stale_read)
-                    .with_busy_threshold(config.busy_threshold_ms));
+                let leader_id = region.leader.as_ref().map(|peer| peer.id);
+                if let Some(follower) = region
+                    .region
+                    .peers
+                    .iter()
+                    .find(|peer| Some(peer.id) != leader_id)
+                    .cloned()
+                {
+                    return Ok(RegionStore::new(region, Arc::new(self.client.clone()))
+                        .with_target_peer(follower)
+                        .with_stale_read(config.stale_read)
+                        .with_busy_threshold(config.busy_threshold_ms));
+                }
             }
+            self.map_region_to_store(region).await
         }
-        self.map_region_to_store(region).await
     }
 
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let bytes: &[_] = key.into();
-        if let Some(regions) = self.regions.read().unwrap().as_ref() {
-            return regions
-                .iter()
-                .find(|region| {
-                    region.region.start_key.as_slice() <= bytes
-                        && (region.region.end_key.is_empty()
-                            || bytes < region.region.end_key.as_slice())
-                })
-                .cloned()
-                .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()));
-        }
-        let region = if bytes.is_empty() || bytes < &[10][..] {
-            Self::region1()
-        } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
-            Self::region2()
-        } else {
-            Self::region3()
-        };
+    fn region_for_key(&self, key: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+        async move {
+            let bytes: &[_] = key.into();
+            if let Some(regions) = self.regions.read().unwrap().as_ref() {
+                return regions
+                    .iter()
+                    .find(|region| {
+                        region.region.start_key.as_slice() <= bytes
+                            && (region.region.end_key.is_empty()
+                                || bytes < region.region.end_key.as_slice())
+                    })
+                    .cloned()
+                    .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()));
+            }
+            let region = if bytes.is_empty() || bytes < &[10][..] {
+                Self::region1()
+            } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
+                Self::region2()
+            } else {
+                Self::region3()
+            };
 
-        Ok(region)
+            Ok(region)
+        }
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

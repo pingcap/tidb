@@ -43,6 +43,8 @@ pub use schema_following::{
 };
 
 const PRODUCTION_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Applies `config`'s account policies to `users` (Go `main.go`
+/// `setGlobalVars`).
 pub fn apply_account_policies(
     config: &NodeConfig,
     users: ConfiguredUserStore,
@@ -275,6 +277,7 @@ fn spawn_cluster_sysvar_reloader_with_read(
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))
 }
 
+/// Go `LoadSysVarCacheLoop`'s fallback tick: a fixed 30 seconds.
 pub fn sysvar_reload_interval(_schema_lease: Duration) -> Duration {
     // Go `LoadSysVarCacheLoop` (pkg/domain/domain.go:1473): the fallback tick
     // is a FIXED 30 seconds, with or without etcd — the watch makes a peer's
@@ -376,7 +379,6 @@ mod tests {
     use tidb_domain_core::node_config::NodeOptions;
     use crate::domain::secure_transport::TransportKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tidb_goruntime::sync::Mutex;
     
     
 

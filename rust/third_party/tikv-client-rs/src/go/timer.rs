@@ -134,7 +134,7 @@ impl Timers {
 
 impl Timers {
     fn forget_stopped(&self, count: usize) {
-        let _ = self.stopped.fetch_update(
+        let _ = self.stopped.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |stopped| Some(stopped.saturating_sub(count)),

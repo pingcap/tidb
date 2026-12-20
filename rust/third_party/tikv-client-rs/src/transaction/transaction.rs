@@ -461,7 +461,7 @@ fn is_transaction_transport_error(error: &Error) -> bool {
             errors.iter().any(is_transaction_transport_error)
         }
         Error::PessimisticLockError { inner, .. } => is_transaction_transport_error(inner),
-        _ => false,
+        other => crate::request::plan::is_batch_transport_error(other),
     }
 }
 
@@ -686,7 +686,7 @@ type AutoHeartbeatStarter = Arc<dyn Fn(MinCommitTsManager, bool) + Send + Sync>;
 struct HeartbeatControl {
     generation: atomic::AtomicU64,
     registered: atomic::AtomicBool,
-    abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
+    abort_handle: Mutex<Option<futures::future::AbortHandle>>,
 }
 
 impl HeartbeatControl {
@@ -700,7 +700,7 @@ impl HeartbeatControl {
         self.generation.load(atomic::Ordering::Acquire)
     }
 
-    fn register(&self, generation: u64, handle: tokio::task::AbortHandle) {
+    fn register(&self, generation: u64, handle: futures::future::AbortHandle) {
         self.registered.store(true, atomic::Ordering::SeqCst);
         let mut slot = self
             .abort_handle
@@ -761,7 +761,9 @@ struct CommitSettings {
     variables: Arc<Variables>,
     force_sync_log: bool,
     causal_consistency: bool,
-    scope: String,
+    /// Go `KVTxn.scope`: a string header in Go, so the global scope (every
+    /// transaction's unless one is set) is shared rather than copied.
+    scope: std::borrow::Cow<'static, str>,
     disk_full_option: kvrpcpb::DiskFullOpt,
     transaction_source: u64,
     session_id: u64,
@@ -789,7 +791,7 @@ impl Default for CommitSettings {
             variables: crate::kv::default_variables(),
             force_sync_log: false,
             causal_consistency: false,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             disk_full_option: kvrpcpb::DiskFullOpt::NotAllowedOnFull,
             transaction_source: 0,
             session_id: 0,
@@ -826,9 +828,9 @@ impl CommitSettings {
     }
 
     fn apply_request_context<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        self.decorate_request_context(&mut context, timeout);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            self.decorate_request_context(context, timeout);
+        }));
     }
 
     fn apply_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
@@ -841,14 +843,14 @@ impl CommitSettings {
     }
 
     fn apply_cleanup_request_context<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        if let Some(tag) = &self.resource_group_tag {
-            context.resource_group_tag.clone_from(tag);
-        }
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+            if let Some(tag) = &self.resource_group_tag {
+                context.resource_group_tag.clone_from(tag);
+            }
+        }));
     }
 
     fn apply_cleanup_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
@@ -861,11 +863,11 @@ impl CommitSettings {
     }
 
     fn apply_pessimistic_lock_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_pessimistic_rollback_request<R: StoreRequest>(
@@ -873,28 +875,28 @@ impl CommitSettings {
         request: &mut R,
         timeout: Duration,
     ) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.request_source = self.request_source.context_value();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.request_source = self.request_source.context_value();
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_heartbeat_request<R: StoreRequest>(&self, request: &mut R, timeout: Duration) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.max_execution_duration_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        }));
     }
 
     fn apply_pipelined_resolve_request<R: StoreRequest>(&self, request: &mut R) {
-        let mut context = request.tikv_context().cloned().unwrap_or_default();
-        context.sync_log = self.force_sync_log;
-        context.disk_full_opt = self.disk_full_option as i32;
-        context.txn_source = self.transaction_source;
-        context.request_source = "external_pdml".to_owned();
-        if let Some(tag) = &self.resource_group_tag {
-            context.resource_group_tag.clone_from(tag);
-        }
-        assert!(request.attach_context(context));
+        assert!(crate::store::edit_request_context(request, |context| {
+            context.sync_log = self.force_sync_log;
+            context.disk_full_opt = self.disk_full_option as i32;
+            context.txn_source = self.transaction_source;
+            context.request_source = "external_pdml".to_owned();
+            if let Some(tag) = &self.resource_group_tag {
+                context.resource_group_tag.clone_from(tag);
+            }
+        }));
     }
 
     fn apply_broadcast_request(
@@ -1258,12 +1260,16 @@ enum FirstLock {
 async fn send_pessimistic_lock_first<PdC: PdClient>(
     rpc: &Arc<PdC>,
     plan: &mut PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+    region: crate::region::RegionWithLeader,
 ) -> FirstLock {
     use crate::request::Shardable;
     let dispatch = plan.plan_mut();
-    let Some(Ok((shard, region))) = dispatch.shards(rpc).next().await else {
-        return FirstLock::NotSent;
-    };
+    // The one-key batch on the region its caller located: the shard the
+    // request's grouping would make, without grouping it again.
+    let shard = (
+        std::mem::take(&mut dispatch.request.mutations),
+        dispatch.request.wake_up_mode,
+    );
     dispatch.apply_shard(shard.clone());
     let Ok(store) = rpc
         .map_region_to_store_with_replica(
@@ -2319,14 +2325,30 @@ impl Default for AggressiveLockingContext {
 #[derive(Clone, Default)]
 struct PipelinedTransactionState {
     /// client-go `InitPipelinedMemDB`'s `CommitDetails`, which the pipelined
-    /// committer's flushes and commit charge and its commit publishes.
-    commit_detail: Arc<Mutex<crate::util::CommitDetails>>,
+    /// committer's flushes and commit charge and its commit publishes;
+    /// created with the pipelined MemDB ([`Self::init_pipelined`]), as Go's.
+    commit_detail: Option<Arc<Mutex<crate::util::CommitDetails>>>,
     generation: u64,
     range_start: Option<Vec<u8>>,
     range_end: Option<Vec<u8>>,
     flush_wait_duration: Duration,
     flush_duration_ewma_ms: f64,
-    min_commit_ts: MinCommitTsManager,
+    /// The pipelined committer's min commit ts, created with the pipelined
+    /// MemDB ([`Self::init_pipelined`]).
+    min_commit_ts: Option<MinCommitTsManager>,
+}
+
+impl PipelinedTransactionState {
+    /// client-go `InitPipelinedMemDB`: the pipelined committer's shared
+    /// state, made once the transaction is pipelined.
+    fn init_pipelined(&mut self) {
+        self.commit_detail.get_or_insert_with(Default::default);
+        self.min_commit_ts.get_or_insert_with(Default::default);
+    }
+
+    fn min_commit_ts(&self) -> u64 {
+        self.min_commit_ts.as_ref().map_or(0, MinCommitTsManager::get)
+    }
 }
 
 /// An undo-able set of actions on the dataset.
@@ -2879,6 +2901,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         let io = self.io.clone();
         let flush_io = io.clone();
+        self.pipelined_state.init_pipelined();
         let primary_hint = self.buffer.get_primary_key();
         let start_version = self.timestamp.clone();
         let rpc = self.rpc.clone();
@@ -4279,56 +4302,55 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     /// Lock keys with the complete client-go pessimistic-lock context.
-    pub async fn lock_keys_with_context(
-        &mut self,
-        context: &mut LockContext,
+    ///
+    /// This and [`Self::lock_keys_with_context_and_callback`] return the
+    /// lock's future rather than wrapping it in one of their own, which held
+    /// and copied it whole (client-go's `LockKeys` takes `*kv.LockCtx` and
+    /// copies nothing large).
+    pub fn lock_keys_with_context<'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> + 'a {
         self.lock_keys_with_context_and_callback(context, keys, || {})
-            .await
     }
 
     /// Lock keys and invoke `callback` after the source aggressive-lock
     /// applicability preflight, including any later error.
-    pub async fn lock_keys_with_context_and_callback(
-        &mut self,
-        context: &mut LockContext,
+    pub fn lock_keys_with_context_and_callback<'a, F: FnOnce() + 'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-        callback: impl FnOnce(),
-    ) -> Result<()> {
-        // The statement ctx's path boxes the operation (built lazily inside
-        // the box), so the common path keeps the operation's own size.
+        callback: F,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        // The statement ctx's path boxes the operation, so the common path
+        // keeps the operation's own size.
         match self.statement_trace_context() {
-            Some(statement) => {
-                crate::trace::with_trace_context(
-                    statement,
-                    Box::pin(
-                        self.lock_keys_with_context_and_callback_in_statement(
-                            context, keys, callback,
-                        ),
-                    ),
-                )
-                .await
-            }
-            None => {
-                self.lock_keys_with_context_and_callback_in_statement(context, keys, callback)
-                    .await
-            }
+            Some(statement) => futures::future::Either::Left(crate::trace::with_trace_context(
+                statement,
+                Box::pin(self.lock_keys_with_context_and_callback_in_statement(
+                    context, keys, callback,
+                )),
+            )),
+            None => futures::future::Either::Right(
+                self.lock_keys_with_context_and_callback_in_statement(context, keys, callback),
+            ),
         }
     }
 
-    async fn lock_keys_with_context_and_callback_in_statement(
-        &mut self,
-        context: &mut LockContext,
+    /// Not an `async fn`, for the reason
+    /// [`Self::pessimistic_lock_with_context_options`] gives.
+    fn lock_keys_with_context_and_callback_in_statement<'a, F: FnOnce() + 'a>(
+        &'a mut self,
+        context: &'a mut LockContext,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-        callback: impl FnOnce(),
-    ) -> Result<()> {
+        callback: F,
+    ) -> impl std::future::Future<Output = Result<()>> + 'a {
         self.lock_keys_with_context_inner(
             context,
             keys.into_iter().map(Into::into).collect(),
             callback,
         )
-        .await
     }
 
     async fn lock_keys_with_context_inner<F: FnOnce()>(
@@ -5008,7 +5030,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                     "trying to commit transaction when aggressive locking is pending".to_owned(),
                 ));
             }
-            self.cancel_aggressive_locking().await?;
+            // Cold (aggressive locking is normally done before a commit):
+            // built off this frame.
+            crate::async_util::box_built(|| self.cancel_aggressive_locking()).await?;
         }
 
         // client-go `KVTxn.Commit`: mockCommitError fails the commit once,
@@ -5257,6 +5281,76 @@ impl<PdC: PdClient> Transaction<PdC> {
                 None
             }
         };
+        // The committer is moved into its commit future; built in a block,
+        // its own slot is not kept beside that future (client-go's
+        // committer is one heap object every step reads).
+        let detail;
+        let res = {
+            let committer = self.new_committer(
+                primary_key,
+                mutations,
+                mutation_flags,
+                has_any_constraint_check,
+                extra_presume_key_not_exists_keys,
+                stashed_assertion,
+                auto_heartbeat_starter,
+                write_size,
+                buffer_size,
+                write_keys,
+                local_latch_time,
+            );
+            detail = Arc::clone(&committer.detail);
+            committer.commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
+        }
+        .await;
+        // client-go `KVTxn.Commit`'s deferred publication into
+        // `CommitDetailCtxKey`: a retried commit only counts the retry.
+        if let Some(slot) = commit_details {
+            let mut slot = slot.lock().unwrap();
+            match slot.as_mut() {
+                Some(published) => published.transaction_retry += 1,
+                None => {
+                    // client-go publishes the committer's detail itself,
+                    // `PrewriteReqNum` included (which `Clone` drops).
+                    let detail = detail.lock().unwrap();
+                    let mut published = detail.clone();
+                    published.prewrite_request_num = detail.prewrite_request_num;
+                    *slot = Some(published);
+                }
+            }
+        }
+
+        if let (Some(latch), Ok(Some(commit_timestamp))) = (&latch, &res) {
+            latch.set_commit_timestamp(commit_timestamp.version());
+        }
+
+        if let Ok(commit_ts) = &res {
+            self.commit_timestamp = commit_ts.clone();
+            self.set_status(TransactionStatus::Committed);
+        }
+        res
+    }
+
+    /// client-go `newTwoPhaseCommitter` + `initKeysAndMutations`' result, in
+    /// a frame of its own: each builder step moves the 1.4 KB committer by
+    /// value, and inline those moves were nine slots of `commit_txn`'s poll
+    /// frame, on the stack under the whole commit.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn new_committer(
+        &self,
+        primary_key: Option<Key>,
+        mutations: Vec<kvrpcpb::Mutation>,
+        mutation_flags: Vec<u8>,
+        has_any_constraint_check: bool,
+        extra_presume_key_not_exists_keys: BTreeSet<Vec<u8>>,
+        stashed_assertion: Option<kvrpcpb::AssertionFailed>,
+        auto_heartbeat_starter: Option<AutoHeartbeatStarter>,
+        write_size: u64,
+        buffer_size: u64,
+        write_keys: usize,
+        local_latch_time: Duration,
+    ) -> Committer<PdC> {
         let committer = Committer::new(
             primary_key,
             mutations,
@@ -5284,41 +5378,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
         .with_stashed_assertion(stashed_assertion)
         .with_auto_heartbeat_starter(auto_heartbeat_starter);
-        let committer = if self.is_pipelined() {
+        if self.is_pipelined() {
             committer.with_pipelined_commit_detail()
         } else {
             committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
-        };
-        let detail = Arc::clone(&committer.detail);
-        let res = committer
-            .commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
-            .await;
-        // client-go `KVTxn.Commit`'s deferred publication into
-        // `CommitDetailCtxKey`: a retried commit only counts the retry.
-        if let Some(slot) = commit_details {
-            let mut slot = slot.lock().unwrap();
-            match slot.as_mut() {
-                Some(published) => published.transaction_retry += 1,
-                None => {
-                    // client-go publishes the committer's detail itself,
-                    // `PrewriteReqNum` included (which `Clone` drops).
-                    let detail = detail.lock().unwrap();
-                    let mut published = detail.clone();
-                    published.prewrite_request_num = detail.prewrite_request_num;
-                    *slot = Some(published);
-                }
-            }
         }
-
-        if let (Some(latch), Ok(Some(commit_timestamp))) = (&latch, &res) {
-            latch.set_commit_timestamp(commit_timestamp.version());
-        }
-
-        if let Ok(commit_ts) = &res {
-            self.commit_timestamp = commit_ts.clone();
-            self.set_status(TransactionStatus::Committed);
-        }
-        res
     }
 
     fn spawn_pessimistic_initialization_rollback(&self, mutations: Vec<kvrpcpb::Mutation>) {
@@ -5567,7 +5631,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     pub fn set_scope(&mut self, scope: impl Into<String>) {
-        self.commit_settings.scope = scope.into();
+        self.commit_settings.scope = std::borrow::Cow::Owned(scope.into());
     }
 
     pub fn scope(&self) -> &str {
@@ -6122,13 +6186,17 @@ impl<PdC: PdClient> Transaction<PdC> {
         .await
     }
 
-    async fn pessimistic_lock_with_context_options(
-        &mut self,
+    /// Not an `async fn`: it only builds `pessimistic_lock_impl`'s
+    /// arguments, and as a future of its own it held that (large) future and
+    /// copied it in whole when awaiting it. client-go's `LockKeys` passes its
+    /// `*kv.LockCtx` down; here the caller awaits the lock's future directly.
+    fn pessimistic_lock_with_context_options<'a>(
+        &'a mut self,
         keys: Vec<Key>,
         lock_type: kvrpcpb::Op,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
-        context: &mut LockContext,
-    ) -> Result<Vec<KvPair>> {
+        context: &'a mut LockContext,
+    ) -> impl std::future::Future<Output = Result<Vec<KvPair>>> + 'a {
         let need_value = context.return_values;
         let locks = keys
             .into_iter()
@@ -6143,7 +6211,6 @@ impl<PdC: PdClient> Transaction<PdC> {
             false,
             Some(context),
         )
-        .await
     }
 
     async fn pessimistic_lock_upgrade_with_context_options(
@@ -6170,7 +6237,8 @@ impl<PdC: PdClient> Transaction<PdC> {
 
     async fn execute_pessimistic_lock_request(
         &self,
-        mut request: kvrpcpb::PessimisticLockRequest,
+        request: &mut kvrpcpb::PessimisticLockRequest,
+        mut located: Option<crate::region::RegionWithLeader>,
         timing: PessimisticLockDispatchTiming,
         resource_group_tag: Vec<u8>,
         resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
@@ -6179,10 +6247,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         let uses_dynamic_tagger = resource_group_tag.is_empty() && resource_group_tagger.is_some();
         let single_mutation = request.mutations.len() == 1;
         if !uses_dynamic_tagger && !resource_group_tag.is_empty() {
-            apply_pessimistic_lock_resource_tag(&mut request, &resource_group_tag, None);
+            apply_pessimistic_lock_resource_tag(request, &resource_group_tag, None);
+        } else if uses_dynamic_tagger && single_mutation {
+            // client-go `handleSingleBatch`: `req.ResourceGroupTag =
+            // action.ResourceGroupTagger(req)` once, before its send loop. A
+            // one-key request is its own only shard, and every pass sends
+            // this request (a retry takes it back from its plan), so it is
+            // tagged here once rather than by a shard decorator per plan.
+            apply_pessimistic_lock_resource_tag(
+                request,
+                &resource_group_tag,
+                resource_group_tagger.as_ref(),
+            );
         }
-        let single_decorated_request = (uses_dynamic_tagger && single_mutation)
-            .then(|| Arc::new(Mutex::new(None::<kvrpcpb::PessimisticLockRequest>)));
         let decorated_requests = (uses_dynamic_tagger && !single_mutation).then(|| {
             Arc::new(Mutex::new(BTreeMap::<
                 Vec<Vec<u8>>,
@@ -6191,93 +6268,155 @@ impl<PdC: PdClient> Transaction<PdC> {
         });
         // client-go `handleSingleBatch`: the first send of a one-key lock
         // goes out as built ([`send_pessimistic_lock_first`]).
-        let mut first_pass = request.mutations.len() == 1
+        let first_pass = request.mutations.len() == 1
+            && located.is_some()
             && decorated_requests.is_none()
             && crate::trace::current_client_span_context().is_none()
             && !killed_before_send(&self.commit_settings.variables)
             && source_retry_owner
                 .as_ref()
                 .is_none_or(|owner| owner.try_lock().is_ok_and(|owner| owner.total_sleep_ms() == 0));
-        loop {
-            let timing_for_dispatch = timing.clone();
-            let timing_for_wait = timing.clone();
-            let mut plan = self.plan(request.clone());
-            if let Some(single_decorated_request) = single_decorated_request.as_ref() {
-                let resource_group_tag = resource_group_tag.clone();
-                let resource_group_tagger = resource_group_tagger.clone();
-                let single_decorated_request = Arc::clone(single_decorated_request);
-                plan = plan.decorate_shard_request(
-                    |_| Vec::new(),
-                    move |request| {
-                        let mut guard = single_decorated_request.lock().unwrap();
-                        if let Some(cached) = guard.as_ref() {
-                            *request = cached.clone();
-                        } else {
-                            apply_pessimistic_lock_resource_tag(
-                                request,
-                                &resource_group_tag,
-                                resource_group_tagger.as_ref(),
-                            );
-                            *guard = Some(request.clone());
-                        }
-                    },
-                );
-            } else if let Some(decorated_requests) = decorated_requests.as_ref() {
-                let resource_group_tag = resource_group_tag.clone();
-                let resource_group_tagger = resource_group_tagger.clone();
-                let decorated_requests = Arc::clone(decorated_requests);
-                plan = plan.decorate_shard_request(
-                    |request| {
-                        request
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect()
-                    },
-                    move |request| {
-                        let identity = request
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect::<Vec<_>>();
-                        let cached = decorated_requests.lock().unwrap().get(&identity).cloned();
-                        if let Some(cached) = cached {
-                            *request = cached;
-                        } else {
-                            apply_pessimistic_lock_resource_tag(
-                                request,
-                                &resource_group_tag,
-                                resource_group_tagger.as_ref(),
-                            );
-                            decorated_requests
-                                .lock()
-                                .unwrap()
-                                .insert(identity, request.clone());
-                        }
-                    },
-                );
-            }
-            let mut plan = plan
-                .prepare_request(move |request| {
-                    timing_for_dispatch.prepare(request)?;
-                    Ok(())
-                })
-                .priority(self.options.priority);
-            let first = if std::mem::take(&mut first_pass) {
-                send_pessimistic_lock_first(&self.rpc, &mut plan).await
-            } else {
-                FirstLock::NotSent
-            };
-            let first = match first {
+        // client-go `handleSingleBatch`'s loop as it runs when the first send
+        // is answered cleanly: inline. Every other pass (a retry, a lock
+        // that does not take the first send) runs behind one box, so its
+        // retry layers are not part of every lock call's future (they were
+        // three quarters of it, copied whole at each enclosing layer).
+        // `answered` is made after the send, so it takes no room beside it.
+        let answered = if first_pass {
+            let mut plan = self.pessimistic_lock_plan(
+                std::mem::take(request),
+                &timing,
+                decorated_requests.as_ref(),
+                &resource_group_tag,
+                &resource_group_tagger,
+            );
+            let region = located.take().expect("a first pass has its located region");
+            match send_pessimistic_lock_first(&self.rpc, &mut plan, region).await {
                 FirstLock::Clean(response, shard) => {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
-                        Err(Error::PessimisticLockRetry) => continue,
+                        Err(Error::PessimisticLockRetry) => {
+                            *request = std::mem::take(&mut plan.plan_mut().request);
+                            None
+                        }
                         result => return result,
                     }
                 }
-                FirstLock::Answered(first, shard) => Some((first, shard)),
-                FirstLock::NotSent => None,
+                FirstLock::Answered(first, shard) => Some((plan, first, shard)),
+                FirstLock::NotSent => {
+                    *request = std::mem::take(&mut plan.plan_mut().request);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Box::pin(self.pessimistic_lock_retry_passes(
+            std::mem::take(request),
+            answered,
+            timing,
+            decorated_requests,
+            resource_group_tag,
+            resource_group_tagger,
+            source_retry_owner,
+        ))
+        .await
+    }
+
+    /// The plan one pass of [`Self::execute_pessimistic_lock_request`] sends
+    /// `request` with.
+    fn pessimistic_lock_plan(
+        &self,
+        request: kvrpcpb::PessimisticLockRequest,
+        timing: &PessimisticLockDispatchTiming,
+        decorated_requests: Option<&Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: &[u8],
+        resource_group_tagger: &Option<crate::kv::ResourceGroupTagger>,
+    ) -> PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget> {
+        let timing_for_dispatch = timing.clone();
+        let mut plan = self.plan(request);
+        if let Some(decorated_requests) = decorated_requests {
+            let resource_group_tag = resource_group_tag.to_vec();
+            let resource_group_tagger = resource_group_tagger.clone();
+            let decorated_requests = Arc::clone(decorated_requests);
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    let identity = request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect::<Vec<_>>();
+                    let cached = decorated_requests.lock().unwrap().get(&identity).cloned();
+                    if let Some(cached) = cached {
+                        *request = cached;
+                    } else {
+                        apply_pessimistic_lock_resource_tag(
+                            request,
+                            &resource_group_tag,
+                            resource_group_tagger.as_ref(),
+                        );
+                        decorated_requests
+                            .lock()
+                            .unwrap()
+                            .insert(identity, request.clone());
+                    }
+                },
+            );
+        }
+        plan.prepare_request(move |request| {
+            timing_for_dispatch.prepare(request)?;
+            Ok(())
+        })
+        .priority(self.options.priority)
+    }
+
+    /// Every pass of [`Self::execute_pessimistic_lock_request`] after its
+    /// inline first send, through the lock resolver and the region retry:
+    /// from the first send's `answered` plan and answer when there is one,
+    /// else from `request`, until an answer that is not a
+    /// `PessimisticLockRetry`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    async fn pessimistic_lock_retry_passes(
+        &self,
+        mut request: kvrpcpb::PessimisticLockRequest,
+        mut answered: Option<(
+            PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+            crate::request::plan::FirstAttempt<ResponseWithShard<kvrpcpb::PessimisticLockResponse, PessimisticLockShard>>,
+            PessimisticLockShard,
+        )>,
+        timing: PessimisticLockDispatchTiming,
+        decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: Vec<u8>,
+        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<PessimisticLockOutput> {
+        loop {
+            let timing_for_wait = timing.clone();
+            let (mut plan, first) = match answered.take() {
+                Some((plan, first, shard)) => (plan, Some((first, shard))),
+                // client-go `handleSingleBatch` builds the request once and
+                // sends it again after a `PessimisticLockRetry`: the plan
+                // takes it, and a retry takes it back.
+                None => (
+                    self.pessimistic_lock_plan(
+                        std::mem::take(&mut request),
+                        &timing,
+                        decorated_requests.as_ref(),
+                        &resource_group_tag,
+                        &resource_group_tagger,
+                    ),
+                    None,
+                ),
             };
+            // The retry layers below consume the plan; a retry they answer
+            // with starts again from this request.
+            request = plan.plan_mut().request.clone();
             let mut plan = plan
                 .resolve_lock_with_context_and_pessimistic_region(
                     self.timestamp.clone(),
@@ -6362,29 +6501,45 @@ impl<PdC: PdClient> Transaction<PdC> {
                     ..Default::default()
                 }))
             });
-        let lock = self.pessimistic_lock_impl_with_retry_owner(
-            locks,
-            need_value,
-            lock_type,
-            wait_timeout,
-            wake_up_mode,
-            is_shared_lock_upgrade,
-            context.as_deref_mut(),
-            source_retry_owner.clone(),
-        );
-        // Use a single `Either` future so `pessimistic_lock_impl` embeds only
-        // one copy of `pessimistic_lock_impl_with_retry_owner` instead of three.
+        // The lock's future is built where it is awaited: built first and
+        // then wrapped (the trace scope, an `Either`) it was copied in whole
+        // at each step. The two arms' futures are never live together, so
+        // they share their place in this future.
         let result = match &rpc_details {
             Some(details) => {
                 let trace_context = crate::util::context_with_lock_keys_details(
                     &crate::trace::current_trace_context(),
                     Arc::clone(details),
                 );
-                futures::future::Either::Left(crate::trace::with_trace_context(trace_context, lock))
+                crate::trace::with_trace_context(
+                    trace_context,
+                    self.pessimistic_lock_impl_with_retry_owner(
+                        locks,
+                        need_value,
+                        lock_type,
+                        wait_timeout,
+                        wake_up_mode,
+                        is_shared_lock_upgrade,
+                        context.as_deref_mut(),
+                        source_retry_owner.clone(),
+                    ),
+                )
+                .await
             }
-            None => futures::future::Either::Right(lock),
-        }
-        .await;
+            None => {
+                self.pessimistic_lock_impl_with_retry_owner(
+                    locks,
+                    need_value,
+                    lock_type,
+                    wait_timeout,
+                    wake_up_mode,
+                    is_shared_lock_upgrade,
+                    context.as_deref_mut(),
+                    source_retry_owner.clone(),
+                )
+                .await
+            }
+        };
         let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
             return result;
         };
@@ -6486,7 +6641,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
         let for_update_ts = match context.as_deref() {
             Some(context) => Timestamp::from_version(context.for_update_ts),
-            None => self.store_timestamp().await?,
+            // Cold (TiDB passes a lock context): behind a box, off the
+            // lock call's future.
+            None => Box::pin(self.store_timestamp()).await?,
         };
         let requested_wait_timeout = match context.as_deref_mut() {
             Some(context) => context.lock_wait_time(),
@@ -6569,17 +6726,21 @@ impl<PdC: PdClient> Transaction<PdC> {
         // region resolution up front (hitting RegionCache in-memory when warm)
         // so a pre-send PD error never sets `region_num = 1`, `primary_key`, or
         // dispatches a spurious `PessimisticRollback` RPC.
+        // The region it finds is the one the lock's first send goes to
+        // (client-go `handleSingleBatch` sends the batch `groupMutations`
+        // located), so it is looked up once.
+        let mut located = None;
         let primary_batch = if request.mutations.len() <= 1 {
             if let Some(first) = request.mutations.first() {
-                self.rpc
-                    .region_for_key(&Key::from(first.key.clone()))
-                    .await?;
+                let key: &Key = (&first.key).into();
+                located = Some(self.rpc.region_for_key(key).await?);
             }
-            if let Some(details) =
-                crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
-            {
-                details.lock().unwrap().region_num = request.mutations.len() as i32;
-            }
+            let region_num = request.mutations.len() as i32;
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    details.lock().unwrap().region_num = region_num;
+                }
+            });
             None
         } else {
             // Locate first so the batch containing the primary can complete before
@@ -6591,16 +6752,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .collect::<Result<Vec<_>>>()?;
             // client-go `doActionOnGroupMutations`: a pessimistic lock sets
             // `Stats.RegionNum` to the number of region groups.
-            if let Some(details) =
-                crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context())
-            {
-                let mut regions = located_shards
-                    .iter()
-                    .map(|(_, region)| region.id())
-                    .collect::<Vec<_>>();
-                regions.dedup();
-                details.lock().unwrap().region_num = regions.len() as i32;
-            }
+            crate::trace::with_active_trace_context(|context| {
+                if let Some(details) = crate::util::lock_keys_details_from_context(context) {
+                    let mut regions = located_shards
+                        .iter()
+                        .map(|(_, region)| region.id())
+                        .collect::<Vec<_>>();
+                    regions.dedup();
+                    details.lock().unwrap().region_num = regions.len() as i32;
+                }
+            });
             (located_shards.len() > 1)
                 .then(|| {
                     located_shards.iter().find_map(|((mutations, _), _)| {
@@ -6624,7 +6785,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                 primary_request.mutations = primary_mutations.clone();
                 match self
                     .execute_pessimistic_lock_request(
-                        primary_request,
+                        &mut primary_request,
+                        None,
                         timing.clone(),
                         lock_resource_group_tag.clone(),
                         lock_resource_group_tagger.clone(),
@@ -6645,7 +6807,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                             .retain(|mutation| !primary_keys.contains(&mutation.key));
                         match self
                             .execute_pessimistic_lock_request(
-                                secondary_request,
+                                &mut secondary_request,
+                                None,
                                 timing,
                                 lock_resource_group_tag.clone(),
                                 lock_resource_group_tagger.clone(),
@@ -6684,7 +6847,8 @@ impl<PdC: PdClient> Transaction<PdC> {
             .await
         } else {
             self.execute_pessimistic_lock_request(
-                request,
+                &mut request,
+                located,
                 timing,
                 lock_resource_group_tag,
                 lock_resource_group_tagger,
@@ -6769,13 +6933,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             let definitive_single_key_failure = locks.len() == 1
                 && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
             if !is_shared_lock_upgrade && !definitive_single_key_failure {
-                if let Err(rollback_error) = self
-                    .pessimistic_lock_rollback(
-                        locks.iter().map(|(key, _)| key.clone()),
-                        self.timestamp.clone(),
-                        for_update_ts.clone(),
-                    )
-                    .await
+                // The failure path's rollback: behind a box, off the lock
+                // call's future.
+                if let Err(rollback_error) = Box::pin(self.pessimistic_lock_rollback(
+                    locks.iter().map(|(key, _)| key.clone()),
+                    self.timestamp.clone(),
+                    for_update_ts.clone(),
+                ))
+                .await
                 {
                     log::warn!(error:% = rollback_error; "[kv] pessimisticRollback failed.");
                 }
@@ -7106,7 +7271,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         let control_for_task = heartbeat_control.clone();
         let status_for_task = status.clone();
         let start_ts_for_log = start_ts.version();
-        let join_handle = tokio::spawn(crate::async_util::with_background_rpc_context(
+        // client-go `go tm.keepAlive(c, ...)`: a goroutine of the embedder,
+        // stopped through its abort handle. As a tokio task it woke a thread
+        // of the background runtime when every pessimistic transaction
+        // started it and again when the commit stopped it (2 of a sysbench
+        // write transaction's voluntary context switches).
+        let (abort_handle, registration) = futures::future::AbortHandle::new_pair();
+        let keep_alive = crate::async_util::with_background_rpc_context(
             crate::async_util::Cancellation::default(),
             async move {
                 if let Some(pre) = lifecycle_hooks.pre {
@@ -7115,7 +7286,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
                 let mut consecutive_failures = 0_u32;
                 loop {
-                    tokio::time::sleep(heartbeat_interval).await;
+                    crate::go::transport::sleep(heartbeat_interval).await;
                     if control_for_task.current_generation() != generation {
                         break;
                     }
@@ -7225,8 +7396,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
                 control_for_task.clear_if_generation(generation);
             },
-        ));
-        heartbeat_control.register(generation, join_handle.abort_handle());
+        );
+        crate::go::go_detached(async move {
+            let _ = futures::future::Abortable::new(keep_alive, registration).await;
+        });
+        heartbeat_control.register(generation, abort_handle);
         if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
             heartbeat_control.cancel();
         }
@@ -7740,7 +7914,7 @@ pub struct TransactionOptions {
     /// Priority carried by read and write request contexts.
     priority: Priority,
     /// Transaction timestamp scope retained by commit timestamp allocation.
-    scope: String,
+    scope: std::borrow::Cow<'static, str>,
     /// Optional caller-supplied start timestamp, matching root `tikv.WithStartTS`.
     start_timestamp: Option<Timestamp>,
     /// Optional pipelined transaction protocol.
@@ -7820,7 +7994,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_optimistic(),
             check_level: CheckLevel::Panic,
             priority: Priority::Normal,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             start_timestamp: None,
             pipelined: PipelinedTxnOptions::default(),
             heartbeat_option: HeartbeatOption::Managed,
@@ -7837,7 +8011,7 @@ impl TransactionOptions {
             retry_options: RetryOptions::default_pessimistic(),
             check_level: CheckLevel::Panic,
             priority: Priority::Normal,
-            scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            scope: std::borrow::Cow::Borrowed(crate::oracle::GLOBAL_TXN_SCOPE),
             start_timestamp: None,
             pipelined: PipelinedTxnOptions::default(),
             heartbeat_option: HeartbeatOption::Managed,
@@ -7902,7 +8076,7 @@ impl TransactionOptions {
 
     #[must_use]
     pub fn scope(mut self, scope: impl Into<String>) -> TransactionOptions {
-        self.scope = scope.into();
+        self.scope = std::borrow::Cow::Owned(scope.into());
         self
     }
 
@@ -8457,7 +8631,11 @@ impl<PdC: PdClient> Committer<PdC> {
     /// A pipelined transaction's one committer detail (client-go keeps the
     /// `InitPipelinedMemDB` detail; `Commit` skips `initKeysAndMutations`).
     fn with_pipelined_commit_detail(mut self) -> Self {
-        self.detail = Arc::clone(&self.pipelined_state.commit_detail);
+        self.detail = Arc::clone(
+            self.pipelined_state
+                .commit_detail
+                .get_or_insert_with(Default::default),
+        );
         self
     }
 
@@ -8511,112 +8689,121 @@ impl<PdC: PdClient> Committer<PdC> {
         });
     }
 
-    async fn commit(self) -> Result<Option<Timestamp>> {
-        self.commit_with_value_discard(|| {}).await
+    fn commit(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send {
+        self.commit_with_value_discard(|| {})
     }
 
-    async fn commit_with_value_discard<F>(mut self, discard_values: F) -> Result<Option<Timestamp>>
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the local the argument moves into); the block captures it once.
+    fn commit_with_value_discard<F>(
+        mut self,
+        discard_values: F,
+    ) -> impl Future<Output = Result<Option<Timestamp>>> + Send
     where
         F: FnOnce() + Send,
     {
-        let mut discard_values = Some(discard_values);
-        let result = self.execute_commit(&mut discard_values).await;
+        async move {
+            let mut discard_values = Some(discard_values);
+            let result = self.execute_commit(&mut discard_values).await;
 
-        if result.is_err() && !self.committed && !self.undetermined {
-            if self.txn_file_chunks.is_empty() {
-                // A failed 1PC prewrite is atomic and leaves no 2PC locks for
-                // optimistic transactions. Pessimistic transactions may still
-                // own their earlier pessimistic locks, which must be released
-                // with PessimisticRollback. Once 1PC has fallen back, its flag
-                // is false and ordinary BatchRollback cleanup applies.
-                let cleanup_prewritten = if self.options.try_one_pc {
-                    matches!(self.options.kind, TransactionKind::Pessimistic(_)).then_some(false)
-                } else {
-                    Some(true)
-                };
-                if let Some(cleanup_prewritten) = cleanup_prewritten {
-                    let mut cleanup = self.clone();
-                    if !cleanup_prewritten && self.options.try_one_pc {
-                        // client-go rolls back every mutation after a failed
-                        // pessimistic 1PC attempt because the response cannot
-                        // identify which pre-existing locks were involved.
-                        cleanup.pessimistic_lock_keys = cleanup
-                            .mutations
-                            .iter()
-                            .map(|mutation| mutation.key.clone())
-                            .collect();
+            if result.is_err() && !self.committed && !self.undetermined {
+                if self.txn_file_chunks.is_empty() {
+                    // A failed 1PC prewrite is atomic and leaves no 2PC locks for
+                    // optimistic transactions. Pessimistic transactions may still
+                    // own their earlier pessimistic locks, which must be released
+                    // with PessimisticRollback. Once 1PC has fallen back, its flag
+                    // is false and ordinary BatchRollback cleanup applies.
+                    let cleanup_prewritten = if self.options.try_one_pc {
+                        matches!(self.options.kind, TransactionKind::Pessimistic(_)).then_some(false)
+                    } else {
+                        Some(true)
+                    };
+                    if let Some(cleanup_prewritten) = cleanup_prewritten {
+                        let mut cleanup = self.clone();
+                        if !cleanup_prewritten && self.options.try_one_pc {
+                            // client-go rolls back every mutation after a failed
+                            // pessimistic 1PC attempt because the response cannot
+                            // identify which pre-existing locks were involved.
+                            cleanup.pessimistic_lock_keys = cleanup
+                                .mutations
+                                .iter()
+                                .map(|mutation| mutation.key.clone())
+                                .collect();
+                        }
+                        cleanup.cleanup_without_wait(cleanup_prewritten);
                     }
-                    cleanup.cleanup_without_wait(cleanup_prewritten);
-                }
-            } else {
-                let chunks = self.txn_file_chunks.clone();
-                let cancellation = self.lock_resolver_context.background_cancellation();
-                // Boxed: the txn-file path is cold, and inline its future is
-                // most of every commit's future.
-                if let Err(error) = Box::pin(crate::async_util::with_background_rpc_context(
-                    cancellation,
-                    self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
-                ))
-                .await
-                {
-                    log::error!(error:% = error; "txn file: rollback on error failed");
+                } else {
+                    let chunks = self.txn_file_chunks.clone();
+                    let cancellation = self.lock_resolver_context.background_cancellation();
+                    // Boxed: the txn-file path is cold, and inline its future is
+                    // most of every commit's future.
+                    if let Err(error) = crate::async_util::box_built(|| {
+                        crate::async_util::with_background_rpc_context(
+                            cancellation,
+                            self.execute_txn_file_action(&chunks, TxnFileAction::Rollback),
+                        )
+                    })
+                    .await
+                    {
+                        log::error!(error:% = error; "txn file: rollback on error failed");
+                    }
                 }
             }
-        }
 
-        let protocol = if self.options.try_one_pc {
-            crate::metrics::TxnCommitProtocol::OnePc
-        } else if self.options.async_commit {
-            crate::metrics::TxnCommitProtocol::AsyncCommit
-        } else {
-            crate::metrics::TxnCommitProtocol::TwoPc
-        };
-        let metric_succeeded = match protocol {
-            crate::metrics::TxnCommitProtocol::OnePc
-            | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
-            crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
-        };
-        crate::metrics::record_txn_commit(protocol, metric_succeeded);
-
-        if let Some(binlog) = &self.settings.binlog {
-            if self.binlog_skipped {
-                binlog.skip();
-            } else {
-                let commit_timestamp = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|timestamp| timestamp.as_ref())
-                    .map_or(0, |timestamp| timestamp.version() as i64);
-                binlog
-                    .commit(crate::async_util::Cancellation::default(), commit_timestamp)
-                    .await;
-            }
-        }
-
-        if let Some(callback) = &self.settings.commit_callback {
-            let commit_mode = if self.options.try_one_pc {
-                "1pc"
+            let protocol = if self.options.try_one_pc {
+                crate::metrics::TxnCommitProtocol::OnePc
             } else if self.options.async_commit {
-                "async_commit"
+                crate::metrics::TxnCommitProtocol::AsyncCommit
             } else {
-                "2pc"
+                crate::metrics::TxnCommitProtocol::TwoPc
             };
-            let error = result.as_ref().err().map(ToString::to_string);
-            let info = TxnInfo {
-                txn_scope: self.settings.scope.clone(),
-                start_ts: self.start_version.version(),
-                commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
-                txn_commit_mode: commit_mode.to_owned(),
-                async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
-                one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
-                err_msg: error.clone().unwrap_or_default(),
-                pipelined: self.settings.pipelined.enable,
-                flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+            let metric_succeeded = match protocol {
+                crate::metrics::TxnCommitProtocol::OnePc
+                | crate::metrics::TxnCommitProtocol::AsyncCommit => result.is_ok(),
+                crate::metrics::TxnCommitProtocol::TwoPc => self.committed || self.undetermined,
             };
-            callback(info.marshal(), error);
-        }
+            crate::metrics::record_txn_commit(protocol, metric_succeeded);
 
-        result
+            if let Some(binlog) = &self.settings.binlog {
+                if self.binlog_skipped {
+                    binlog.skip();
+                } else {
+                    let commit_timestamp = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|timestamp| timestamp.as_ref())
+                        .map_or(0, |timestamp| timestamp.version() as i64);
+                    binlog
+                        .commit(crate::async_util::Cancellation::default(), commit_timestamp)
+                        .await;
+                }
+            }
+
+            if let Some(callback) = &self.settings.commit_callback {
+                let commit_mode = if self.options.try_one_pc {
+                    "1pc"
+                } else if self.options.async_commit {
+                    "async_commit"
+                } else {
+                    "2pc"
+                };
+                let error = result.as_ref().err().map(ToString::to_string);
+                let info = TxnInfo {
+                    txn_scope: self.settings.scope.to_string(),
+                    start_ts: self.start_version.version(),
+                    commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
+                    txn_commit_mode: commit_mode.to_owned(),
+                    async_commit_fallback: self.tried_async_commit && !self.options.async_commit,
+                    one_pc_fallback: self.tried_one_pc && !self.options.try_one_pc,
+                    err_msg: error.clone().unwrap_or_default(),
+                    pipelined: self.settings.pipelined.enable,
+                    flush_wait_ms: self.pipelined_state.flush_wait_duration.as_millis() as i64,
+                };
+                callback(info.marshal(), error);
+            }
+
+            result
+        }
     }
 
     async fn execute_commit<F>(
@@ -8641,25 +8828,27 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.settings.pipelined.enable {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
-            return Box::pin(self.execute_pipelined_commit()).await;
+            return crate::async_util::box_built(|| self.execute_pipelined_commit()).await;
         }
         if self.should_use_txn_file() {
             self.options.async_commit = false;
             self.options.try_one_pc = false;
             // Boxed for the same reason as the txn-file rollback above.
-            return Box::pin(self.execute_txn_file(discard_values)).await;
+            return crate::async_util::box_built(|| self.execute_txn_file(discard_values)).await;
         }
         let stashed_assertion_error: Option<Error> =
             if let Some(assertion) = self.stashed_assertion.clone() {
                 self.options.async_commit = false;
                 self.options.try_one_pc = false;
                 Some(
-                    Box::pin(self.check_schema_on_assertion_failure(
-                        crate::error::AssertionFailedError {
-                            assertion_failed: assertion,
-                        }
-                        .into(),
-                    ))
+                    crate::async_util::box_built(|| {
+                        self.check_schema_on_assertion_failure(
+                            crate::error::AssertionFailedError {
+                                assertion_failed: assertion,
+                            }
+                            .into(),
+                        )
+                    })
                     .await,
                 )
             } else {
@@ -8702,7 +8891,7 @@ impl<PdC: PdClient> Committer<PdC> {
         if self.mutations.len()
             >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
         {
-            Box::pin(self.pre_split_large_transaction_regions()).await;
+            crate::async_util::box_built(|| self.pre_split_large_transaction_regions()).await;
         }
         let prewrite_started = Instant::now();
         let (prewrite_result, binlog_result) = if let Some(binlog) = self.settings.binlog.clone() {
@@ -8735,7 +8924,9 @@ impl<PdC: PdClient> Committer<PdC> {
         let min_commit_ts = match prewrite_result {
             Ok(min_commit_ts) => min_commit_ts,
             Err(error) => {
-                return Err(Box::pin(self.check_schema_on_assertion_failure(error)).await);
+                return Err(
+                    crate::async_util::box_built(|| self.check_schema_on_assertion_failure(error)).await,
+                );
             }
         };
 
@@ -9077,9 +9268,9 @@ impl<PdC: PdClient> Committer<PdC> {
             );
             return Ok(true);
         }
-        self.pipelined_state
-            .min_commit_ts
-            .try_update(now.version(), WriteAccessLevel::Ttl);
+        if let Some(min_commit_ts) = &self.pipelined_state.min_commit_ts {
+            min_commit_ts.try_update(now.version(), WriteAccessLevel::Ttl);
+        }
         let new_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
         log::info!(
             startTS = self.start_version.version(),
@@ -9088,7 +9279,7 @@ impl<PdC: PdClient> Committer<PdC> {
             "send TxnHeartBeat"
         );
         let mut request = new_heart_beat_request(self.start_version.clone(), primary, new_ttl);
-        request.min_commit_ts = self.pipelined_state.min_commit_ts.get();
+        request.min_commit_ts = self.pipelined_state.min_commit_ts();
         self.settings
             .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
         plan_with_keyspace_name(
@@ -9477,7 +9668,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let status = kvrpcpb::TxnStatus {
             start_ts: self.start_version.version(),
             min_commit_ts: include_min_commit_ts
-                .then(|| self.pipelined_state.min_commit_ts.get())
+                .then(|| self.pipelined_state.min_commit_ts())
                 .unwrap_or_default(),
             commit_ts: commit_version,
             rolled_back,
@@ -9682,7 +9873,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .resource_control
             .clone()
             .or_else(|| self.rpc.resource_control())
-            .or_else(crate::resource_control::global_controller)
+            .or_else(|| crate::resource_control::global_controller().map(|handle| (*handle).clone()))
         else {
             return Ok(None);
         };
@@ -10917,72 +11108,9 @@ impl<PdC: PdClient> Committer<PdC> {
             }
             None => rpc_interceptor,
         };
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let mut plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            rpc_interceptor,
-            self.resource_group_name.as_deref(),
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
-                |request| {
-                    request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect()
-                },
-                move |request| {
-                    apply_transaction_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context_and_pessimistic_region(
-                self.start_version.clone(),
-                self.options.retry_options.lock_backoff.clone(),
-                self.keyspace,
-                self.lock_resolver_context.clone(),
-                None,
-            )
-            .prewrite_lock_conflict(
-                self.start_version.version(),
-                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
-                matches!(self.options.kind, TransactionKind::Optimistic),
-            );
-        let response_result = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .merge(CollectError)
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .merge(CollectError)
-                    .extract_error()
-                    .plan()
-                    .execute_once(),
-            )
-            .await
-        };
+        let response_result = self
+            .prewrite_send(request, rpc_interceptor, source_retry_owner)
+            .await;
         let response = match response_result {
             Ok(response) => response,
             Err(error) => {
@@ -11040,6 +11168,85 @@ impl<PdC: PdClient> Committer<PdC> {
             .options
             .async_commit
             .then(|| Timestamp::from_version(self.min_commit_ts.get())))
+    }
+
+    /// The prewrite's request plan and its first execution, built in a
+    /// frame of their own: each plan-builder step moved the whole plan by
+    /// value, and inline those moves were some twenty 1.4-1.9 KB slots of
+    /// the prewrite's poll frame, on the stack under every send it awaits.
+    #[inline(never)]
+    fn prewrite_send(
+        &self,
+        request: kvrpcpb::PrewriteRequest,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> impl Future<Output = Result<Vec<kvrpcpb::PrewriteResponse>>> + Send {
+        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+        let resource_group_tagger = self.settings.resource_group_tagger.clone();
+        let mut plan = plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            rpc_interceptor,
+            self.resource_group_name.as_deref(),
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            request,
+        );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| {
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect()
+                },
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context_and_pessimistic_region(
+                self.start_version.clone(),
+                self.options.retry_options.lock_backoff.clone(),
+                self.keyspace,
+                self.lock_resolver_context.clone(),
+                None,
+            )
+            .prewrite_lock_conflict(
+                self.start_version.version(),
+                self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
+                matches!(self.options.kind, TransactionKind::Optimistic),
+            );
+        if let Some(owner) = source_retry_owner {
+            futures::future::Either::Left(
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            )
+        } else {
+            futures::future::Either::Right(Box::pin(
+                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            ))
+        }
     }
 
     async fn prepare_primary_commit_timestamp(&self) -> Result<Timestamp> {
@@ -11176,6 +11383,29 @@ impl<PdC: PdClient> Committer<PdC> {
         if let Some(existing) = self.rpc_interceptor.clone() {
             rpc_interceptor.link(Arc::new(existing));
         }
+        let result = self
+            .commit_primary_send(req, rpc_interceptor, source_retry_owner)
+            .await;
+        self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
+        if let Err(error) = &result {
+            if has_undetermined_region_error(error) {
+                self.undetermined = true;
+            }
+        }
+        result?;
+
+        Ok(commit_version)
+    }
+
+    /// The primary commit's request plan and its first execution, built in
+    /// a frame of their own (see [`Self::prewrite_send`]).
+    #[inline(never)]
+    fn commit_primary_send(
+        &self,
+        req: kvrpcpb::CommitRequest,
+        rpc_interceptor: RpcInterceptorChain,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> impl Future<Output = Result<Vec<Result<kvrpcpb::CommitResponse>>>> + Send {
         let plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
@@ -11194,34 +11424,25 @@ impl<PdC: PdClient> Committer<PdC> {
             self.keyspace,
             self.lock_resolver_context.clone(),
         );
-        let result = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+        if let Some(owner) = source_retry_owner {
+            futures::future::Either::Left(
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff.clone(),
+                        owner,
+                    )
                     .extract_error()
                     .plan()
                     .execute_once(),
             )
-            .await
-        };
-        self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
-        if let Err(error) = &result {
-            if has_undetermined_region_error(error) {
-                self.undetermined = true;
-            }
+        } else {
+            futures::future::Either::Right(Box::pin(
+                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            ))
         }
-        result?;
-
-        Ok(commit_version)
     }
 
     /// client-go `appendBatchMutationsBySize` over the primary key's region
@@ -11451,7 +11672,9 @@ impl<PdC: PdClient> Committer<PdC> {
         self
     }
 
-    async fn commit_secondary(self, commit_version: Timestamp) -> Result<()> {
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the detached copy) beside the future below, which holds it again.
+    fn commit_secondary(self, commit_version: Timestamp) -> impl Future<Output = Result<()>> + Send {
         // client-go uses store.Ctx() for secondary commits, including async commit.
         let committer = self.detached();
         let cancellation = committer.lock_resolver_context.background_cancellation();
@@ -11462,133 +11685,139 @@ impl<PdC: PdClient> Committer<PdC> {
                 result = committer.commit_secondary_in_background(commit_version) => result,
             }
         })
-        .await
     }
 
-    async fn commit_secondary_in_background(mut self, commit_version: Timestamp) -> Result<()> {
-        // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
-        if self.settings.session_id > 0 && !self.options.async_commit {
-            if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
-                match value.as_string() {
-                    Some("skip") => return Ok(()),
-                    None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
-                    _ => {},
+    /// Not an `async fn`: as one it held the committer twice (its argument
+    /// and the local the argument moves into); the block captures it once.
+    fn commit_secondary_in_background(
+        mut self,
+        commit_version: Timestamp,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
+            if self.settings.session_id > 0 && !self.options.async_commit {
+                if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
+                    match value.as_string() {
+                        Some("skip") => return Ok(()),
+                        None => Box::pin(tokio::time::sleep(Duration::from_secs(2))).await,
+                        _ => {},
+                    }
                 }
             }
-        }
 
-        let start_version = self.start_version.clone();
-        let mutations_len = self.mutations.len();
-        let primary_batch = std::mem::take(&mut self.primary_commit_batch);
-        let primary_only = mutations_len <= primary_batch.len().max(1);
-        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-        let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
-        #[cfg(not(feature = "integration-tests"))]
-        let mutations = self.mutations.into_iter();
+            let start_version = self.start_version.clone();
+            let mutations_len = self.mutations.len();
+            let primary_batch = std::mem::take(&mut self.primary_commit_batch);
+            let primary_only = mutations_len <= primary_batch.len().max(1);
+            let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
+            let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
+            #[cfg(not(feature = "integration-tests"))]
+            let mutations = self.mutations.into_iter();
 
-        #[cfg(feature = "integration-tests")]
-        let mutations = self.mutations.into_iter().take({
-            // Truncate mutation to a new length as `percent/100`.
-            // Return error when truncate to zero.
-            let fp = || -> Result<usize> {
-                #[allow(unused_mut)]
-                let mut new_len = mutations_len;
-                fail_point!("before-commit-secondary", |percent| {
-                    let percent = percent.unwrap().parse::<usize>().unwrap();
-                    new_len = mutations_len * percent / 100;
-                    if new_len == 0 {
-                        Err(Error::StringError(
-                            "failpoint: before-commit-secondary return error".to_owned(),
-                        ))
-                    } else {
-                        Ok(new_len)
-                    }
-                });
-                Ok(new_len)
+            #[cfg(feature = "integration-tests")]
+            let mutations = self.mutations.into_iter().take({
+                // Truncate mutation to a new length as `percent/100`.
+                // Return error when truncate to zero.
+                let fp = || -> Result<usize> {
+                    #[allow(unused_mut)]
+                    let mut new_len = mutations_len;
+                    fail_point!("before-commit-secondary", |percent| {
+                        let percent = percent.unwrap().parse::<usize>().unwrap();
+                        new_len = mutations_len * percent / 100;
+                        if new_len == 0 {
+                            Err(Error::StringError(
+                                "failpoint: before-commit-secondary return error".to_owned(),
+                            ))
+                        } else {
+                            Ok(new_len)
+                        }
+                    });
+                    Ok(new_len)
+                };
+                fp()?
+            });
+
+            let mut req = if self.options.async_commit {
+                let keys = mutations.map(|m| m.key.into());
+                new_commit_request(keys, start_version.clone(), commit_version)
+            } else if primary_only {
+                return Ok(());
+            } else {
+                let keys = mutations
+                    .map(|m| Key::from(m.key))
+                    // client-go commits the batches after the primary's; the
+                    // primary batch is in key order (`primary_commit_batch`).
+                    .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
+                new_commit_request(keys, start_version.clone(), commit_version)
             };
-            fp()?
-        });
-
-        let mut req = if self.options.async_commit {
-            let keys = mutations.map(|m| m.key.into());
-            new_commit_request(keys, start_version.clone(), commit_version)
-        } else if primary_only {
-            return Ok(());
-        } else {
-            let keys = mutations
-                .map(|m| Key::from(m.key))
-                // client-go commits the batches after the primary's; the
-                // primary batch is in key order (`primary_commit_batch`).
-                .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
-            new_commit_request(keys, start_version.clone(), commit_version)
-        };
-        req.primary_key = primary_key.clone().into();
-        req.use_async_commit = self.options.async_commit;
-        req.commit_role = if req
-            .keys
-            .iter()
-            .any(|key| key == <&[u8]>::from(&primary_key))
-        {
-            kvrpcpb::CommitRole::Primary
-        } else {
-            kvrpcpb::CommitRole::Secondary
-        } as i32;
-        self.settings
-            .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let lock_resolver_context = self.lock_resolver_context;
-        let mut plan = plan_with_keyspace_name(
-            self.rpc,
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor,
-            self.resource_group_name.as_deref(),
-            self.resource_control,
-            self.ru_details,
-            ReplicaReadConfig::default(),
-            req,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
-                |request| request.keys.clone(),
-                move |request| {
-                    apply_transaction_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context(
-                start_version,
-                self.options.retry_options.lock_backoff,
+            req.primary_key = primary_key.clone().into();
+            req.use_async_commit = self.options.async_commit;
+            req.commit_role = if req
+                .keys
+                .iter()
+                .any(|key| key == <&[u8]>::from(&primary_key))
+            {
+                kvrpcpb::CommitRole::Primary
+            } else {
+                kvrpcpb::CommitRole::Secondary
+            } as i32;
+            self.settings
+                .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
+            let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+            let resource_group_tagger = self.settings.resource_group_tagger.clone();
+            let lock_resolver_context = self.lock_resolver_context;
+            let mut plan = plan_with_keyspace_name(
+                self.rpc,
                 self.keyspace,
-                lock_resolver_context,
+                self.keyspace_name.as_deref(),
+                self.rpc_interceptor,
+                self.resource_group_name.as_deref(),
+                self.resource_control,
+                self.ru_details,
+                ReplicaReadConfig::default(),
+                req,
             );
-        if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff,
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await?;
-        } else {
-            Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff)
+            if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+                plan = plan.decorate_shard_request(
+                    |request| request.keys.clone(),
+                    move |request| {
+                        apply_transaction_resource_group_tagger(
+                            request,
+                            has_static_resource_group_tag,
+                            resource_group_tagger.as_ref(),
+                        );
+                    },
+                );
+            }
+            let plan = plan
+                .priority(self.options.priority)
+                .resolve_lock_with_context(
+                    start_version,
+                    self.options.retry_options.lock_backoff,
+                    self.keyspace,
+                    lock_resolver_context,
+                );
+            if let Some(owner) = source_retry_owner {
+                plan.source_retry_owner(Arc::clone(&owner))
+                    .retry_multi_region_with_source_retry_owner(
+                        self.options.retry_options.region_backoff,
+                        owner,
+                    )
                     .extract_error()
                     .plan()
-                    .execute_once(),
-            )
-            .await?;
+                    .execute_once()
+                    .await?;
+            } else {
+                Box::pin(
+                    plan.retry_multi_region(self.options.retry_options.region_backoff)
+                        .extract_error()
+                        .plan()
+                        .execute_once(),
+                )
+                .await?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     async fn execute_cleanup_request(
@@ -12978,6 +13207,69 @@ mod tests {
         assert_eq!(fallback.prewrite().await.unwrap(), None);
         assert!(!fallback.options.try_one_pc);
         assert!(!fallback.options.async_commit);
+    }
+
+    #[tokio::test]
+    async fn source_single_batch_one_pc_preserves_try_one_pc_across_repeated_region_retries() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::<(bool, u64)>::new()));
+        let captured_attempts = Arc::clone(&attempts);
+        let captured_observed = Arc::clone(&observed);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request
+                    .downcast_ref::<kvrpcpb::PrewriteRequest>()
+                    .expect("1PC retry test only sends prewrite requests");
+                let attempt = captured_attempts.fetch_add(1, Ordering::SeqCst);
+                captured_observed
+                    .lock()
+                    .unwrap()
+                    .push((request.try_one_pc, request.txn_size));
+                if attempt < 2 {
+                    return Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        region_error: Some(Box::new(crate::proto::errorpb::Error {
+                            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch::default()),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if request.try_one_pc {
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        one_pc_commit_ts: 42,
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                } else {
+                    // Simulates TiKV executing async commit when try_one_pc was
+                    // erroneously cleared on the second single-region retry.
+                    Ok(Box::new(kvrpcpb::PrewriteResponse {
+                        min_commit_ts: 9,
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                }
+            },
+        )));
+        let options = TransactionOptions::new_optimistic()
+            .use_async_commit()
+            .try_one_pc();
+        let mut committer = source_test_committer(
+            rpc,
+            Some(Key::from(b"k1".to_vec())),
+            vec![
+                source_test_mutation("k1", kvrpcpb::Op::Put),
+                source_test_mutation("k2", kvrpcpb::Op::Put),
+            ],
+            options,
+            CommitSettings::default(),
+        );
+        assert_eq!(
+            committer.prewrite().await.unwrap(),
+            Some(Timestamp::from_version(42))
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(true, 2), (true, u64::MAX), (true, u64::MAX)]
+        );
     }
 
     #[tokio::test]
@@ -19359,6 +19651,46 @@ mod tests {
         assert!(txn.get("key".to_owned()).await.is_err());
         assert_eq!(*events.lock().unwrap(), ["request"]);
         txn.set_status(TransactionStatus::Rolledback);
+    }
+
+    /// A send's handle to the process-wide controller is its thread's own
+    /// (no shared reference count), and a publication replaces it at once.
+    #[test]
+    fn global_resource_controller_handle_follows_each_publication() {
+        let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
+        disable_resource_control();
+        unset_resource_control_interceptor();
+        let address = |handle: &crate::ResourceGroupControllerHandle| Arc::as_ptr(handle) as *const ();
+        let first: crate::ResourceGroupControllerHandle = Arc::new(RecordingResourceController {
+            events: Arc::new(Mutex::new(Vec::new())),
+        });
+        set_resource_control_interceptor(Arc::clone(&first));
+        assert!(crate::resource_control::global_controller().is_none());
+
+        enable_resource_control();
+        let seen = crate::resource_control::global_controller().unwrap();
+        let again = crate::resource_control::global_controller().unwrap();
+        assert!(Arc::ptr_eq(&seen, &again), "a thread reuses its own handle");
+        assert_eq!(address(&*seen), address(&first));
+
+        let second: crate::ResourceGroupControllerHandle = Arc::new(RecordingResourceController {
+            events: Arc::new(Mutex::new(Vec::new())),
+        });
+        set_resource_control_interceptor(Arc::clone(&second));
+        assert_eq!(
+            address(&*crate::resource_control::global_controller().unwrap()),
+            address(&second)
+        );
+        let other_thread = std::thread::spawn(|| {
+            crate::resource_control::global_controller().map(|handle| Arc::as_ptr(&*handle) as *const () as usize)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other_thread, Some(address(&second) as usize));
+
+        disable_resource_control();
+        assert!(crate::resource_control::global_controller().is_none());
+        unset_resource_control_interceptor();
     }
 
     #[tokio::test]

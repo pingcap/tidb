@@ -15,6 +15,8 @@
 //! The client-rust transaction engine must work over TiDB's actual embedded
 //! transport, not only client-rust's separate mocktikv implementation.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 use std::sync::{

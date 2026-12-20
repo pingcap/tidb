@@ -379,8 +379,7 @@ impl<'sql> Parser<'sql> {
                 Ok(Expr::ParamMarker {
                     offset,
                     order: self.next_param_marker_position(),
-                    in_execute: false,
-                    value: None,
+                    state: tidb_ast::ParamSlot::default(),
                     projection_offset: 0,
                 })
             }

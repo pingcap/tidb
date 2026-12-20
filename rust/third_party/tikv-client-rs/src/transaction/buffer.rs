@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::kv::{BatchGetter, FlagsOp, GetOption, Getter, KeyFlags};
 use crate::proto::kvrpcpb;
-use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
+use crate::request::{EncodeKeyspace, KeyMode, Keyspace};
 use crate::BoundRange;
 use crate::Key;
 use crate::KvPair;
@@ -388,9 +388,19 @@ impl Buffer {
         self.primary_key = None;
     }
 
-    fn logical_key(&self, key: &Key) -> Vec<u8> {
-        let key = key.clone().truncate_keyspace(self.keyspace);
-        <&[u8]>::from(&key).to_vec()
+    /// The MemDB's key for the physical `key`: its bytes after the keyspace
+    /// prefix, borrowed (client-go's MemDB is keyed by the same bytes it is
+    /// handed; copying the key twice per lookup was an allocation and a free
+    /// per flag read or buffered write).
+    fn logical_key<'k>(&self, key: &'k Key) -> &'k [u8] {
+        let bytes: &[u8] = key.into();
+        match self.keyspace {
+            Keyspace::Enable { .. } => {
+                assert!(bytes.len() >= crate::request::KEYSPACE_PREFIX_LEN);
+                &bytes[crate::request::KEYSPACE_PREFIX_LEN..]
+            }
+            _ => bytes,
+        }
     }
 
     fn physical_key(&self, key: &[u8]) -> Key {
@@ -457,11 +467,11 @@ impl Buffer {
     ) {
         let keys = keys
             .into_iter()
-            .map(|key| self.logical_key(&key))
+            .map(|key| self.logical_key(&key).to_vec())
             .collect::<Vec<_>>();
         let values = values
             .iter()
-            .map(|(key, value)| (self.logical_key(key), value.clone()))
+            .map(|(key, value)| (self.logical_key(key).to_vec(), value.clone()))
             .collect::<BTreeMap<_, _>>();
         self.memdb.cache_managed_batch_get(keys, &values);
     }
@@ -522,7 +532,7 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
-        scan_memdb_and_fetch(&self.memdb, self.keyspace, range, limit, reverse, f).await
+        scan_memdb_and_fetch(Some(&self.memdb), self.keyspace, range, limit, reverse, f).await
     }
 
     /// Lock the given key if necessary.
@@ -868,9 +878,10 @@ enum MutationValue {
 
 /// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
 /// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
-/// fetches, asked for as many more pairs as the MemDB deleted.
+/// fetches, asked for as many more pairs as the MemDB deleted. A reader with
+/// no MemDB (`None`) sees what `f` fetches alone.
 pub(crate) async fn scan_memdb_and_fetch<F, Fut>(
-    memdb: &MemDb,
+    memdb: Option<&MemDb>,
     keyspace: Keyspace,
     range: BoundRange,
     limit: u32,
@@ -881,7 +892,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_managed_pipelined() {
+    if memdb.is_some_and(MemDb::is_managed_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));
@@ -890,17 +901,19 @@ where
     // fetch. The owned ART iterator includes tombstones and direct writes
     // made through Transaction::get_mem_buffer().
     let mut local_mutations = Vec::new();
-    let mut iterator = memdb.iter_with_flags(None, None);
-    while iterator.valid() {
-        if iterator.has_value() {
-            let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
-            if key_in_range(&key, &range) {
-                local_mutations.push((key, iterator.value().to_vec()));
+    if let Some(memdb) = memdb {
+        let mut iterator = memdb.iter_with_flags(None, None);
+        while iterator.valid() {
+            if iterator.has_value() {
+                let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+                if key_in_range(&key, &range) {
+                    local_mutations.push((key, iterator.value().to_vec()));
+                }
             }
+            iterator
+                .next()
+                .expect("owned MemDB iterator advances deterministically");
         }
-        iterator
-            .next()
-            .expect("owned MemDB iterator advances deterministically");
     }
 
     // fetch from TiKV

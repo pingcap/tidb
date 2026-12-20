@@ -1590,6 +1590,13 @@ fn new_partial_aggregate_with_mode(
     new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiKv, is_mpp, blacklist, report)
 }
 
+/// Go `containsMaxMinCountAgg` (`base_physical_agg.go:525`).
+fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
+    agg_funcs
+        .iter()
+        .any(|agg_func| tidb_expression_aggregation::is_max_min_count(agg_func.name()))
+}
+
 fn new_partial_aggregate_for_store(
     ctx: &impl Columns,
     alloc: &ColumnIdAllocator,
@@ -1621,10 +1628,14 @@ fn new_partial_aggregate_for_store(
             ))
         }
     };
-    let is_tiflash = store == tidb_kv::store_type::StoreType::TiFlash;
     // Check if this aggregation can push down.
     let can_push = check_agg_can_push_cop(agg_funcs, group_by_items, store, blacklist, report);
     if !can_push {
+        return Ok((None, plan));
+    }
+    // max_count/min_count currently support only one-stage execution on TiFlash.
+    // Do not split them into partial/final here.
+    if store == tidb_kv::store_type::StoreType::TiFlash && contains_max_min_count_agg(agg_funcs) {
         return Ok((None, plan));
     }
     let no_schema = Schema::default();
@@ -1852,6 +1863,32 @@ mod tests {
         assert_eq!(names_below, [names::COUNT, names::SUM]);
         assert_eq!(split.final_agg.agg_funcs[0].name(), names::AVG);
         assert_eq!(split.final_agg.agg_funcs[0].base.args.len(), 2);
+    }
+
+    /// Go `NewPartialAggregate`: TiFlash runs max_count/min_count in one
+    /// stage, so the MPP split leaves the aggregate whole; max still splits.
+    #[test]
+    fn tiflash_keeps_max_min_count_in_one_stage() {
+        let input = bigint_col(1);
+        for (name, splits) in [(names::MAX, true), (names::MAX_COUNT, false), (names::MIN_COUNT, false)] {
+            let descriptor = agg(name, &input, false);
+            let output = Column::new(20, descriptor.base.ret_type.clone());
+            let plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
+            let column_ids = ColumnIdAllocator::new();
+            column_ids.alloc();
+            let mut base = crate::BasePhysicalPlan::new(&plan_ids, "HashAgg", 0);
+            base.base.set_schema(Some(Schema::new(vec![output])));
+            let plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
+                base,
+                agg_funcs: vec![descriptor],
+                group_by_items: Vec::new(),
+                ..Default::default()
+            }));
+            let (partial, _) =
+                new_partial_aggregate_mpp(&ctx(), &column_ids, plan, &plan_ids, &Default::default(), &|_| {})
+                    .expect("split");
+            assert_eq!(partial.is_some(), splits, "{name}");
+        }
     }
 
     #[test]

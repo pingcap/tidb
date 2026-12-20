@@ -17,29 +17,39 @@ const SAMPLE_COMPRESSED_FILE_SIZE: usize = 4 * 1024;
 /// Go `RawFile`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RawFile {
+    /// Go `Path`.
     pub path: String,
+    /// Go `Size`.
     pub size: i64,
 }
 
 /// Go `ExtendColumnData`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtendColumnData {
+    /// Go `Columns`.
     pub columns: Vec<String>,
+    /// Go `Values`.
     pub values: Vec<String>,
 }
 
 /// Go `SourceFileMeta`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceFileMeta {
+    /// Go `Path`.
     pub path: String,
+    /// Go `Type`.
     pub r#type: SourceType,
+    /// Go `Compression`.
     pub compression: Compression,
+    /// Go `SortKey`.
     pub sort_key: String,
     /// Go `FileSize`: the size on storage.
     pub file_size: i64,
+    /// Go `ExtendData`: WARNING: variables below are not persistent
     pub extend_data: ExtendColumnData,
     /// Go `RealSize`: the estimated decompressed size.
     pub real_size: i64,
+    /// Go `Rows`.
     pub rows: i64,
     /// Go `ParquetMeta`, the JSON a parquet reader is reopened with.
     pub parquet_meta: crate::ParquetFileMeta,
@@ -48,26 +58,38 @@ pub struct SourceFileMeta {
 /// Go `filter.Table`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilterTable {
+    /// Go `Schema`: the name of the schema (database) containing this table.
     pub schema: String,
+    /// Go `Name`: the table's name.
     pub name: String,
 }
 
 /// Go `FileInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileInfo {
+    /// Go `TableName`.
     pub table_name: FilterTable,
+    /// Go `FileMeta`.
     pub file_meta: SourceFileMeta,
 }
 
 /// Go `MDTableMeta`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MDTableMeta {
+    /// Go `DB`.
     pub db: String,
+    /// Go `Name`.
     pub name: String,
+    /// Go `SchemaFile`.
     pub schema_file: FileInfo,
+    /// Go `DataFiles`.
     pub data_files: Vec<FileInfo>,
+    /// Go `TotalSize`.
     pub total_size: i64,
+    /// Go `IndexRatio`.
     pub index_ratio: f64,
+    /// Go `IsRowOrdered`: default to true, and if we do precheck, this var is updated using data
+    /// sampling result, so it's not accurate.
     pub is_row_ordered: bool,
 }
 

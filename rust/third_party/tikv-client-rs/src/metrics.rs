@@ -16,7 +16,7 @@ use prometheus::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 mod shortcuts;
 pub use shortcuts::{ShortcutKind, ShortcutSpec, CLIENT_GO_SHORTCUT_SPECS};
@@ -321,7 +321,20 @@ impl Default for SummaryValue {
 }
 
 impl SummaryValue {
+    /// The shard of the CPU the caller runs on: two threads on one CPU never
+    /// update at once, so a shard's lines stay in that core's cache. A
+    /// per-thread shard (by creation order) put several of the process's
+    /// hundreds of observing threads on each of the 32 shards, and their
+    /// updates moved the shared lines between cores.
     fn shard_index() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `sched_getcpu` has no preconditions.
+            let cpu = unsafe { libc::sched_getcpu() };
+            if cpu >= 0 {
+                return cpu as usize & 31;
+            }
+        }
         thread_local! {
             static SHARD: usize = {
                 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -536,19 +549,49 @@ impl SummaryObserver {
 struct HistogramShard {
     count: std::sync::atomic::AtomicU64,
     sum_bits: std::sync::atomic::AtomicU64,
-    buckets: Box<[std::sync::atomic::AtomicU64]>,
+    buckets: ShardBuckets,
+}
+
+/// Eight bucket counters on a cache line of their own.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct BucketLine([std::sync::atomic::AtomicU64; 8]);
+
+/// One shard's bucket counters, in whole cache lines: a shard's counters
+/// never share a line with another shard's (or with another allocation),
+/// so threads that observe into their own shards do not contend. A plain
+/// `Box<[AtomicU64]>` of, say, 20 counters (160 bytes) sits in a 160-byte
+/// allocator class whose slots straddle cache lines.
+#[derive(Debug)]
+struct ShardBuckets {
+    lines: Box<[BucketLine]>,
+    len: usize,
+}
+
+impl ShardBuckets {
+    fn new(len: usize) -> Self {
+        Self { lines: (0..len.div_ceil(8)).map(|_| BucketLine::default()).collect(), len }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        &self.lines[index / 8].0[index % 8]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
+        self.lines.iter().flat_map(|line| line.0.iter()).take(self.len)
+    }
 }
 
 impl HistogramShard {
     fn new(bucket_count: usize) -> Self {
-        let mut buckets = Vec::with_capacity(bucket_count);
-        for _ in 0..bucket_count {
-            buckets.push(std::sync::atomic::AtomicU64::new(0));
-        }
         Self {
             count: std::sync::atomic::AtomicU64::new(0),
             sum_bits: std::sync::atomic::AtomicU64::new(0),
-            buckets: buckets.into_boxed_slice(),
+            buckets: ShardBuckets::new(bucket_count),
         }
     }
 }
@@ -574,7 +617,7 @@ impl ShardedHistogramValue {
         if !value.is_nan() {
             let idx = self.upper_bounds.partition_point(|&bound| value > bound);
             if idx < shard.buckets.len() {
-                shard.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                shard.buckets.get(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
@@ -1300,8 +1343,10 @@ static GLOBAL_CLIENT_GO_METRICS_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 lazy_static::lazy_static! {
-    static ref GLOBAL_CLIENT_GO_METRICS: RwLock<Arc<ClientGoMetrics>> =
-        RwLock::new(Arc::new(ClientGoMetrics::default()));
+    /// Loaded by every request's metric updates: a load writes only the
+    /// loading thread's slot, not a lock or count every core shares.
+    static ref GLOBAL_CLIENT_GO_METRICS: arc_swap::ArcSwap<ClientGoMetrics> =
+        arc_swap::ArcSwap::from_pointee(ClientGoMetrics::default());
 }
 
 pub(crate) fn global_metrics_generation() -> u64 {
@@ -1309,11 +1354,8 @@ pub(crate) fn global_metrics_generation() -> u64 {
 }
 
 /// Returns the process-wide metrics initialization used by client operations.
-pub fn global_metrics() -> Arc<ClientGoMetrics> {
-    GLOBAL_CLIENT_GO_METRICS
-        .read()
-        .expect("global client-go metrics lock poisoned")
-        .clone()
+pub fn global_metrics() -> arc_swap::Guard<Arc<ClientGoMetrics>> {
+    GLOBAL_CLIENT_GO_METRICS.load()
 }
 
 /// Reinitializes process-wide metrics with a namespace and subsystem.
@@ -1331,10 +1373,7 @@ pub fn init_metrics_with_const_labels(
     const_labels: HashMap<String, String>,
 ) -> prometheus::Result<()> {
     let metrics = Arc::new(ClientGoMetrics::new(namespace, subsystem, const_labels)?);
-    let mut guard = GLOBAL_CLIENT_GO_METRICS
-        .write()
-        .expect("global client-go metrics lock poisoned");
-    *guard = metrics;
+    GLOBAL_CLIENT_GO_METRICS.store(metrics);
     GLOBAL_CLIENT_GO_METRICS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }
@@ -1477,7 +1516,7 @@ impl MetricVecHandle {
                     metric
                         .get_label()
                         .iter()
-                        .any(|pair| pair.get_name() == *name && pair.get_value() == *value)
+                        .any(|pair| pair.name() == *name && pair.value() == *value)
                 }) {
                     let values = self
                         .spec
@@ -1487,8 +1526,8 @@ impl MetricVecHandle {
                             metric
                                 .get_label()
                                 .iter()
-                                .find(|pair| pair.get_name() == *name)
-                                .map(|pair| pair.get_value().to_owned())
+                                .find(|pair| pair.name() == *name)
+                                .map(|pair| pair.value().to_owned())
                         })
                         .collect::<Option<Vec<_>>>();
                     if let Some(values) = values {
@@ -1530,8 +1569,8 @@ pub fn find_next_stale_store_id(
             let Some(store_id) = metric
                 .get_label()
                 .iter()
-                .find(|pair| pair.get_name() == labels::STORE)
-                .and_then(|pair| pair.get_value().parse::<u64>().ok())
+                .find(|pair| pair.name() == labels::STORE)
+                .and_then(|pair| pair.value().parse::<u64>().ok())
             else {
                 continue;
             };
@@ -1545,6 +1584,30 @@ pub fn find_next_stale_store_id(
 
 #[cfg(test)]
 mod tests {
+    /// A shard's bucket counters start a cache line and fill whole lines, so
+    /// no two shards (threads) write the same line, whatever the bucket count.
+    #[test]
+    fn histogram_shards_never_share_a_cache_line() {
+        for buckets in [1, 7, 8, 9, 20, 29] {
+            let value = ShardedHistogramValue::new(&(0..buckets).map(|bound| bound as f64).collect::<Vec<_>>());
+            let mut lines = std::collections::HashSet::new();
+            for shard in value.shards.iter() {
+                let first = shard.buckets.get(0) as *const _ as usize;
+                assert_eq!(first % 64, 0, "{buckets} buckets: a shard's counters start a line");
+                for index in 0..shard.buckets.len() {
+                    let line = shard.buckets.get(index) as *const _ as usize / 64;
+                    lines.insert((line, std::ptr::addr_of!(*shard) as usize));
+                }
+            }
+            let mut owners = std::collections::HashMap::new();
+            for (line, shard) in lines {
+                assert_eq!(*owners.entry(line).or_insert(shard), shard, "{buckets} buckets: a line holds two shards' counters");
+            }
+            value.observe(0.5);
+            assert_eq!(value.sample_count(), 1);
+        }
+    }
+
     use super::*;
 
     fn child_values(labels: &[&str], store_id: &str) -> Vec<String> {
@@ -1717,7 +1780,7 @@ mod tests {
             let name = expected_name(spec, "custom", "client");
             let family = families
                 .iter()
-                .find(|family| family.get_name() == name)
+                .find(|family| family.name() == name)
                 .unwrap_or_else(|| panic!("missing family {name} for {}", spec.source_name));
             assert_eq!(family.get_help(), spec.help, "{}", spec.source_name);
             assert_eq!(
@@ -1731,7 +1794,7 @@ mod tests {
                 let label_names: HashSet<_> = metric
                     .get_label()
                     .iter()
-                    .map(|pair| pair.get_name())
+                    .map(|pair| pair.name())
                     .collect();
                 assert!(label_names.contains("cluster"), "{}", spec.source_name);
                 for label in spec.labels {
@@ -1936,12 +1999,12 @@ mod tests {
         let family = registry
             .gather()
             .into_iter()
-            .find(|family| family.get_name() == "probe_client_txn_write_conflict_counter")
+            .find(|family| family.name() == "probe_client_txn_write_conflict_counter")
             .unwrap();
         assert!(family.get_metric()[0]
             .get_label()
             .iter()
-            .any(|pair| pair.get_name() == "cluster" && pair.get_value() == "first"));
+            .any(|pair| pair.name() == "cluster" && pair.value() == "first"));
         register_metrics();
         assert!(matches!(
             try_register_metrics(),
@@ -1979,7 +2042,7 @@ mod tests {
             .iter()
             .flat_map(|family| family.get_metric())
             .flat_map(|metric| metric.get_label())
-            .any(|pair| pair.get_name() == labels::STORE && pair.get_value() == "9"));
+            .any(|pair| pair.name() == labels::STORE && pair.value() == "9"));
         assert_eq!(
             first
                 .counter_vec("TiKVRegionErrorCounter")

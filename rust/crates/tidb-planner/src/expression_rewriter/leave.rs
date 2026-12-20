@@ -74,11 +74,6 @@ fn literal_text(expr: &Expr, resolver: &impl ColumnResolver) -> Result<String, E
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 in a temporal literal"))
 }
 
-#[cfg(test)]
-pub(crate) fn builtin_cast_result_type(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
-    cast_target(cast_type)
-}
-
 /// A string literal constant, used where Go's builder supplies a default
 /// argument (`TRIM`'s implicit space).
 /// A SQL character-string literal.
@@ -1272,19 +1267,22 @@ fn rewrite_leaf_literal(
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
     match expr {
-        Expr::ParamMarker {
-            order,
-            in_execute,
-            value,
-            ..
-        } => {
+        Expr::ParamMarker { order, state, .. } => {
             // Go ParamMarkerExpression reads the marker's current Datum at
             // construction; runtime Constant evaluation reads this execution's
             // parameter context. Standalone resolvers can supply an uninstalled
             // marker directly without changing its absolute order.
-            let datum = match (in_execute, value.as_ref().and_then(|value| value.downcast_ref::<Datum>())) {
-                (true, Some(value)) => value.clone(),
-                _ => resolver.param_value(*order)?,
+            let installed = state.read(|state| {
+                state
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<Datum>())
+                    .filter(|_| state.in_execute)
+                    .cloned()
+            });
+            let datum = match installed {
+                Some(value) => value,
+                None => resolver.param_value(*order)?,
             };
             let value = tidb_expr::expr_util::ParamMarkerValue {
                 datum,

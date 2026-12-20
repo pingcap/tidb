@@ -195,15 +195,18 @@ impl RowTableSegment {
         self.init_tagged_bits();
     }
 
+    /// One unset used flag per row (Go `usedFlags`).
     pub fn allocate_used_flags(&mut self, rows: usize) {
         self.used_flags = RowUsedFlags((0..rows).map(|_| AtomicBool::new(false)).collect());
     }
 
+    /// Marks `row` matched.
     #[inline]
     pub fn mark_row_used(&self, row: usize) {
         self.used_flags.0[row].store(true, Ordering::SeqCst);
     }
 
+    /// Whether `row` matched.
     #[inline]
     pub fn is_row_used(&self, row: usize) -> bool {
         self.used_flags.0[row].load(Ordering::SeqCst)

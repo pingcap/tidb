@@ -372,6 +372,8 @@ pub trait IndexBackfiller: Sync {
         )))
     }
 
+    /// Runs one ADD INDEX reorganization step over `snapshot`, staging the
+    /// index records in `buffer`.
     fn reorg_add_index(
         &self,
         _reorg: &crate::cluster_ddl::add_index::AddIndexReorg,

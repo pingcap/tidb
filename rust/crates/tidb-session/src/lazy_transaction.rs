@@ -97,6 +97,7 @@ struct Shared {
 }
 
 impl Shared {
+    #[track_caller]
     fn state(&self) -> MutexGuard<'_, Pending> {
         self.state
             .lock()
@@ -239,6 +240,8 @@ pub struct LazyClusterTransaction {
 }
 
 impl LazyClusterTransaction {
+    /// A transaction that opens on first use with `options`, writing into
+    /// `buffer`.
     pub fn new(
         pessimistic: bool,
         options: SessionTransactionOptions,
@@ -633,6 +636,7 @@ struct LazySnapshot {
 }
 
 impl LazySnapshot {
+    #[track_caller]
     fn state(&self) -> MutexGuard<'_, LazySnapshotState> {
         self.inner
             .lock()

@@ -71,8 +71,7 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
                 .store(limit, Ordering::Release);
             // Go `ExecStmt.Exec` observes `a.retryCount` once per statement
             // that retried.
-            let retry_count = tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT
-                .with_label_values(&[] as &[&str]);
+            let retry_count = &*tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT;
             let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
             session.node_conn().execute_write(sql).unwrap();
             let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };

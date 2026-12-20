@@ -508,6 +508,7 @@ pub(super) fn in_list(
                 } else {
                     cache.contains(
                         &vec_eval::value(left, physical, domain, first.static_type()),
+                        domain,
                         collator,
                         unsigned,
                     )?

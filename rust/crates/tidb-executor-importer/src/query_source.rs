@@ -12,8 +12,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// submitter, captured after tenant privilege checks.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuerySource {
+    /// Go `ReadTS`.
     #[serde(rename = "ReadTS", default)]
     pub read_ts: u64,
+    /// Go `SchemaVersion`.
     #[serde(rename = "SchemaVersion", default)]
     pub schema_version: i64,
     /// Go `EncodeTimestamp`: the Unix time in seconds when the query is
@@ -36,10 +38,13 @@ pub struct QuerySource {
 /// Go `SourceTable`: a source table definition of an import query.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceTable {
+    /// Go `DBID`.
     #[serde(rename = "DBID", default)]
     pub db_id: i64,
+    /// Go `ID`.
     #[serde(rename = "ID", default)]
     pub id: i64,
+    /// Go `Revision`.
     #[serde(rename = "Revision", default)]
     pub revision: u64,
 }

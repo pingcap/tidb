@@ -64,6 +64,7 @@ pub struct GlobalIdAllocator {
 }
 
 impl GlobalIdAllocator {
+    /// Reads the global ID counter from `snapshot`.
     pub fn load<S: MetaSnapshot>(snapshot: &mut S) -> Result<Self, JobSubmitError> {
         let current = match snapshot.get(&key::next_global_id_kv_key())? {
             Some(stored) => value::parse_int_value(&stored)
@@ -76,6 +77,7 @@ impl GlobalIdAllocator {
         })
     }
 
+    /// Go `GenGlobalIDs(count)`.
     pub fn allocate(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
         let first = self
             .current
@@ -92,6 +94,7 @@ impl GlobalIdAllocator {
         Ok((first..=new_max).collect())
     }
 
+    /// The write that persists the counter, when IDs were allocated.
     pub fn mutation(&self) -> Result<Option<BufferMutation>, JobSubmitError> {
         (self.current != self.original)
             .then(|| {

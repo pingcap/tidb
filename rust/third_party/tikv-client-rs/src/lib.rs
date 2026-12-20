@@ -248,6 +248,8 @@ mod resource_control;
 mod stats;
 mod store;
 pub use store::connection_thread;
+#[doc(hidden)]
+pub use store::raw_batch_streams_opened;
 pub use pd::home as pd_home;
 mod timestamp;
 pub mod util;

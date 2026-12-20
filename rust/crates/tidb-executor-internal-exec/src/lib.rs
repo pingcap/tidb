@@ -155,6 +155,37 @@ pub trait Executor: Send {
     fn transparent_child_ref(&self) -> Option<&dyn Executor> {
         None
     }
+
+    /// Go `PointGetExecutor.Recreated`: this kept executor (with the
+    /// executors it wraps) initialised again for its cached plan's next
+    /// execution, each taking its part of `recreate`. `false` (the default:
+    /// Go reuses no other executor) leaves it unusable, and the caller builds
+    /// a new tree.
+    fn recreated(&mut self, _recreate: &mut Recreate<'_>) -> bool {
+        false
+    }
+
+    /// Go `PsStmt.PointGet.Executor = exec`: this closed executor (with the
+    /// executors it wraps) kept for its cached plan's next execution, which
+    /// [`Self::recreated`] initialises again. It lets go of what its
+    /// statement lent it (the transaction's store, the statement's context,
+    /// memory and stats), which Go's collector would reclaim, so a kept tree
+    /// holds no statement alive. `false` (the default) when it cannot be
+    /// kept: the caller drops it.
+    fn kept_for_reuse(&mut self) -> bool {
+        false
+    }
+}
+
+/// What [`Executor::recreated`] initialises a kept executor tree with: one
+/// part per layer, which that layer takes (a part left over, or one a layer
+/// misses, means the tree is not the one the builder keeps).
+pub struct Recreate<'a> {
+    /// Go `Recreated`'s `buildIndexUsageReporter`, for
+    /// [`index_usage_reporter::PointIndexUsageExec`].
+    pub index_usage: Option<index_usage_reporter::PointIndexUsageRecreate>,
+    /// The parts of the builder's own executors, a type the builder defines.
+    pub builder: &'a mut dyn std::any::Any,
 }
 
 
@@ -249,6 +280,11 @@ impl ExecutorMeta {
     pub fn with_alloc_pool(mut self, alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) -> Self {
         self.alloc_pool = alloc_pool;
         self
+    }
+
+    /// Go `Recreated`'s new `BaseExecutor` over the statement's allocator.
+    pub fn set_alloc_pool(&mut self, alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {
+        self.alloc_pool = alloc_pool;
     }
 
     /// Go `AllocPool`, for a writer that sizes its own child chunk

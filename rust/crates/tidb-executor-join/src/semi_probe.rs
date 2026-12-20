@@ -494,6 +494,7 @@ macro_rules! semi_probe {
             inner: BaseSemiJoin<'a>,
         }
         impl<'a> $name<'a> {
+            /// A probe over `ctx` for probe worker `worker`.
             #[allow(clippy::too_many_arguments)]
             pub fn new(
                 ctx: ProbeContext<'a>,

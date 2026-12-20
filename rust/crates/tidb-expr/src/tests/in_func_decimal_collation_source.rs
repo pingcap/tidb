@@ -22,8 +22,6 @@
 use super::*;
 use crate::column::Column;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Decimal, FieldType, FieldTypeCode as C};
 
@@ -241,4 +239,105 @@ fn generated_in_harness_temporal_duration_json_arms() {
     // number; this distinguishes the typed signature from generic JSON
     // comparison, which would parse both documents and incorrectly match.
     assert_eq!(chunk_e("cast('1' as json) in ('1', '2')"), "INT:0");
+}
+
+/// Row-by-row `IN` hash-set lookup (`InHashSet::contains`) must handle hybrid
+/// types (`Datum::Enum`, `Datum::Set`, `Datum::Bit`) in both string and integer
+/// domains, matching Go's `builtinInStringSig` and `builtinInIntSig`.
+#[test]
+fn in_hash_set_matches_enum_set_and_bit_columns() {
+    use crate::constant::Constant;
+    use tidb_charset::Collation;
+    use tidb_datatype::{BinaryLiteral, Datum, MysqlEnum, MysqlSet};
+    use tidb_exprctx::context::NoColumns;
+
+    let str_const = |s: &str| {
+        Expression::Constant(Constant::new(
+            Datum::new_string_datum(s),
+            FieldType::new(C::VarString),
+        ))
+    };
+
+    // 1. ENUM column IN ('red', 'orange', 'yellow') (string domain, row-by-row).
+    let mut enum_ft = FieldType::new(C::Enum);
+    enum_ft.set_elems(vec![
+        "blue".into(),
+        "green".into(),
+        "red".into(),
+        "yellow".into(),
+        "white".into(),
+        "orange".into(),
+    ]);
+    enum_ft.set_collation(Collation::Utf8Mb4Bin);
+    let mut enum_col = Column::new(1, enum_ft.clone());
+    enum_col.index = 0;
+    let enum_in = crate::new_function::new_function_base(
+        &NoColumns,
+        "in",
+        FieldType::new(C::LongLong),
+        vec![
+            Expression::Column(enum_col),
+            str_const("red"),
+            str_const("orange"),
+            str_const("yellow"),
+        ],
+    )
+    .expect("build enum IN string");
+    let mut chunk = Chunk::new_chunk_with_capacity(&[enum_ft], 3);
+    chunk.append_datum(0, &Datum::Enum(MysqlEnum::new("orange", 6), Collation::Utf8Mb4Bin));
+    chunk.append_datum(0, &Datum::Enum(MysqlEnum::new("blue", 1), Collation::Utf8Mb4Bin));
+    chunk.append_datum(0, &Datum::Null);
+    assert_eq!(enum_in.eval(&NoColumns, chunk.get_row(0)).unwrap(), Datum::Int(1));
+    assert_eq!(enum_in.eval(&NoColumns, chunk.get_row(1)).unwrap(), Datum::Int(0));
+    assert_eq!(enum_in.eval(&NoColumns, chunk.get_row(2)).unwrap(), Datum::Null);
+
+    // 2. SET column IN ('blue', 'orange') (string domain, row-by-row).
+    let mut set_ft = FieldType::new(C::Set);
+    set_ft.set_elems(vec!["blue".into(), "green".into(), "orange".into()]);
+    set_ft.set_collation(Collation::Utf8Mb4Bin);
+    let mut set_col = Column::new(2, set_ft.clone());
+    set_col.index = 0;
+    let set_in = crate::new_function::new_function_base(
+        &NoColumns,
+        "in",
+        FieldType::new(C::LongLong),
+        vec![
+            Expression::Column(set_col),
+            str_const("blue"),
+            str_const("orange"),
+        ],
+    )
+    .expect("build set IN string");
+    let mut set_chunk = Chunk::new_chunk_with_capacity(&[set_ft], 2);
+    set_chunk.append_datum(0, &Datum::Set(MysqlSet::new("orange", 4), Collation::Utf8Mb4Bin));
+    set_chunk.append_datum(0, &Datum::Set(MysqlSet::new("green", 2), Collation::Utf8Mb4Bin));
+    assert_eq!(set_in.eval(&NoColumns, set_chunk.get_row(0)).unwrap(), Datum::Int(1));
+    assert_eq!(set_in.eval(&NoColumns, set_chunk.get_row(1)).unwrap(), Datum::Int(0));
+
+    // 3. BIT column IN (b'101', b'11') (int domain, row-by-row).
+    let bit_ft = FieldType::new(C::Bit).with_flen(8);
+    let mut bit_col = Column::new(3, bit_ft.clone());
+    bit_col.index = 0;
+    let bit_in = crate::new_function::new_function_base(
+        &NoColumns,
+        "in",
+        FieldType::new(C::LongLong),
+        vec![
+            Expression::Column(bit_col),
+            Expression::Constant(Constant::new(
+                Datum::BinaryLiteral(BinaryLiteral::from(vec![5])),
+                bit_ft.clone(),
+            )),
+            Expression::Constant(Constant::new(
+                Datum::BinaryLiteral(BinaryLiteral::from(vec![3])),
+                bit_ft.clone(),
+            )),
+        ],
+    )
+    .expect("build bit IN binary literals");
+    let mut bit_chunk = Chunk::new_chunk_with_capacity(&[bit_ft], 2);
+    bit_chunk.append_datum(0, &Datum::Bit(BinaryLiteral::from(vec![5])));
+    bit_chunk.append_datum(0, &Datum::Bit(BinaryLiteral::from(vec![2])));
+    assert_eq!(bit_in.eval(&NoColumns, bit_chunk.get_row(0)).unwrap(), Datum::Int(1));
+    assert_eq!(bit_in.eval(&NoColumns, bit_chunk.get_row(1)).unwrap(), Datum::Int(0));
 }

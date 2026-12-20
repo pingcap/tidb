@@ -1347,6 +1347,7 @@ pub struct StatementRuFinish<'a> {
     /// The statement's normalized text (Go `StmtCtx.SQLDigest()`), and its
     /// text when that is empty.
     pub normalized_sql: &'a str,
+    /// The statement's text.
     pub sql: &'a str,
     /// Go `owner.rootEOF`.
     pub root_eof: bool,

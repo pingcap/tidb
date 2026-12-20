@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Go `TxnTotalSizeLimit` / `TxnEntrySizeLimit` enforcement in the transaction.
+
 // Global size settings must be isolated from parallel transaction fixtures.
 
 // Runs on jemalloc, as the server binary does.

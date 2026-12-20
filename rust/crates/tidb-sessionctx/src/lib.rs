@@ -25,6 +25,8 @@ use tidb_jemalloc as _;
 pub const INITING: &str = "initing";
 
 pub mod statement_pushdown;
+/// The session's advisory locks (`GET_LOCK` / `RELEASE_LOCK`) and the
+/// services behind them.
 pub mod advisory_lock_state;
 pub mod explain_format;
 #[cfg(test)]

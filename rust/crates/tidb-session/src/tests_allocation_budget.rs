@@ -75,7 +75,13 @@ fn statements_stay_within_their_stack_budgets() {
         for _ in 0..3 {
             run(session);
         }
-        let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(session)).1).max().unwrap_or(0);
+        // The shallowest of the runs: the statement's own frames, which every
+        // run walks. A run can go deeper for a reason that is not the
+        // statement's (16 copies of this test under CPU load: 1 run in 200
+        // read up to 1,952 bytes more, a contended lock's slow path by its
+        // size), and the deepest of five then failed a budget with less room
+        // than that.
+        let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(session)).1).min().unwrap_or(0);
         over |= used > budget;
         report.push_str(&format!("{used:>8} B (budget {budget}) {what}\n"));
     };
@@ -119,6 +125,136 @@ fn statements_stay_within_their_stack_budgets() {
     assert!(!over, "a statement exceeds its stack budget:\n{report}");
 }
 
+/// The locks each statement shape takes on the session's thread
+/// (`tidb_goruntime::lock_count`): mutex, read, write and try locks.
+///
+/// Go reaches the state its goroutine owns with no lock. Here interior
+/// mutability behind `&self` is a lock, and one that nobody else wants
+/// still costs two atomic writes; where the lock is shared by every session
+/// (schema objects, registries, caches) the writes also move its cache line
+/// between the cores. On the testbed the lock primitives took 4.8% of a
+/// write transaction's CPU, spread over hundreds of sites none of which a
+/// profile shows. A budget here fails when a change adds locks to a
+/// statement; `lock_sites_of_a_statement` lists a statement's by source line.
+#[test]
+fn statements_stay_within_their_lock_budgets() {
+    tidb_logutil::set_level("info").unwrap();
+    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 9] } else { LOCK_BUDGETS };
+    let mut session = Session::new();
+    session
+        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
+        .unwrap();
+    for id in 1..=20 {
+        session
+            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
+            .unwrap();
+    }
+    let mut report = String::new();
+    let mut over = false;
+    let mut check = |session: &mut Session, what: &str, budget: u64, run: &mut dyn FnMut(&mut Session)| {
+        for _ in 0..3 {
+            run(session);
+        }
+        const RUNS: u64 = 20;
+        let before = tidb_goruntime::lock_count::thread_locks();
+        for _ in 0..RUNS {
+            run(session);
+        }
+        let used = (tidb_goruntime::lock_count::thread_locks() - before) / RUNS;
+        over |= used > budget;
+        report.push_str(&format!("{used:>8} locks (budget {budget}) {what}\n"));
+    };
+    let cases: [(&str, u64); 6] = [
+        ("select c1 from t where id = 3", budgets[0]),
+        ("select c1 from t where c2 = 3", budgets[1]),
+        ("select count(*) from t where c2 between 1 and 4", budgets[2]),
+        ("update t set c1 = c1 + 1 where id = 4", budgets[3]),
+        ("update t set c2 = c2 + 1 where id = 5", budgets[4]),
+        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", budgets[5]),
+    ];
+    for (sql, budget) in cases {
+        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
+    }
+    check(&mut session, "begin; update (index); update; delete; insert; commit", budgets[6], &mut |session| {
+        for sql in [
+            "begin",
+            "update t set c2 = c2 + 1 where id = 6",
+            "update t set c3 = c3 + 1 where id = 7",
+            "delete from t where id = 8",
+            "insert into t values (8, 8, 1, 8, 8, 8)",
+            "commit",
+        ] {
+            session.run(sql).unwrap();
+        }
+    });
+    for (sql, budget) in [
+        ("select c1 from t where id = ?", budgets[7]),
+        ("update t set c1 = c1 + 1 where id = ?", budgets[8]),
+    ] {
+        let prepared = session.prepare_stmt(sql).unwrap();
+        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
+            session.execute_prepared_stmt(&prepared, &values).unwrap();
+        });
+    }
+    eprintln!("{report}");
+    assert!(!over, "a statement exceeds its lock budget:\n{report}");
+}
+
+/// Locks per statement shape, in the order
+/// `statements_stay_within_their_lock_budgets` runs them. They only move
+/// down: lower one when a change lowers its statement's count.
+///
+/// Measured 2026-12-19 (238, 987, 1162, 555, 610, 675, 2076, 203 and 370
+/// locks), with 2% of room. The NextGen build takes other paths and only
+/// prints.
+const LOCK_BUDGETS: [u64; 9] = [243, 989, 1168, 567, 623, 689, 2118, 206, 376];
+
+/// The locks of a statement by the source line that takes them (not run by
+/// default):
+///
+///     TRACE_SQL='update t set c1 = c1 + 1 where id = 4' cargo nextest run -p tidb-session --lib \
+///         --cargo-profile gate --run-ignored only -E 'test(lock_sites_of_a_statement)' --no-capture
+///
+/// `TRACE_SQL` is the measured unit, statements separated by `;`;
+/// `TRACE_PREPARED=1` prepares it and executes it over the binary protocol
+/// with the parameter 3.
+#[test]
+#[ignore = "diagnostic: lists a statement's locks by source line"]
+fn lock_sites_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    let run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
+        None => {
+            for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+                session.run(statement).unwrap();
+            }
+        }
+    };
+    for _ in 0..3 {
+        run(&mut session);
+    }
+    const RUNS: u64 = 10;
+    let ((), sites) = tidb_goruntime::lock_count::sites(|| {
+        for _ in 0..RUNS {
+            run(&mut session);
+        }
+    });
+    let total: u64 = sites.iter().map(|(_, count)| count).sum();
+    eprintln!("{} locks per run at {} sites: {sql}", total / RUNS, sites.len());
+    for (site, count) in sites {
+        eprintln!("{:>8.1}  {site}", count as f64 / RUNS as f64);
+    }
+}
+
 /// The frames of a statement's deepest call chain (not run by default):
 ///
 ///     rust/scripts/stack-chain.sh 'update t set c1 = c1 + 1 where id = 4'
@@ -142,7 +278,7 @@ fn stack_chain_of_a_statement() {
         session.run(setup).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
-    let mut run = |session: &mut Session| {
+    let run = |session: &mut Session| {
         for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
             session.run(statement).unwrap();
         }
@@ -163,12 +299,13 @@ fn stack_chain_of_a_statement() {
 /// `statements_stay_within_their_stack_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's use.
 ///
-/// Measured 2026-12-18 on aarch64 macOS under the gate profile (49.8, 146.5,
-/// 146.5, 179.6, 179.6, 179.6, 265.5, 49.0 and 177.2 KB), with ~3% of room
-/// for the NextGen build. Frame layout is the compiler's for one target, so
+/// Measured 2026-12-19 on aarch64 macOS under the gate profile (48.7, 136.9,
+/// 141.2, 122.1, 122.1, 153.4, 120.2, 47.9 and 119.7 KB), with ~3% of room
+/// for the NextGen build (the two that did not fall keep their earlier
+/// budgets). Frame layout is the compiler's for one target, so
 /// other targets only print.
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [51_500, 151_000, 151_000, 185_000, 185_000, 185_000, 273_500, 50_500, 182_500]
+    [50_200, 151_000, 151_000, 125_800, 125_800, 158_100, 124_000, 49_400, 123_300]
 } else {
     [usize::MAX; 9]
 };
@@ -198,11 +335,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((318, 43_800), (325, 43_900))),
-        ("select * from t where id = 3", budget((371, 61_000), (378, 61_100))),
-        ("select c1 from t where c2 = 3", budget((1071, 246_600), (1094, 247_200))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1704, 402_100), (1748, 404_100))),
-        ("select * from w where id = 1", budget((834, 216_200), (841, 216_300))),
+        ("select c1 from t where id = 3", budget((278, 34_400), (317, 43_400))),
+        ("select * from t where id = 3", budget((329, 50_600), (370, 60_600))),
+        ("select c1 from t where c2 = 3", budget((1025, 244_400), (1086, 246_600))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1646, 388_800), (1738, 398_800))),
+        ("select * from w where id = 1", budget((792, 198_700), (833, 215_800))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -215,23 +352,30 @@ fn statements_stay_within_their_allocation_budgets() {
         check(count, bytes, budget, byte_budget, sql);
     }
     // The binary protocol's cached executions (sysbench's shapes).
-    let prepared_cases: [(&str, tidb_param::PreparedValue, (u64, u64)); 2] = [
+    let prepared_cases: [(&str, &[tidb_param::PreparedValue], (u64, u64)); 3] = [
         (
             "select c1 from t where id = ?",
-            tidb_param::PreparedValue::SignedLongLong(3),
-            budget((208, 29_800), (215, 29_900)),
+            &[tidb_param::PreparedValue::SignedLongLong(3)],
+            budget((149, 18_100), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
-            tidb_param::PreparedValue::SignedLongLong(4),
-            budget((592, 124_500), (775, 172_900)),
+            &[tidb_param::PreparedValue::SignedLongLong(4)],
+            budget((447, 85_400), (768, 171_600)),
+        ),
+        (
+            // A re-executed range read rebuilds its cached plan in place (Go
+            // `RebuildPlan4CachedPlan`): nothing the finished execution
+            // kept may share the tree, or the rebuild copies it.
+            "select c1 from t where id between ? and ?",
+            &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
+            budget((674, 179_700), (727, 200_000)),
         ),
     ];
-    for (sql, value, (budget, byte_budget)) in prepared_cases {
+    for (sql, values, (budget, byte_budget)) in prepared_cases {
         let prepared = session.prepare_stmt(sql).unwrap();
-        let values = [value];
         let run = |session: &mut Session| {
-            session.execute_prepared_stmt(&prepared, &values).unwrap();
+            session.execute_prepared_stmt(&prepared, values).unwrap();
         };
         for _ in 0..3 {
             run(&mut session);
@@ -274,10 +418,15 @@ fn allocation_sites_of_a_statement() {
         session.run(setup).unwrap();
     }
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
-    // its `?` bound to 3.
+    // its `?`s bound to `TRACE_PARAMS` (comma-separated integers, default 3).
     let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
-    let mut run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &[tidb_param::PreparedValue::SignedLongLong(3)]).unwrap()),
+    let params: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
+    let run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params).unwrap()),
         None => drop(session.run(&sql).unwrap()),
     };
     const RUNS: usize = 10;

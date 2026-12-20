@@ -2130,7 +2130,6 @@ mod tests {
     use super::*;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
-    use tidb_expr::scalar_function::ScalarFunction;
 
     #[test]
     fn value_info_does_not_publish_mutable_planning_values() {

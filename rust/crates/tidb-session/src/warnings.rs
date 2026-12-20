@@ -219,6 +219,8 @@ impl Session {
         })
     }
 
+    /// Go `session.Parse` of one statement, after loading the common global
+    /// variables.
     pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
         // Go `Parse`: "Load the session variables to the context. This is
         // necessary for the parser to get the current sql_mode."

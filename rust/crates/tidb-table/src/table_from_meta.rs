@@ -1335,8 +1335,8 @@ mod tests {
         };
         let stored_column = meta.columns.iter_deref().nth(1).unwrap();
         let table = table_from_owned_meta(meta, &AutoIdSource::Unavailable).unwrap();
-        assert_eq!(table.meta().read().state, SchemaState::WRITE_ONLY);
-        assert_eq!(table.meta().read().name.lowercase(), "été");
+        assert_eq!(table.read_meta().state, SchemaState::WRITE_ONLY);
+        assert_eq!(table.read_meta().name.lowercase(), "été");
         assert_eq!(table.columns().len(), 1);
         assert_eq!(table.writable_columns().count(), 2);
         assert!(table.deletable_columns()[1].info.ptr_eq(&stored_column));

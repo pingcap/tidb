@@ -122,20 +122,14 @@
 //! each followed immediately by `check()`, exactly as
 //! [`tidb_executor_sortexec::SortExec::fetch_and_sort`] does:
 //!
-//! - [`JoinExec::drain`], per chunk, for both sides of the nested-loop
-//!   fallback (the hash build side accounts through its container instead).
-//! - [`JoinExec::next_nested`], per outer row, for the OUTPUT it accumulates,
-//!   because that path emits the whole result into one `req` in a single
-//!   call.
-//!
-//! In a CHAIN of comma joins the two sites overlap, and measurably so: a
-//! mutation probe that neutered either one alone still cancelled
-//! `t t1, t t2, t t3`, and only neutering BOTH let it run to completion. The
-//! reason is that an intermediate join's entire result is what its parent's
-//! `drain` pulls, so at every level but one the drain site sees the
-//! explosion first. The output site is what covers the level the drain site
-//! cannot: the TOPMOST join, whose result no parent drains. Neither site is
-//! redundant, and neither is the whole story on its own.
+//! - [`JoinExec::drain`], per chunk, for the materialized build side of the
+//!   nested-loop fallback (the hash build side accounts through its container
+//!   instead).
+//! - [`JoinExec::next_nested`] streams the probe side chunk-by-chunk and stops
+//!   each call once `req.is_full()`, matching Go's empty-key `HashJoinV1`, so
+//!   streamed cross-join output is NOT accumulated in one chunk or charged as
+//!   retained memory; a runaway bushy cross join (`(t1 x t2) x (t3 x t4)`)
+//!   still cancels in `drain` when its build side exceeds the budget.
 //!
 //! The hash path's output is deliberately NOT accounted. It fills `req` per
 //! probe chunk and the caller drains it between calls, so nothing
@@ -645,10 +639,14 @@ impl IndexLookupSource {
 /// contents (`constructDatumLookupKey` / `sortAndDedupLookUpContents`).
 #[derive(Clone)]
 pub struct IndexProbeKeyDomain {
+    /// The inner column's type the outer value converts to.
     pub field_type: FieldType,
+    /// The prefix-index length the value is cut to (`UnspecifiedLength` for none).
     pub prefix_length: i64,
 }
 
+/// Go `PhysicalIndexJoin`'s lookup side: which child is looked up and how its
+/// keys are built.
 pub struct IndexLookupPlan {
     /// Whether the LOOKED-UP side is this join's left child.
     ///
@@ -1617,6 +1615,30 @@ impl MergePendingOutput {
     }
 }
 
+/// Streaming state for the nested-loop path (`JoinExec::next_nested`):
+/// materializes ONLY the build side (tracked against `self.tracker`) and
+/// streams the probe side chunk-by-chunk, yielding once `req.is_full()`
+/// matches Go's empty-key `HashJoinV1` behavior instead of buffering the
+/// entire Cartesian product in a single chunk.
+struct NestedState {
+    build: Vec<Vec<Datum>>,
+    build_bytes: i64,
+    build_is_left: bool,
+    builds_preserved: bool,
+    build_matched: Vec<bool>,
+    build_has_null: Vec<bool>,
+    probe_chunk: Chunk,
+    probe_types: Vec<FieldType>,
+    probe_row_idx: usize,
+    probe_done: bool,
+    probe_row_buf: Vec<Datum>,
+    build_pos: usize,
+    probe_matched: bool,
+    probe_has_null: bool,
+    probe_in_progress: bool,
+    drain_build_pos: usize,
+}
+
 /// A join of two children, hashing its equal conditions when it can and
 /// falling back to a nested loop when it cannot (see the module doc).
 pub struct JoinExec<C: Columns> {
@@ -1672,8 +1694,8 @@ pub struct JoinExec<C: Columns> {
     /// the probe answer `NULL` rather than silently treating the row as a
     /// non-match.
     na_keys: Vec<EquiKey>,
-    /// Nested loop only: whether its single all-at-once batch was emitted.
-    emitted: bool,
+    /// Nested loop only: streaming state created on the first `next()` call.
+    nested: Option<NestedState>,
     hash: Option<HashState>,
     /// The costed build side for a hash join. Go hash join v2 enumerates both
     /// orientations for inner, left outer, and right outer joins.
@@ -1686,7 +1708,6 @@ pub struct JoinExec<C: Columns> {
     merge: Option<crate::merge_join_plan::MergeJoinPlan>,
     /// The merge strategy's live state; absent until the first `next()`.
     merge_state: Option<MergeState>,
-    vectorized: bool,
     /// How many times the `ON` clause has been evaluated. This is the cost
     /// the hash table exists to remove, so it is the number a scaling test
     /// asserts on directly instead of timing the machine.
@@ -1813,12 +1834,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             right_types,
             ctx,
             keys,
-            emitted: false,
+            nested: None,
             hash: None,
             hash_build_is_left: None,
             merge: None,
             merge_state: None,
-            vectorized: true,
             condition_evals: Cell::new(0),
             memory,
             tracker,
@@ -1854,11 +1874,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             .expect("an ordinary join always has a right child")
     }
 
+    /// Go `DefaultValues`: the unmatched outer row's inner values.
     pub fn set_default_values(&mut self, values: Vec<Datum>) -> Result<(), ExecError> {
         self.output
             .set_default(self.kind == JoinKind::Right, &values)
     }
 
+    /// The output columns, as offsets into the left-then-right row.
     pub fn set_output_offsets(&mut self, offsets: Vec<usize>) -> Result<(), ExecError> {
         self.output = JoinOutput::resolved(
             &offsets,
@@ -1869,6 +1891,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         Ok(())
     }
 
+    /// The join's worker count (at least one).
     pub fn set_parallelism(&mut self, parallelism: usize) {
         self.concurrency = parallelism.max(1);
     }
@@ -2071,10 +2094,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         child: &mut dyn Executor,
         tracker: &Arc<Tracker>,
         memory: &StatementMemory,
-    ) -> Result<Vec<Vec<Datum>>, ExecError> {
+    ) -> Result<(Vec<Vec<Datum>>, i64), ExecError> {
         let types: Vec<FieldType> = child.ret_field_types().to_vec();
         let mut chunk = child.new_chunk();
         let mut rows = Vec::new();
+        let mut total_bytes = 0i64;
         loop {
             child.next(&mut chunk)?;
             let n = chunk.num_rows();
@@ -2087,10 +2111,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 bytes += row_bytes(&row);
                 rows.push(row);
             }
+            total_bytes += bytes;
             tracker.consume(bytes)?;
             memory.check().map_err(ExecError::from)?;
         }
-        Ok(rows)
+        Ok((rows, total_bytes))
     }
 
     /// Whether the `ON` conditions all hold for one joined row -- the
@@ -2171,80 +2196,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.output.datums(req, joined);
     }
 
-    fn append_joined_parts(&self, req: &mut Chunk, outer_row: &[Datum], inner_row: &[Datum]) {
-        self.output
-            .datum_pair(req, self.outer_is_left(), outer_row, inner_row);
-    }
-
-    /// Emits every output row one outer row produces, given the inner rows
-    /// it may match. Shared by both paths so the outer-join padding rule and
-    /// the output column order have exactly one implementation.
-    fn emit_outer_row<'a, I>(
-        &self,
-        req: &mut Chunk,
-        outer_row: &[Datum],
-        candidates: I,
-    ) -> Result<(), ExecError>
-    where
-        I: Iterator<Item = &'a [Datum]>,
-    {
-        let mut matched = false;
-        let mut has_null = false;
-        for inner_row in candidates {
-            // Equal-key lookup/hash buckets have already established the key
-            // match. Only build a joined row when a residual condition still
-            // needs evaluation.
-            let matches = if self.keys.is_empty() || !self.residual_conditions.is_empty() {
-                let joined = self.join_rows(outer_row, inner_row);
-                let (accepted, row_has_null) = self.residual_verdict(&joined)?;
-                has_null |= row_has_null;
-                accepted
-            } else {
-                true
-            };
-            if !matches {
-                continue;
-            }
-            matched = true;
-            match self.kind {
-                JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
-                JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
-                    self.append_joined_parts(req, outer_row, inner_row);
-                }
-                JoinKind::Semi => {
-                    self.append(req, outer_row);
-                    break;
-                }
-                JoinKind::LeftOuterSemi => {
-                    self.append(req, outer_row);
-                    req.append_datum(self.output.width(), &Datum::Int(1));
-                    break;
-                }
-                JoinKind::AntiLeftOuterSemi => {
-                    self.append(req, outer_row);
-                    req.append_datum(self.output.width(), &Datum::Int(0));
-                    break;
-                }
-                JoinKind::AntiSemi => break,
-            }
-        }
-        if !matched {
-            match self.kind {
-                JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
-                JoinKind::Left | JoinKind::Right => {
-                    self.append(req, &self.padded_row(outer_row));
-                }
-                JoinKind::AntiSemi => self.append(req, outer_row),
-                JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
-                    self.append(req, outer_row);
-                    req.append_datum(self.output.width(), &miss_marker(self.kind, has_null));
-                }
-                JoinKind::Inner | JoinKind::Semi => {}
-            }
-        }
-        Ok(())
-    }
-
     /// Install the order selected by physical planning. Both children must
     /// deliver it; their sort/index choice belongs to the planner.
     pub fn set_merge_plan(&mut self, plan: crate::merge_join_plan::MergeJoinPlan) {
@@ -2293,6 +2244,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.merge.is_some()
     }
 
+    /// The chunks the merge join's inner group holds.
     #[cfg(test)]
     pub fn merge_inner_container_chunks(&self) -> usize {
         self.merge_state
@@ -2893,56 +2845,312 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
     }
 
-    /// The fallback: materialize both sides and compare every pair.
-    fn next_nested(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        if self.emitted {
+    fn init_nested(&mut self) -> Result<(), ExecError> {
+        if self.nested.is_some() {
             return Ok(());
         }
+        let build_is_left = self.hash_build_is_left();
+        let builds_preserved = self.hash_builds_preserved_side();
         let tracker = Arc::clone(&self.tracker);
         let memory = self.memory.clone();
-        let left_rows = Self::drain(self.left_exec_mut(), &tracker, &memory)?;
-        let right_rows = Self::drain(self.right_exec_mut(), &tracker, &memory)?;
-        let (outer, inner) = if self.outer_is_left() {
-            (&left_rows, &right_rows)
+        let (mut build, build_bytes) = if build_is_left {
+            Self::drain(self.left_exec_mut(), &tracker, &memory)?
         } else {
-            (&right_rows, &left_rows)
+            Self::drain(self.right_exec_mut(), &tracker, &memory)?
         };
-        // The OUTPUT is accounted here and only here. This path emits the
-        // whole result into one `req` in a single call, so that chunk is
-        // live all at once and is the cross join's real cost -- |outer| *
-        // |inner| rows, bounded by nothing. The hash path deliberately does
-        // NOT account its output: it fills `req` per probe chunk and the
-        // caller drains it between calls, so nothing accumulates, and
-        // charging a streamed result would cancel legal queries. Go draws
-        // the same line -- `hashJoinExec` tracks its `rowContainer` build
-        // side, not the rows it hands back.
-        for outer_row in outer {
-            let before_rows = req.num_rows();
-            let before_bytes = req.memory_usage();
-            // Go executes a TRUE cross join through hash join v1 with an
-            // EMPTY key: every build row is `Put` into one chain, and `Put`
-            // inserts at the HEAD (`newEntry.Next = oldEntry`,
-            // `hash_table_v1.go:634`), so `GetMatchedRowsAndPtrs` walks the
-            // chain newest-first and each probe row sees the build rows in
-            // REVERSE input order. `partition_pruner`'s recorded
-            // `t1 left join t2 on true ... order by t1.id, t1.a` shows it:
-            // t2's qualifying rows arrive 8 then 7 under the tied sort keys.
-            // A join that lands here only because its equality needs a CAST
-            // (`join_key_type_cast`) is KEYED in Go and its recorded order
-            // reads forward; `cross_side_equality` is that boundary.
-            if self.cross_side_equality {
-                self.emit_outer_row(req, outer_row, inner.iter().map(Vec::as_slice))?;
-            } else {
-                self.emit_outer_row(req, outer_row, inner.iter().rev().map(Vec::as_slice))?;
-            }
-            let produced = i64::try_from(req.num_rows() - before_rows).unwrap_or(i64::MAX);
-            let grew = (req.memory_usage() - before_bytes).max(0);
-            self.tracker
-                .consume(grew + tidb_chunk::row::ROW_SIZE * produced);
-            self.memory.check().map_err(ExecError::from)?;
+        // Go executes a TRUE cross join through hash join v1 with an EMPTY
+        // key: every build row is `Put` into one chain at the HEAD
+        // (`newEntry.Next = oldEntry`, `hash_table_v1.go:634`), so each probe
+        // row sees the build rows in REVERSE input order. A join that lands
+        // here only because its equality needs a CAST (`join_key_type_cast`)
+        // is KEYED in Go and reads forward; `cross_side_equality` is that
+        // boundary.
+        if !self.cross_side_equality {
+            build.reverse();
         }
-        self.emitted = true;
+        let (build_matched, build_has_null) = if builds_preserved {
+            (vec![false; build.len()], vec![false; build.len()])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (probe_chunk, probe_types) = if build_is_left {
+            let probe = self.right_exec();
+            (probe.new_chunk(), probe.ret_field_types().to_vec())
+        } else {
+            let probe = self.left_exec();
+            (probe.new_chunk(), probe.ret_field_types().to_vec())
+        };
+        self.nested = Some(NestedState {
+            build,
+            build_bytes,
+            build_is_left,
+            builds_preserved,
+            build_matched,
+            build_has_null,
+            probe_chunk,
+            probe_types,
+            probe_row_idx: 0,
+            probe_done: false,
+            probe_row_buf: Vec::new(),
+            build_pos: 0,
+            probe_matched: false,
+            probe_has_null: false,
+            probe_in_progress: false,
+            drain_build_pos: 0,
+        });
         Ok(())
+    }
+
+    fn release_nested(&mut self) {
+        if let Some(state) = self.nested.take() {
+            let _ = self.tracker.consume(-state.build_bytes);
+        }
+    }
+
+    /// The fallback: materialize the build side once and stream the probe side
+    /// chunk-by-chunk, matching Go's empty-key `HashJoinV1` streaming model so
+    /// large cross joins under streaming parents (e.g. `HashAgg`) stay bounded
+    /// to one build table plus one output chunk at a time.
+    fn next_nested(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.init_nested()?;
+        loop {
+            if req.is_full() {
+                return Ok(());
+            }
+            let (probe_done, builds_preserved, build_is_left) = {
+                let state = self.nested.as_ref().expect("nested state initialized");
+                (state.probe_done, state.builds_preserved, state.build_is_left)
+            };
+            if probe_done {
+                if builds_preserved {
+                    let kind = self.kind;
+                    let width = self.output.width();
+                    let state = self.nested.as_mut().expect("nested state initialized");
+                    while state.drain_build_pos < state.build.len() && !req.is_full() {
+                        let idx = state.drain_build_pos;
+                        state.drain_build_pos += 1;
+                        if state.build_matched[idx] {
+                            continue;
+                        }
+                        let build_row = &state.build[idx];
+                        match kind {
+                            JoinKind::Left | JoinKind::Right | JoinKind::Full => {
+                                let padded = self.output.padded(build_is_left, build_row);
+                                self.output.datums(req, &padded);
+                            }
+                            JoinKind::AntiSemi => {
+                                self.output.datums(req, build_row);
+                            }
+                            JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+                                self.output.datums(req, build_row);
+                                req.append_datum(
+                                    width,
+                                    &miss_marker(kind, state.build_has_null[idx]),
+                                );
+                            }
+                            JoinKind::Inner | JoinKind::Semi => {}
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            let need_next_probe_row = !self
+                .nested
+                .as_ref()
+                .expect("nested state initialized")
+                .probe_in_progress;
+            if need_next_probe_row {
+                let need_chunk = {
+                    let state = self.nested.as_ref().expect("nested state initialized");
+                    state.probe_row_idx >= state.probe_chunk.num_rows()
+                };
+                if need_chunk {
+                    let mut chunk = {
+                        let state = self.nested.as_mut().expect("nested state initialized");
+                        std::mem::replace(&mut state.probe_chunk, Chunk::new_empty_chunk(&[]))
+                    };
+                    let fetch = if build_is_left {
+                        self.right_exec_mut().next(&mut chunk)
+                    } else {
+                        self.left_exec_mut().next(&mut chunk)
+                    };
+                    let state = self.nested.as_mut().expect("nested state initialized");
+                    state.probe_chunk = chunk;
+                    fetch?;
+                    self.memory.check().map_err(ExecError::from)?;
+                    if state.probe_chunk.num_rows() == 0 {
+                        state.probe_done = true;
+                        continue;
+                    }
+                    state.probe_row_idx = 0;
+                }
+                let state = self.nested.as_mut().expect("nested state initialized");
+                state.probe_row_buf =
+                    datum_row(&state.probe_chunk, state.probe_row_idx, &state.probe_types);
+                state.probe_row_idx += 1;
+                state.build_pos = 0;
+                state.probe_matched = false;
+                state.probe_has_null = false;
+                state.probe_in_progress = true;
+            }
+
+            let kind = self.kind;
+            let has_conditions = !self.conditions.is_empty();
+            let width = self.output.width();
+            loop {
+                if req.is_full() {
+                    return Ok(());
+                }
+                let build_pos = {
+                    let state = self.nested.as_ref().expect("nested state initialized");
+                    if state.build_pos >= state.build.len() {
+                        break;
+                    }
+                    state.build_pos
+                };
+                if builds_preserved
+                    && matches!(
+                        kind,
+                        JoinKind::Semi
+                            | JoinKind::LeftOuterSemi
+                            | JoinKind::AntiSemi
+                            | JoinKind::AntiLeftOuterSemi
+                    )
+                    && self
+                        .nested
+                        .as_ref()
+                        .expect("nested state initialized")
+                        .build_matched[build_pos]
+                {
+                    self.nested
+                        .as_mut()
+                        .expect("nested state initialized")
+                        .build_pos += 1;
+                    continue;
+                }
+                let (accepted, row_has_null) = if has_conditions {
+                    let joined: Vec<Datum> = {
+                        let state = self.nested.as_ref().expect("nested state initialized");
+                        if build_is_left {
+                            state.build[build_pos]
+                                .iter()
+                                .chain(&state.probe_row_buf)
+                                .cloned()
+                                .collect()
+                        } else {
+                            state.probe_row_buf
+                                .iter()
+                                .chain(&state.build[build_pos])
+                                .cloned()
+                                .collect()
+                        }
+                    };
+                    self.residual_verdict(&joined)?
+                } else {
+                    (true, false)
+                };
+                let state = self.nested.as_mut().expect("nested state initialized");
+                state.build_pos += 1;
+                if builds_preserved {
+                    state.build_has_null[build_pos] |= row_has_null;
+                } else {
+                    state.probe_has_null |= row_has_null;
+                }
+                if !accepted {
+                    continue;
+                }
+                state.probe_matched = true;
+                if builds_preserved {
+                    state.build_matched[build_pos] = true;
+                    match kind {
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full => {
+                            self.output.datum_pair(
+                                req,
+                                build_is_left,
+                                &state.build[build_pos],
+                                &state.probe_row_buf,
+                            );
+                        }
+                        JoinKind::Semi => {
+                            self.output.datums(req, &state.build[build_pos]);
+                        }
+                        JoinKind::LeftOuterSemi => {
+                            self.output.datums(req, &state.build[build_pos]);
+                            req.append_datum(width, &Datum::Int(1));
+                        }
+                        JoinKind::AntiLeftOuterSemi => {
+                            self.output.datums(req, &state.build[build_pos]);
+                            req.append_datum(width, &Datum::Int(0));
+                        }
+                        JoinKind::AntiSemi => {}
+                    }
+                } else {
+                    match kind {
+                        JoinKind::Full => unreachable!("full outer join sets builds_preserved"),
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
+                            self.output.datum_pair(
+                                req,
+                                !build_is_left,
+                                &state.probe_row_buf,
+                                &state.build[build_pos],
+                            );
+                        }
+                        JoinKind::Semi => {
+                            self.output.datums(req, &state.probe_row_buf);
+                            state.build_pos = state.build.len();
+                            break;
+                        }
+                        JoinKind::LeftOuterSemi => {
+                            self.output.datums(req, &state.probe_row_buf);
+                            req.append_datum(width, &Datum::Int(1));
+                            state.build_pos = state.build.len();
+                            break;
+                        }
+                        JoinKind::AntiLeftOuterSemi => {
+                            self.output.datums(req, &state.probe_row_buf);
+                            req.append_datum(width, &Datum::Int(0));
+                            state.build_pos = state.build.len();
+                            break;
+                        }
+                        JoinKind::AntiSemi => {
+                            state.build_pos = state.build.len();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if req.is_full() {
+                return Ok(());
+            }
+            let state = self.nested.as_mut().expect("nested state initialized");
+            if !state.probe_matched {
+                if builds_preserved {
+                    if kind == JoinKind::Full {
+                        let padded = self.output.padded(!build_is_left, &state.probe_row_buf);
+                        self.output.datums(req, &padded);
+                    }
+                } else {
+                    match kind {
+                        JoinKind::Full => unreachable!("full outer join sets builds_preserved"),
+                        JoinKind::Left | JoinKind::Right => {
+                            let padded = self.output.padded(!build_is_left, &state.probe_row_buf);
+                            self.output.datums(req, &padded);
+                        }
+                        JoinKind::AntiSemi => {
+                            self.output.datums(req, &state.probe_row_buf);
+                        }
+                        JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+                            self.output.datums(req, &state.probe_row_buf);
+                            req.append_datum(width, &miss_marker(kind, state.probe_has_null));
+                        }
+                        JoinKind::Inner | JoinKind::Semi => {}
+                    }
+                }
+            }
+            state.probe_in_progress = false;
+        }
     }
 
     /// The hash path: build once on the costed side, then stream the other.
@@ -5456,6 +5664,7 @@ fn build_error(error: BuildError) -> ExecError {
     match error {
         BuildError::Key => key_error(KeyError),
         BuildError::Disk(message) => ExecError::SpillFailed(message),
+        BuildError::Killed(stop) => ExecError::from(stop),
     }
 }
 
@@ -5551,7 +5760,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
     /// caller already opened (Go's index join builds one over each task's
     /// inner executor).
     pub fn open_self(&mut self) {
-        self.emitted = false;
+        self.release_nested();
         self.hash = None;
         self.parallel_probe = None;
         self.build_spilled = false;
@@ -5585,6 +5794,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
     /// spill file), then take the spill action back off the session tracker
     /// so the next statement is not left with a dangling one.
     fn close(&mut self) -> Result<(), ExecError> {
+        self.release_nested();
         // Go closes the hash row container here (deletes any spill file and
         // releases its tracker charge). The state itself stays in place: the
         // execution-path receipts it carries (probe-window counts) remain

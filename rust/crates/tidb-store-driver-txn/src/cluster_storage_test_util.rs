@@ -29,13 +29,19 @@ use tidb_kv::storage::StorageError;
 /// asked it for, so a test can prove a read never reached the cluster.
 #[derive(Debug, Default)]
 pub struct MockSnapshot {
+    /// The snapshot's pairs.
     pub data: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The keys point reads asked for.
     pub gets: Vec<Vec<u8>>,
+    /// The ranges scans asked for.
     pub scans: Vec<(Vec<u8>, Vec<u8>)>,
     /// Every pair this snapshot handed back, summed over all scans.
     pub rows_read: usize,
+    /// The error every read fails with, when set.
     pub fail_with: Option<StorageError>,
+    /// How many point reads were answered.
     pub index_gets: usize,
+    /// Fails the point read at that count with the error.
     pub fail_index_get: Option<(usize, StorageError)>,
 }
 
@@ -45,10 +51,12 @@ pub struct MockSnapshot {
 pub struct SharedMockSnapshot(Mutex<MockSnapshot>);
 
 impl SharedMockSnapshot {
+    /// Shares `snapshot`.
     pub fn new(snapshot: MockSnapshot) -> Self {
         Self(Mutex::new(snapshot))
     }
 
+    /// The snapshot, locked, for its counts.
     pub fn lock(&self) -> std::sync::LockResult<tidb_goruntime::sync::MutexGuard<'_, MockSnapshot>> {
         self.0.lock()
     }
@@ -112,10 +120,12 @@ impl MockSnapshot {
     }
 }
 
+/// `bytes` as a key.
 pub fn key(bytes: &[u8]) -> Key {
     Key::from_bytes(bytes.to_vec())
 }
 
+/// A table storage over a mock snapshot holding `pairs`.
 pub fn storage(
     pairs: &[(&[u8], &[u8])],
 ) -> (
@@ -297,6 +307,7 @@ impl tidb_kv::Client for UnistoreCoprocessor {
 /// Go's commit of `mutations` for a test: they go into the transaction's
 /// MemBuffer, then `Commit(ctx)`.
 pub trait CommitMutations {
+    /// Stages `mutations` and commits under `ctx`.
     fn commit_mutations(
         self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,

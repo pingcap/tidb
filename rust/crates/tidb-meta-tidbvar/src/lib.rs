@@ -16,11 +16,14 @@
 //! table, in one place to avoid name conflicts. Currently `mysql.tidb` is
 //! mainly used by bootstrap, GC and DXF.
 
-/// Go `DXFSchedulePauseScaleIn`: the pause-scale-in flag that lets the
-/// cluster controller pause scale-in of DXF worker resources, a workaround
-/// for the scale-in/schedule conflict.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Go `DXFSchedulePauseScaleIn`: the pause-scale-in flag that lets the
+/// cluster controller pause scale-in of DXF worker resources, a workaround
+/// for the scale-in/schedule conflict.
+/// Go `DXFSchedulePauseScaleIn`: stores info about pause-scale-in flag to let the cluster
+/// controller pause scale-in of DXF worker resources as a workaround to the scale-in/schedule
+/// conflict issue.
 pub const DXF_SCHEDULE_PAUSE_SCALE_IN: &str = "dxf_schedule_pause_scale_in";

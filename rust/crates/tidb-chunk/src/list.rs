@@ -258,7 +258,7 @@ impl List {
         let last_idx = self.chunks.len() as isize - 1;
         if last_idx != self.consumed_idx {
             let last_idx = usize::try_from(last_idx).expect("an unaccounted tail exists");
-            self.mem_tracker
+            let _ = self.mem_tracker
                 .consume(self.chunks[last_idx].memory_usage());
         }
         self.freelist.append(&mut self.chunks);

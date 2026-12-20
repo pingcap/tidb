@@ -20,8 +20,6 @@ use super::*;
 use crate::column::Column;
 use tidb_exprctx::context::NoColumns;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{BinaryJSON, Decimal, FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 

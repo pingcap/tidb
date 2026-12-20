@@ -37,7 +37,7 @@ use tidb_kv::storage::{StorageIterator, TableStorage};
 use std::collections::BinaryHeap;
 use tidb_tablecodec::table_key::{
     cut_index_prefix, cut_row_key_prefix, decode_table_id, encode_index_seek_key,
-    encode_row_key_with_handle, get_table_handle_key_range, RecordHandle,
+    encode_row_key_with_handle, get_table_handle_key_range,
 };
 use tidb_codec::Encoder;
 use tidb_datatype::{Datum, SessionTimeZone};
@@ -72,6 +72,8 @@ pub trait KvTableReader {
         context: &RowDecodeContext,
     ) -> Result<RowDecoder, KvTableError>;
 
+    /// A decoder over the whole schema that recomputes the generated columns
+    /// from the decoded row.
     fn row_decoder_recomputed(
         &self,
         context: &RowDecodeContext,
@@ -154,6 +156,8 @@ pub trait KvTableReader {
         context: &RowDecodeContext,
     ) -> Result<(Vec<Option<Vec<Datum>>>, Vec<Option<i64>>), KvTableError>;
 
+    /// A forward or reverse cursor over the record ranges `handle_ranges`
+    /// (the whole table when `None`), decoding each row with `decoder`.
     fn row_cursor_with_decoder(
         &mut self,
         store: &mut dyn TableStorage,
@@ -314,6 +318,8 @@ pub trait KvTableReader {
 
 
 
+    /// A cursor over the index ranges `ranges` in each of `physical_ids`, in the
+    /// scan direction Go put on `PhysicalIndexScan`.
     fn index_ranges_cursor_for_physical_ids(
         &mut self,
         store: &mut dyn TableStorage,

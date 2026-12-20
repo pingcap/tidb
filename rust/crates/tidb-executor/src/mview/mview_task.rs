@@ -22,11 +22,6 @@
 //! running statement and every later one on that session until the task
 //! drops them -- the same reach a canceled context has.
 
-use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};

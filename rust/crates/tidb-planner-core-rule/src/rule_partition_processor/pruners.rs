@@ -543,6 +543,7 @@ pub fn list_column_location_for_ranges(
     Ok(Some(location))
 }
 
+/// Adds `other`'s partitions and groups to `location`.
 pub fn union_list_partition_location(
     location: &mut ListPartitionLocation,
     other: ListPartitionLocation,
@@ -552,6 +553,7 @@ pub fn union_list_partition_location(
     }
 }
 
+/// Keeps in `location` only the partitions and groups `other` also has.
 pub fn intersect_list_partition_location(
     location: &mut ListPartitionLocation,
     other: &ListPartitionLocation,
@@ -1308,10 +1310,9 @@ mod tests {
 
     #[test]
     fn range_pruning_evaluates_go_supported_partition_functions() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
-            constant::Constant, expression::Expression, scalar_function::ScalarFunction,
+            constant::Constant, expression::Expression,
         };
 
         let mut spec = range_table();
@@ -1393,9 +1394,8 @@ mod tests {
 
     #[test]
     fn range_pruning_matches_go_monotone_datetime_and_timestamp_cases() {
-        use tidb_ast::CiString;
         use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, Time, TimeType};
-        use tidb_expr::{expression::Expression, scalar_function::ScalarFunction};
+        use tidb_expr::expression::Expression;
 
         let datetime_column = part_column(FieldTypeCode::Datetime);
         let mut datetime_spec =
@@ -1745,11 +1745,9 @@ use tidb_charset::Collation;
 
     #[test]
     fn list_point_pruning_evaluates_the_partition_expression() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
 
         let mut spec = list_table();
@@ -1874,11 +1872,9 @@ use tidb_charset::Collation;
 
     #[test]
     fn hash_point_pruning_evaluates_the_partition_expression() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
 
         let mut spec = range_table();

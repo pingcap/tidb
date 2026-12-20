@@ -812,11 +812,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         // the header and no rows).
                         crate::TableEntry::View(_)
                         | crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
-                        _ => {
-                            return Err(DriverError::unsupported(
-                                "SHOW INDEX needs a storage-backed table",
-                            ));
-                        }
                     };
                     // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
                     let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
@@ -1005,7 +1000,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             None,
                         ),
                     )];
-                    if let Some(pi) = table.meta().read().get_partition_info() {
+                    if let Some(pi) = table.read_meta().get_partition_info() {
                         targets.extend(pi.read().definitions.snapshot().iter().map(|definition| {
                             (
                                 definition.id,
@@ -1709,7 +1704,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     let crate::TableEntry::Kv(table) = entry else {
                         return Err(unknown());
                     };
-                    let Some(pi) = table.meta().read().get_partition_info() else {
+                    let Some(pi) = table.read_meta().get_partition_info() else {
                         return Err(unknown());
                     };
                     let definitions = pi.read().definitions.snapshot();

@@ -30,8 +30,6 @@
 //!
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt, build_prepared_select_plan};
 pub use tidb_planner::plan_cache_utils::{PlanCacheStmtInfo, PreparedPlanCacheEnvironment};
-#[cfg(test)]
-use super::*;
 
 
 
@@ -41,44 +39,6 @@ use super::*;
 
 
 
-
-#[cfg(test)]
-pub(crate) fn run_prepared_select_for_test(
-    execution: &PlanCacheExecution,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    let ctx = ctx.clone().with_prepared_params(execution.parameters());
-    if execution.schema_version() != catalog.schema_version()
-        || !execution
-            .plan()
-            .current_database()
-            .eq_ignore_ascii_case(current_database)
-    {
-        return Err(DriverError::unsupported(
-            "prepared SELECT test execution saw a moved schema",
-        ));
-    }
-    execution
-        .with_plan(|statement, physical| {
-            let tidb_ast::Stmt::Query(query) = statement else {
-                unreachable!("a prepared query owns a query statement")
-            };
-            super::run_query_meta_stmt_with_physical(
-                query,
-                Some(physical),
-                catalog,
-                current_database,
-                &ctx,
-            )
-        })
-        .ok_or_else(|| {
-            DriverError::unsupported(
-                "prepared SELECT test generation changed before executor construction",
-            )
-        })?
-}
 
 
 

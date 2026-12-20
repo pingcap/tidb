@@ -26,18 +26,19 @@ use crate::*;
 pub struct SequenceSnapshot {
     databases: Arc<CatalogMap<Arc<Database>>>,
     local_temporary: Vec<(CatalogTableKey, Arc<TableEntry>)>,
-    current_db: String,
+    current_db: Option<Arc<str>>,
     v2: Option<infoschema_v2::InfoSchemaV2>,
     pins: infoschema_v2::ReaderPins,
 }
 
 impl SequenceSnapshot {
+    /// The sequences of `catalog`, resolving unqualified names in `current_db`.
     #[must_use]
-    pub fn new(catalog: &SessionExtendedInfoSchema, current_db: &str) -> Self {
+    pub fn new(catalog: &SessionExtendedInfoSchema, current_db: Option<Arc<str>>) -> Self {
         Self {
             databases: Arc::clone(&catalog.schema.databases),
             local_temporary: catalog.local_temporary.clone(),
-            current_db: current_db.go_to_lower(),
+            current_db,
             v2: catalog.v2().cloned(),
             pins: Default::default(),
         }
@@ -46,7 +47,7 @@ impl SequenceSnapshot {
 
 impl tidb_util::misc::SequenceSchema for SequenceSnapshot {
     fn current_db(&self) -> &str {
-        &self.current_db
+        self.current_db.as_deref().unwrap_or_default()
     }
 
     fn get_sequence_by_name(

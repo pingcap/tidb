@@ -501,6 +501,7 @@ impl std::ops::Deref for CondenseLocation {
     }
 }
 
+/// Writes sorted KV pairs into SST files in external storage.
 pub struct Writer {
     store: Arc<dyn Storage>,
     writer_id: String,

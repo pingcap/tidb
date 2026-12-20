@@ -40,7 +40,7 @@ impl WrappedCollector {
                 let mut const_labels: HashMap<String, String> = desc
                     .const_label_pairs
                     .iter()
-                    .map(|pair| (pair.get_name().to_owned(), pair.get_value().to_owned()))
+                    .map(|pair| (pair.name().to_owned(), pair.value().to_owned()))
                     .collect();
                 const_labels.extend(labels.clone());
                 Desc::new(desc.fq_name.clone(), desc.help.clone(), desc.variable_labels.clone(), const_labels)
@@ -70,7 +70,7 @@ impl Collector for WrappedCollector {
             for metric in family.mut_metric() {
                 let mut pairs = metric.take_label();
                 pairs.extend(self.labels.iter().cloned());
-                pairs.sort_by(|a, b| a.get_name().cmp(b.get_name()));
+                pairs.sort_by(|a, b| a.name().cmp(b.name()));
                 metric.set_label(pairs);
             }
         }

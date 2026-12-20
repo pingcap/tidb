@@ -809,6 +809,38 @@ fn interrupted() -> ClusterAnalyzeError {
     ClusterAnalyzeError::Mysql(tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_QUERY_INTERRUPTED))
 }
 
+/// Pure channel-dispatch half of Go `trySendAnalyzeResult`: returns
+/// `Some((task, failure))` when the result could not be delivered (either
+/// because `results_tx` was closed or because `err_exit_rx` closed on abort),
+/// so the caller finishes the analyze job as failed.
+fn send_or_finish_analyze_result(
+    results_tx: &tidb_goruntime::chan::Sender<AnalyzeResults>,
+    err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
+    killer: &SqlKiller,
+    result: AnalyzeResults,
+) -> Option<(usize, String)> {
+    let task = result.task;
+    let failure = result.err.as_ref().map_or_else(
+        || {
+            killer
+                .handle_signal()
+                .map_or_else(|| interrupted().to_string(), |e| e.to_sql_error().to_string())
+        },
+        ToString::to_string,
+    );
+    let sent_ok = tidb_goruntime::select! {
+        send(results_tx, result) -> sent => match sent {
+            Ok(()) => {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeResultSent", &mut ());
+                true
+            }
+            Err(tidb_goruntime::chan::SendError(_)) => false,
+        },
+        recv(err_exit_rx) -> _ => false,
+    };
+    (!sent_ok).then_some((task, failure))
+}
+
 /// What one statement's `AnalyzeExec` shares with its workers.
 struct AnalyzeExec<'a, S: StoreClient> {
     opener: &'a TikvStorage<S>,
@@ -1075,19 +1107,8 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         err_exit_rx: &tidb_goruntime::chan::Receiver<()>,
         result: AnalyzeResults,
     ) {
-        let dropped = tidb_goruntime::select! {
-            send(results_tx, result) -> sent => match sent {
-                Ok(()) => {
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeResultSent", &mut ());
-                    None
-                }
-                Err(tidb_goruntime::chan::SendError(result)) => Some(result),
-            },
-            recv(err_exit_rx) -> _ => None,
-        };
-        if let Some(result) = dropped {
-            let failure = result.err.as_ref().map_or_else(|| interrupted().to_string(), ToString::to_string);
-            self.finish(result.task, Some(&failure));
+        if let Some((task, failure)) = send_or_finish_analyze_result(results_tx, err_exit_rx, self.killer, result) {
+            self.finish(task, Some(&failure));
         }
     }
 
@@ -1403,18 +1424,11 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_er
 mod tests {
     use super::{
         automatic_sample_rate,
-        AnalyzeJobKind, AnalyzeJobLifecycle,
-        AnalyzeJobProgress, AnalyzeJobSpec, ApproximateTableCountProvider,
+        AnalyzeJobProgress, ApproximateTableCountProvider,
         ANALYZE_JOB_MAX_DELTA,
     };
     use std::thread;
     use std::time::Duration;
-
-    #[derive(Default)]
-    struct RecordingAnalyzeJobs {
-        next_id: std::sync::atomic::AtomicU64,
-        events: tidb_goruntime::sync::Mutex<Vec<String>>,
-    }
 
     struct RecordingApproximateCount {
         call: tidb_goruntime::sync::Mutex<Option<(String, i64, String, String, String)>>,
@@ -1461,44 +1475,6 @@ mod tests {
         );
     }
 
-    impl AnalyzeJobLifecycle for RecordingAnalyzeJobs {
-        fn insert(&self, spec: &AnalyzeJobSpec) -> Option<u64> {
-            let id = self
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("insert:{id}:{}", spec.partition));
-            Some(id)
-        }
-
-        fn start(&self, job_id: u64) {
-            self.events.lock().unwrap().push(format!("start:{job_id}"));
-        }
-
-        fn update_progress(&self, job_id: u64, processed_rows: i64) {
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("progress:{job_id}:{processed_rows}"));
-        }
-
-        fn finish(
-            &self,
-            job_id: u64,
-            processed_rows: i64,
-            failure: Option<&str>,
-            kind: AnalyzeJobKind,
-        ) {
-            self.events.lock().unwrap().push(format!(
-                "finish:{job_id}:{processed_rows}:{}:{kind:?}",
-                failure.unwrap_or_default()
-            ));
-        }
-    }
-
     #[test]
     fn analyze_job_progress_uses_go_row_and_time_gates() {
         let progress = AnalyzeJobProgress::started();
@@ -1537,5 +1513,32 @@ mod tests {
             commit_call.err().is_none(),
             "the commit mints its own full budget at commit time"
         );
+    }
+
+    #[test]
+    fn try_send_analyze_result_finishes_job_when_err_exit_closes() {
+        // Fill results_tx so sending would block, and close err_exit_tx to
+        // simulate the handler aborting on KILL while a worker tries to send
+        // its result. Go `trySendAnalyzeResult` must finish the unsent job as
+        // failed instead of silently dropping it in `running` state.
+        let (results_tx, _results_rx) = tidb_goruntime::chan::bounded::<super::AnalyzeResults>(1);
+        let (err_exit_tx, err_exit_rx) = tidb_goruntime::chan::bounded::<()>(0);
+        drop(err_exit_tx);
+        let dummy = |task| super::AnalyzeResults {
+            table_id: super::AnalyzeTableID { table_id: 1, partition_id: -1 },
+            task,
+            err: None,
+            stats: None,
+            base_count: 0,
+            base_modify_count: 0,
+            for_mv_index_or_global_index: false,
+        };
+        results_tx.send(dummy(0)).unwrap();
+        let killer = super::SqlKiller::default();
+        killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        let dropped = super::send_or_finish_analyze_result(&results_tx, &err_exit_rx, &killer, dummy(1));
+        let (task, reason) = dropped.expect("unsent result on closed err_exit_rx must finish as failed");
+        assert_eq!(task, 1);
+        assert!(reason.contains("Query execution was interrupted"), "unexpected reason: {reason}");
     }
 }

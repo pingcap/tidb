@@ -227,7 +227,9 @@ impl MemArbitrator {
         uid: u64,
         f: impl FnOnce(&TrackedConcurrentBudget) -> R,
     ) -> Option<R> {
-        let af = self.await_free_state()?;
+        // A guard, not a count: every operator's consume reads the pool.
+        let af = self.await_free.load();
+        let af = af.as_ref()?;
         let index = shard_index_by_uid(uid, af.size_mask);
         Some(f(&af.shards[index as usize]))
     }

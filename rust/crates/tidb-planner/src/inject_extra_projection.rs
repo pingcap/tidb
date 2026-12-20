@@ -671,10 +671,8 @@ mod tests {
     use super::*;
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalTableDual};
     use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
-    use tidb_expr::expression::ScalarFunction;
 
     fn column(id: i64) -> Column {
         Column::new(id, FieldType::new(FieldTypeCode::LongLong))

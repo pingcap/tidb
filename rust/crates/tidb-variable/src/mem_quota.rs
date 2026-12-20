@@ -461,7 +461,7 @@ impl SessionMemory {
             }
         }
 
-        StatementMemory {
+        StatementMemory(Arc::new(StatementMemoryParts {
             lifetime: Arc::new(StatementLifetime {
                 stmt,
                 disk_stmt,
@@ -473,7 +473,7 @@ impl SessionMemory {
             tmp_storage_on_oom,
             killer,
             coprocessor_scope: None,
-        }
+        }))
     }
 
     /// Bytes retained by every statement and open cursor in this connection.
@@ -503,7 +503,13 @@ impl SessionMemory {
 /// operator that accounts; it is created ONCE per statement, by
 /// [`tidb_kv::StmtContext`]'s single constructor.
 #[derive(Clone)]
-pub struct StatementMemory {
+pub struct StatementMemory(Arc<StatementMemoryParts>);
+
+/// [`StatementMemory`]'s handles, in one allocation: every operator and
+/// context clones the statement's memory, and a clone is one count, not one
+/// per handle (copied on write by the setters).
+#[derive(Clone)]
+pub struct StatementMemoryParts {
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
@@ -545,6 +551,14 @@ impl CoprocessorScope {
     }
 }
 
+impl std::ops::Deref for StatementMemory {
+    type Target = StatementMemoryParts;
+
+    fn deref(&self) -> &StatementMemoryParts {
+        &self.0
+    }
+}
+
 impl std::fmt::Debug for StatementMemory {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -572,8 +586,9 @@ impl StatementMemory {
     /// It becomes active at Open; a serial fallback keeps inheriting its parent.
     /// All worker clones see its current generation across executor reopen.
     pub fn with_coprocessor_worker_scope(mut self) -> Self {
-        let parent = self.coprocessor_scope.take();
-        self.coprocessor_scope = Some(Arc::new(CoprocessorScope {
+        let parts = Arc::make_mut(&mut self.0);
+        let parent = parts.coprocessor_scope.take();
+        parts.coprocessor_scope = Some(Arc::new(CoprocessorScope {
             current: Mutex::new(None),
             parent,
         }));
@@ -627,7 +642,7 @@ impl StatementMemory {
 
     /// Changes spill policy without replacing the statement's tracker owner.
     pub fn set_tmp_storage_on_oom(&mut self, enabled: bool) {
-        self.tmp_storage_on_oom = enabled;
+        Arc::make_mut(&mut self.0).tmp_storage_on_oom = enabled;
         self.refresh_global_disk_attachment();
     }
 
@@ -643,7 +658,7 @@ impl StatementMemory {
     /// Changes the spill authority while retaining the statement lifetime.
     pub fn set_spill_storage(&mut self, storage: Arc<SpillStorage>) {
         self.disk_session.detach();
-        self.spill_storage = Some(storage);
+        Arc::make_mut(&mut self.0).spill_storage = Some(storage);
         self.refresh_global_disk_attachment();
     }
 

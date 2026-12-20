@@ -102,8 +102,6 @@
 //! composers) and `TableInfo2SchemaAndNames` (needs `TableInfo.Indices`,
 //! i.e. the model boundary above).
 
-use std::collections::BTreeMap;
-
 use tidb_ast::{CiString, Expr, SelectField, Stmt};
 use tidb_datatype::{
     FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
@@ -912,7 +910,6 @@ mod tests {
     use tidb_exprctx::SimplePlanColumnIdAllocator;
     use crate::expression::Constant;
     use crate::column_resolver::NoResolver;
-    use crate::scalar_function::ScalarFunction;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{Datum, FieldTypeFlags};
 

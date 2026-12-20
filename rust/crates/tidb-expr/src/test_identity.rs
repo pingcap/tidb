@@ -159,19 +159,3 @@ impl TestSession {
         props
     }
 }
-
-/// [`TestSession::props`] of a session that matched the account `current`
-/// from the login `login` with `roles` active.
-pub(crate) fn identity_props(
-    current: Option<&str>,
-    login: Option<&str>,
-    roles: &[(&str, &str)],
-) -> tidb_expropt::OptionalEvalPropProviders {
-    TestSession {
-        current_user: current.map(str::to_owned),
-        login_user: login.map(str::to_owned),
-        roles: roles.iter().map(|(user, host)| ((*user).to_owned(), (*host).to_owned())).collect(),
-        ..TestSession::default()
-    }
-    .props()
-}

@@ -42,7 +42,7 @@ use tidb_hack::GoToLower;
 fn next_metadata_version() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
         version.checked_add(1)
     })
     .expect("catalog metadata version exhausted")
@@ -58,6 +58,7 @@ pub struct CatalogTableKey {
 }
 
 impl CatalogTableKey {
+    /// The key of `database`.`table`, lowercased.
     pub fn new(database: &str, table: &str) -> Self {
         Self {
             database: database.go_to_lower(),
@@ -132,6 +133,7 @@ pub mod session_tables;
 pub mod virtual_tables;
 pub mod infoschema_meta;
 pub mod metricsschema;
+/// Go `TIDB_DECODE_KEY`'s table lookups.
 pub mod tidb_decode_key;
 use tidb_decode_key::TidbDecodeKeySnapshot;
 pub mod planner_view;
@@ -325,11 +327,11 @@ impl V1TableNameIndex {
 /// A value derived from one schema image: a copy of the image (a writer's
 /// `Arc::make_mut`) starts without it.
 #[derive(Debug)]
-struct ImageMemo<T>(std::sync::OnceLock<Arc<T>>);
+struct ImageMemo<T>(tidb_goruntime::sync::OnceLock<Arc<T>>);
 
 impl<T> Default for ImageMemo<T> {
     fn default() -> Self {
-        Self(std::sync::OnceLock::new())
+        Self(tidb_goruntime::sync::OnceLock::new())
     }
 }
 
@@ -417,7 +419,7 @@ pub struct InfoSchema {
     schema_meta_version: i64,
     /// The immutable domain index view belongs to this metadata version.
     /// SessionExtendedInfoSchema clones share the view; DDL invalidates only the mutated owner.
-    latest_index_schema: std::sync::OnceLock<Arc<crate::table_source::LatestIndexSchema>>,
+    latest_index_schema: tidb_goruntime::sync::OnceLock<Arc<crate::table_source::LatestIndexSchema>>,
     /// [`SessionExtendedInfoSchema::read_only_stored_schemas`] of this image,
     /// computed once: every statement asks (its sequence check), and the
     /// image is immutable once shared (`schema_mut` clears it).
@@ -458,10 +460,10 @@ pub struct SessionExtendedInfoSchema {
     /// or the metadata epoch. The cell itself is shared, so the per-statement
     /// clones of one image build the view once between them; a mutator
     /// gives its catalog a fresh cell.
-    planner_view: Arc<std::sync::OnceLock<Arc<PlannerSchemaView>>>,
+    planner_view: Arc<tidb_goruntime::sync::OnceLock<Arc<PlannerSchemaView>>>,
     /// Go InfoSchema's table-ID index. Positions resolve against this image's
     /// current entries without retaining a second copy of table storage.
-    pub table_id_names: Arc<std::sync::OnceLock<V1TableNameIndex>>,
+    pub table_id_names: Arc<tidb_goruntime::sync::OnceLock<V1TableNameIndex>>,
     /// Go `SessionExtendedInfoSchema.LocalTemporaryTables`: the LOCAL
     /// temporary tables of the session running a statement, attached for
     /// that statement. A name or an id resolves here before the shared
@@ -479,7 +481,7 @@ pub struct SessionExtendedInfoSchema {
     /// The `TableInfo` facts a statistics cache miss reads, by table /
     /// partition id; the statistics themselves live in the domain's
     /// `StatsHandle`, not in this image.
-    statistics_schemas: Arc<std::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
+    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
     /// Go `mdlPolicySchemas`: for a table a transaction's image took from a
     /// newer schema under a new table or column ID (`UpdateTableInfo` after
     /// TRUNCATE TABLE, EXCHANGE PARTITION or a column-rewriting MODIFY
@@ -494,6 +496,12 @@ pub struct SessionExtendedInfoSchema {
 }
 
 impl SessionExtendedInfoSchema {
+    /// Whether this staged schema carries a V2 diff origin from the previous image.
+    #[must_use]
+    pub fn has_v2_origin(&self) -> bool {
+        self.v2_origin.is_some()
+    }
+
     /// Go `Builder.InitWithDBInfos` for V2: retain lightweight identities,
     /// special attributes and DBInfo, and discard eager ordinary tables.
     pub fn init_with_db_infos_v2(
@@ -542,6 +550,10 @@ impl SessionExtendedInfoSchema {
             }
         }
         for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
+            let db_lower = database.name().go_to_lower();
+            if origin.is_some() && data.has_special_db(&db_lower) {
+                continue;
+            }
             let mut tables = HashMap::new();
             for (name, entry) in &database.tables {
                 if let TableEntry::Kv(table) = entry.as_ref() {
@@ -858,7 +870,7 @@ impl SessionExtendedInfoSchema {
         let tables = tables
             .values()
             .filter_map(|entry| match &**entry {
-                TableEntry::Kv(table) => Some(table.meta().read().clone()),
+                TableEntry::Kv(table) => Some(table.read_meta().clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -971,7 +983,7 @@ impl SessionExtendedInfoSchema {
                 version: 0,
                 metadata_version: next_metadata_version(),
                 schema_meta_version: 0,
-                latest_index_schema: std::sync::OnceLock::new(),
+                latest_index_schema: tidb_goruntime::sync::OnceLock::new(),
                 read_only_schemas: ImageMemo::default(),
                 temporary_sweep: None,
                 memory_columns: Arc::default(),
@@ -1501,7 +1513,7 @@ impl SessionExtendedInfoSchema {
                     {
                         return true;
                     }
-                    table.meta().read().get_partition_info().is_some_and(|pi| {
+                    table.read_meta().get_partition_info().is_some_and(|pi| {
                         pi.read().definitions.with_visible(|definitions| {
                             definitions.iter().any(|definition| {
                                 definition
@@ -1935,6 +1947,12 @@ impl SessionExtendedInfoSchema {
         self.schema.masking_policies.masking_policies_loaded()
     }
 
+    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
+    /// lock.
+    pub fn masking_policies_loaded_without_policies(&self) -> bool {
+        self.schema.masking_policies.loaded_without_policies()
+    }
+
     /// Go `PreloadMaskingPolicies`.
     ///
     /// # Errors
@@ -2068,6 +2086,7 @@ impl SessionExtendedInfoSchema {
         }
     }
 
+    /// The table `database`.`name`, case-insensitively.
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
         let db = Self::lower_cow(database);
         let tbl = Self::lower_cow(name);
@@ -2222,7 +2241,7 @@ impl SessionExtendedInfoSchema {
             let Some(TableEntry::Kv(table)) = self.table_in(database, name) else {
                 return None;
             };
-            let mode = table.meta().read().mode;
+            let mode = table.read_meta().mode;
             (mode != tidb_model::TableMode::NORMAL).then(|| (name.to_owned(), mode))
         })
     }
@@ -2276,7 +2295,7 @@ impl SessionExtendedInfoSchema {
         let (_, schema, entry) = self.v1_table_entry_by_id(partition_id)?;
         match entry {
             TableEntry::Kv(table)
-                if table.meta().read().get_partition_info().is_some_and(|pi| {
+                if table.read_meta().get_partition_info().is_some_and(|pi| {
                     pi.read()
                         .definitions
                         .with_visible(|definitions| {
@@ -2689,6 +2708,7 @@ impl SessionExtendedInfoSchema {
         true
     }
 
+    /// Registers a storage-backed table under `database`.`name`.
     pub fn register_kv_in(
         &mut self,
         database: &str,

@@ -257,6 +257,7 @@ pub enum InsertTableStatsStatement {
     },
 }
 
+/// A stats row's signed integer column.
 pub fn signed_value(value: Option<&Datum>) -> Option<i64> {
     match value {
         Some(Datum::Int(value)) => Some(*value),
@@ -265,6 +266,7 @@ pub fn signed_value(value: Option<&Datum>) -> Option<i64> {
     }
 }
 
+/// A stats row's unsigned integer column.
 pub fn unsigned_value(value: Option<&Datum>) -> Option<u64> {
     match value {
         Some(Datum::UInt(value)) => Some(*value),
@@ -273,6 +275,7 @@ pub fn unsigned_value(value: Option<&Datum>) -> Option<u64> {
     }
 }
 
+/// A predicate column's `last_used_at` / `last_analyzed_at` value of `table`.
 pub fn predicate_time_value(
     table: &TableInfo,
     column: &str,

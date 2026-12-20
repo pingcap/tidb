@@ -23,6 +23,7 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 
+/// Serializes the tests that change the process-wide charset registry.
 #[cfg(test)]
 pub static REGISTRY_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 

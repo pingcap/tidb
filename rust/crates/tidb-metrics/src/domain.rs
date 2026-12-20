@@ -141,6 +141,7 @@ pub fn init_dashboard_series() {
     let _ = LOAD_SCHEMA_COUNTER.with_label_values(&["reset"]);
 }
 
+/// Go `LoadSchemaDuration` (`pkg/metrics`).
 pub static DOMAIN_LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -152,6 +153,7 @@ pub static DOMAIN_LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
     ))
 });
 
+/// Go `TableByNameDuration` (`pkg/metrics`).
 pub static INFOSCHEMA_TABLE_BY_NAME_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

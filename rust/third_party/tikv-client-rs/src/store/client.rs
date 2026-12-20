@@ -19,7 +19,6 @@ use super::batch::{
     BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
     BatchRequestStageMetrics,
 };
-use super::BatchCommandRequest;
 use super::Request;
 use super::ResourceControlPatch;
 use crate::proto::debugpb::debug_client::DebugClient;
@@ -241,11 +240,14 @@ impl TikvConnect {
             debug_clients.push(debug_client);
             channels.push(channel);
         }
-        Ok(
-            KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
-                .with_channels(channels)
-                .with_open_tracing(self.open_tracing_enable),
-        )
+        let mut client = KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
+            .with_channels(channels)
+            .with_open_tracing(self.open_tracing_enable);
+        client.stream_settings = Some(StreamSettings {
+            max_decoding_message_size: self.grpc_max_decoding_message_size,
+            send_gzip: self.send_gzip_requests,
+        });
+        Ok(client)
     }
 
     /// client-go `NewRPCClient` with the options `config` carries: timeouts,
@@ -539,14 +541,23 @@ mod tests {
             ..Default::default()
         };
         let first = client.store_metrics(&request(7));
-        assert!(Arc::ptr_eq(&first, &client.store_metrics(&request(7))));
-        assert!(Arc::ptr_eq(
-            &first,
-            &client.clone().store_metrics(&request(7))
-        ));
+        assert!(matches!(first, StoreMetricsRef::Pinned(_)));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
+        let cloned = client.clone();
+        assert!(std::ptr::eq(&*first, &*cloned.store_metrics(&request(7))));
         let other = client.store_metrics(&request(8));
-        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(!std::ptr::eq(&*first, &*other));
         assert_eq!(other.rpc.store_id(), 8);
+        // client-go's cache of the last other store, replaced when a request
+        // names yet another one; the first store stays pinned.
+        let StoreMetricsRef::Shared(other) = other else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        let StoreMetricsRef::Shared(again) = client.store_metrics(&request(8)) else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        assert!(Arc::ptr_eq(&other, &again));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
     }
 
     #[tokio::test]
@@ -1544,6 +1555,26 @@ pub trait ClientEventListener: Send + Sync {
 
 /// This client handles requests for a single TiKV node. It converts the data
 /// types and abstractions of the client program into the grpc data types.
+/// BatchCommands streams opened on the embedder's connections directly
+/// ([`KvRpcClient::open_raw_batch_commands_on`]).
+static RAW_BATCH_STREAMS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many BatchCommands streams this process opened as raw streams on the
+/// embedder's connections, for an embedder's tests: the other kind goes
+/// through tonic's body and codec.
+#[doc(hidden)]
+#[must_use]
+pub fn raw_batch_streams_opened() -> usize {
+    RAW_BATCH_STREAMS.load(Ordering::Relaxed)
+}
+
+/// What [`KvRpcClient::stream_settings`] keeps.
+#[derive(Clone, Copy, Debug)]
+struct StreamSettings {
+    max_decoding_message_size: usize,
+    send_gzip: bool,
+}
+
 #[derive(Clone)]
 pub struct KvRpcClient {
     read_connector: Option<Arc<TikvConnect>>,
@@ -1551,6 +1582,10 @@ pub struct KvRpcClient {
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
     channels: Option<Arc<[Channel]>>,
+    /// The message limit and compression its generated clients were built
+    /// with, which a BatchCommands stream opened on a channel takes too;
+    /// absent for a pool built from clients alone.
+    stream_settings: Option<StreamSettings>,
     debug_clients: Option<Arc<[DebugClient<Channel>]>>,
     connection_states: Arc<[AtomicU8]>,
     next_client: Arc<AtomicUsize>,
@@ -1559,9 +1594,31 @@ pub struct KvRpcClient {
     event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
     connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
     open_tracing_enable: bool,
-    /// client-go `connPool.metrics`: the observers of the store the last
-    /// request named, replaced when a request names another store.
+    /// client-go `connPool.metrics`, a cache of the observers of the store
+    /// a request names. The first store named keeps its observers here for
+    /// the pool's life, so a request to it borrows them (Go loads a pointer;
+    /// a shared `Arc` would be a reference count every sender writes).
+    pinned_store_metrics: Arc<std::sync::OnceLock<StoreMetrics>>,
+    /// The observers of the store the last request named when it is not the
+    /// pinned one, replaced when a request names yet another store.
     store_metrics: Arc<arc_swap::ArcSwapOption<StoreMetrics>>,
+}
+
+/// The observers [`KvRpcClient::store_metrics`] found for a request.
+enum StoreMetricsRef<'a> {
+    Pinned(&'a StoreMetrics),
+    Shared(Arc<StoreMetrics>),
+}
+
+impl std::ops::Deref for StoreMetricsRef<'_> {
+    type Target = StoreMetrics;
+
+    fn deref(&self) -> &StoreMetrics {
+        match self {
+            StoreMetricsRef::Pinned(metrics) => metrics,
+            StoreMetricsRef::Shared(metrics) => metrics,
+        }
+    }
 }
 
 /// client-go `storeMetrics`: one store's send-request and BatchCommands
@@ -1671,6 +1728,7 @@ impl KvRpcClient {
             read_connector: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
+            stream_settings: None,
             debug_clients,
             connection_states,
             next_client: Arc::new(AtomicUsize::new(0)),
@@ -1678,6 +1736,7 @@ impl KvRpcClient {
             batch_worker: None,
             event_listener: Arc::new(RwLock::new(None)),
             connection: Arc::new(arc_swap::ArcSwapOption::empty()),
+            pinned_store_metrics: Arc::new(std::sync::OnceLock::new()),
             store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
             open_tracing_enable: false,
         }
@@ -1744,19 +1803,31 @@ impl KvRpcClient {
     /// `request` names. The pool is selected by address, so a request may
     /// name another store than the last one; its observers then replace the
     /// cached ones.
-    fn store_metrics(&self, request: &dyn Request) -> Arc<StoreMetrics> {
+    fn store_metrics(&self, request: &dyn Request) -> StoreMetricsRef<'_> {
         let store_id = request
             .tikv_context()
             .and_then(|context| context.peer.as_ref())
             .map_or(0, |peer| peer.store_id);
+        let pinned = self
+            .pinned_store_metrics
+            .get_or_init(|| StoreMetrics::new(store_id));
+        if pinned.rpc.store_id() == store_id {
+            return StoreMetricsRef::Pinned(pinned);
+        }
+        self.other_store_metrics(store_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn other_store_metrics(&self, store_id: u64) -> StoreMetricsRef<'_> {
         if let Some(metrics) = self.store_metrics.load_full() {
             if metrics.rpc.store_id() == store_id {
-                return metrics;
+                return StoreMetricsRef::Shared(metrics);
             }
         }
         let metrics = Arc::new(StoreMetrics::new(store_id));
         self.store_metrics.store(Some(Arc::clone(&metrics)));
-        metrics
+        StoreMetricsRef::Shared(metrics)
     }
 
     pub(crate) fn batch_metric_target(&self) -> String {
@@ -1903,6 +1974,74 @@ impl KvRpcClient {
         result
     }
 
+    /// [`Self::open_batch_commands_on`] for frames the batch loop has already
+    /// encoded ([`super::batch::EncodedBatchCommandsRequest`], whose bytes are
+    /// the generated message's): tonic writes them as they are, through a
+    /// codec over the encoded type, so a frame is encoded once, at submit. On
+    /// a pool built from clients alone (a test's) each frame is decoded into
+    /// the generated message for the generated client.
+    pub(crate) async fn open_encoded_batch_commands_on<S>(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        requests: S,
+    ) -> Result<tonic::codec::Streaming<crate::proto::tikvpb::BatchCommandsResponse>>
+    where
+        S: Stream<Item = super::batch::EncodedBatchCommandsRequest> + Send + 'static,
+    {
+        let channel = self.channels.as_ref().and_then(|channels| channels.get(connection_index).cloned());
+        let (Some(channel), Some(settings)) = (channel, self.stream_settings) else {
+            return self
+                .open_batch_commands_on(connection_index, forwarded_host, futures::StreamExt::map(requests, |request| request.decode_typed()))
+                .await;
+        };
+        assert!(
+            connection_index < self.rpc_clients.len(),
+            "batch connection index must belong to this pool"
+        );
+        self.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+        let result = async {
+            // The settings `TikvConnect` gives the generated client of this
+            // connection.
+            let mut grpc = tonic::client::Grpc::new(channel)
+                .max_decoding_message_size(settings.max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            if settings.send_gzip {
+                grpc = grpc.send_compressed(CompressionEncoding::Gzip);
+            }
+            let mut request = Self::batch_commands_request(requests, forwarded_host, connection_index)?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), self.open_tracing_enable);
+            request
+                .extensions_mut()
+                .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
+            grpc.ready()
+                .await
+                .map_err(|error| {
+                    let error: tonic::codegen::StdError = error.into();
+                    tonic::Status::unknown(format!("Service was not ready: {error}"))
+                })?;
+            let codec = tonic_prost::ProstCodec::<
+                super::batch::EncodedBatchCommandsRequest,
+                crate::proto::tikvpb::BatchCommandsResponse,
+            >::default();
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
+            grpc.streaming(request, path, codec)
+                .await
+                .map(|response| response.into_inner())
+                .map_err(crate::Error::from)
+        }
+        .await;
+        self.set_connection_state(
+            connection_index,
+            if result.is_ok() {
+                GrpcConnectionState::Ready
+            } else {
+                GrpcConnectionState::TransientFailure
+            },
+        );
+        result
+    }
+
     /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
     /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
     /// channel opens them and requests go uncompressed: the batch loop then
@@ -1920,12 +2059,16 @@ impl KvRpcClient {
             > + Send
             + 'static,
     > {
-        let connector = self.read_connector.as_ref()?;
-        if connector.send_gzip_requests {
+        // The pool's own settings: a per-worker pool has no connector of its
+        // own, and those pools carry the requests of a server that is not
+        // saturated.
+        let settings = self.stream_settings?;
+        if settings.send_gzip {
             return None;
         }
         let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
-        let max_message_size = connector.grpc_max_decoding_message_size;
+        RAW_BATCH_STREAMS.fetch_add(1, Ordering::Relaxed);
+        let max_message_size = settings.max_decoding_message_size;
         let request = Self::batch_commands_request((), forwarded_host, connection_index);
         let client = self.clone();
         Some(async move {
@@ -1986,21 +2129,21 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
-            if owner.is_cancelled() {
-                return Err(Error::ContextCanceled);
-            }
-            return Box::pin(async move {
-                let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
-                tokio::select! {
-                    _ = owner.cancelled() => Err(Error::ContextCanceled),
-                    result = dispatch => result,
-                }
-            })
-            .await;
+        // client-go `sendBatchRequest` selects on the store ctx's `Done()`
+        // beside the response, without allocating: the dispatch is built
+        // once and awaited alone or against the owner's cancellation.
+        let owner = crate::async_util::background_rpc_cancellation();
+        if owner.as_ref().is_some_and(crate::async_util::Cancellation::is_cancelled) {
+            return Err(Error::ContextCanceled);
         }
-        self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host)
-            .await
+        let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
+        let Some(owner) = owner else {
+            return dispatch.await;
+        };
+        tokio::select! {
+            _ = owner.cancelled() => Err(Error::ContextCanceled),
+            result = dispatch => result,
+        }
     }
 
     async fn dispatch_without_bg_cancel(
@@ -2150,7 +2293,7 @@ impl KvRpcClient {
         &self,
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2204,7 +2347,7 @@ impl KvRpcClient {
         request: &dyn Request,
         timeout: Option<Duration>,
         forwarded_host: &str,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2262,12 +2405,12 @@ impl KvRpcClient {
             return Box::pin(self.send_debug_region_properties_request(
                 request,
                 timeout,
-                store_metrics,
+                &store_metrics,
                 started_at,
             ))
             .await;
         }
-        // Submit synchronously before any `.await` so `BatchCommandRequest` is
+        // Submit synchronously before any `.await` so the encoded request is
         // never captured inside `send_request`'s async Future state machine.
         let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
             return Box::pin(self.send_unpatched_unary_request(
@@ -2275,7 +2418,7 @@ impl KvRpcClient {
                 patch,
                 timeout,
                 forwarded_host,
-                store_metrics,
+                &store_metrics,
                 started_at,
             ))
             .await;
@@ -2314,7 +2457,7 @@ impl KvRpcClient {
         &self,
         request: &dyn Request,
         timeout: Option<Duration>,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let debug_req = request
@@ -2334,10 +2477,10 @@ impl KvRpcClient {
         request: &dyn Request,
         patch: Option<&ResourceControlPatch>,
         forwarded_host: &str,
-        store_metrics: &Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
     ) -> Option<std::result::Result<BatchCommandSubmission, BatchSubmitWaiting>> {
         let worker = self.batch_worker.as_ref()?;
-        let batch_request = BatchCommandRequest::from_store_request(request, patch)?;
+        let batch_request = super::command::EncodedBatchCommand::from_store_request(request, patch)?;
         Some(worker.try_submit_with_stage_metrics(
             batch_request,
             request.batch_priority(),
@@ -2440,7 +2583,7 @@ impl KvRpcClient {
         patch: Option<&ResourceControlPatch>,
         timeout: Option<Duration>,
         forwarded_host: &str,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {

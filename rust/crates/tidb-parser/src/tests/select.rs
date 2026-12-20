@@ -1998,6 +1998,22 @@ fn parenthesized_derived_table_join_group() {
         r("select * from ((select a from t3) d join t4 on d.a=t4.a) join (t1 join t2 on t1.a=t2.a) on t1.a=t4.a"),
         "SELECT * FROM ((SELECT `a` FROM `t3`) AS `d` JOIN `t4` ON `d`.`a`=`t4`.`a`) JOIN (`t1` JOIN `t2` ON `t1`.`a`=`t2`.`a`) ON `t1`.`a`=`t4`.`a`"
     );
+    // Deeply nested structural join groups whose leftmost leaf is a derived
+    // table (e.g. view definitions emitted by `SHOW CREATE VIEW`).
+    assert_eq!(
+        r("select * from (((select a from t1) as tk1 join (select a from t2) as tk2 on tk1.a=tk2.a) join (select a from t3) as tk3 on tk1.a=tk3.a)"),
+        "SELECT * FROM ((SELECT `a` FROM `t1`) AS `tk1` JOIN (SELECT `a` FROM `t2`) AS `tk2` ON `tk1`.`a`=`tk2`.`a`) JOIN (SELECT `a` FROM `t3`) AS `tk3` ON `tk1`.`a`=`tk3`.`a`"
+    );
+    assert_eq!(
+        r("select * from ((((select a from t1) as tk1 left join (select a from t2) as tk2 on tk1.a=tk2.a) left join t3 on tk1.a=t3.a) join t4 on tk1.a=t4.a)"),
+        "SELECT * FROM (((SELECT `a` FROM `t1`) AS `tk1` LEFT JOIN (SELECT `a` FROM `t2`) AS `tk2` ON `tk1`.`a`=`tk2`.`a`) LEFT JOIN `t3` ON `tk1`.`a`=`t3`.`a`) JOIN `t4` ON `tk1`.`a`=`t4`.`a`"
+    );
+    // Multi-parenthesized derived table (not a join group) still parses with
+    // its outer alias.
+    assert_eq!(
+        r("select * from ((select 1) union (select 2)) as u"),
+        "SELECT * FROM ((SELECT 1) UNION (SELECT 2)) AS `u`"
+    );
 }
 
 /// `UNION`/`EXCEPT`/`INTERSECT` set operations with a parenthesized,

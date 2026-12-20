@@ -17,8 +17,6 @@
 use super::{chunk_e, Columns, Datum};
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 
 /// GO PORT of `pkg/expression/builtin_ilike_test.go:30 TestIlike` over its

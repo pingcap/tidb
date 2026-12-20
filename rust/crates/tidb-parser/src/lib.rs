@@ -633,16 +633,18 @@ pub fn is_sole_statement(sql: &str) -> bool {
                 i += 1;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let executable = bytes.get(i + 2) == Some(&b'!');
+                // Executable comments (`/*!...*/`, `/*T!...*/`, `/*M!...*/`)
+                // emit live SQL tokens (and may contain delimiters or strings)
+                // depending on version/feature flags; decline the fast path
+                // so the full parser splits them accurately.
+                let is_executable = bytes.get(i + 2) == Some(&b'!')
+                    || (matches!(bytes.get(i + 2), Some(b'T' | b'M'))
+                        && bytes.get(i + 3) == Some(&b'!'));
+                if is_executable {
+                    return false;
+                }
                 let mut j = i + 2;
                 while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-                    // A PLAIN comment's body is lexer-inert, delimiters
-                    // included. An EXECUTABLE one (`/*! ... */`) hands its
-                    // body to the parser, so a delimiter inside it is a
-                    // shape this scan declines rather than models.
-                    if executable && bytes[j] == b';' {
-                        return false;
-                    }
                     j += 1;
                 }
                 i = if j + 1 < bytes.len() {

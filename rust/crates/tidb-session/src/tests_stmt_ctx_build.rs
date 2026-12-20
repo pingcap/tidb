@@ -596,3 +596,26 @@ fn ddl_job_metadata_uses_the_session_snapshot() {
         assert_eq!(context.ddl_sql_mode(), original_mode);
     }
 }
+
+/// The process row keeps a text statement's brief plan until the next
+/// statement publishes, rendered from a copy of the statement's context.
+/// That copy holds none of the statement's handles into the session's
+/// observation, so when the statement ends its phases and coprocessor stats
+/// are the session's alone and the next statement resets them in place.
+#[test]
+fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
+    let mut session = Session::new();
+    session.run("SET tidb_enable_collect_execution_info = ON").unwrap();
+    session.run("CREATE TABLE kept_brief (id INT PRIMARY KEY, c1 INT, KEY k1 (c1))").unwrap();
+    session.run("INSERT INTO kept_brief VALUES (1, 1), (2, 2)").unwrap();
+    for sql in ["SELECT c1 FROM kept_brief WHERE c1 = 1", "SELECT * FROM kept_brief WHERE id = 1"] {
+        session.run(sql).unwrap();
+        assert!(
+            !session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty(),
+            "{sql}: the process row keeps its brief plan"
+        );
+        let spent = session.statement_handles.spent_observation.as_ref().unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&spent.phases), 1, "{sql}: phases");
+        assert_eq!(std::sync::Arc::strong_count(&spent.cop_stats), 1, "{sql}: cop stats");
+    }
+}

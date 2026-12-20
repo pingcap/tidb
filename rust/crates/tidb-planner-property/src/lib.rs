@@ -141,11 +141,14 @@ pub enum CteProducerStatus {
 /// Go `property.SortItem` for operators that evaluate the ordering column.
 #[derive(Clone, Debug)]
 pub struct ColumnSortItem {
+    /// Go `Col`.
     pub col: tidb_expr::column::Column,
+    /// Go `Desc`.
     pub desc: bool,
 }
 
 impl ColumnSortItem {
+    /// A sort item on `col`, descending when `desc`.
     #[must_use]
     pub const fn new(col: tidb_expr::column::Column, desc: bool) -> Self {
         Self { col, desc }
@@ -291,18 +294,23 @@ impl IndexJoinRuntimeProp {
             table_range_scan,
         }
     }
+    /// Go `IndexJoinRuntimeProp.OtherConditions`.
     pub fn other_conditions(&self) -> &[tidb_expr::expression::Expression] {
         &self.other_conditions
     }
+    /// Go `IndexJoinRuntimeProp.OuterJoinKeys`.
     pub fn outer_join_keys(&self) -> &[tidb_expr::column::Column] {
         &self.outer_join_keys
     }
+    /// Go `IndexJoinRuntimeProp.InnerJoinKeys`.
     pub fn inner_join_keys(&self) -> &[tidb_expr::column::Column] {
         &self.inner_join_keys
     }
+    /// Go `IndexJoinRuntimeProp.AvgInnerRowCnt`.
     pub fn avg_inner_row_count(&self) -> f64 {
         self.avg_inner_row_count
     }
+    /// Go `IndexJoinRuntimeProp.TableRangeScan`.
     pub fn table_range_scan(&self) -> bool {
         self.table_range_scan
     }

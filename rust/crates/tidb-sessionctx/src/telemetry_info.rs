@@ -24,14 +24,23 @@
 /// Go `TelemetryInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TelemetryInfo {
+    /// Go `UseNonRecursive`.
     pub use_non_recursive: bool,
+    /// Go `UseRecursive`.
     pub use_recursive: bool,
+    /// Go `UseMultiSchemaChange`.
     pub use_multi_schema_change: bool,
+    /// Go `UseExchangePartition`.
     pub use_exchange_partition: bool,
+    /// Go `UseFlashbackToCluster`.
     pub use_flashback_to_cluster: bool,
+    /// Go `PartitionTelemetry`.
     pub partition_telemetry: Option<PartitionTelemetryInfo>,
+    /// Go `AccountLockTelemetry`.
     pub account_lock_telemetry: Option<AccountLockTelemetryInfo>,
+    /// Go `UseIndexMerge`.
     pub use_index_merge: bool,
+    /// Go `UseTableLookUp`.
     pub use_table_lookup: bool,
     /// Go `plannercore.IsTiFlashContained(stmt.Plan)`, which
     /// `ExecuteStmt` computes from the statement's plan; recorded here as
@@ -44,20 +53,35 @@ pub struct TelemetryInfo {
 /// Go `PartitionTelemetryInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionTelemetryInfo {
+    /// Go `UseTablePartition`.
     pub use_table_partition: bool,
+    /// Go `UseTablePartitionList`.
     pub use_table_partition_list: bool,
+    /// Go `UseTablePartitionRange`.
     pub use_table_partition_range: bool,
+    /// Go `UseTablePartitionHash`.
     pub use_table_partition_hash: bool,
+    /// Go `UseTablePartitionRangeColumns`.
     pub use_table_partition_range_columns: bool,
+    /// Go `UseTablePartitionRangeColumnsGt1`.
     pub use_table_partition_range_columns_gt1: bool,
+    /// Go `UseTablePartitionRangeColumnsGt2`.
     pub use_table_partition_range_columns_gt2: bool,
+    /// Go `UseTablePartitionRangeColumnsGt3`.
     pub use_table_partition_range_columns_gt3: bool,
+    /// Go `UseTablePartitionListColumns`.
     pub use_table_partition_list_columns: bool,
+    /// Go `TablePartitionMaxPartitionsNum`.
     pub table_partition_max_partitions_num: u64,
+    /// Go `UseCreateIntervalPartition`.
     pub use_create_interval_partition: bool,
+    /// Go `UseAddIntervalPartition`.
     pub use_add_interval_partition: bool,
+    /// Go `UseDropIntervalPartition`.
     pub use_drop_interval_partition: bool,
+    /// Go `UseCompactTablePartition`.
     pub use_compact_table_partition: bool,
+    /// Go `UseReorganizePartition`.
     pub use_reorganize_partition: bool,
 }
 

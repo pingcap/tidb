@@ -814,7 +814,7 @@ pub(crate) fn alter_table_placement<S: MetaSnapshot>(
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
+    let shared_policy: Option<String>;
     let (action, schema, table, args) = {
         let (_, stored) = locate_table(catalog, schema, table)?;
         if let Some(ignored) = check_ignore_placement_ddl(job_context) {
@@ -868,7 +868,7 @@ pub(crate) fn alter_table_partition_placement<S: MetaSnapshot>(
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
+    let shared_policy: Option<String>;
     let (action, schema, table, args) = {
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();

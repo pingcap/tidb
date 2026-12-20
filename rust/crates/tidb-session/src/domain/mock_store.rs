@@ -109,6 +109,7 @@ impl MockStoreDomain {
     }
 
     /// Go `MockStorage`'s underlying target transaction capability.
+    #[cfg(test)]
     pub(crate) fn transaction_opener(&self)->tidb_ddl::embedded_store::InProcessOpener {self.stack.opener.clone()}
 
     /// [`Self::create`] whose node keeps its accounts in `accounts`: the

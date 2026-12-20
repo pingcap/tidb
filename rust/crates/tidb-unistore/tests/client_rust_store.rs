@@ -17,6 +17,8 @@
 //! embedded store the same way: transactions, region splits answered by the
 //! store's region errors, PD's GC-state calls, and GC lock resolution.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

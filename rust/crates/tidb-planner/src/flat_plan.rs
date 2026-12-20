@@ -716,7 +716,7 @@ fn table_access(
         ..ScanAccessObject::default()
     };
     if let Some(table) = catalog.physical_kv_table_by_id(table_id) {
-        if let Some(name) = table.meta().read().get_partition_info().and_then(|pi| {
+        if let Some(name) = table.read_meta().get_partition_info().and_then(|pi| {
             pi.read()
                 .definitions
                 .snapshot()
@@ -1018,7 +1018,7 @@ fn physical_access(
                     Err(_) => vec!["dual".to_owned()],
                     Ok(idx) => catalog
                         .physical_kv_table_by_id(point.table_id)
-                        .and_then(|table| table.meta().read().get_partition_info())
+                        .and_then(|table| table.read_meta().get_partition_info())
                         .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original().to_owned()))
                         .into_iter()
                         .collect(),
@@ -1030,7 +1030,7 @@ fn physical_access(
             let mut access = point_access(catalog, hypo_indexes, point.table_id, point.index_id);
             if let Some(ids) = &point.partition_ids {
                 if let Some(table) = catalog.physical_kv_table_by_id(point.table_id) {
-                    if let Some(pi) = table.meta().read().get_partition_info() {
+                    if let Some(pi) = table.read_meta().get_partition_info() {
                         access.partitions = pi
                             .read()
                             .definitions

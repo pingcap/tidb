@@ -58,7 +58,7 @@ impl SessionExtendedInfoSchema {
                             cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
                                 && !system_schema,
                         });
-                        if let Some(pi) = table.meta().read().get_partition_info() {
+                        if let Some(pi) = table.read_meta().get_partition_info() {
                             for id in pi.read().definitions.map_visible(|definition| definition.id) {
                                 schemas.insert(id, Arc::clone(&schema));
                             }
@@ -137,7 +137,7 @@ impl SessionExtendedInfoSchema {
             return format!("tableID {physical_id}");
         };
         let mut name = table.name().clone();
-        if let Some(pi) = table.meta().read().get_partition_info() {
+        if let Some(pi) = table.read_meta().get_partition_info() {
             let definitions = pi.read().definitions.snapshot();
             match definitions
                 .iter()

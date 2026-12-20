@@ -476,23 +476,10 @@ impl<'sql> Parser<'sql> {
         // the outer `(` and incorrectly expects `)` before the alias/join.
         if self.starts_parenthesized_derived_join() {
             self.advance(); // structural outer `(`
-            let grouped = self.parse_join_table()?;
+            let mut grouped = self.parse_from()?;
             self.expect_op(")")?;
-            let mut grouped = match grouped {
-                JoinNode::Join(join) => join,
-                leaf => Box::new(Join {
-                    left: leaf,
-                    right: None,
-                    tp: JoinType::Cross,
-                    straight: false,
-                    on: None,
-                    using: Vec::new(),
-                    natural: false,
-                    explicit_parens: false,
-                }),
-            };
             grouped.explicit_parens = true;
-            return Ok(JoinNode::Join(grouped));
+            return Ok(JoinNode::Join(Box::new(grouped)));
         }
         if self.looks_like_derived_table() {
             self.advance(); // (
@@ -586,52 +573,62 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Whether the current tokens start Go's structural parenthesized-join
-    /// form `((SELECT ...) alias JOIN ...)`. The immediate inner pair must
-    /// contain a derived query, then be followed by an alias and a join before
-    /// the outer `)`. Restricting this disambiguation to that source grammar
-    /// keeps ordinary nested derived-table parentheses on their existing path.
+    /// form `((SELECT ...) alias JOIN ...)` at any nesting depth (for example
+    /// `(((SELECT ...) AS tk1 JOIN (...) AS tk2) JOIN (...) AS tk3)` as emitted
+    /// by `SHOW CREATE VIEW`). Restricting this disambiguation to that source
+    /// grammar keeps ordinary nested derived-table parentheses and parenthesized
+    /// set-operation terms (`((SELECT 1) UNION (SELECT 2)) AS u`) on the
+    /// derived-table path.
     fn starts_parenthesized_derived_join(&mut self) -> bool {
-        if !self.is_op("(") || !self.is_op_at(1, "(") {
+        let n = self.open_parens_len();
+        if n < 2 {
             return false;
         }
-        let Some(offset) = self.matching_paren_offset(1) else {
-            return false;
+        let is_join_or_comma_at = |this: &Self, idx: usize| {
+            this.is_op_at(idx, ",")
+                || this.is_kw_at(idx, kw::JOIN)
+                || this.is_kw_at(idx, kw::INNER)
+                || this.is_kw_at(idx, kw::CROSS)
+                || this.is_kw_at(idx, kw::LEFT)
+                || this.is_kw_at(idx, kw::RIGHT)
+                || this.is_full_outer_join_at(idx)
+                || this.is_kw_at(idx, kw::NATURAL)
+                || this.is_kw_at(idx, kw::STRAIGHT_JOIN)
         };
-        // The factor after the immediate inner close is either `AS alias`
-        // or a bare alias. This selected Go grammar then requires an explicit
-        // join inside the still-open outer grouping paren.
-        let alias_offset = if self.is_kw_at(offset + 1, kw::AS) {
-            offset + 2
-        } else {
-            offset + 1
-        };
-        let after_alias = alias_offset + 1;
-        if !(self.is_op_at(after_alias, ")")
-            || self.is_kw_at(after_alias, kw::JOIN)
-            || self.is_kw_at(after_alias, kw::INNER)
-            || self.is_kw_at(after_alias, kw::CROSS)
-            || self.is_kw_at(after_alias, kw::LEFT)
-            || self.is_kw_at(after_alias, kw::RIGHT)
-            || self.is_full_outer_join_at(after_alias)
-            || self.is_kw_at(after_alias, kw::NATURAL)
-            || self.is_kw_at(after_alias, kw::STRAIGHT_JOIN))
-        {
-            return false;
-        }
-        // Lookahead does not consume the token. Keep a decoded string alias
-        // for the table factor that will consume it after parsing the query.
-        let pos = self.pos + alias_offset;
-        if self.lookahead_aliases.contains_key(&pos) {
-            return true;
-        }
-        match self.implicit_alias_at(alias_offset) {
-            Some(std::borrow::Cow::Owned(decoded)) => {
-                self.lookahead_aliases.insert(pos, decoded);
-                true
+        for depth in 1..n {
+            let Some(offset) = self.matching_paren_offset(depth) else {
+                return false;
+            };
+            if is_join_or_comma_at(self, offset + 1) {
+                return true;
             }
-            Some(std::borrow::Cow::Borrowed(_)) => true,
-            None => false,
+            // The factor after an inner derived table's closing paren is
+            // `AS alias` or a bare alias followed by `)`, `,`, or a join.
+            let alias_offset = if self.is_kw_at(offset + 1, kw::AS) {
+                offset + 2
+            } else {
+                offset + 1
+            };
+            let after_alias = alias_offset + 1;
+            if !(self.is_op_at(after_alias, ")") || is_join_or_comma_at(self, after_alias)) {
+                continue;
+            }
+            // Lookahead does not consume the token. Keep a decoded string alias
+            // for the table factor that will consume it after parsing the query.
+            let pos = self.pos + alias_offset;
+            if self.lookahead_aliases.contains_key(&pos) {
+                return true;
+            }
+            match self.implicit_alias_at(alias_offset) {
+                Some(std::borrow::Cow::Owned(decoded)) => {
+                    self.lookahead_aliases.insert(pos, decoded);
+                    return true;
+                }
+                Some(std::borrow::Cow::Borrowed(_)) => return true,
+                None => {}
+            }
         }
+        false
     }
 
     /// Go master's lexer: `FULL` followed by `OUTER JOIN` is the
