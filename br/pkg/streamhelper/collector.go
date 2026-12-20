@@ -26,6 +26,11 @@ const (
 
 type onSuccessHook = func(uint64, kv.KeyRange)
 
+// A split can reuse the parent ID for a child with different boundaries.
+type regionIdentity struct {
+	id, version uint64
+}
+
 // storeCollector collects the region checkpoints from some store.
 // it receives requests from the input channel, batching the requests, and send them to the store.
 // because the server supports batching, the range of request regions can be discrete.
@@ -49,7 +54,7 @@ type storeCollector struct {
 	currentRequest logbackup.GetLastFlushTSOfRegionRequest
 	checkpoint     uint64
 	inconsistent   []kv.KeyRange
-	regionMap      map[uint64]kv.KeyRange
+	regionMap      map[regionIdentity]kv.KeyRange
 }
 
 func newStoreCollector(storeID uint64, srv LogBackupService) *storeCollector {
@@ -60,7 +65,7 @@ func newStoreCollector(storeID uint64, srv LogBackupService) *storeCollector {
 		input:         make(chan RegionWithLeader, defaultBatchSize),
 		err:           new(atomic.Error),
 		doneMessenger: make(chan struct{}),
-		regionMap:     make(map[uint64]kv.KeyRange),
+		regionMap:     make(map[regionIdentity]kv.KeyRange),
 	}
 }
 
@@ -120,7 +125,8 @@ func (c *storeCollector) recvLoop(ctx context.Context) (err error) {
 }
 
 func (c *storeCollector) appendRegionMap(r RegionWithLeader) {
-	c.regionMap[r.Region.GetId()] = kv.KeyRange{StartKey: r.Region.StartKey, EndKey: r.Region.EndKey}
+	id := regionIdentity{r.Region.GetId(), r.Region.GetRegionEpoch().GetVersion()}
+	c.regionMap[id] = kv.KeyRange{StartKey: r.Region.StartKey, EndKey: r.Region.EndKey}
 }
 
 type StoreCheckpoints struct {
@@ -192,6 +198,8 @@ func (c *storeCollector) sendPendingRequests(ctx context.Context) error {
 	}
 	metrics.GetCheckpointBatchSize.WithLabelValues("checkpoint").Observe(float64(len(c.currentRequest.GetRegions())))
 	c.currentRequest = logbackup.GetLastFlushTSOfRegionRequest{}
+	// TiKV can report its current epoch on EpochNotMatch. Only matching
+	// successes remove requested ranges from the pending set.
 	for _, checkpoint := range cps.Checkpoints {
 		if checkpoint.Err != nil {
 			log.Debug("failed to get region checkpoint", zap.Stringer("err", checkpoint.Err))
@@ -202,11 +210,18 @@ func (c *storeCollector) sendPendingRequests(ctx context.Context) error {
 				metrics.RegionCheckpointFailure.WithLabelValues("not-leader").Inc()
 			}
 			metrics.RegionCheckpointRequest.WithLabelValues("fail").Inc()
-			c.inconsistent = append(c.inconsistent, c.regionMap[checkpoint.Region.Id])
 		} else {
+			region := checkpoint.GetRegion()
+			id := regionIdentity{region.GetId(), region.GetEpochVersion()}
+			span, ok := c.regionMap[id]
+			if !ok {
+				// Never merge an unknown identity as the unbounded zero range.
+				continue
+			}
+			delete(c.regionMap, id)
 			metrics.RegionCheckpointRequest.WithLabelValues("success").Inc()
 			if c.onSuccess != nil {
-				c.onSuccess(checkpoint.Checkpoint, c.regionMap[checkpoint.Region.Id])
+				c.onSuccess(checkpoint.Checkpoint, span)
 			}
 			// assuming the checkpoint would never be zero, use it as the placeholder. (1970 is so far away...)
 			if checkpoint.Checkpoint < c.checkpoint || c.checkpoint == 0 {
@@ -214,6 +229,10 @@ func (c *storeCollector) sendPendingRequests(ctx context.Context) error {
 			}
 		}
 	}
+	for _, span := range c.regionMap {
+		c.inconsistent = append(c.inconsistent, span)
+	}
+	clear(c.regionMap)
 	return nil
 }
 

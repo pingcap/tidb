@@ -36,6 +36,7 @@ const (
 	EventErr
 	EventPause
 	EventResume
+	EventEmptySnapshot
 )
 
 func (t EventType) String() string {
@@ -50,6 +51,8 @@ func (t EventType) String() string {
 		return "Pause"
 	case EventResume:
 		return "Resume"
+	case EventEmptySnapshot:
+		return "EmptySnapshot"
 	}
 	return "Unknown"
 }
@@ -234,51 +237,39 @@ func (t AdvancerExt) eventFromWatch(ctx context.Context, resp clientv3.WatchResp
 	return result, nil
 }
 
+func sendTaskEvent(ctx context.Context, ch chan<- TaskEvent, event TaskEvent) bool {
+	select {
+	case ch <- event:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskEvent) {
 	watcher := t.getWatcher()
 	taskCh := watcher.Watch(ctx, PrefixOfTask(), clientv3.WithPrefix(), clientv3.WithRev(rev))
 	pauseCh := watcher.Watch(ctx, PrefixOfPause(), clientv3.WithPrefix(), clientv3.WithRev(rev))
 
-	// inner function def
 	handleResponse := func(resp clientv3.WatchResponse) bool {
 		events, err := t.eventFromWatch(ctx, resp)
 		if err != nil {
 			log.Warn("Meet error during receiving the task event.",
 				zap.String("category", "log backup advancer"), logutil.ShortError(err))
-			ch <- errorEvent(err)
+			sendTaskEvent(ctx, ch, errorEvent(err))
 			return false
 		}
 		for _, event := range events {
-			ch <- event
+			if !sendTaskEvent(ctx, ch, event) {
+				return false
+			}
 		}
 		return true
 	}
 
-	// inner function def
-	collectRemaining := func() {
-		log.Info("Start collecting remaining events in the channel.", zap.String("category", "log backup advancer"),
-			zap.Int("remained", len(taskCh)))
-		defer log.Info("Finish collecting remaining events in the channel.", zap.String("category", "log backup advancer"))
-		for {
-			if taskCh == nil && pauseCh == nil {
-				return
-			}
-
-			select {
-			case resp, ok := <-taskCh:
-				if !ok || !handleResponse(resp) {
-					taskCh = nil
-				}
-			case resp, ok := <-pauseCh:
-				if !ok || !handleResponse(resp) {
-					pauseCh = nil
-				}
-			}
-		}
-	}
-
 	go func() {
 		defer close(ch)
+	listen:
 		for {
 			select {
 			case resp, ok := <-taskCh:
@@ -286,9 +277,8 @@ func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskE
 					// We cannot really close the channel, just simulating it.
 					ok = false
 				})
-				if !ok {
-					ch <- errorEvent(io.EOF)
-					return
+				if !ok || ctx.Err() != nil {
+					break listen
 				}
 				if !handleResponse(resp) {
 					return
@@ -298,19 +288,25 @@ func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskE
 					// We cannot really close the channel, just simulating it.
 					ok = false
 				})
-				if !ok {
-					ch <- errorEvent(io.EOF)
-					return
+				if !ok || ctx.Err() != nil {
+					break listen
 				}
 				if !handleResponse(resp) {
 					return
 				}
 			case <-ctx.Done():
-				collectRemaining()
-				ch <- errorEvent(ctx.Err())
-				return
+				break listen
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			// A failed initialization may have left the channel without a reader.
+			select {
+			case ch <- errorEvent(err):
+			default:
+			}
+			return
+		}
+		sendTaskEvent(ctx, ch, errorEvent(io.EOF))
 	}()
 }
 
@@ -318,6 +314,10 @@ func (t AdvancerExt) getFullTasksAsEvent(ctx context.Context) ([]TaskEvent, int6
 	tasks, rev, err := t.GetAllTasksWithRevision(ctx)
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(tasks) == 0 {
+		// A delete may have happened while the watch was disconnected.
+		return []TaskEvent{{Type: EventEmptySnapshot}}, rev, nil
 	}
 	events := make([]TaskEvent, 0, len(tasks))
 	for _, task := range tasks {
@@ -341,9 +341,10 @@ func (t AdvancerExt) Begin(ctx context.Context, ch chan<- TaskEvent) error {
 	if err != nil {
 		return err
 	}
-	// Note: maybe `go` here so we won't block?
 	for _, task := range initialTasks {
-		ch <- task
+		if !sendTaskEvent(ctx, ch, task) {
+			return ctx.Err()
+		}
 	}
 	t.startListen(ctx, rev+1, ch)
 	return nil

@@ -542,7 +542,6 @@ func (c *CheckpointAdvancer) StartTaskListener(ctx context.Context) {
 	var ch <-chan TaskEvent
 	for {
 		if cx.Err() != nil {
-			// make linter happy.
 			cancel()
 			return
 		}
@@ -551,8 +550,15 @@ func (c *CheckpointAdvancer) StartTaskListener(ctx context.Context) {
 		if err == nil {
 			break
 		}
+		// Begin may have started both watches before an initial event failed.
+		cancel()
 		log.Warn("failed to begin listening, retrying...", logutil.ShortError(err))
-		time.Sleep(c.cfg.BackoffTime)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.cfg.BackoffTime):
+			cx, cancel = context.WithCancel(ctx)
+		}
 	}
 
 	go func() {
@@ -592,7 +598,9 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 	defer c.taskMu.Unlock()
 	switch e.Type {
 	case EventAdd:
-		utils.LogBackupTaskCountInc()
+		if c.task == nil {
+			utils.LogBackupTaskCountInc()
+		}
 		c.closeGlobalCheckpointStorage()
 		c.task = e.Info
 		c.taskRange = spans.Collapse(len(e.Ranges), func(i int) kv.KeyRange { return e.Ranges[i] })
@@ -606,33 +614,42 @@ func (c *CheckpointAdvancer) onTaskEvent(ctx context.Context, e TaskEvent) error
 			globalCheckpointTs = c.task.StartTs
 		}
 		log.Info("get global checkpoint", zap.Uint64("checkpoint", globalCheckpointTs))
-		c.lastCheckpoint = newCheckpointWithTS(globalCheckpointTs)
+		c.UpdateLastCheckpoint(newCheckpointWithTS(globalCheckpointTs))
 		p, err := c.env.BlockGCUntil(ctx, c.lastCheckpoint.safeTS())
 		if err != nil {
 			log.Warn("failed to upload service GC safepoint, skipping.", logutil.ShortError(err))
 		}
 		log.Info("added event", zap.Stringer("task", redact.TaskInfoRedacted{Info: e.Info}),
 			zap.Stringer("ranges", logutil.StringifyKeys(c.taskRange)), zap.Uint64("current-checkpoint", p))
-	case EventDel:
+	case EventDel, EventEmptySnapshot:
+		if c.task == nil {
+			return nil
+		}
+		name := c.task.Name
 		utils.LogBackupTaskCountDec()
 		c.closeGlobalCheckpointStorage()
 		c.task = nil
 		c.isPaused.Store(false)
 		c.taskRange = nil
-		// This would be synced by `taskMu`, perhaps we'd better rename that to `tickMu`.
-		// Do the null check because some of test cases won't equip the advancer with subscriber.
+		c.subscriberMu.Lock()
 		if c.subscriber != nil {
 			c.subscriber.Clear()
 		}
+		c.subscriberMu.Unlock()
 		c.setCheckpoints(nil)
+		metrics.LastCheckpoint.DeleteLabelValues(name)
+		metrics.ExternalStorageCheckpoint.DeleteLabelValues(name)
+		// An empty snapshot only invalidates local state. A newer task may
+		// already have been created after the snapshot revision.
+		if e.Type == EventEmptySnapshot {
+			return nil
+		}
 		if err := c.env.ClearV3GlobalCheckpointForTask(ctx, e.Name); err != nil {
 			log.Warn("failed to clear global checkpoint", logutil.ShortError(err))
 		}
 		if err := c.env.UnblockGC(ctx); err != nil {
 			log.Warn("failed to remove service GC safepoint", logutil.ShortError(err))
 		}
-		metrics.LastCheckpoint.DeleteLabelValues(e.Name)
-		metrics.ExternalStorageCheckpoint.DeleteLabelValues(e.Name)
 	case EventPause:
 		if c.task.GetName() == e.Name {
 			c.isPaused.Store(true)

@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/kv"
+	"github.com/tikv/client-go/v2/tikv"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/mvcc"
@@ -561,4 +562,56 @@ func testStoptask(t *testing.T, metaCli streamhelper.AdvancerExt) {
 	resp, err = metaCli.KV.Get(ctx, streamhelper.Pause(taskName))
 	req.NoError(err)
 	req.EqualValues(0, len(resp.Kvs))
+}
+
+type snapshotEnv struct {
+	streamhelper.AdvancerExt
+	streamhelper.TiKVClusterMeta
+	streamhelper.LogBackupService
+	streamhelper.LogBackupFlushIntervalGetter
+	tikv.RegionLockResolver
+}
+
+// Deliver only the initial snapshot, simulating a disconnected watcher.
+func (e *snapshotEnv) Begin(ctx context.Context, ch chan<- streamhelper.TaskEvent) error {
+	watch, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events := make(chan streamhelper.TaskEvent, 16)
+	if err := e.AdvancerExt.Begin(watch, events); err != nil {
+		return err
+	}
+	for len(events) > 0 {
+		ch <- <-events
+	}
+	return nil
+}
+
+func TestAdvancerTaskIsolation(t *testing.T) {
+	etcd, cli := runEtcd(t)
+	defer etcd.Server.Stop()
+	defer cli.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	meta := streamhelper.AdvancerExt{MetaDataClient: *streamhelper.NewMetaDataClient(cli)}
+	const name = "same"
+	t.Run("EmptySnapshot", func(t *testing.T) {
+		task := simpleTask(name, 1)
+		task.PBInfo.StartTs = 100
+		require.NoError(t, meta.PutTask(ctx, task))
+		require.NoError(t, meta.UploadV3GlobalCheckpointForTask(ctx, name, 100))
+		fake := newTestEnv(createFakeCluster(t, 1, false), t)
+		env := snapshotEnv{
+			AdvancerExt: meta, TiKVClusterMeta: fake, LogBackupService: fake,
+			LogBackupFlushIntervalGetter: fake, RegionLockResolver: fake,
+		}
+		adv := streamhelper.NewCheckpointAdvancer(&env)
+		defer adv.OnStop()
+		adv.StartTaskListener(ctx)
+		require.True(t, adv.HasTask())
+		require.NoError(t, meta.DeleteTask(ctx, name))
+		adv.StartTaskListener(ctx)
+		require.False(t, adv.HasTask())
+		require.NoError(t, adv.OnTick(ctx))
+		keyNotExists(t, []byte(streamhelper.GlobalCheckpointOf(name)), etcd)
+	})
 }

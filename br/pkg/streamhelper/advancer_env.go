@@ -184,7 +184,7 @@ func CliEnv(cli *utils.StoreManager, tikvStore tikv.Storage, etcdCli *clientv3.C
 	return clusterEnv{
 		clis:                 cli,
 		AdvancerExt:          &AdvancerExt{MetaDataClient: *NewMetaDataClient(etcdCli)},
-		PDRegionScanner:      PDRegionScanner{cli.PDClient()},
+		PDRegionScanner:      PDRegionScanner{tikv.NewCodecPDClient(tikv.ModeTxn, cli.PDClient())},
 		AdvancerLockResolver: newAdvancerLockResolver(tikvStore),
 		fetchTiKVConfigs: func(ctx context.Context, collect func([]byte) error) error {
 			stores, err := connutil.GetAllTiKVStoresWithRetry(ctx, cli.PDClient(), connutil.SkipTiFlash)

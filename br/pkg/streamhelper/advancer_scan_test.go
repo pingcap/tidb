@@ -21,7 +21,9 @@ import (
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
@@ -29,6 +31,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"testing/synctest"
 )
 
 type subscriptionConnectionPD struct {
@@ -681,4 +684,148 @@ func TestImportantTickReadsFreshMinimum(t *testing.T) {
 	require.EqualValues(t, 20, env.uploaded)
 	require.Empty(t, c.lastCheckpoint.StartKey, "equal minima choose the first range by key")
 	require.Equal(t, []byte("b"), c.lastCheckpoint.EndKey)
+}
+
+type retryTaskListenerEnv struct {
+	Env
+	attempts []context.Context
+}
+
+func (e *retryTaskListenerEnv) Begin(ctx context.Context, ch chan<- TaskEvent) error {
+	e.attempts = append(e.attempts, ctx)
+	if len(e.attempts) < 3 {
+		// The watches are already running when the initial event fails.
+		ch <- errorEvent(fmt.Errorf("initial task event failed"))
+	}
+	return nil
+}
+
+func TestTaskListenerCancelsFailedAttempts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env := &retryTaskListenerEnv{}
+	adv := NewCheckpointAdvancer(env)
+	adv.UpdateConfigWith(func(cfg *config.Config) { cfg.BackoffTime = 0 })
+	adv.StartTaskListener(ctx)
+	require.Len(t, env.attempts, 3)
+	for _, attempt := range env.attempts[:2] {
+		require.ErrorIs(t, attempt.Err(), context.Canceled)
+	}
+	require.NoError(t, env.attempts[2].Err())
+	cancel()
+	require.ErrorIs(t, env.attempts[2].Err(), context.Canceled)
+}
+
+type taskEventWatcher struct {
+	clientv3.Watcher
+	responses chan clientv3.WatchResponse
+}
+
+func (w *taskEventWatcher) Watch(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan {
+	return w.responses
+}
+
+func TestTaskWatchCancelWhileSending(t *testing.T) {
+	for _, name := range []string{"WatchError", "CancellationNotice"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				w := &taskEventWatcher{responses: make(chan clientv3.WatchResponse)}
+				meta := AdvancerExt{MetaDataClient: *NewMetaDataClient(&clientv3.Client{Watcher: w})}
+				out := make(chan TaskEvent)
+				meta.startListen(ctx, 1, out)
+				if name == "WatchError" {
+					w.responses <- clientv3.WatchResponse{CompactRevision: 1}
+				}
+				synctest.Wait() // Blocked on the error send or waiting for a watch response.
+				cancel()
+				synctest.Wait()
+				close(w.responses)
+				_, ok := <-out
+				require.False(t, ok, "the watch must exit without a receiver")
+			})
+		})
+	}
+}
+
+type taskChangeEnv struct{ Env }
+
+func (taskChangeEnv) UnblockGC(context.Context) error                              { return nil }
+func (taskChangeEnv) ClearV3GlobalCheckpointForTask(context.Context, string) error { return nil }
+
+func TestTaskDeletionSerializesSubscriberCleanup(t *testing.T) {
+	c := NewCheckpointAdvancer(taskChangeEnv{})
+	ctx := context.Background()
+	c.SpawnSubscriptionHandler(ctx)
+	defer c.stopSubscriber()
+	storage := &blockingOwnerCheckpointStorage{closing: make(chan struct{}), release: make(chan struct{})}
+	c.checkpointStorage = storage
+	c.task = &backuppb.StreamBackupTaskInfo{Name: "task"}
+	utils.LogBackupTaskCountInc() // Balance EventDel since this test skips EventAdd.
+	c.subscriberMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- c.onTaskEvent(ctx, TaskEvent{Type: EventDel, Name: "task"}) }()
+	<-storage.closing
+	close(storage.release)
+	select {
+	case <-done:
+		c.subscriberMu.Unlock()
+		t.Fatal("delete cleared subscriptions without the owner cleanup lock")
+	case <-time.After(30 * time.Millisecond):
+		c.subscriberMu.Unlock()
+	}
+	require.NoError(t, <-done)
+}
+
+func TestCollectorMatchesRegionEpoch(t *testing.T) {
+	ctx, env, _ := newConnectionTestEnv(t, &subscriptionConnectionServer{
+		poll: func(context.Context) (*logbackup.GetLastFlushTSOfRegionResponse, error) {
+			return &logbackup.GetLastFlushTSOfRegionResponse{Checkpoints: []*logbackup.RegionCheckpoint{
+				{Region: &logbackup.RegionIdentity{Id: 1, EpochVersion: 2}, Checkpoint: 200},
+				{Region: &logbackup.RegionIdentity{Id: 2, EpochVersion: 2}, Checkpoint: 100},
+			}}, nil
+		},
+	})
+	tree := spans.NewFullWith(spans.Full(), 0)
+	c := NewClusterCollector(ctx, env)
+	c.SetOnSuccessHook(func(ts uint64, span spans.Span) { tree.Merge(spans.Valued{Key: span, Value: ts}) })
+	for _, region := range []*metapb.Region{
+		{Id: 1, EndKey: []byte("m"), RegionEpoch: &metapb.RegionEpoch{Version: 2}},
+		{Id: 2, StartKey: []byte("m"), RegionEpoch: &metapb.RegionEpoch{Version: 2}},
+		{Id: 1, RegionEpoch: &metapb.RegionEpoch{Version: 1}},
+	} {
+		require.NoError(t, c.CollectRegion(RegionWithLeader{Region: region, Leader: &metapb.Peer{StoreId: 1}}))
+	}
+	result, err := c.Finish(ctx)
+	require.NoError(t, err)
+	var selection checkpointSelection
+	selection.scan(tree, 0)
+	require.EqualValues(t, 100, result.Checkpoint)
+	require.Equal(t, result.Checkpoint, selection.minimum.Value)
+	require.Equal(t, []spans.Span{{}}, result.FailureSubRanges)
+}
+
+type encodedBoundaryPD struct{ pd.Client }
+
+func (encodedBoundaryPD) ScanRegions(
+	_ context.Context, start, end []byte, _ int, _ ...pd.GetRegionOption,
+) ([]*pd.Region, error) {
+	codec := tikv.NewCodecPDClient(tikv.ModeTxn, nil).GetCodec()
+	expectedStart, expectedEnd := codec.EncodeRegionRange([]byte("a"), []byte("m"))
+	if string(start) != string(expectedStart) || string(end) != string(expectedEnd) {
+		return nil, fmt.Errorf("expected encoded PD scan bounds, got %x..%x", start, end)
+	}
+	return []*pd.Region{{Meta: &metapb.Region{StartKey: start, EndKey: end}}}, nil
+}
+
+func TestCLIRegionBoundaries(t *testing.T) {
+	mgr := utils.NewStoreManager(encodedBoundaryPD{}, keepalive.ClientParameters{}, nil)
+	defer mgr.Close()
+	env := CliEnv(mgr, nil, nil)
+	regions, err := env.RegionScan(context.Background(), []byte("a"), []byte("m"), 1)
+	require.NoError(t, err)
+	require.Len(t, regions, 1)
+	require.Equal(t, []byte("a"), regions[0].Region.StartKey)
+	require.Equal(t, []byte("m"), regions[0].Region.EndKey)
 }

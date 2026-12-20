@@ -1445,7 +1445,9 @@ func TestOwnershipLost(t *testing.T) {
 	c.advanceCheckpoints()
 	c.flushAll()
 	failpoint.Enable("github.com/pingcap/tidb/br/pkg/streamhelper/subscription.listenOver.aboutToSend", "pause")
-	failpoint.Enable("github.com/pingcap/tidb/br/pkg/streamhelper/FlushSubscriber.Clear.timeoutMs", "return(500)")
+	const clearTimeout = "github.com/pingcap/tidb/br/pkg/streamhelper/FlushSubscriber.Clear.timeoutMs"
+	require.NoError(t, failpoint.Enable(clearTimeout, "return(500)"))
+	defer failpoint.Disable(clearTimeout)
 	wg := new(sync.WaitGroup)
 	wg.Add(adv.TEST_registerCallbackForSubscriptions(wg.Done))
 	cancel()
@@ -1466,7 +1468,9 @@ func TestSubscriptionPanic(t *testing.T) {
 	wg.Add(adv.TEST_registerCallbackForSubscriptions(wg.Done))
 
 	require.NoError(t, adv.OnTick(ctx))
-	failpoint.Enable("github.com/pingcap/tidb/br/pkg/streamhelper/subscription.listenOver.aboutToSend", "5*panic")
+	const beforeSend = "github.com/pingcap/tidb/br/pkg/streamhelper/subscription.listenOver.aboutToSend"
+	require.NoError(t, failpoint.Enable(beforeSend, "5*panic"))
+	defer failpoint.Disable(beforeSend)
 	ckpt := c.advanceCheckpoints()
 	c.flushAll()
 	cnt := 0
