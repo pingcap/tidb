@@ -4055,7 +4055,14 @@ where
     /// shard's `handleSingleBatch` synchronous. A point request (its own
     /// first pass is the caller's) and a reported Backoffer span (an async
     /// client span scope) run as the async call.
-    pub(crate) fn execute_once_blocking(mut self) -> Result<Vec<Result<P::Result>>> {
+    pub(crate) fn execute_once_blocking(self) -> Result<Vec<Result<P::Result>>> {
+        self.execute_once_with_target_blocking().map(|(responses, _)| responses)
+    }
+
+    /// [`Self::execute_once_with_target`] on the caller's goroutine.
+    pub(crate) fn execute_once_with_target_blocking(
+        mut self,
+    ) -> Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)> {
         let concurrency = if self.snapshot_region_scope.is_some() {
             Semaphore::MAX_PERMITS
         } else {
@@ -4063,7 +4070,7 @@ where
         };
         let slot = crate::go::block_on(Self::bo_span_slot(&self.backoff, &self.inner));
         if self.inner.point_key().is_some() || slot.is_traced() || crate::trace::client_span_scope_present() {
-            return crate::go::block_on(self.execute_once());
+            return crate::go::block_on(self.execute_once_with_target());
         }
         let result = Self::single_plan_handler_blocking(
             &self.pd_client,
@@ -4078,8 +4085,8 @@ where
             None,
         );
         crate::go::block_on(self.backoff.record_stats());
-        let _ = self.inner.take_last_dispatched_target();
-        result
+        let target = self.inner.take_last_dispatched_target();
+        result.map(|responses| (responses, target))
     }
 
     pub(crate) fn execute_once_with_target(

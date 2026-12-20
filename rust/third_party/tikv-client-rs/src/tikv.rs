@@ -1445,6 +1445,32 @@ impl<PdC: PdClient> KvStore<PdC> {
         .await
     }
 
+    /// [`Self::send_req_ctx_with_stats`] on the caller's goroutine.
+    pub fn send_req_ctx_with_stats_blocking<Req>(
+        &self,
+        backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+        mut request: Req,
+        region: &crate::region::RegionVerId,
+        timeout: Duration,
+        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+    where
+        Req: crate::request::KvRequest + crate::request::RegionPinned,
+        Req::Response: crate::store::HasRegionError,
+    {
+        request.pin_region(region);
+        crate::region_request::send_req_ctx_with_stats_blocking(
+            self.pd_client(),
+            self.inner.keyspace(),
+            request,
+            backoffer,
+            timeout,
+            stats,
+            predicted_read_bytes,
+        )
+    }
+
     /// client-go `KVStore.GetTiKVClient().SendRequest(ctx, addr, req,
     /// timeout)`: one request to the TiKV store at `address`, outside any
     /// region routing (store-level commands such as `UnsafeDestroyRange`).

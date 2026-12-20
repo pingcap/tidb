@@ -217,10 +217,31 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
         conf_ver: region.1,
         ver: region.2,
     };
-    let send = store
-        .store()
-        .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);
-    match store.block_on_client(with_statement_kv_context(kv_context, send)) {
+    // client-go's `SendReqCtx` runs on the copIterator worker's goroutine:
+    // without a trace span to carry into the client, the send is the
+    // synchronous sender, parking the goroutine on its reply.
+    let sent = if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
+        let send = || {
+            store.store().send_req_ctx_with_stats_blocking(
+                Arc::clone(backoffer),
+                request,
+                &region,
+                timeout,
+                stats,
+                predicted_read_bytes,
+            )
+        };
+        match kv_context.trace_context() {
+            Some(context) => tikv_client::trace::with_trace_context_blocking(context, send),
+            None => send(),
+        }
+    } else {
+        let send = store
+            .store()
+            .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);
+        store.block_on_client(with_statement_kv_context(kv_context, send))
+    };
+    match sent {
         Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
         Err(tikv_client::Error::RegionError(error)) => {
             Ok(NativeCopSend::RegionError(format!("{error:?}")))
