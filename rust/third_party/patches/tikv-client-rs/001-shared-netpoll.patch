@@ -706,7 +706,7 @@ index 0000000..3af9ad4
 +    }
 +}
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..ca2f1dd 100644
+index 5be9b58..0112a9d 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -728,7 +728,7 @@ index 5be9b58..ca2f1dd 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -54,14 +54,432 @@ fn spawner() -> Option<&'static Spawner> {
+@@ -54,14 +54,476 @@ fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
  
@@ -780,6 +780,50 @@ index 5be9b58..ca2f1dd 100644
 +pub(crate) struct SyncScopes {
 +    /// [`crate::trace::with_trace_context_blocking`]'s context.
 +    pub(crate) trace: Option<crate::trace::TraceContext>,
++    /// [`with_rpc_deadline_blocking`]'s deadline.
++    pub(crate) rpc_deadline: Option<std::time::Instant>,
++}
++
++/// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
++/// on this goroutine (a batch reply, a bridged transport) ends with
++/// [`Error::ContextDeadlineExceeded`] once `deadline` passes. Nested scopes
++/// keep the earlier deadline.
++pub fn with_rpc_deadline_blocking<R>(deadline: std::time::Instant, run: impl FnOnce() -> R) -> R {
++    struct Restore(Option<std::time::Instant>);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            let previous = self.0.take();
++            with_sync_scopes(|scopes| scopes.rpc_deadline = previous);
++        }
++    }
++    let _restore = Restore(with_sync_scopes(|scopes| {
++        let previous = scopes.rpc_deadline;
++        scopes.rpc_deadline = Some(previous.map_or(deadline, |previous| previous.min(deadline)));
++        previous
++    }));
++    run()
++}
++
++/// The goroutine's [`with_rpc_deadline_blocking`] deadline, if any.
++pub fn rpc_deadline() -> Option<std::time::Instant> {
++    with_sync_scopes(|scopes| scopes.rpc_deadline)
++}
++
++/// Waits for `future` on the goroutine, ending it with
++/// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
++pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
++    match rpc_deadline() {
++        None => block_on(future),
++        Some(deadline) => block_on(async move {
++            tokio::select! {
++                biased;
++                result = future => result,
++                () = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
++                    Err(Error::ContextDeadlineExceeded)
++                }
++            }
++        }),
++    }
 +}
 +
 +std::thread_local! {
@@ -1163,7 +1207,7 @@ index 5be9b58..ca2f1dd 100644
      }
  }
  
-@@ -72,13 +490,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +534,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -1198,7 +1242,7 @@ index 5be9b58..ca2f1dd 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +537,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +581,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -1208,7 +1252,7 @@ index 5be9b58..ca2f1dd 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -122,7 +560,7 @@ pub(crate) struct LocalExecutor;
+@@ -122,7 +604,7 @@ pub(crate) struct LocalExecutor;
  impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
      fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
          if let Err(future) = go_local(future) {
@@ -1217,7 +1261,7 @@ index 5be9b58..ca2f1dd 100644
          }
      }
  }
-@@ -143,33 +581,111 @@ impl LocalGoroutine {
+@@ -143,33 +625,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -1241,10 +1285,8 @@ index 5be9b58..ca2f1dd 100644
 +    shared: std::sync::Arc<GroupShared<T>>,
 +    /// Goroutines started and not yet collected.
 +    pending: usize,
- }
- 
--impl<T> Future for Goroutine<T> {
--    type Output = Option<T>;
++}
++
 +struct GroupShared<T> {
 +    aborted: std::sync::atomic::AtomicBool,
 +    state: std::sync::Mutex<GroupState<T>>,
@@ -1258,13 +1300,17 @@ index 5be9b58..ca2f1dd 100644
 +    /// Each running goroutine's waker, by its index, for an abort to wake it
 +    /// (it then ends at once, dropping its work, as `Abortable` did).
 +    running: Vec<Option<std::task::Waker>>,
-+}
-+
+ }
+ 
+-impl<T> Future for Goroutine<T> {
+-    type Output = Option<T>;
 +impl<T> GroupShared<T> {
 +    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
 +        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
-+
+ 
+-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+-        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
 +    fn is_aborted(&self) -> bool {
 +        self.aborted.load(std::sync::atomic::Ordering::Acquire)
 +    }
@@ -1287,9 +1333,7 @@ index 5be9b58..ca2f1dd 100644
 +            collector.wake();
 +        }
 +    }
- 
--    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
--        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
++
 +    fn abort(&self) {
 +        let running = {
 +            let mut state = self.lock();
@@ -1344,7 +1388,7 @@ index 5be9b58..ca2f1dd 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +696,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +740,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -1395,7 +1439,7 @@ index 5be9b58..ca2f1dd 100644
              }
          }
      }
-@@ -198,9 +742,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +786,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -1430,7 +1474,7 @@ index 5be9b58..ca2f1dd 100644
          }
      }
  
-@@ -208,11 +774,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +818,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -1445,7 +1489,7 @@ index 5be9b58..ca2f1dd 100644
              }
          }
      }
-@@ -220,9 +784,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +828,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -1458,7 +1502,7 @@ index 5be9b58..ca2f1dd 100644
              }
          }
      }
-@@ -233,6 +797,8 @@ mod tests {
+@@ -233,6 +841,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -2209,7 +2253,7 @@ index 99a71d3..cf93955 100644
          ) -> Result<Box<dyn Any>> {
              unreachable!("interceptor unit test does not use transport dispatch")
 diff --git a/src/lib.rs b/src/lib.rs
-index 855a951..1b8efd7 100644
+index 855a951..73f40d7 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -206,6 +206,7 @@ mod close_inherited_pipes {
@@ -2229,6 +2273,15 @@ index 855a951..1b8efd7 100644
  pub use pd::home as pd_home;
  mod timestamp;
  pub mod util;
+@@ -294,7 +297,7 @@ pub use crate::interceptor::{
+     chain_rpc_interceptors, get_rpc_interceptor_from_ctx, new_rpc_interceptor,
+     new_rpc_interceptor_with_passthrough, with_rpc_interceptor, MockInterceptorManager,
+     RpcDispatchResult,
+-    RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext,
++    RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext, RpcNextBlocking,
+ };
+ #[doc(inline)]
+ pub use crate::kv::codec;
 diff --git a/src/locate.rs b/src/locate.rs
 index 7337551..bb8dd21 100644
 --- a/src/locate.rs
@@ -8278,7 +8331,7 @@ index e39d368..9db1699 100644
          )
          .with_batch_worker(&config);
 diff --git a/src/store/client.rs b/src/store/client.rs
-index 5fe4d45..c61d78f 100644
+index 5fe4d45..aff8619 100644
 --- a/src/store/client.rs
 +++ b/src/store/client.rs
 @@ -11,7 +11,7 @@ use futures::Stream;
@@ -8942,7 +8995,7 @@ index 5fe4d45..c61d78f 100644
                  started_at,
              ))
              .await;
-@@ -2246,6 +2452,108 @@ impl KvRpcClient {
+@@ -2246,6 +2452,120 @@ impl KvRpcClient {
          self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
      }
  
@@ -9014,18 +9067,30 @@ index 5fe4d45..c61d78f 100644
 +                Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
 +            },
 +        };
++        let rpc_deadline = crate::go::rpc_deadline();
 +        let response = crate::go::block_on(async {
++            let scoped_deadline = async {
++                match rpc_deadline {
++                    Some(at) => crate::go::transport::sleep_until(tokio::time::Instant::from_std(at)).await,
++                    None => std::future::pending().await,
++                }
++            };
 +            tokio::select! {
 +                biased;
 +                response = crate::go::timer::timeout_at(deadline, submission.recv()) => Some(response),
 +                () = ctx.done() => None,
++                () = scoped_deadline => None,
 +            }
 +        });
 +        let Some(response) = response else {
 +            // client-go `sendBatchRequest` on `ctx.Done()`: the entry is
 +            // canceled and the context's error returned.
 +            submission.cancellation.cancel();
-+            let error = ctx.err().unwrap_or(crate::Error::ContextCanceled);
++            let error = ctx.err().unwrap_or(if rpc_deadline.is_some() {
++                crate::Error::ContextDeadlineExceeded
++            } else {
++                crate::Error::ContextCanceled
++            });
 +            submission.complete_with_error(&error);
 +            store_metrics.rpc.observe(request, None, started_at.elapsed());
 +            return Err(error);
@@ -9051,7 +9116,7 @@ index 5fe4d45..c61d78f 100644
      fn connection_pool_is_closed(&self) -> bool {
          self.connection.load().as_deref().is_some_and(ConnectionInfo::is_closed)
      }
-@@ -2263,7 +2571,7 @@ impl KvRpcClient {
+@@ -2263,7 +2583,7 @@ impl KvRpcClient {
          &self,
          request: &dyn Request,
          timeout: Option<Duration>,
@@ -9060,7 +9125,7 @@ index 5fe4d45..c61d78f 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let debug_req = request
-@@ -2283,10 +2591,10 @@ impl KvRpcClient {
+@@ -2283,10 +2603,10 @@ impl KvRpcClient {
          request: &dyn Request,
          patch: Option<&ResourceControlPatch>,
          forwarded_host: &str,
@@ -9073,7 +9138,7 @@ index 5fe4d45..c61d78f 100644
          Some(worker.try_submit_with_stage_metrics(
              batch_request,
              request.batch_priority(),
-@@ -2389,7 +2697,7 @@ impl KvRpcClient {
+@@ -2389,7 +2709,7 @@ impl KvRpcClient {
          patch: Option<&ResourceControlPatch>,
          timeout: Option<Duration>,
          forwarded_host: &str,
@@ -9082,7 +9147,7 @@ index 5fe4d45..c61d78f 100644
          started_at: crate::util::monotonic::Instant,
      ) -> Result<Box<dyn Any>> {
          let patched = patch.and_then(|patch| {
-@@ -2498,6 +2806,17 @@ impl KvClient for KvRpcClient {
+@@ -2498,6 +2818,17 @@ impl KvClient for KvRpcClient {
          self.dispatch_patched_inner(request, patch, timeout, forwarded_host).await
      }
  
@@ -9100,7 +9165,7 @@ index 5fe4d45..c61d78f 100644
      fn set_event_listener(&self, listener: Arc<dyn ClientEventListener>) {
          KvRpcClient::set_event_listener(self, listener);
      }
-@@ -2530,6 +2849,15 @@ impl KvClient for KvRpcClient {
+@@ -2530,6 +2861,15 @@ impl KvClient for KvRpcClient {
              .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
      }
  
@@ -9116,7 +9181,7 @@ index 5fe4d45..c61d78f 100644
      fn close(&self) {
          let connection = self.connection.load_full();
          if let Some(connection) = connection.as_ref() {
-@@ -2549,3 +2877,18 @@ impl KvClient for KvRpcClient {
+@@ -2549,3 +2889,18 @@ impl KvClient for KvRpcClient {
          }
      }
  }
@@ -9127,7 +9192,7 @@ index 5fe4d45..c61d78f 100644
 +    ctx: &crate::context::Context,
 +    send: impl std::future::Future<Output = Result<T>>,
 +) -> Result<T> {
-+    crate::go::block_on(async {
++    crate::go::block_on_within_deadline(async {
 +        tokio::select! {
 +            biased;
 +            result = send => result,
