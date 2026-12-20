@@ -766,6 +766,21 @@ scheduling applies to every KV wait.
   synchronous scopes are its `sync_scope`. Local reproduction (playground,
   sysbench update_index, 64 threads): TPS decayed 4.9k -> 2.3k in 15 s
   before, steady 5-6k after.
+- [x] After the fix (2026-12-21, g34 = 282e106c5e, testbed, 256 threads,
+  TPS g34 / g30 / Go): point_select 123k / 123k / 90k, read_only 4.2k /
+  4.2k / 3.4k, read_write 2.6k / 2.6k / 2.3k, write_only 8.26k / 8.34k /
+  7.42k, update_index 23.2k / 24.0k / 22.6k, update_non_index 39.1k / 37.7k /
+  36.4k; CPU per transaction 3% (10% on update_non_index) below g30. Every
+  server saturates the pod's 14 cores, so TPS follows CPU per transaction.
+  write_only by stage (us/txn, Rust user vs Go user+sys): Rust is cheaper
+  everywhere but session/txn glue (421 vs 242: statement context 53,
+  observation publish 58, finish 36, MDL recording 25, all spread over
+  hundreds of functions; drop glue, Arc counts and lock CASes are its
+  largest lines) and the client's own send work (169 vs 87). The
+  goroutine task-locals cost ~48 us/txn in g34; 74f6757b23 and 13f604fde4
+  cut their allocations and absent-value lookups. A read statement's
+  transaction ended through the committer's async rollback (ce2c899b06
+  ends it as Go does: no committer, no request).
 - [ ] Remaining Part F work, by value: TiDB's statement ctx in `Context` (deadline,
   cancellation, TopSQL's interceptor) so statements with
   `max_execution_time` or TopSQL keep the synchronous attempt (today their
