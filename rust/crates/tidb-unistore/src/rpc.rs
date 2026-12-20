@@ -598,7 +598,8 @@ impl RpcClient {
                 return Ok(Box::new(response));
             };
             let waiter = Arc::clone(wait.waiter());
-            let result = off_the_caller(move || waiter.wait()).await?;
+            // Boxed: the cold wait's state would size every request's future.
+            let result = Box::pin(off_the_caller(move || waiter.wait())).await?;
             return Ok(Box::new(
                 self.handler
                     .kv_pessimistic_lock_finish(request, response, wait, result),
@@ -724,10 +725,10 @@ impl RpcClient {
             // collected while it runs, answer as an already-received stream.
             let rpc = self.clone();
             let request = request.0.clone();
-            let packets = off_the_caller({
+            let packets = Box::pin(off_the_caller({
                 let request = request.clone();
                 move || rpc.establish_mpp_connection_with_store_id(&request, store_id)
-            })
+            }))
             .await?
             .map_err(Error::StringError)?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {

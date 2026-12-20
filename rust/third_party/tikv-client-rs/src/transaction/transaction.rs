@@ -6628,6 +6628,31 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    /// client-go `KVTxn.Rollback` for a transaction with no committer: nothing
+    /// was prewritten, flushed or pessimistically locked, so Go closes it
+    /// without a request (`txn.committer == nil`). `None` when the rollback
+    /// has requests to send: [`Self::rollback`]. It ends a read-only
+    /// statement's transaction without building the committer's rollback
+    /// future.
+    pub fn rollback_without_committer(&mut self) -> Option<Result<()>> {
+        if self.prewritten || self.is_pipelined() || self.aggressive_locking.is_some() {
+            return None;
+        }
+        if matches!(self.options.kind, TransactionKind::Pessimistic(_))
+            && !self.buffer.pessimistic_lock_keys().is_empty()
+        {
+            return None;
+        }
+        if !self.transit_status(
+            |status| matches!(status, TransactionStatus::Active),
+            TransactionStatus::StartedRollback,
+        ) {
+            return Some(Err(crate::error::StaticError::InvalidTransaction.into()));
+        }
+        self.set_status(TransactionStatus::Rolledback);
+        Some(Ok(()))
+    }
+
     /// [`Self::rollback`] under its statement ctx. The future is built on the
     /// heap in this frame, so the common path keeps `rollback`'s own stack use.
     fn rollback_with_statement(

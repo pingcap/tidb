@@ -304,6 +304,10 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// way client-go does. Callers that do not know which they hold should use
     /// [`Self::kv_finish_without_writes`].
     pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
+        // Go `KVTxn.Rollback` with no committer sends nothing.
+        if let Some(result) = self.kv_txn.inner_mut().rollback_without_committer() {
+            return Ok(result?);
+        }
         self.run(|transaction| transaction.rollback())?;
         Ok(())
     }

@@ -164,8 +164,13 @@ impl<T: 'static> TaskLocal<T> {
         Self { index: OnceLock::new(), _value: std::marker::PhantomData }
     }
 
-    /// Runs `f` on the calling goroutine's (else thread's) cell of this value.
-    fn with_cell<R>(&'static self, f: impl FnOnce(&std::cell::RefCell<Option<T>>) -> R) -> R {
+    /// The calling goroutine's (else thread's) cell of this value, boxed in
+    /// its cells, which only grow and live as long as it does: valid for
+    /// the caller's call on that goroutine, also across a park (a goroutine
+    /// keeps its cells). Not inlined: the lookup stays out of its callers'
+    /// frames.
+    #[inline(never)]
+    fn cell(&'static self) -> *const std::cell::RefCell<Option<T>> {
         let index = *self
             .index
             .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -190,29 +195,28 @@ impl<T: 'static> TaskLocal<T> {
             }),
             None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
         }
-        // SAFETY: the cell is boxed in the calling goroutine's (or thread's)
-        // cells, which only grow and live as long as it does; `f` runs on
-        // that goroutine (a park keeps its cells), and the slot's own borrow
-        // ended above, so `f` may reach other task-locals.
-        f(unsafe { &*cell })
+        cell
     }
 
     /// `tokio::task::LocalKey::try_with`.
     pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
-        self.with_cell(|cell| match cell.try_borrow() {
+        // SAFETY: see `cell`; the slot's borrow ended there, so `f` may
+        // reach other task-locals.
+        let cell = unsafe { &*self.cell() };
+        match cell.try_borrow() {
             Ok(value) => value.as_ref().map(f).ok_or(AccessError),
             Err(_) => Err(AccessError),
-        })
+        }
     }
 
     /// `tokio::task::LocalKey::sync_scope`: `run` sees `value`, also while
     /// its goroutine parks.
     pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
-        self.with_cell(|cell| {
-            let previous = enter(cell, Some(value));
-            let _restore = Restore { cell, previous };
-            run()
-        })
+        // SAFETY: see `cell`.
+        let cell = unsafe { &*self.cell() };
+        let previous = enter(cell, Some(value));
+        let _restore = Restore { cell, previous };
+        run()
     }
 
     /// `tokio::task::LocalKey::scope`: `future` sees `value` on each poll.
@@ -257,24 +261,34 @@ impl<T: 'static, F: Future> Future for TaskLocalFuture<T, F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
         let this = self.project();
-        let (key, slot, mut future) = (*this.key, this.slot, this.future);
-        key.with_cell(|cell| {
-            let previous = enter(cell, slot.take());
-            let mut restore = Restore { cell, previous };
-            let poll = future
-                .as_mut()
-                .as_pin_mut()
-                .expect("`TaskLocalFuture` polled after completion")
-                .poll(cx);
-            if poll.is_ready() {
-                future.set(None);
-            }
-            // Leave the scope: the value goes back to the future.
-            *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
-            std::mem::forget(restore);
-            poll
-        })
+        let (key, slot, future) = (*this.key, this.slot, this.future);
+        // SAFETY: see `TaskLocal::cell`.
+        let cell = unsafe { &*key.cell() };
+        let previous = enter(cell, slot.take());
+        let mut restore = Restore { cell, previous };
+        let poll = poll_scoped(future, cx);
+        // Leave the scope: the value goes back to the future.
+        *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
+        std::mem::forget(restore);
+        poll
     }
+}
+
+/// The scoped future's poll, dropping it in place once it completes. Its own
+/// frame: inlined into [`TaskLocalFuture::poll`], a large future's poll
+/// (a rollback's, ~30 KB) and the scope's frame did not share their slots,
+/// and the pair took ~54 KB of a goroutine's stack.
+#[inline(never)]
+fn poll_scoped<F: Future>(mut future: Pin<&mut Option<F>>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+    let poll = future
+        .as_mut()
+        .as_pin_mut()
+        .expect("`TaskLocalFuture` polled after completion")
+        .poll(cx);
+    if poll.is_ready() {
+        future.set(None);
+    }
+    poll
 }
 
 #[pin_project::pinned_drop]
@@ -286,16 +300,16 @@ impl<T: 'static, F> PinnedDrop for TaskLocalFuture<T, F> {
         }
         let (key, slot, mut future) = (*this.key, this.slot, this.future);
         // tokio drops an unfinished future inside its scope.
-        key.with_cell(|cell| {
-            let Ok(mut current) = cell.try_borrow_mut() else {
-                future.set(None);
-                return;
-            };
-            let previous = std::mem::replace(&mut *current, slot.take());
-            drop(current);
-            let _restore = Restore { cell, previous };
+        // SAFETY: see `TaskLocal::cell`.
+        let cell = unsafe { &*key.cell() };
+        let Ok(mut current) = cell.try_borrow_mut() else {
             future.set(None);
-        });
+            return;
+        };
+        let previous = std::mem::replace(&mut *current, slot.take());
+        drop(current);
+        let _restore = Restore { cell, previous };
+        future.set(None);
     }
 }
 

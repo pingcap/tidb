@@ -382,13 +382,15 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
 /// became the goroutine's), on aarch64 macOS under the gate profile (45.5,
 /// 137.3, 140.8, 76.3, 76.3, 153.5, 93.7, 44.8 and 73.8 KB), with ~3% of room for the NextGen build (the three that did
 /// not fall keep their earlier budgets). Frame layout is the compiler's for
-/// one target, so other targets only print.
+/// one target, so other targets only print. The index reads (95.3 and
+/// 140.8 KB, 2026-12-21) fell when a transaction with nothing to roll back
+/// stopped running the committer's rollback future.
 fn stack_budgets() -> [usize; 9] {
     if tidb_config_kerneltype::is_next_gen() { NEXTGEN_STACK_BUDGETS } else { STACK_BUDGETS }
 }
 
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 151_000, 151_000, 78_600, 78_600, 158_100, 96_500, 46_100, 76_000]
+    [46_900, 97_300, 143_700, 78_600, 78_600, 158_100, 96_500, 46_100, 76_000]
 } else {
     [usize::MAX; 9]
 };
@@ -430,8 +432,8 @@ fn statements_stay_within_their_allocation_budgets() {
     let cases: [(&str, (u64, u64)); 5] = [
         ("select c1 from t where id = 3", budget((276, 34_400), (317, 43_400))),
         ("select * from t where id = 3", budget((327, 50_600), (370, 60_600))),
-        ("select c1 from t where c2 = 3", budget((1023, 244_400), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1644, 388_800), (1738, 398_800))),
+        ("select c1 from t where c2 = 3", budget((1010, 220_400), (1086, 246_600))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1631, 368_100), (1738, 398_800))),
         ("select * from w where id = 1", budget((790, 198_700), (833, 215_800))),
     ];
     let mut report = String::new();
@@ -462,7 +464,7 @@ fn statements_stay_within_their_allocation_budgets() {
             // kept may share the tree, or the rebuild copies it.
             "select c1 from t where id between ? and ?",
             &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((672, 179_700), (725, 200_000)),
+            budget((659, 155_100), (725, 200_000)),
         ),
     ];
     for (sql, values, (budget, byte_budget)) in prepared_cases {
