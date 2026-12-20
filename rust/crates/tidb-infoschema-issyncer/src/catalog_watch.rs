@@ -131,6 +131,10 @@ pub struct InfoCache {
     legacy_next_gen: std::sync::OnceLock<bool>,
     // Publishers hold the historical cache lock across admission and publication.
     published: arc_swap::ArcSwap<SessionExtendedInfoSchema>,
+    /// [`Self::published`]'s schema meta version, stored after it: every
+    /// statement asks whether its catalog is still the latest, and reads
+    /// one word for it.
+    published_version: std::sync::atomic::AtomicI64,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
     gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
@@ -174,6 +178,7 @@ impl InfoCache {
         Self {
             cross_ks: false,
             legacy_next_gen: std::sync::OnceLock::new(),
+            published_version: std::sync::atomic::AtomicI64::new(built.schema_meta_version()),
             published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
@@ -262,7 +267,7 @@ impl InfoCache {
         schema.set_schema_ts(ts);
         let schema = Arc::new(schema);
         versions.insert(schema.clone(), schema.schema_commit_ts());
-        self.published.store(schema);
+        self.publish(schema);
     }
 
     /// Go `InfoCache.GetBySnapshotTS`.
@@ -362,7 +367,7 @@ impl InfoCache {
             Some(built) => Arc::clone(built),
             None => self.build(published.metadata_copy(), None, false),
         };
-        self.published.store(built);
+        self.publish(built);
     }
 
     /// Serializes one reload (load, validator update, publication), as Go's
@@ -383,7 +388,16 @@ impl InfoCache {
     /// a copy of a v2 schema.
     #[must_use]
     pub fn latest_schema_meta_version(&self) -> i64 {
-        self.published.load().schema_meta_version()
+        // A reader that sees the previous version reads as it would have
+        // just before the publication.
+        self.published_version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publishes `schema` as the latest, then its version.
+    fn publish(&self, schema: Arc<SessionExtendedInfoSchema>) {
+        let version = schema.schema_meta_version();
+        self.published.store(schema);
+        self.published_version.store(version, std::sync::atomic::Ordering::Release);
     }
 
     /// The index view of [`Self::get_latest`], read without taking a copy
@@ -667,7 +681,7 @@ impl InfoCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         versions.upsert(Arc::clone(&schema), schema_ts);
-        self.published.store(Arc::clone(&schema));
+        self.publish(Arc::clone(&schema));
         drop(versions);
         drop(_loading);
         self.after_publish(&schema);
@@ -715,7 +729,7 @@ impl InfoCache {
         } else {
             versions.insert(Arc::clone(&built), built.schema_commit_ts());
         }
-        self.published.store(Arc::clone(&built));
+        self.publish(Arc::clone(&built));
         drop(versions);
         drop(_loading);
         self.after_publish(&built);
