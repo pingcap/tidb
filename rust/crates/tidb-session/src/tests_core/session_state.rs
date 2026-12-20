@@ -53,6 +53,8 @@ fn resource_group_is_session_scoped_and_statement_hint_overrides_once() {
 
     let ordinary = session.parse_statement("SELECT 1").unwrap();
     assert_eq!(session.statement_resource_group(&ordinary), "analytics");
+    let other_hint = session.parse_statement("SELECT /*+ MAX_EXECUTION_TIME(10) */ 1").unwrap();
+    assert_eq!(session.statement_resource_group(&other_hint), "analytics");
     session.activate_statement_resource_group(&ordinary);
     assert_eq!(session.active_resource_group(), "analytics");
     assert_eq!(

@@ -247,6 +247,11 @@ impl Session {
     /// connection's `SET RESOURCE GROUP` selection is used.
     #[must_use]
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
+        // A statement without hints runs in the session's group; only hints
+        // are parsed for a `RESOURCE_GROUP` one.
+        if statement_hints(stmt).is_none_or(|hints| hints.is_empty()) {
+            return Cow::Borrowed(&self.vars.resource_group);
+        }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
             // Go `ExecuteStmt`: a hinted group that does not exist falls back

@@ -64,6 +64,11 @@ pub fn set_task_runtime(handle: tokio::runtime::Handle) {
     let _ = TASK_RUNTIME.set(handle);
 }
 
+/// Whether [`set_task_runtime`] named one: [`spawn`] works from anywhere.
+pub(crate) fn has_task_runtime() -> bool {
+    TASK_RUNTIME.get().is_some()
+}
+
 fn task_runtime() -> &'static tokio::runtime::Handle {
     TASK_RUNTIME
         .get()
