@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use prost::Message;
-use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 
 use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
@@ -88,7 +87,7 @@ pub(crate) struct TsoServiceDiscovery {
     check_membership: tokio::sync::Notify,
     ctx: Cancellation,
     /// Go `wg`: the check member loop.
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<crate::go::Task<()>>>,
     /// Go `printFallbackLogOnce`.
     print_fallback_log_once: std::sync::Once,
     /// PD's `CheckMemberChanged`, as the owning client implements it.
@@ -172,7 +171,7 @@ impl TsoServiceDiscovery {
         self.workers
             .lock()
             .unwrap()
-            .push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
+            .push(crate::go::spawn_background(Arc::clone(self).start_check_member_loop()));
         Ok(())
     }
 
@@ -191,11 +190,11 @@ impl TsoServiceDiscovery {
     /// Go `startCheckMemberLoop`.
     async fn start_check_member_loop(self: Arc<Self>) {
         let ctx = self.ctx.child();
-        let mut ticker = tokio::time::interval_at(
+        let mut ticker = crate::go::interval_at(
             tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
             MEMBER_UPDATE_INTERVAL,
         );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         loop {
             tokio::select! {
                 _ = self.check_membership.notified() => {}

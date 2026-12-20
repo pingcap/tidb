@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use prost::Message;
-use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 
 use super::errs;
@@ -48,7 +47,7 @@ pub(crate) struct ResourceManagerDiscovery {
     on_leader_changed: Arc<dyn Fn() + Send + Sync>,
     update_service_url: tokio::sync::Notify,
     service: Mutex<Service>,
-    worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
 }
 
 impl ResourceManagerDiscovery {
@@ -88,7 +87,7 @@ impl ResourceManagerDiscovery {
         {
             return;
         }
-        *self.worker.lock().await = Some(crate::go::spawn(Arc::clone(self).init_and_update_loop()));
+        *self.worker.lock().await = Some(crate::go::spawn_background(Arc::clone(self).init_and_update_loop()));
     }
 
     /// Go `initAndUpdateLoop`.
@@ -214,11 +213,11 @@ impl ResourceManagerDiscovery {
     /// every second; on request, rediscover (at most once per
     /// `serviceURLRetryInterval`).
     async fn update_service_url_loop(&self, mut revision: i64) {
-        let mut ticker = tokio::time::interval_at(
+        let mut ticker = crate::go::interval_at(
             tokio::time::Instant::now() + INIT_RETRY_INTERVAL,
             INIT_RETRY_INTERVAL,
         );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Delay);
         let mut last_update_time: Option<Instant> = None;
         loop {
             tokio::select! {

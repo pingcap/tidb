@@ -7,7 +7,8 @@ runtime (`tidb-kv` no longer enters one around them). So the client's
 non-test code must not call, directly:
 
   tokio::time::sleep / sleep_until / timeout / timeout_at   -> crate::go::transport::*
-  tokio::spawn / tokio::task::spawn                         -> crate::go::spawn
+  tokio::time::interval / interval_at / Interval            -> crate::go::interval*
+  tokio::spawn / tokio::task::spawn, tokio::task::JoinHandle -> crate::go::spawn, crate::go::Task
 
 (the shims use the goroutine timers and the client's task runtime), nor
 import those names from `tokio::time`. A direct call compiles and passes
@@ -32,28 +33,21 @@ SRC = os.path.join(ROOT, "third_party", "tikv-client-rs", "src")
 SHIM = {"go.rs", os.path.join("go", "transport.rs"), os.path.join("go", "timer.rs"), os.path.join("go", "grpc_stream.rs")}
 
 BANNED = re.compile(
-    r"tokio::time::(?:sleep|sleep_until|timeout|timeout_at)\b|tokio::(?:task::)?spawn\b"
+    r"tokio::time::(?:sleep|sleep_until|timeout|timeout_at|interval|interval_at|Interval|MissedTickBehavior)\b"
+    r"|tokio::(?:task::)?spawn\b|tokio::task::JoinHandle\b|use tokio::task::JoinHandle"
 )
 BANNED_IMPORT = re.compile(r"use tokio::time::(?:\{[^}]*\b(?:sleep|sleep_until|timeout|timeout_at)\b[^}]*\}|(?:sleep|sleep_until|timeout|timeout_at)\s*;)")
 AMBIENT = re.compile(
-    r"tokio::time::interval(?:_at)?\b|JoinSet::new\(\)|tokio::task::spawn_blocking\b|\.spawn_blocking\(|Handle::current\(\)|tokio::net::|reqwest::Client\b"
+    r"JoinSet::new\(\)|tokio::task::spawn_blocking\b|\.spawn_blocking\(|Handle::current\(\)|tokio::net::|reqwest::Client\b"
 )
 
 # file -> (count, why it is safe)
 ALLOWED = {
-    "region_cache.rs": (4, "interval loops inside tasks started with crate::go::spawn"),
-    os.path.join("pd", "retry.rs"): (3, "PD loops: tokio tasks, or PD home jobs polled in the runtime"),
-    os.path.join("pd", "router_service_discovery.rs"): (2, "PD discovery loops"),
-    os.path.join("pd", "resource_manager_discovery.rs"): (1, "PD discovery loop"),
-    os.path.join("pd", "tso_service_discovery.rs"): (1, "PD discovery loop"),
-    os.path.join("pd", "tso", "client.rs"): (1, "TSO client loop"),
-    os.path.join("pd", "router", "client.rs"): (1, "router client loop"),
-    os.path.join("pd", "home.rs"): (1, "captures the runtime the PD home is created in"),
-    os.path.join("pd", "resource_group", "controller", "global_controller.rs"): (1, "controller loop started with crate::go::spawn"),
-    os.path.join("transaction", "range_task.rs"): (2, "run_on_range runs under in_task_runtime"),
+    os.path.join("transaction", "range_task.rs"): (1, "run_on_range's JoinSet runs under in_task_runtime"),
     os.path.join("common", "security.rs"): (2, "standalone fallback when no embedder transport is installed"),
     os.path.join("pd", "http", "client.rs"): (6, "reqwest: do_request sends under in_task_runtime"),
     os.path.join("util", "dns.rs"): (1, "connect runs under in_task_runtime"),
+    os.path.join("pd", "home.rs"): (1, "captures the runtime a standalone PD home is created in"),
 }
 
 

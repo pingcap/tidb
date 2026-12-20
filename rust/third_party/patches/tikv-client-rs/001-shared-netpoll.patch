@@ -486,7 +486,7 @@ index 9c053f1..370fc07 100644
                  (Some(cert), Some(key)) => Some((
                      load_pem_file("certificate", &cert)?,
 diff --git a/src/go.rs b/src/go.rs
-index 5be9b58..09e3552 100644
+index 5be9b58..2a0841b 100644
 --- a/src/go.rs
 +++ b/src/go.rs
 @@ -9,15 +9,15 @@
@@ -508,7 +508,7 @@ index 5be9b58..09e3552 100644
  use tokio::task::JoinSet;
  
  use crate::{Error, Result};
-@@ -54,6 +54,59 @@ fn spawner() -> Option<&'static Spawner> {
+@@ -54,14 +54,376 @@ fn spawner() -> Option<&'static Spawner> {
      SPAWNER.get().filter(|spawner| (spawner.applies)())
  }
  
@@ -522,23 +522,314 @@ index 5be9b58..09e3552 100644
 +    let _ = TASK_RUNTIME.set(handle);
 +}
 +
++/// Whether [`set_task_runtime`] named one: [`spawn`] works from anywhere.
++pub(crate) fn has_task_runtime() -> bool {
++    TASK_RUNTIME.get().is_some()
++}
++
 +fn task_runtime() -> &'static tokio::runtime::Handle {
 +    TASK_RUNTIME
 +        .get()
 +        .expect("a client task outside a runtime needs go::set_task_runtime")
 +}
 +
-+/// `tokio::spawn` that needs no current runtime: the caller's runtime when
-+/// it is in one, else the task runtime ([`set_task_runtime`]).
-+#[track_caller]
-+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
++/// Go `go f()` for a task the client may stop or wait for: a goroutine of
++/// the embedder's when the caller is one (work a statement starts), else a
++/// tokio task on the caller's runtime or the task runtime
++/// ([`set_task_runtime`]). Dropping the [`Task`] detaches it, as dropping a
++/// `JoinHandle` does.
++#[inline(never)]
++pub(crate) fn spawn<F>(future: F) -> Task<F::Output>
 +where
 +    F: Future + Send + 'static,
 +    F::Output: Send + 'static,
 +{
-+    match tokio::runtime::Handle::try_current() {
-+        Ok(handle) => handle.spawn(future),
-+        Err(_) => task_runtime().spawn(future),
++    spawn_on(future, spawner())
++}
++
++/// [`spawn`] for a long-lived background loop (PD discovery, TSO and router
++/// loops, region-cache refresh, the oracle's updater, resource-group
++/// control): a goroutine of the embedder's whenever it installed a spawner,
++/// whoever starts it, so these loops share the embedder's workers instead of
++/// waking tokio's threads.
++#[inline(never)]
++pub(crate) fn spawn_background<F>(future: F) -> Task<F::Output>
++where
++    F: Future + Send + 'static,
++    F::Output: Send + 'static,
++{
++    spawn_on(future, SPAWNER.get())
++}
++
++fn spawn_on<F>(future: F, spawner: Option<&'static Spawner>) -> Task<F::Output>
++where
++    F: Future + Send + 'static,
++    F::Output: Send + 'static,
++{
++    let Some(spawner) = spawner else {
++        // Without the embedder's goroutines a tokio task is the task.
++        let handle = match tokio::runtime::Handle::try_current() {
++            Ok(handle) => handle.spawn(future),
++            Err(_) => task_runtime().spawn(future),
++        };
++        return Task(TaskInner::Tokio(handle));
++    };
++    let state = std::sync::Arc::new(TaskState::<F::Output>::default());
++    // The future goes straight from the argument into its heap slot.
++    let mut slot = Box::<TaskBody<F>>::new_uninit();
++    let body = slot.as_mut_ptr();
++    // SAFETY: `body` points at the uninitialized allocation; each field is
++    // written once, through a raw pointer, before anything reads it.
++    unsafe {
++        std::ptr::addr_of_mut!((*body).future).write(future);
++        std::ptr::addr_of_mut!((*body).state).write(std::sync::Arc::clone(&state));
++    }
++    // SAFETY: both fields were written above.
++    (spawner.spawn)(Box::into_pin(unsafe { slot.assume_init() }));
++    Task(TaskInner::Go(state))
++}
++
++/// What a [`Task`] and its body share: one allocation per task, as a tokio
++/// task is one.
++struct TaskState<T> {
++    finished: std::sync::atomic::AtomicBool,
++    aborted: std::sync::atomic::AtomicBool,
++    /// The body's waker, so `abort` stops it at once.
++    body: futures::task::AtomicWaker,
++    /// The awaiting handle's waker.
++    handle: futures::task::AtomicWaker,
++    outcome: std::sync::Mutex<Option<std::thread::Result<T>>>,
++}
++
++impl<T> Default for TaskState<T> {
++    fn default() -> Self {
++        Self {
++            finished: std::sync::atomic::AtomicBool::new(false),
++            aborted: std::sync::atomic::AtomicBool::new(false),
++            body: futures::task::AtomicWaker::new(),
++            handle: futures::task::AtomicWaker::new(),
++            outcome: std::sync::Mutex::new(None),
++        }
++    }
++}
++
++impl<T> TaskState<T> {
++    fn finish(&self, outcome: Option<std::thread::Result<T>>) {
++        *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
++        self.finished.store(true, std::sync::atomic::Ordering::Release);
++        self.handle.wake();
++    }
++}
++
++/// A spawned task's body: the future, stopped when aborted, its output or
++/// panic handed to the [`Task`].
++#[pin_project::pin_project]
++struct TaskBody<F: Future> {
++    #[pin]
++    future: F,
++    state: std::sync::Arc<TaskState<F::Output>>,
++}
++
++impl<F: Future> Future for TaskBody<F> {
++    type Output = ();
++
++    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
++        let this = self.project();
++        let state = &**this.state;
++        if state.finished.load(std::sync::atomic::Ordering::Acquire) {
++            return Poll::Ready(());
++        }
++        state.body.register(cx.waker());
++        if state.aborted.load(std::sync::atomic::Ordering::Acquire) {
++            state.finish(None);
++            return Poll::Ready(());
++        }
++        match poll_catching(this.future, cx) {
++            Ok(Poll::Pending) => Poll::Pending,
++            Ok(Poll::Ready(output)) => {
++                state.finish(Some(Ok(output)));
++                Poll::Ready(())
++            }
++            Err(panic) => {
++                state.finish(Some(Err(panic)));
++                Poll::Ready(())
++            }
++        }
++    }
++}
++
++/// Polls `future`, catching a panic. Its own frame: inlined into the task's
++/// poll, the future's poll locals stayed in that frame (on top of the
++/// runtime's) and deepened every poll.
++#[inline(never)]
++fn poll_catching<F: Future>(
++    future: Pin<&mut F>,
++    cx: &mut std::task::Context<'_>,
++) -> std::thread::Result<Poll<F::Output>> {
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.poll(cx)))
++}
++
++/// A task [`spawn`] started (tokio's `JoinHandle`): awaiting it gives its
++/// output, or why it has none.
++pub(crate) struct Task<T>(TaskInner<T>);
++
++enum TaskInner<T> {
++    Tokio(tokio::task::JoinHandle<T>),
++    Go(std::sync::Arc<TaskState<T>>),
++}
++
++impl<T> Task<T> {
++    /// Stops the task at its next suspension point.
++    pub(crate) fn abort(&self) {
++        match &self.0 {
++            TaskInner::Tokio(handle) => handle.abort(),
++            TaskInner::Go(state) => {
++                state.aborted.store(true, std::sync::atomic::Ordering::Release);
++                state.body.wake();
++            }
++        }
++    }
++
++    /// Whether the task has ended (returned, panicked or been aborted).
++    pub(crate) fn is_finished(&self) -> bool {
++        match &self.0 {
++            TaskInner::Tokio(handle) => handle.is_finished(),
++            TaskInner::Go(state) => state.finished.load(std::sync::atomic::Ordering::Acquire),
++        }
++    }
++}
++
++impl<T> Future for Task<T> {
++    type Output = std::result::Result<T, TaskError>;
++
++    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
++        let state = match &mut self.0 {
++            TaskInner::Tokio(handle) => {
++                return Pin::new(handle).poll(cx).map(|joined| {
++                    joined.map_err(|error| {
++                        if error.is_panic() { TaskError::Panicked(error.into_panic()) } else { TaskError::Cancelled }
++                    })
++                });
++            }
++            TaskInner::Go(state) => &**state,
++        };
++        if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
++            state.handle.register(cx.waker());
++            if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
++                return Poll::Pending;
++            }
++        }
++        let outcome = state.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
++        Poll::Ready(match outcome {
++            Some(Ok(output)) => Ok(output),
++            Some(Err(panic)) => Err(TaskError::Panicked(panic)),
++            None => Err(TaskError::Cancelled),
++        })
++    }
++}
++
++/// Why a [`Task`] gave no output (tokio's `JoinError`).
++pub(crate) enum TaskError {
++    /// It was aborted.
++    Cancelled,
++    /// It panicked with this payload.
++    Panicked(Box<dyn std::any::Any + Send>),
++}
++
++impl TaskError {
++    pub(crate) fn is_panic(&self) -> bool {
++        matches!(self, Self::Panicked(_))
++    }
++
++    /// The panic's payload; a cancelled task's is a message saying so.
++    pub(crate) fn into_panic(self) -> Box<dyn std::any::Any + Send> {
++        match self {
++            Self::Panicked(panic) => panic,
++            Self::Cancelled => Box::new("task cancelled"),
++        }
++    }
++}
++
++impl std::fmt::Debug for TaskError {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Cancelled => formatter.write_str("task cancelled"),
++            Self::Panicked(_) => formatter.write_str("task panicked"),
++        }
++    }
++}
++
++impl std::fmt::Display for TaskError {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        std::fmt::Debug::fmt(self, formatter)
++    }
++}
++
++impl From<TaskError> for Error {
++    fn from(error: TaskError) -> Self {
++        Error::StringError(error.to_string())
++    }
++}
++
++/// How an [`Interval`] treats ticks it missed (tokio's `MissedTickBehavior`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum MissedTick {
++    /// Fire the missed ticks at once, keeping the original schedule.
++    Burst,
++    /// Restart the schedule a period after the late tick.
++    Delay,
++    /// Drop the missed ticks; the next one keeps the original phase.
++    Skip,
++}
++
++/// Go's `time.Ticker` (tokio's `Interval`) on the embedder's goroutine
++/// timers ([`transport::sleep_until`]): a loop that ticks needs no tokio
++/// runtime. `tick` is cancel-safe: a tick abandoned in a `select!` fires on
++/// the next call.
++pub(crate) struct Interval {
++    period: std::time::Duration,
++    next: tokio::time::Instant,
++    missed: MissedTick,
++}
++
++/// An [`Interval`] whose first tick fires at once.
++pub(crate) fn interval(period: std::time::Duration) -> Interval {
++    interval_at(tokio::time::Instant::now(), period)
++}
++
++/// An [`Interval`] whose first tick fires at `start`.
++pub(crate) fn interval_at(start: tokio::time::Instant, period: std::time::Duration) -> Interval {
++    assert!(!period.is_zero(), "`period` must be non-zero.");
++    Interval { period, next: start, missed: MissedTick::Burst }
++}
++
++impl Interval {
++    pub(crate) fn set_missed_tick_behavior(&mut self, missed: MissedTick) {
++        self.missed = missed;
++    }
++
++    /// Restarts the schedule a period from now.
++    pub(crate) fn reset(&mut self) {
++        self.next = tokio::time::Instant::now() + self.period;
++    }
++
++    /// Waits for the next tick and returns when it was due.
++    pub(crate) async fn tick(&mut self) -> tokio::time::Instant {
++        if self.next > tokio::time::Instant::now() {
++            transport::sleep_until(self.next).await;
++        }
++        let due = self.next;
++        let now = tokio::time::Instant::now();
++        self.next = match self.missed {
++            MissedTick::Burst => due + self.period,
++            MissedTick::Delay => now + self.period,
++            MissedTick::Skip => {
++                let late = now.saturating_duration_since(due);
++                let periods = late.as_nanos() / self.period.as_nanos() + 1;
++                due + self.period * u32::try_from(periods).unwrap_or(u32::MAX)
++            }
++        };
++        due
 +    }
 +}
 +
@@ -565,19 +856,38 @@ index 5be9b58..09e3552 100644
 +    }
 +}
 +
++/// `future` as a [`Job`], written from the argument straight into its heap
++/// slot: `Box::pin(future)` kept a copy of it in the caller's frame (a
++/// commit's detached secondaries are kilobytes, and the caller is deep in a
++/// statement).
++fn boxed_in_place<F>(future: F) -> Job
++where
++    F: Future<Output = ()> + Send + 'static,
++{
++    let mut slot = Box::<F>::new_uninit();
++    slot.write(future);
++    // SAFETY: written just above.
++    Box::into_pin(unsafe { slot.assume_init() })
++}
++
  /// Go `go f()` for a goroutine nobody waits for.
++#[inline(never)]
  pub(crate) fn go_detached<F>(future: F)
  where
-@@ -61,7 +114,7 @@ where
+     F: Future<Output = ()> + Send + 'static,
  {
      match spawner() {
-         Some(spawner) => (spawner.spawn)(Box::pin(future)),
+-        Some(spawner) => (spawner.spawn)(Box::pin(future)),
 -        None => drop(tokio::spawn(future)),
-+        None => drop(spawn(future)),
++        Some(spawner) => (spawner.spawn)(boxed_in_place(future)),
++        None => match tokio::runtime::Handle::try_current() {
++            Ok(handle) => drop(handle.spawn(future)),
++            Err(_) => drop(task_runtime().spawn(future)),
++        },
      }
  }
  
-@@ -72,13 +125,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
+@@ -72,13 +434,30 @@ pub(crate) fn go_local<F>(future: F) -> std::result::Result<LocalGoroutine, F>
  where
      F: Future<Output = ()> + Send + 'static,
  {
@@ -612,7 +922,7 @@ index 5be9b58..09e3552 100644
          let _ = Abortable::new(future, registration).await;
          done.store(true, std::sync::atomic::Ordering::Release);
      }));
-@@ -102,6 +172,9 @@ pub(crate) async fn gosched() {
+@@ -102,6 +481,9 @@ pub(crate) async fn gosched() {
  /// timer thread (which fires through a thread wake, ~20 us late on a loaded
  /// host).
  pub(crate) fn sleep(wait: std::time::Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -622,7 +932,7 @@ index 5be9b58..09e3552 100644
      match spawner() {
          Some(spawner) => (spawner.sleep)(wait),
          None => Box::pin(timer::sleep_until(crate::util::monotonic::Instant::now() + wait)),
-@@ -122,7 +195,7 @@ pub(crate) struct LocalExecutor;
+@@ -122,7 +504,7 @@ pub(crate) struct LocalExecutor;
  impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExecutor {
      fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
          if let Err(future) = go_local(future) {
@@ -631,7 +941,7 @@ index 5be9b58..09e3552 100644
          }
      }
  }
-@@ -143,33 +216,111 @@ impl LocalGoroutine {
+@@ -143,33 +525,111 @@ impl LocalGoroutine {
      }
  }
  
@@ -645,10 +955,8 @@ index 5be9b58..09e3552 100644
 +pub(crate) enum GoSet<T> {
 +    Tokio(JoinSet<T>),
 +    Go(GoGroup<T>),
- }
- 
--impl<T> Future for Goroutine<T> {
--    type Output = Option<T>;
++}
++
 +/// client-go `doActionOnBatches`' fan-out: goroutines that each send their
 +/// batch's result on one channel the caller reads. Every goroutine of the
 +/// set shares one completion queue, so starting one costs its job and a
@@ -657,8 +965,10 @@ index 5be9b58..09e3552 100644
 +    shared: std::sync::Arc<GroupShared<T>>,
 +    /// Goroutines started and not yet collected.
 +    pending: usize,
-+}
-+
+ }
+ 
+-impl<T> Future for Goroutine<T> {
+-    type Output = Option<T>;
 +struct GroupShared<T> {
 +    aborted: std::sync::atomic::AtomicBool,
 +    state: std::sync::Mutex<GroupState<T>>,
@@ -678,9 +988,7 @@ index 5be9b58..09e3552 100644
 +    fn lock(&self) -> std::sync::MutexGuard<'_, GroupState<T>> {
 +        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
- 
--    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
--        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
++
 +    fn is_aborted(&self) -> bool {
 +        self.aborted.load(std::sync::atomic::Ordering::Acquire)
 +    }
@@ -703,7 +1011,9 @@ index 5be9b58..09e3552 100644
 +            collector.wake();
 +        }
 +    }
-+
+ 
+-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+-        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
 +    fn abort(&self) {
 +        let running = {
 +            let mut state = self.lock();
@@ -758,7 +1068,7 @@ index 5be9b58..09e3552 100644
              None => GoSet::Tokio(JoinSet::new()),
          }
      }
-@@ -180,16 +331,44 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -180,16 +640,44 @@ impl<T: Send + 'static> GoSet<T> {
      {
          match self {
              GoSet::Tokio(set) => drop(set.spawn(future)),
@@ -809,7 +1119,7 @@ index 5be9b58..09e3552 100644
              }
          }
      }
-@@ -198,9 +377,31 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -198,9 +686,31 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
          match self {
              GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
@@ -844,7 +1154,7 @@ index 5be9b58..09e3552 100644
          }
      }
  
-@@ -208,11 +409,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -208,11 +718,9 @@ impl<T: Send + 'static> GoSet<T> {
      pub(crate) async fn shutdown(&mut self) {
          match self {
              GoSet::Tokio(set) => set.shutdown().await,
@@ -859,7 +1169,7 @@ index 5be9b58..09e3552 100644
              }
          }
      }
-@@ -220,9 +419,9 @@ impl<T: Send + 'static> GoSet<T> {
+@@ -220,9 +728,9 @@ impl<T: Send + 'static> GoSet<T> {
  
  impl<T> Drop for GoSet<T> {
      fn drop(&mut self) {
@@ -872,7 +1182,7 @@ index 5be9b58..09e3552 100644
              }
          }
      }
-@@ -233,6 +432,8 @@ mod tests {
+@@ -233,6 +741,8 @@ mod tests {
      use std::sync::atomic::{AtomicUsize, Ordering};
      use std::time::Duration;
  
@@ -1925,10 +2235,27 @@ index 767c361..1d67f7d 100644
  
      async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
 diff --git a/src/oracle/oracles.rs b/src/oracle/oracles.rs
-index dd7a0d1..7fbdef8 100644
+index dd7a0d1..6992935 100644
 --- a/src/oracle/oracles.rs
 +++ b/src/oracle/oracles.rs
-@@ -354,7 +354,7 @@ impl PdOracle {
+@@ -10,7 +10,6 @@ use async_trait::async_trait;
+ use futures::future::{BoxFuture, FutureExt, Shared};
+ use thiserror::Error;
+ use tokio::sync::{mpsc, oneshot, Notify};
+-use tokio::task::JoinHandle;
+ 
+ use super::{
+     add_wrapping_nanoseconds, extract_physical, get_physical, get_time_from_ts,
+@@ -193,7 +192,7 @@ struct PdOracleState {
+     shrink_sender: mpsc::Sender<Duration>,
+     deferred_shrink_receiver: Mutex<Option<mpsc::Receiver<Duration>>>,
+     close_notify: Notify,
+-    update_task: Mutex<Option<JoinHandle<()>>>,
++    update_task: Mutex<Option<crate::go::Task<()>>>,
+     closed: AtomicBool,
+ }
+ 
+@@ -354,7 +353,7 @@ impl PdOracle {
              let source_option = option.clone();
              let flight_key = flight_key.clone();
              let flight_id = flight.id;
@@ -1937,16 +2264,16 @@ index dd7a0d1..7fbdef8 100644
                  crate::stats::increment_validate_read_ts_from_pd();
                  let result = oracle
                      .get_timestamp(&source_option)
-@@ -416,7 +416,7 @@ impl PdOracle {
+@@ -416,7 +415,7 @@ impl PdOracle {
  
      fn start_update_loop(&self, mut shrink_receiver: mpsc::Receiver<Duration>) {
          let oracle = self.clone();
 -        let task = tokio::spawn(async move {
-+        let task = crate::go::spawn(async move {
++        let task = crate::go::spawn_background(async move {
              let mut interval = oracle.adaptive_update_interval();
              let mut deadline = tokio::time::Instant::now() + interval;
              loop {
-@@ -424,7 +424,7 @@ impl PdOracle {
+@@ -424,7 +423,7 @@ impl PdOracle {
                      return;
                  }
                  tokio::select! {
@@ -2651,10 +2978,31 @@ index 99c6ecb..4d94852 100644
                  None => std::future::pending::<()>().await,
              }
 diff --git a/src/pd/resource_group/controller/global_controller.rs b/src/pd/resource_group/controller/global_controller.rs
-index 6c452be..458349a 100644
+index 6c452be..c451f92 100644
 --- a/src/pd/resource_group/controller/global_controller.rs
 +++ b/src/pd/resource_group/controller/global_controller.rs
-@@ -320,7 +320,7 @@ fn new_ticker(period: Duration) -> tokio::time::Interval {
+@@ -240,7 +240,7 @@ pub struct ResourceGroupsController {
+     /// not configured, which is treated as v1.
+     pub(crate) ru_version: AtomicI32,
+ 
+-    wg: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
++    wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
+     self_ref: Weak<ResourceGroupsController>,
+ }
+ 
+@@ -311,16 +311,16 @@ enum LoopEvent {
+     TokenBucketUpdate(Option<Arc<GroupCostController>>),
+ }
+ 
+-fn new_ticker(period: Duration) -> tokio::time::Interval {
+-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
++fn new_ticker(period: Duration) -> crate::go::Interval {
++    let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + period, period);
+     // Go's ticker delivers one late tick and keeps its original phase.
+-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+     ticker
+ }
  
  async fn sleep_until_opt(deadline: Option<Instant>) {
      match deadline {
@@ -2668,7 +3016,7 @@ index 6c452be..458349a 100644
          *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
          let this = self.clone();
 -        let handle = tokio::spawn(async move { this.main_loop(loop_ctx, receivers).await });
-+        let handle = crate::go::spawn(async move { this.main_loop(loop_ctx, receivers).await });
++        let handle = crate::go::spawn_background(async move { this.main_loop(loop_ctx, receivers).await });
          if let Ok(mut wg) = self.wg.try_lock() {
              *wg = Some(handle);
          }
@@ -2715,7 +3063,20 @@ index 6c452be..458349a 100644
              log_controller_trace!(
                  now:% = crate::logutil::zap_time(sent_at),
                  req:% = crate::logutil::go_json_protobuf_slice(Some(req.requests.as_slice())),
-@@ -1293,31 +1311,40 @@ impl ResourceGroupsController {
+@@ -1251,6 +1269,12 @@ impl ResourceGroupsController {
+         resource_group_name: &str,
+         request_resource: &str,
+     ) -> bool {
++        // A cached group answers in place (`tryGetResourceGroupController`'s
++        // first branch): no count on its controller or meta, which every
++        // connection shares. Only a miss asks the resource manager.
++        if let Ok(cached) = self.background_request_from_cache(resource_group_name, request_resource) {
++            return cached;
++        }
+         let Ok(gc) = self
+             .try_get_resource_group_controller(resource_group_name, false)
+             .await
+@@ -1293,45 +1317,67 @@ impl ResourceGroupsController {
          resource_group_name: &str,
          request_resource: &str,
      ) -> bool {
@@ -2728,9 +3089,39 @@ index 6c452be..458349a 100644
 -                meta.background_settings.as_ref(),
 -                request_resource,
 -            );
-+        // The group's controller and metadata are borrowed, not cloned: every
-+        // request of every session asks, and an `Arc` clone writes the line
-+        // they all share. `None`: not cached; `Some(None)`: tombstoned.
++        match self.background_request_from_cache(resource_group_name, request_resource) {
++            Ok(answer) => answer,
++            Err(missing) => {
++                self.prefetch_resource_group(missing);
++                false
++            }
+         }
+-        let Some(default_gc) = self.cached_untombstoned(DEFAULT_RESOURCE_GROUP_NAME) else {
+-            return false;
+-        };
+-        let default_meta = default_gc.get_meta();
+-        background_job_types_contain(default_meta.background_settings.as_ref(), request_resource)
+     }
+ 
+-    fn cached_untombstoned(&self, name: &str) -> Option<Arc<GroupCostController>> {
+-        match self.load_group_controller(name) {
+-            Some(gc) if gc.tombstone.load(Ordering::SeqCst) => None,
+-            Some(gc) => Some(gc),
+-            None => {
+-                self.prefetch_resource_group(name);
+-                None
+-            }
++    /// `is_background_request` from the local cache alone: `Err` names the
++    /// group (the request's, or the default one it falls back to) that the
++    /// cache lacks. The group's controller and metadata are borrowed, not
++    /// cloned: every request of every session asks, and an `Arc` clone
++    /// writes the line they all share.
++    fn background_request_from_cache<'a>(
++        &self,
++        resource_group_name: &'a str,
++        request_resource: &str,
++    ) -> std::result::Result<bool, &'a str> {
++        // `None`: not cached; `Some(None)`: tombstoned.
 +        let own = self.with_group_controller(resource_group_name, |gc| {
 +            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
 +                gc.with_meta(|meta| {
@@ -2741,25 +3132,11 @@ index 6c452be..458349a 100644
 +            })
 +        });
 +        match own {
-+            None => {
-+                self.prefetch_resource_group(resource_group_name);
-+                return false;
-+            }
-+            Some(None) => return false,
-+            Some(Some(Some(decided))) => return decided,
++            None => return Err(resource_group_name),
++            Some(None) => return Ok(false),
++            Some(Some(Some(decided))) => return Ok(decided),
 +            Some(Some(None)) => {}
-         }
--        let Some(default_gc) = self.cached_untombstoned(DEFAULT_RESOURCE_GROUP_NAME) else {
--            return false;
--        };
--        let default_meta = default_gc.get_meta();
--        background_job_types_contain(default_meta.background_settings.as_ref(), request_resource)
--    }
--
--    fn cached_untombstoned(&self, name: &str) -> Option<Arc<GroupCostController>> {
--        match self.load_group_controller(name) {
--            Some(gc) if gc.tombstone.load(Ordering::SeqCst) => None,
--            Some(gc) => Some(gc),
++        }
 +        let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
 +            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
 +                gc.with_meta(|meta| {
@@ -2768,16 +3145,31 @@ index 6c452be..458349a 100644
 +            })
 +        });
 +        match default {
-             None => {
--                self.prefetch_resource_group(name);
--                None
-+                self.prefetch_resource_group(DEFAULT_RESOURCE_GROUP_NAME);
-+                false
-             }
-+            Some(answer) => answer.unwrap_or(false),
++            None => Err(DEFAULT_RESOURCE_GROUP_NAME),
++            Some(answer) => Ok(answer.unwrap_or(false)),
          }
      }
  
+     fn prefetch_resource_group(&self, name: &str) {
+-        let (Some(this), Ok(runtime)) = (
++        // A goroutine runs in no tokio runtime: the fetch goes to the
++        // client's task runtime then.
++        let (Some(this), true) = (
+             self.self_ref.upgrade(),
+-            tokio::runtime::Handle::try_current(),
++            tokio::runtime::Handle::try_current().is_ok() || crate::go::has_task_runtime(),
+         ) else {
+             return;
+         };
+         let name = name.to_owned();
+-        runtime.spawn(async move {
++        drop(crate::go::spawn(async move {
+             let _ = this.try_get_resource_group_controller(&name, false).await;
+-        });
++        }));
+     }
+ 
+     /// The meta setting of the given resource group.
 diff --git a/src/pd/resource_group/controller/global_controller_tests.rs b/src/pd/resource_group/controller/global_controller_tests.rs
 index 0774268..c483585 100644
 --- a/src/pd/resource_group/controller/global_controller_tests.rs
@@ -2931,19 +3323,50 @@ index 444d617..be93b81 100644
      }
  }
 diff --git a/src/pd/resource_manager_discovery.rs b/src/pd/resource_manager_discovery.rs
-index b79d25c..17f1cb6 100644
+index b79d25c..02ab1bc 100644
 --- a/src/pd/resource_manager_discovery.rs
 +++ b/src/pd/resource_manager_discovery.rs
-@@ -88,7 +88,7 @@ impl ResourceManagerDiscovery {
+@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
+ 
+ use futures::future::BoxFuture;
+ use prost::Message;
+-use tokio::task::JoinHandle;
+ use tonic::transport::Channel;
+ 
+ use super::errs;
+@@ -48,7 +47,7 @@ pub(crate) struct ResourceManagerDiscovery {
+     on_leader_changed: Arc<dyn Fn() + Send + Sync>,
+     update_service_url: tokio::sync::Notify,
+     service: Mutex<Service>,
+-    worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
++    worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
+ }
+ 
+ impl ResourceManagerDiscovery {
+@@ -88,7 +87,7 @@ impl ResourceManagerDiscovery {
          {
              return;
          }
 -        *self.worker.lock().await = Some(tokio::spawn(Arc::clone(self).init_and_update_loop()));
-+        *self.worker.lock().await = Some(crate::go::spawn(Arc::clone(self).init_and_update_loop()));
++        *self.worker.lock().await = Some(crate::go::spawn_background(Arc::clone(self).init_and_update_loop()));
      }
  
      /// Go `initAndUpdateLoop`.
-@@ -247,7 +247,7 @@ impl ResourceManagerDiscovery {
+@@ -214,11 +213,11 @@ impl ResourceManagerDiscovery {
+     /// every second; on request, rediscover (at most once per
+     /// `serviceURLRetryInterval`).
+     async fn update_service_url_loop(&self, mut revision: i64) {
+-        let mut ticker = tokio::time::interval_at(
++        let mut ticker = crate::go::interval_at(
+             tokio::time::Instant::now() + INIT_RETRY_INTERVAL,
+             INIT_RETRY_INTERVAL,
+         );
+-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++        ticker.set_missed_tick_behavior(crate::go::MissedTick::Delay);
+         let mut last_update_time: Option<Instant> = None;
+         loop {
+             tokio::select! {
+@@ -247,7 +246,7 @@ impl ResourceManagerDiscovery {
                                      log::info!("[resource-manager] exit update service URL loop due to context canceled");
                                      return;
                                  }
@@ -2952,7 +3375,7 @@ index b79d25c..17f1cb6 100644
                              }
                          }
                      }
-@@ -355,7 +355,7 @@ mod tests {
+@@ -355,7 +354,7 @@ mod tests {
              if !discovery.get_service_url().is_empty() {
                  break;
              }
@@ -2962,7 +3385,7 @@ index b79d25c..17f1cb6 100644
          assert_eq!(discovery.get_service_url(), "http://127.0.0.1:3");
          assert!(discovery.get_conn().is_some());
 diff --git a/src/pd/retry.rs b/src/pd/retry.rs
-index 249cee2..b4e5eaa 100644
+index 249cee2..21304ac 100644
 --- a/src/pd/retry.rs
 +++ b/src/pd/retry.rs
 @@ -10,7 +10,7 @@ use std::time::Instant;
@@ -2974,6 +3397,15 @@ index 249cee2..b4e5eaa 100644
  
  use crate::async_util::Cancellation;
  use crate::pd::Cluster;
+@@ -406,7 +406,7 @@ pub struct RetryClient<Cl = Cluster> {
+     tso_slot: std::sync::OnceLock<super::cluster::TsoSlot>,
+     connection: Connection,
+     reconnect: Arc<DiscoveryRefresh>,
+-    discovery_worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
++    discovery_worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
+     cancellation: Cancellation,
+     timeout: Duration,
+     initial_keyspace: Option<keyspacepb::KeyspaceMeta>,
 @@ -850,7 +850,7 @@ impl RetryClient<Cluster> {
                  // The refresh may replace and close the very TSO client that
                  // asked for it, which joins the asking task; run it in its own
@@ -2983,15 +3415,60 @@ index 249cee2..b4e5eaa 100644
                      let (Some(cluster), Some(refresh)) = (cluster.upgrade(), refresh.upgrade())
                      else {
                          return Err(Error::ContextCanceled);
+@@ -860,7 +860,7 @@ impl RetryClient<Cluster> {
+                 async move {
+                     refresh_task
+                         .await
+-                        .unwrap_or_else(|error| Err(Error::JoinError(error)))
++                        .unwrap_or_else(|error| Err(Error::from(error)))
+                 }
+                 .boxed()
+             }),
 @@ -885,7 +885,7 @@ impl RetryClient<Cluster> {
          let rm_connection = self.connection.clone();
          let rm_cancellation = self.cancellation.clone();
          let rm_mode = mode.clone();
 -        let worker = tokio::spawn(async move {
-+        let worker = crate::go::spawn(async move {
++        let worker = crate::go::spawn_background(async move {
              let mut mode_changes = mode.subscribe();
              // pd-client `setServiceMode`: each new service mode resets the
              // resource manager discovery (`resetResourceManagerDiscoveryLocked`).
+@@ -915,11 +915,11 @@ impl RetryClient<Cluster> {
+                 }
+             };
+             let observe_mode = async {
+-                let mut ticks = tokio::time::interval_at(
++                let mut ticks = crate::go::interval_at(
+                     tokio::time::Instant::now() + super::service_discovery::UPDATE_INTERVAL,
+                     super::service_discovery::UPDATE_INTERVAL,
+                 );
+-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+                 loop {
+                     ticks.tick().await;
+                     let Some(cluster) = cluster.upgrade() else {
+@@ -961,8 +961,8 @@ impl RetryClient<Cluster> {
+             let members = async {
+                 let period = super::service_discovery::MEMBER_UPDATE_INTERVAL;
+                 let mut ticks =
+-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
++                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+                 loop {
+                     tokio::select! {
+                         _ = ticks.tick() => {},
+@@ -987,8 +987,8 @@ impl RetryClient<Cluster> {
+             let health = async {
+                 let period = super::region_service::HEALTH_CHECK_INTERVAL;
+                 let mut ticks =
+-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
++                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+                 loop {
+                     ticks.tick().await;
+                     let Some(cluster) = cluster.upgrade() else {
 @@ -2242,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
      cancellation: Cancellation,
  ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
@@ -3019,6 +3496,24 @@ index 249cee2..b4e5eaa 100644
                  .await
                  .expect("cancellation ends the watch")
                  .is_none()
+diff --git a/src/pd/router/client.rs b/src/pd/router/client.rs
+index adde5b9..dab9c59 100644
+--- a/src/pd/router/client.rs
++++ b/src/pd/router/client.rs
+@@ -382,11 +382,11 @@ impl Inner {
+     /// Go `connectionDaemon`.
+     async fn connection_daemon(self: Arc<Self>) {
+         let updater_ctx = self.ctx.child();
+-        let mut update_ticker = tokio::time::interval_at(
++        let mut update_ticker = crate::go::interval_at(
+             tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
+             MEMBER_UPDATE_INTERVAL,
+         );
+-        update_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        update_ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+         log::info!("[router] connection daemon is started");
+         loop {
+             self.update_connection(&updater_ctx).await;
 diff --git a/src/pd/router/request.rs b/src/pd/router/request.rs
 index a1afac8..e24c4e1 100644
 --- a/src/pd/router/request.rs
@@ -3033,20 +3528,62 @@ index a1afac8..e24c4e1 100644
              )),
              _ = client_ctx.cancelled() => Err(Error::ContextCanceled),
 diff --git a/src/pd/router_service_discovery.rs b/src/pd/router_service_discovery.rs
-index 33bf9ce..db77fc2 100644
+index 33bf9ce..0637768 100644
 --- a/src/pd/router_service_discovery.rs
 +++ b/src/pd/router_service_discovery.rs
-@@ -161,8 +161,8 @@ impl RouterServiceDiscovery {
+@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, RwLock};
+ use std::time::Duration;
+ 
+ use futures::future::BoxFuture;
+-use tokio::task::JoinHandle;
+ use tonic::transport::Channel;
+ 
+ use super::errs;
+@@ -105,7 +104,7 @@ pub(crate) struct RouterServiceDiscovery {
+     callbacks: super::service_discovery::ServiceCallbacks,
+     /// Go `ctx`; Go `parentCtx` is the owner's.
+     ctx: Cancellation,
+-    workers: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
++    workers: tokio::sync::Mutex<Vec<crate::go::Task<()>>>,
+ }
+ 
+ impl RouterServiceDiscovery {
+@@ -161,8 +160,8 @@ impl RouterServiceDiscovery {
              );
          }
          let mut workers = self.workers.lock().await;
 -        workers.push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
 -        workers.push(tokio::spawn(Arc::clone(self).node_health_check_loop()));
-+        workers.push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
-+        workers.push(crate::go::spawn(Arc::clone(self).node_health_check_loop()));
++        workers.push(crate::go::spawn_background(Arc::clone(self).start_check_member_loop()));
++        workers.push(crate::go::spawn_background(Arc::clone(self).node_health_check_loop()));
      }
  
      /// Go `GetServiceURLs`.
+@@ -353,11 +352,11 @@ impl RouterServiceDiscovery {
+ 
+     /// Go `startCheckMemberLoop`.
+     async fn start_check_member_loop(self: Arc<Self>) {
+-        let mut ticker = tokio::time::interval_at(
++        let mut ticker = crate::go::interval_at(
+             tokio::time::Instant::now() + super::service_discovery::MEMBER_UPDATE_INTERVAL,
+             super::service_discovery::MEMBER_UPDATE_INTERVAL,
+         );
+-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+         loop {
+             tokio::select! {
+                 _ = self.check_membership.notified() => {}
+@@ -374,8 +373,8 @@ impl RouterServiceDiscovery {
+     /// Go `nodeHealthCheckLoop`.
+     async fn node_health_check_loop(self: Arc<Self>) {
+         let interval = super::region_service::HEALTH_CHECK_INTERVAL;
+-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + interval, interval);
++        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+         loop {
+             tokio::select! {
+                 _ = self.ctx.cancelled() => {
 diff --git a/src/pd/service_discovery.rs b/src/pd/service_discovery.rs
 index e4410c1..a245a18 100644
 --- a/src/pd/service_discovery.rs
@@ -3108,7 +3645,7 @@ index 5c18184..0f7f21c 100644
              let channel = dial(leader.to_owned()).await?;
              let mut request = Request::new(pdpb::GetClusterInfoRequest::default());
 diff --git a/src/pd/tso/client.rs b/src/pd/tso/client.rs
-index 2f4f668..8bedca9 100644
+index 2f4f668..81748e4 100644
 --- a/src/pd/tso/client.rs
 +++ b/src/pd/tso/client.rs
 @@ -286,7 +286,7 @@ where
@@ -3120,6 +3657,23 @@ index 2f4f668..8bedca9 100644
              }
              // The client may be created or switched meanwhile.
              let Some(client) = current() else {
+@@ -437,13 +437,13 @@ impl CliCore {
+     async fn connection_ctxs_updater(self: Arc<Self>) {
+         log::info!("[tso] start tso connection contexts updater");
+         let ctx = self.ctx.child();
+-        let mut ticker: Option<tokio::time::Interval> = None;
++        let mut ticker: Option<crate::go::Interval> = None;
+         let new_ticker = || {
+-            let mut ticker = tokio::time::interval_at(
++            let mut ticker = crate::go::interval_at(
+                 tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
+                 MEMBER_UPDATE_INTERVAL,
+             );
+-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++            ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+             ticker
+         };
+         if self.option.get_enable_tso_follower_proxy() {
 @@ -503,7 +503,7 @@ impl CliCore {
                              None => Ok(()),
                          };
@@ -3208,19 +3762,50 @@ index 06b61c9..38968b8 100644
          if retry_count == max_retries {
              break;
 diff --git a/src/pd/tso_service_discovery.rs b/src/pd/tso_service_discovery.rs
-index 3facc23..d8cac71 100644
+index 3facc23..94ad64a 100644
 --- a/src/pd/tso_service_discovery.rs
 +++ b/src/pd/tso_service_discovery.rs
-@@ -172,7 +172,7 @@ impl TsoServiceDiscovery {
+@@ -13,7 +13,6 @@ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+ use prost::Message;
+-use tokio::task::JoinHandle;
+ use tonic::transport::Channel;
+ 
+ use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
+@@ -88,7 +87,7 @@ pub(crate) struct TsoServiceDiscovery {
+     check_membership: tokio::sync::Notify,
+     ctx: Cancellation,
+     /// Go `wg`: the check member loop.
+-    workers: Mutex<Vec<JoinHandle<()>>>,
++    workers: Mutex<Vec<crate::go::Task<()>>>,
+     /// Go `printFallbackLogOnce`.
+     print_fallback_log_once: std::sync::Once,
+     /// PD's `CheckMemberChanged`, as the owning client implements it.
+@@ -172,7 +171,7 @@ impl TsoServiceDiscovery {
          self.workers
              .lock()
              .unwrap()
 -            .push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
-+            .push(crate::go::spawn(Arc::clone(self).start_check_member_loop()));
++            .push(crate::go::spawn_background(Arc::clone(self).start_check_member_loop()));
          Ok(())
      }
  
-@@ -621,7 +621,7 @@ impl TsoServiceDiscovery {
+@@ -191,11 +190,11 @@ impl TsoServiceDiscovery {
+     /// Go `startCheckMemberLoop`.
+     async fn start_check_member_loop(self: Arc<Self>) {
+         let ctx = self.ctx.child();
+-        let mut ticker = tokio::time::interval_at(
++        let mut ticker = crate::go::interval_at(
+             tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
+             MEMBER_UPDATE_INTERVAL,
+         );
+-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+         loop {
+             tokio::select! {
+                 _ = self.check_membership.notified() => {}
+@@ -621,7 +620,7 @@ impl TsoServiceDiscovery {
          request.set_timeout(timeout);
          let mut client = tsopb::tso_client::TsoClient::new(channel);
          let response = tokio::select! {
@@ -3229,7 +3814,7 @@ index 3facc23..d8cac71 100644
                  timeout,
                  client.find_group_by_keyspace_id(request),
              ) => response,
-@@ -726,7 +726,7 @@ impl TsoServiceDiscovery {
+@@ -726,7 +725,7 @@ impl TsoServiceDiscovery {
          let channel = self.connection.get_or_create_channel(url).await?;
          let mut request = tonic::Request::new(pdpb::GetClusterInfoRequest::default());
          request.set_timeout(timeout);
@@ -3252,10 +3837,18 @@ index 69c7616..5df5c8e 100644
  const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
  const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
 diff --git a/src/region_cache.rs b/src/region_cache.rs
-index 43efb82..bd6f339 100644
+index 43efb82..9caf50e 100644
 --- a/src/region_cache.rs
 +++ b/src/region_cache.rs
-@@ -187,12 +187,22 @@ impl CachedRegion {
+@@ -21,7 +21,6 @@ use futures::{
+ use rand::RngExt;
+ use tokio::sync::Mutex as AsyncMutex;
+ use tokio::sync::Notify;
+-use tokio::task::JoinHandle;
+ 
+ use crate::async_util::Cancellation;
+ use crate::common::Error;
+@@ -187,12 +186,22 @@ impl CachedRegion {
      }
  
      /// Source `Region.setSyncFlags`.
@@ -3279,12 +3872,21 @@ index 43efb82..bd6f339 100644
          self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
      }
  
-@@ -1205,11 +1215,11 @@ impl<C: Send + Sync> RegionCache<C> {
+@@ -1127,7 +1136,7 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
+     bucket_refreshes: Arc<StdMutex<HashSet<RegionId>>>,
+     gc_cursor: StdMutex<Option<Key>>,
+     background_cancellation: Cancellation,
+-    background_tasks: StdMutex<Vec<JoinHandle<()>>>,
++    background_tasks: StdMutex<Vec<crate::go::Task<()>>>,
+     background_close: StdMutex<Option<Shared<BoxFuture<'static, ()>>>>,
+     region_background_started: AtomicBool,
+     store_background_started: AtomicBool,
+@@ -1205,11 +1214,11 @@ impl<C: Send + Sync> RegionCache<C> {
          }
          let cache = Arc::downgrade(self);
          let cancellation = self.background_cancellation.child();
 -        let task = tokio::spawn(async move {
-+        let task = crate::go::spawn(async move {
++        let task = crate::go::spawn_background(async move {
              loop {
                  tokio::select! {
                      _ = cancellation.cancelled() => return,
@@ -3293,7 +3895,7 @@ index 43efb82..bd6f339 100644
                  }
                  let Some(cache) = cache.upgrade() else {
                      return;
-@@ -1256,7 +1266,7 @@ impl<C: Send + Sync> RegionCache<C> {
+@@ -1256,7 +1265,7 @@ impl<C: Send + Sync> RegionCache<C> {
              return false;
          }
          tasks.retain(|task| !task.is_finished());
@@ -3302,12 +3904,12 @@ index 43efb82..bd6f339 100644
          true
      }
  
-@@ -1422,11 +1432,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -1422,11 +1431,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          }
          let cache = Arc::downgrade(self);
          let cancellation = self.background_cancellation.child();
 -        let task = tokio::spawn(async move {
-+        let task = crate::go::spawn(async move {
++        let task = crate::go::spawn_background(async move {
              loop {
                  tokio::select! {
                      _ = cancellation.cancelled() => return,
@@ -3316,43 +3918,51 @@ index 43efb82..bd6f339 100644
                  }
                  let Some(cache) = cache.upgrade() else {
                      return;
-@@ -1472,7 +1482,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -1472,8 +1481,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
              if !check_interval.is_zero() {
                  let cache = Arc::downgrade(self);
                  let cancellation = self.background_cancellation.child();
 -                tasks.push(tokio::spawn(async move {
-+                tasks.push(crate::go::spawn(async move {
-                     let mut tick = tokio::time::interval(check_interval);
+-                    let mut tick = tokio::time::interval(check_interval);
++                tasks.push(crate::go::spawn_background(async move {
++                    let mut tick = crate::go::interval(check_interval);
                      tick.tick().await;
                      loop {
-@@ -1505,7 +1515,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+                         let Some(cache) = cache.upgrade() else {
+@@ -1505,8 +1514,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
  
                  let cache = Arc::downgrade(self);
                  let cancellation = self.background_cancellation.child();
 -                tasks.push(tokio::spawn(async move {
-+                tasks.push(crate::go::spawn(async move {
-                     let mut tick = tokio::time::interval(check_interval);
+-                    let mut tick = tokio::time::interval(check_interval);
++                tasks.push(crate::go::spawn_background(async move {
++                    let mut tick = crate::go::interval(check_interval);
                      tick.tick().await;
                      loop {
-@@ -1531,7 +1541,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+                         tokio::select! {
+@@ -1531,8 +1540,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
              if !flow_interval.is_zero() {
                  let cache = Arc::downgrade(self);
                  let cancellation = self.background_cancellation.child();
 -                tasks.push(tokio::spawn(async move {
-+                tasks.push(crate::go::spawn(async move {
-                     let mut tick = tokio::time::interval(flow_interval);
+-                    let mut tick = tokio::time::interval(flow_interval);
++                tasks.push(crate::go::spawn_background(async move {
++                    let mut tick = crate::go::interval(flow_interval);
                      tick.tick().await;
                      loop {
-@@ -1550,7 +1560,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+                         tokio::select! {
+@@ -1550,8 +1559,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
  
          let cache = Arc::downgrade(self);
          let cancellation = self.background_cancellation.child();
 -        tasks.push(tokio::spawn(async move {
-+        tasks.push(crate::go::spawn(async move {
-             let mut tick = tokio::time::interval(REFRESH_STORE_LIST_INTERVAL);
+-            let mut tick = tokio::time::interval(REFRESH_STORE_LIST_INTERVAL);
++        tasks.push(crate::go::spawn_background(async move {
++            let mut tick = crate::go::interval(REFRESH_STORE_LIST_INTERVAL);
              tick.tick().await;
              loop {
-@@ -1823,8 +1833,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+                 tokio::select! {
+@@ -1823,8 +1832,24 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  None
              }
          };
@@ -3379,7 +3989,7 @@ index 43efb82..bd6f339 100644
          let mut default_backoffer;
          let backoffer = match backoffer {
              Some(backoffer) => backoffer,
-@@ -2107,7 +2133,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -2107,7 +2132,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  StoreResolveState::Unresolved => {}
              }
          }
@@ -3390,7 +4000,7 @@ index 43efb82..bd6f339 100644
              .await?
              .ok_or_else(|| store_tombstone_error(id))
      }
-@@ -3223,7 +3251,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3223,7 +3250,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
              return;
          }
          tasks.retain(|task| !task.is_finished());
@@ -3399,7 +4009,7 @@ index 43efb82..bd6f339 100644
              let _refresh_guard = refresh_guard;
              let needs_refresh = {
                  let regions = cache.read_regions();
-@@ -3576,12 +3604,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3576,12 +3603,29 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          ver_id: &RegionVerId,
          store_id: StoreId,
      ) -> Result<(Option<StoreLiveness>, bool)> {
@@ -3430,7 +4040,7 @@ index 43efb82..bd6f339 100644
              match store.resolve_state() {
                  StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
                      Some(StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire))),
-@@ -3590,14 +3635,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3590,14 +3634,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                  StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
                  StoreResolveState::Unresolved => None,
              }
@@ -3446,7 +4056,7 @@ index 43efb82..bd6f339 100644
      }
  
      /// What a route to `target_peer` records about its store, under one
-@@ -3610,35 +3648,41 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
+@@ -3610,35 +3647,41 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
          target_peer: &metapb::Peer,
          self_zone_label: &str,
      ) -> Result<RouteTarget> {
@@ -3512,7 +4122,7 @@ index 43efb82..bd6f339 100644
      /// [`Self::route_target`] for a store the caller already holds.
      pub(crate) fn route_target_of(
          &self,
-@@ -5318,6 +5362,81 @@ mod test {
+@@ -5318,6 +5361,81 @@ mod test {
          Ok(())
      }
  
@@ -5024,10 +5634,18 @@ index 1a48555..5088d25 100644
      #[test]
      fn pd_batch_adapter_uses_go_collector_and_exact_buckets() {
 diff --git a/src/store/batch.rs b/src/store/batch.rs
-index e39d368..793f5f1 100644
+index e39d368..a1fe98f 100644
 --- a/src/store/batch.rs
 +++ b/src/store/batch.rs
-@@ -27,7 +27,9 @@ use super::command::{
+@@ -18,7 +18,6 @@ use crate::proto::tikvpb;
+ use futures::FutureExt;
+ use rand::RngExt;
+ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+-use tokio::task::JoinHandle;
+ 
+ use super::client::{ClientEventListener, KvClient, KvRpcClient, TIKV_DIAL_TIMEOUT};
+ use super::command::BatchRequestIdAllocator;
+@@ -27,7 +26,9 @@ use super::command::{
      BatchStreamProgress,
  };
  use super::priority_queue::{PriorityItem, PriorityQueue};
@@ -5037,7 +5655,7 @@ index e39d368..793f5f1 100644
  use super::BatchCommandResponse;
  use crate::async_util::Cancellation;
  use crate::retry::{RetryBackoffer, BO_TIKV_RPC};
-@@ -927,7 +929,7 @@ pub(crate) struct BatchCommandEntry {
+@@ -927,7 +928,7 @@ pub(crate) struct BatchCommandEntry {
      // The command is moved into the protobuf batch at selection time. The
      // selected entry remains in its group to carry cancellation and routing
      // metadata until the response loop retires its request ID.
@@ -5046,7 +5664,7 @@ index e39d368..793f5f1 100644
      priority: u64,
      forwarded_host: String,
      response_sender: oneshot::Sender<Result<BatchResponsePayload>>,
-@@ -1108,10 +1110,75 @@ impl BatchCommandEntry {
+@@ -1108,10 +1109,75 @@ impl BatchCommandEntry {
  /// One sendable group for either the direct stream or one forwarding host.
  pub(crate) struct BatchCommandGroup {
      pub(crate) forwarded_host: String,
@@ -5123,7 +5741,7 @@ index e39d368..793f5f1 100644
  impl BatchCommandGroup {
      pub(crate) fn len(&self) -> usize {
          self.entries.len()
-@@ -1124,7 +1191,7 @@ impl BatchCommandGroup {
+@@ -1124,7 +1190,7 @@ impl BatchCommandGroup {
      pub(crate) async fn publish(
          self,
          pending: &BatchPendingResponses,
@@ -5132,7 +5750,7 @@ index e39d368..793f5f1 100644
          target: &str,
          connection_index: usize,
      ) -> Result<()> {
-@@ -1141,7 +1208,7 @@ impl BatchCommandGroup {
+@@ -1141,7 +1207,7 @@ impl BatchCommandGroup {
      async fn publish_with_labels(
          mut self,
          pending: &BatchPendingResponses,
@@ -5141,7 +5759,7 @@ index e39d368..793f5f1 100644
          target: &str,
          stream_labels: &Arc<BatchStreamMetricLabels>,
      ) -> Result<()> {
-@@ -1189,13 +1256,7 @@ impl BatchCommandGroup {
+@@ -1189,13 +1255,7 @@ impl BatchCommandGroup {
              .map_or(0, |duration| {
                  u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
              });
@@ -5156,7 +5774,33 @@ index e39d368..793f5f1 100644
          if let Err(failed_request) = send_result {
              let failed_ids = failed_request.request_ids;
              let error =
-@@ -1301,7 +1362,7 @@ impl BatchCommandsWorker {
+@@ -1268,14 +1328,14 @@ impl BatchQueue {
+ /// The batch send loop: a tokio task, or a goroutine kept on the thread
+ /// whose runtime drives its connections ([`crate::go::go_local`]).
+ enum LoopTask {
+-    Tokio(JoinHandle<()>),
++    Spawned(crate::go::Task<()>),
+     Go(crate::go::LocalGoroutine),
+ }
+ 
+ impl LoopTask {
+     fn abort(&self) {
+         match self {
+-            LoopTask::Tokio(task) => task.abort(),
++            LoopTask::Spawned(task) => task.abort(),
+             LoopTask::Go(task) => task.abort(),
+         }
+     }
+@@ -1283,7 +1343,7 @@ impl LoopTask {
+     #[cfg(test)]
+     fn is_finished(&self) -> bool {
+         match self {
+-            LoopTask::Tokio(task) => task.is_finished(),
++            LoopTask::Spawned(task) => task.is_finished(),
+             LoopTask::Go(task) => task.is_finished(),
+         }
+     }
+@@ -1301,7 +1361,7 @@ impl BatchCommandsWorker {
      /// caller async state machines.
      pub(crate) fn try_submit_with_stage_metrics(
          &self,
@@ -5165,7 +5809,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          stage_metrics: Arc<BatchRequestStageMetrics>,
-@@ -1347,7 +1408,9 @@ impl BatchCommandsWorker {
+@@ -1347,7 +1407,9 @@ impl BatchCommandsWorker {
                  entry.fail(|| Error::StringError("batch client closed".to_owned()));
                  return Ok(submission);
              }
@@ -5176,7 +5820,7 @@ index e39d368..793f5f1 100644
          };
          match reservation {
              Ok(Ok(permit)) => permit.send(entry),
-@@ -1366,7 +1429,7 @@ impl BatchCommandsWorker {
+@@ -1366,7 +1428,7 @@ impl BatchCommandsWorker {
  
      pub(crate) async fn submit_until(
          &self,
@@ -5185,7 +5829,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          deadline: tokio::time::Instant,
-@@ -1380,7 +1443,7 @@ impl BatchCommandsWorker {
+@@ -1380,7 +1442,7 @@ impl BatchCommandsWorker {
  
      pub(crate) async fn submit(
          &self,
@@ -5194,7 +5838,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -1849,7 +1912,68 @@ pub(crate) struct BatchCommandsStream {
+@@ -1849,7 +1911,68 @@ pub(crate) struct BatchCommandsStream {
  }
  
  struct BatchStreamState {
@@ -5264,7 +5908,7 @@ index e39d368..793f5f1 100644
  }
  
  async fn begin_batch_recovery(
-@@ -1869,9 +1993,10 @@ async fn begin_batch_recovery(
+@@ -1869,9 +1992,10 @@ async fn begin_batch_recovery(
      reconnect_guard
  }
  
@@ -5276,7 +5920,7 @@ index e39d368..793f5f1 100644
  >;
  
  impl BatchCommandsStream {
-@@ -1920,9 +2045,9 @@ impl BatchCommandsStream {
+@@ -1920,9 +2044,9 @@ impl BatchCommandsStream {
              event_listener,
              responses,
          );
@@ -5284,11 +5928,11 @@ index e39d368..793f5f1 100644
 +        let supervisor = match crate::go::go_transport(supervise) {
              Ok(task) => LoopTask::Go(task),
 -            Err(supervise) => LoopTask::Tokio(tokio::spawn(supervise)),
-+            Err(supervise) => LoopTask::Tokio(crate::go::spawn(supervise)),
++            Err(supervise) => LoopTask::Spawned(crate::go::spawn(supervise)),
          };
          let stream_labels = Arc::new(BatchStreamMetricLabels {
              connection_index,
-@@ -1951,20 +2076,51 @@ impl BatchCommandsStream {
+@@ -1951,20 +2075,51 @@ impl BatchCommandsStream {
          connection_index: usize,
          forwarded_host: &str,
          queue_capacity: usize,
@@ -5344,7 +5988,7 @@ index e39d368..793f5f1 100644
      }
  
      #[allow(clippy::too_many_arguments)]
-@@ -1989,7 +2145,26 @@ impl BatchCommandsStream {
+@@ -1989,7 +2144,26 @@ impl BatchCommandsStream {
          let mut observed_epoch = connection_epoch.load(Ordering::Acquire);
          loop {
              let failure = match opening.await {
@@ -5372,7 +6016,7 @@ index e39d368..793f5f1 100644
                      match run_batch_receive_loop_recovering_panics(
                          responses,
                          pending.clone(),
-@@ -2117,7 +2292,7 @@ impl BatchCommandsStream {
+@@ -2117,7 +2291,7 @@ impl BatchCommandsStream {
              "BatchCommands group must use its matching forwarding stream"
          );
          loop {
@@ -5381,7 +6025,7 @@ index e39d368..793f5f1 100644
                  Ok(guard) => guard,
                  Err(_) => self.state.lock().await,
              };
-@@ -2126,7 +2301,7 @@ impl BatchCommandsStream {
+@@ -2126,7 +2300,7 @@ impl BatchCommandsStream {
                  group.fail(|| Error::StringError("batch client closed".to_owned()));
                  return Err(Error::StringError("batch client closed".to_owned()));
              }
@@ -5390,7 +6034,7 @@ index e39d368..793f5f1 100644
                  // Holding the state lock across `send` prevents a receive
                  // failure from retiring the old generation between request-ID
                  // publication and the outbound handoff.
-@@ -2274,8 +2449,7 @@ impl BatchCommandsDispatcher {
+@@ -2274,8 +2448,7 @@ impl BatchCommandsDispatcher {
                          ),
                      );
                      let mut last_pending_inspect_at = Instant::now() - initial_inspect_age;
@@ -5400,7 +6044,7 @@ index e39d368..793f5f1 100644
                      // One wait for the close, kept across the loop's turns
                      // (each of its exits returns): a new one per turn would
                      // register with the cancellation again each time.
-@@ -2313,7 +2487,7 @@ impl BatchCommandsDispatcher {
+@@ -2313,7 +2486,7 @@ impl BatchCommandsDispatcher {
                                  _ = &mut cancelled => None,
                                  _ = &mut idle_sleep => {
                                      if tokio::time::Instant::now() < idle_deadline {
@@ -5409,7 +6053,7 @@ index e39d368..793f5f1 100644
                                          continue;
                                      }
                                      idle = true;
-@@ -2411,13 +2585,13 @@ impl BatchCommandsDispatcher {
+@@ -2411,13 +2584,13 @@ impl BatchCommandsDispatcher {
                  crate::stats::increment_batch_send_loop_panic();
              }
          };
@@ -5419,15 +6063,15 @@ index e39d368..793f5f1 100644
 +            match crate::go::go_transport(send_loop) {
                  Ok(task) => LoopTask::Go(task),
 -                Err(send_loop) => LoopTask::Tokio(tokio::spawn(send_loop)),
-+                Err(send_loop) => LoopTask::Tokio(crate::go::spawn(send_loop)),
++                Err(send_loop) => LoopTask::Spawned(crate::go::spawn(send_loop)),
              }
          } else {
 -            LoopTask::Tokio(tokio::spawn(send_loop))
-+            LoopTask::Tokio(crate::go::spawn(send_loop))
++            LoopTask::Spawned(crate::go::spawn(send_loop))
          };
          BatchCommandsWorker {
              sender,
-@@ -2485,7 +2659,7 @@ impl BatchCommandsDispatcher {
+@@ -2485,7 +2658,7 @@ impl BatchCommandsDispatcher {
  
      pub(crate) fn enqueue(
          &self,
@@ -5436,7 +6080,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -2845,7 +3019,7 @@ impl BatchCommandsBuilder {
+@@ -2845,7 +3018,7 @@ impl BatchCommandsBuilder {
      /// selection. Once selected, cancellation is owned by the response path.
      pub(crate) fn push(
          &mut self,
@@ -5445,7 +6089,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
      ) -> BatchCommandSubmission {
-@@ -2855,10 +3029,11 @@ impl BatchCommandsBuilder {
+@@ -2855,10 +3028,11 @@ impl BatchCommandsBuilder {
      }
  
      fn entry(
@@ -5458,7 +6102,7 @@ index e39d368..793f5f1 100644
          let stage_metrics = Arc::new(BatchRequestStageMetrics::new(request.store_id()));
          Self::entry_with_stage_metrics(request, priority, forwarded_host, stage_metrics)
      }
-@@ -2866,7 +3041,7 @@ impl BatchCommandsBuilder {
+@@ -2866,7 +3040,7 @@ impl BatchCommandsBuilder {
      /// [`Self::entry`] for a request whose store's stage observers the caller
      /// already resolved.
      fn entry_with_stage_metrics(
@@ -5467,7 +6111,7 @@ index e39d368..793f5f1 100644
          priority: u64,
          forwarded_host: impl Into<String>,
          stage_metrics: Arc<BatchRequestStageMetrics>,
-@@ -2877,7 +3052,7 @@ impl BatchCommandsBuilder {
+@@ -2877,7 +3051,7 @@ impl BatchCommandsBuilder {
          telemetry.client_spans = crate::trace::current_client_span_context();
          let telemetry = Arc::new(telemetry);
          let entry = Box::new(BatchCommandEntry {
@@ -5476,7 +6120,7 @@ index e39d368..793f5f1 100644
              priority,
              forwarded_host: forwarded_host.into(),
              response_sender,
-@@ -2910,7 +3085,7 @@ impl BatchCommandsBuilder {
+@@ -2910,7 +3084,7 @@ impl BatchCommandsBuilder {
          let estimated = self.entries.len().min(limit.max(1));
          let mut direct = BatchCommandGroup {
              forwarded_host: String::new(),
@@ -5485,7 +6129,7 @@ index e39d368..793f5f1 100644
                  requests: Vec::with_capacity(estimated),
                  request_ids: Vec::with_capacity(estimated),
                  client_send_time_ns: 0,
-@@ -2948,7 +3123,7 @@ impl BatchCommandsBuilder {
+@@ -2948,7 +3122,7 @@ impl BatchCommandsBuilder {
                          .entry(entry.forwarded_host.clone())
                          .or_insert_with(|| BatchCommandGroup {
                              forwarded_host: entry.forwarded_host.clone(),
@@ -5494,7 +6138,7 @@ index e39d368..793f5f1 100644
                              entries: Vec::new(),
                          })
                  };
-@@ -2957,8 +3132,7 @@ impl BatchCommandsBuilder {
+@@ -2957,8 +3131,7 @@ impl BatchCommandsBuilder {
                      entry
                          .request
                          .take()
@@ -5504,7 +6148,7 @@ index e39d368..793f5f1 100644
                  );
                  group.entries.push(entry);
              }
-@@ -2997,6 +3171,135 @@ impl BatchCommandsBuilder {
+@@ -2997,6 +3170,135 @@ impl BatchCommandsBuilder {
      }
  }
  
@@ -5640,7 +6284,7 @@ index e39d368..793f5f1 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -3462,8 +3765,8 @@ mod tests {
+@@ -3462,8 +3764,8 @@ mod tests {
      async fn slow_pending_request_lines_are_per_connection_with_progress() {
          crate::logutil::test_capture::install();
          let clients = vec![
@@ -5651,7 +6295,7 @@ index e39d368..793f5f1 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3533,8 +3836,8 @@ mod tests {
+@@ -3533,8 +3835,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_limit_concurrency() {
          let clients = vec![
@@ -5662,7 +6306,7 @@ index e39d368..793f5f1 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3587,8 +3890,8 @@ mod tests {
+@@ -3587,8 +3889,8 @@ mod tests {
      #[tokio::test]
      async fn source_test_send_when_reconnect() {
          let clients = vec![
@@ -5673,7 +6317,7 @@ index e39d368..793f5f1 100644
          ];
          let dispatcher = BatchCommandsDispatcher::new_with_concurrency(
              KvRpcClient::new(clients, Duration::from_secs(1)),
-@@ -3612,7 +3915,7 @@ mod tests {
+@@ -3612,7 +3914,7 @@ mod tests {
          let active_sender = reconnect_gate.clone().lock_owned().await;
          let (outbound, _inbound) = mpsc::channel(1);
          let state = Arc::new(AsyncMutex::new(BatchStreamState {
@@ -5682,7 +6326,7 @@ index e39d368..793f5f1 100644
          }));
          let ready = Arc::new(tokio::sync::Notify::new());
          let recovery = tokio::spawn({
-@@ -3684,7 +3987,7 @@ mod tests {
+@@ -3684,7 +3986,7 @@ mod tests {
      async fn source_request_deadline_includes_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5691,7 +6335,16 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3726,7 +4029,7 @@ mod tests {
+@@ -3694,7 +3996,7 @@ mod tests {
+         sender.send(occupied).await.unwrap();
+         let worker = BatchCommandsWorker {
+             sender,
+-            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
++            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+             dispatcher,
+         };
+ 
+@@ -3726,7 +4028,7 @@ mod tests {
      async fn source_close_interrupts_waiting_for_queue_capacity() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5700,7 +6353,16 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -3938,7 +4241,7 @@ mod tests {
+@@ -3736,7 +4038,7 @@ mod tests {
+         sender.send(occupied).await.unwrap();
+         let worker = BatchCommandsWorker {
+             sender,
+-            task: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
++            task: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+             dispatcher,
+         };
+ 
+@@ -3938,7 +4240,7 @@ mod tests {
      #[tokio::test]
      async fn source_batch_dispatcher_construction_uses_client_configuration() {
          let clients = vec![TikvClient::new(
@@ -5709,7 +6371,7 @@ index e39d368..793f5f1 100644
          )];
          let client = KvRpcClient::new(clients, Duration::from_secs(1));
          let mut config = crate::config::TiKvClient::default();
-@@ -3957,7 +4260,7 @@ mod tests {
+@@ -3957,7 +4259,7 @@ mod tests {
      async fn source_epoch_retires_only_the_recovery_leader_when_reopen_cannot_finish() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5718,7 +6380,7 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4263,7 +4566,7 @@ mod tests {
+@@ -4263,7 +4565,7 @@ mod tests {
          assert!(forwarded.is_empty());
          group
              .expect("direct group")
@@ -5727,7 +6389,7 @@ index e39d368..793f5f1 100644
              .await
              .expect("open request stream channel");
          let request = receiver.recv().await.expect("published request");
-@@ -4287,7 +4590,7 @@ mod tests {
+@@ -4287,7 +4589,7 @@ mod tests {
          assert!(matches!(
              group
                  .expect("second direct group")
@@ -5736,7 +6398,7 @@ index e39d368..793f5f1 100644
                  .await,
              Err(Error::StringError(message)) if message == "BatchCommands stream request channel closed"
          ));
-@@ -4318,7 +4621,7 @@ mod tests {
+@@ -4318,7 +4620,7 @@ mod tests {
          let (outbound, _receiver) = mpsc::channel(1);
          group
              .expect("first group")
@@ -5745,7 +6407,7 @@ index e39d368..793f5f1 100644
              .await
              .expect("publish first request");
  
-@@ -4337,7 +4640,7 @@ mod tests {
+@@ -4337,7 +4639,7 @@ mod tests {
      async fn source_test_send_request_async_and_close_client_on_handle() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5754,7 +6416,7 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4364,7 +4667,7 @@ mod tests {
+@@ -4364,7 +4666,7 @@ mod tests {
      async fn source_idle_batch_worker_retires_its_pool_before_the_next_submission() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5763,7 +6425,7 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          )
-@@ -4394,7 +4697,7 @@ mod tests {
+@@ -4394,7 +4696,7 @@ mod tests {
      async fn the_homes_of_a_store_serve_one_queue() {
          let pool = || {
              KvRpcClient::new(
@@ -5772,7 +6434,7 @@ index e39d368..793f5f1 100644
                  Duration::from_secs(1),
              )
              .with_connection_info("127.0.0.1:1".to_owned(), 1)
-@@ -4446,7 +4749,7 @@ mod tests {
+@@ -4446,7 +4748,7 @@ mod tests {
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
              KvRpcClient::new(
                  vec![TikvClient::new(
@@ -5781,7 +6443,7 @@ index e39d368..793f5f1 100644
                  )],
                  Duration::from_secs(1),
              ),
-@@ -4836,7 +5139,7 @@ mod tests {
+@@ -4836,7 +5138,7 @@ mod tests {
      async fn source_send_loop_recovers_panics_and_keeps_collecting() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5790,7 +6452,7 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -4886,7 +5189,7 @@ mod tests {
+@@ -4886,7 +5188,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -5799,7 +6461,7 @@ index e39d368..793f5f1 100644
              4,
          ));
          let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
-@@ -4914,7 +5217,7 @@ mod tests {
+@@ -4914,7 +5216,7 @@ mod tests {
              .await
              .unwrap();
          let dispatcher = Arc::new(BatchCommandsDispatcher::new(
@@ -5808,7 +6470,16 @@ index e39d368..793f5f1 100644
              4,
          ));
          dispatcher
-@@ -4980,7 +5283,7 @@ mod tests {
+@@ -4956,7 +5258,7 @@ mod tests {
+             outbound_ready: Arc::new(AtomicBool::new(false)),
+             ready: Arc::new(tokio::sync::Notify::new()),
+             cancellation,
+-            supervisor: LoopTask::Tokio(tokio::spawn(futures::future::pending())),
++            supervisor: LoopTask::Spawned(tokio::spawn(futures::future::pending())),
+         };
+         let mut builder = BatchCommandsBuilder::new();
+         let mut submission = builder.push(empty(1), 0, "");
+@@ -4980,7 +5282,7 @@ mod tests {
      async fn source_go_integration_tests_health_feedback_test_TestGetHealthFeedback() {
          let client = KvRpcClient::new(
              vec![TikvClient::new(
@@ -5817,7 +6488,7 @@ index e39d368..793f5f1 100644
              )],
              Duration::from_secs(1),
          );
-@@ -5105,8 +5408,8 @@ mod tests {
+@@ -5105,8 +5407,8 @@ mod tests {
  
          let client = KvRpcClient::new(
              vec![
@@ -5828,7 +6499,7 @@ index e39d368..793f5f1 100644
              ],
              Duration::from_secs(1),
          );
-@@ -5157,7 +5460,7 @@ mod tests {
+@@ -5157,7 +5459,7 @@ mod tests {
          );
  
          let direct_client = KvRpcClient::new(
@@ -7015,15 +7686,32 @@ index f61fb82..2b1d677 100644
              .map_err(|_| {
                  Error::GrpcAPI(tonic::Status::deadline_exceeded(
 diff --git a/src/tikv.rs b/src/tikv.rs
-index 4f61474..75123e0 100644
+index 4f61474..85b8d0e 100644
 --- a/src/tikv.rs
 +++ b/src/tikv.rs
-@@ -675,12 +675,12 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
+@@ -17,7 +17,6 @@ use async_trait::async_trait;
+ use futures::StreamExt;
+ use prost::Message;
+ use tokio::sync::Mutex as AsyncMutex;
+-use tokio::task::JoinHandle;
+ use tonic::codegen::http::uri::PathAndQuery;
+ use tonic::transport::Channel;
+ use tonic::Request as TonicRequest;
+@@ -590,7 +589,7 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
+     compatible_loader: AsyncMutex<Option<Arc<dyn SafePointKv>>>,
+     compatible_mode: AtomicBool,
+     cancellation: Cancellation,
+-    tasks: AsyncMutex<Vec<JoinHandle<()>>>,
++    tasks: AsyncMutex<Vec<crate::go::Task<()>>>,
+     closed: AtomicBool,
+     endpoints: Vec<String>,
+     security: Arc<SecurityManager>,
+@@ -675,12 +674,12 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
      async fn start_workers(self: &Arc<Self>) {
          let weak = Arc::downgrade(self);
          let cancellation = self.cancellation.clone();
 -        let safe_point_task = tokio::spawn(async move {
-+        let safe_point_task = crate::go::spawn(async move {
++        let safe_point_task = crate::go::spawn_background(async move {
              let mut delay = POLL_TXN_SAFE_POINT_INTERVAL;
              loop {
                  tokio::select! {
@@ -7033,12 +7721,12 @@ index 4f61474..75123e0 100644
                  }
                  let Some(runtime) = Weak::upgrade(&weak) else {
                      return;
-@@ -698,11 +698,11 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
+@@ -698,11 +697,11 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
  
          let weak = Arc::downgrade(self);
          let cancellation = self.cancellation.clone();
 -        let safe_ts_task = tokio::spawn(async move {
-+        let safe_ts_task = crate::go::spawn(async move {
++        let safe_ts_task = crate::go::spawn_background(async move {
              loop {
                  tokio::select! {
                      _ = cancellation.cancelled() => return,
@@ -7047,7 +7735,7 @@ index 4f61474..75123e0 100644
                  }
                  let Some(runtime) = Weak::upgrade(&weak) else {
                      return;
-@@ -1532,6 +1532,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+@@ -1532,6 +1531,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                  crate::kv::AccessLocationType::Unknown,
                  0,
              )
@@ -7055,7 +7743,7 @@ index 4f61474..75123e0 100644
          });
          if let Some(selected) = &selected {
              let admitted = match selected
-@@ -1871,7 +1872,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+@@ -1871,7 +1871,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                  ))
                  .into());
              }
@@ -7064,7 +7752,7 @@ index 4f61474..75123e0 100644
          }
      }
  
-@@ -2021,7 +2022,7 @@ impl Pool for Spool {
+@@ -2021,7 +2021,7 @@ impl Pool for Spool {
          // can accept the task. Its size and duration tune only idle-worker
          // retention; neither limits active work nor delays execution. Tokio
          // owns worker reuse, so a detached task is the equivalent boundary.
@@ -7232,7 +7920,7 @@ index ff3cdb5..502f50f 100644
          }
          None => Err(error),
 diff --git a/src/transaction/range_task.rs b/src/transaction/range_task.rs
-index fe86c87..80cac0a 100644
+index fe86c87..073f762 100644
 --- a/src/transaction/range_task.rs
 +++ b/src/transaction/range_task.rs
 @@ -122,7 +122,13 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
@@ -7249,6 +7937,17 @@ index fe86c87..80cac0a 100644
          crate::stats::reset_range_task_completed(&self.name);
          let _metric_reset = RangeTaskMetricReset {
              name: self.name.clone(),
+@@ -174,8 +180,8 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
+         }
+ 
+         let started_at = Instant::now();
+-        let mut progress_ticker = tokio::time::interval(self.stat_log_interval);
+-        progress_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        let mut progress_ticker = crate::go::interval(self.stat_log_interval);
++        progress_ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+         // Tokio's first interval tick is immediate, unlike Go's `NewTicker`.
+         progress_ticker.tick().await;
+         let mut stop_producer = stop.subscribe();
 @@ -452,8 +458,11 @@ mod tests {
              self.inner.map_region_to_store(region).await
          }
@@ -9510,19 +10209,47 @@ index 275849f..0392689 100644
          })
          .await?;
 diff --git a/src/txnkv/txnlock/lock_resolver.rs b/src/txnkv/txnlock/lock_resolver.rs
-index e1d5ac0..6bf0cb3 100644
+index e1d5ac0..2f678c6 100644
 --- a/src/txnkv/txnlock/lock_resolver.rs
 +++ b/src/txnkv/txnlock/lock_resolver.rs
-@@ -17,7 +17,7 @@ use std::time::Duration;
+@@ -16,8 +16,7 @@ use std::time::Duration;
+ 
  use fail::fail_point;
  use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
- use tokio::task::JoinHandle;
+-use tokio::task::JoinHandle;
 -use tokio::time::sleep;
 +use crate::go::transport::sleep;
  
  use crate::async_util::Cancellation;
  use crate::backoff::Backoff;
-@@ -236,7 +236,7 @@ impl AsyncResolveTaskPool {
+@@ -187,7 +186,7 @@ impl AsyncResolveTaskPool {
+         &self,
+         resolve: F,
+         task_kind: &'static str,
+-    ) -> std::result::Result<JoinHandle<()>, F>
++    ) -> std::result::Result<crate::go::Task<()>, F>
+     where
+         F: Future<Output = ()> + Send + 'static,
+     {
+@@ -203,7 +202,7 @@ impl AsyncResolveTaskPool {
+         resolve: F,
+         task_kind: &'static str,
+         background: Option<Cancellation>,
+-    ) -> std::result::Result<JoinHandle<()>, F>
++    ) -> std::result::Result<crate::go::Task<()>, F>
+     where
+         F: Future<Output = ()> + Send + 'static,
+     {
+@@ -216,7 +215,7 @@ impl AsyncResolveTaskPool {
+         build: B,
+         task_kind: &'static str,
+         background: Option<Cancellation>,
+-    ) -> std::result::Result<JoinHandle<()>, B>
++    ) -> std::result::Result<crate::go::Task<()>, B>
+     where
+         F: Future<Output = ()> + Send + 'static,
+         B: FnOnce(bool) -> F + Send + 'static,
+@@ -236,7 +235,7 @@ impl AsyncResolveTaskPool {
          }
  
          let inner = self.inner.clone();
@@ -9531,6 +10258,15 @@ index e1d5ac0..6bf0cb3 100644
              let cancellation = inner.cancellation.clone();
              stats::add_lock_resolver_async_running_tasks(task_kind, 1);
              let _completion = AsyncResolveTaskCompletion { inner, task_kind };
+@@ -1806,7 +1805,7 @@ async fn schedule_read_cleanup_task<F>(
+     resolve: F,
+     task_kind: &'static str,
+     fallback_action: &'static str,
+-) -> Option<JoinHandle<()>>
++) -> Option<crate::go::Task<()>>
+ where
+     F: Future<Output = ()> + Send + 'static,
+ {
 diff --git a/src/util/collectors.rs b/src/util/collectors.rs
 index 6eb5ab9..7e633bb 100644
 --- a/src/util/collectors.rs

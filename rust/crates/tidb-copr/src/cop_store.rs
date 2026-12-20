@@ -220,7 +220,7 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
     let send = store
         .store()
         .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);
-    match store.block_on(with_statement_kv_context(kv_context, send)) {
+    match store.block_on_client(with_statement_kv_context(kv_context, send)) {
         Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
         Err(tikv_client::Error::RegionError(error)) => {
             Ok(NativeCopSend::RegionError(format!("{error:?}")))
@@ -231,7 +231,7 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
 
 impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     fn cluster_id(&self) -> u64 {
-        self.block_on(self.store().pd_client().cluster_id())
+        self.block_on_client(self.store().pd_client().cluster_id())
     }
 
     fn locate<'a>(
@@ -239,7 +239,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
         kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
-        self.block_on(with_statement_kv_context(kv_context, async {
+        self.block_on_client(with_statement_kv_context(kv_context, async {
             let pd = self.store().pd_client();
             let codec = match self.store().keyspace() {
                 tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
@@ -439,7 +439,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             lock_hints_in_request,
             ..Default::default()
         };
-        let result = self.block_on(with_statement_kv_context(
+        let result = self.block_on_client(with_statement_kv_context(
             kv_context,
             self.store()
                 .resolve_locks_with_opts(context, Arc::clone(backoffer), opts),
@@ -456,7 +456,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         backoffer: &CopBackoffer,
         reason: String,
     ) -> Result<(), tikv_client::Error> {
-        self.block_on(async {
+        self.block_on_client(async {
             backoffer
                 .lock()
                 .await
@@ -472,7 +472,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
 
     fn invalidate_region(&self, region: (u64, u64, u64)) {
         let pd = self.store().pd_client();
-        self.block_on(async move {
+        self.block_on_client(async move {
             pd.invalidate_region_cache(tikv_client::tikv::new_region_ver_id(
                 region.0, region.1, region.2,
             ))
@@ -486,8 +486,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         request_version: u64,
         latest_version: u64,
     ) {
-        // The reload is spawned on the store's runtime.
-        let _guard = self.runtime().enter();
+        // The reload is a client task: a goroutine, no runtime needed.
         self.store().pd_client().update_buckets_if_needed(
             tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2),
             request_version,
@@ -501,7 +500,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         max_sleep_ms: u64,
         reason: String,
     ) -> Result<(), tikv_client::Error> {
-        self.block_on(async {
+        self.block_on_client(async {
             backoffer
                 .lock()
                 .await

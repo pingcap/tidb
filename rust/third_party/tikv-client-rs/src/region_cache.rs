@@ -21,7 +21,6 @@ use futures::{
 use rand::RngExt;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 use crate::async_util::Cancellation;
 use crate::common::Error;
@@ -1137,7 +1136,7 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     bucket_refreshes: Arc<StdMutex<HashSet<RegionId>>>,
     gc_cursor: StdMutex<Option<Key>>,
     background_cancellation: Cancellation,
-    background_tasks: StdMutex<Vec<JoinHandle<()>>>,
+    background_tasks: StdMutex<Vec<crate::go::Task<()>>>,
     background_close: StdMutex<Option<Shared<BoxFuture<'static, ()>>>>,
     region_background_started: AtomicBool,
     store_background_started: AtomicBool,
@@ -1215,7 +1214,7 @@ impl<C: Send + Sync> RegionCache<C> {
         }
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        let task = crate::go::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
@@ -1432,7 +1431,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        let task = crate::go::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
@@ -1482,8 +1481,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             if !check_interval.is_zero() {
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn(async move {
-                    let mut tick = tokio::time::interval(check_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(check_interval);
                     tick.tick().await;
                     loop {
                         let Some(cache) = cache.upgrade() else {
@@ -1515,8 +1514,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn(async move {
-                    let mut tick = tokio::time::interval(check_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(check_interval);
                     tick.tick().await;
                     loop {
                         tokio::select! {
@@ -1541,8 +1540,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             if !flow_interval.is_zero() {
                 let cache = Arc::downgrade(self);
                 let cancellation = self.background_cancellation.child();
-                tasks.push(crate::go::spawn(async move {
-                    let mut tick = tokio::time::interval(flow_interval);
+                tasks.push(crate::go::spawn_background(async move {
+                    let mut tick = crate::go::interval(flow_interval);
                     tick.tick().await;
                     loop {
                         tokio::select! {
@@ -1560,8 +1559,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
         let cache = Arc::downgrade(self);
         let cancellation = self.background_cancellation.child();
-        tasks.push(crate::go::spawn(async move {
-            let mut tick = tokio::time::interval(REFRESH_STORE_LIST_INTERVAL);
+        tasks.push(crate::go::spawn_background(async move {
+            let mut tick = crate::go::interval(REFRESH_STORE_LIST_INTERVAL);
             tick.tick().await;
             loop {
                 tokio::select! {

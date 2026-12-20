@@ -240,7 +240,7 @@ pub struct ResourceGroupsController {
     /// not configured, which is treated as v1.
     pub(crate) ru_version: AtomicI32,
 
-    wg: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
     self_ref: Weak<ResourceGroupsController>,
 }
 
@@ -311,10 +311,10 @@ enum LoopEvent {
     TokenBucketUpdate(Option<Arc<GroupCostController>>),
 }
 
-fn new_ticker(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+fn new_ticker(period: Duration) -> crate::go::Interval {
+    let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + period, period);
     // Go's ticker delivers one late tick and keeps its original phase.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
     ticker
 }
 
@@ -445,7 +445,7 @@ impl ResourceGroupsController {
         let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
         *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
         let this = self.clone();
-        let handle = crate::go::spawn(async move { this.main_loop(loop_ctx, receivers).await });
+        let handle = crate::go::spawn_background(async move { this.main_loop(loop_ctx, receivers).await });
         if let Ok(mut wg) = self.wg.try_lock() {
             *wg = Some(handle);
         }

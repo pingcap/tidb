@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinHandle;
 
 use super::{
     add_wrapping_nanoseconds, extract_physical, get_physical, get_time_from_ts,
@@ -193,7 +192,7 @@ struct PdOracleState {
     shrink_sender: mpsc::Sender<Duration>,
     deferred_shrink_receiver: Mutex<Option<mpsc::Receiver<Duration>>>,
     close_notify: Notify,
-    update_task: Mutex<Option<JoinHandle<()>>>,
+    update_task: Mutex<Option<crate::go::Task<()>>>,
     closed: AtomicBool,
 }
 
@@ -416,7 +415,7 @@ impl PdOracle {
 
     fn start_update_loop(&self, mut shrink_receiver: mpsc::Receiver<Duration>) {
         let oracle = self.clone();
-        let task = crate::go::spawn(async move {
+        let task = crate::go::spawn_background(async move {
             let mut interval = oracle.adaptive_update_interval();
             let mut deadline = tokio::time::Instant::now() + interval;
             loop {

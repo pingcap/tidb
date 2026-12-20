@@ -437,13 +437,13 @@ impl CliCore {
     async fn connection_ctxs_updater(self: Arc<Self>) {
         log::info!("[tso] start tso connection contexts updater");
         let ctx = self.ctx.child();
-        let mut ticker: Option<tokio::time::Interval> = None;
+        let mut ticker: Option<crate::go::Interval> = None;
         let new_ticker = || {
-            let mut ticker = tokio::time::interval_at(
+            let mut ticker = crate::go::interval_at(
                 tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
                 MEMBER_UPDATE_INTERVAL,
             );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
             ticker
         };
         if self.option.get_enable_tso_follower_proxy() {

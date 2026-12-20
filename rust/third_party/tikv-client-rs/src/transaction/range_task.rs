@@ -180,8 +180,8 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
         }
 
         let started_at = Instant::now();
-        let mut progress_ticker = tokio::time::interval(self.stat_log_interval);
-        progress_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut progress_ticker = crate::go::interval(self.stat_log_interval);
+        progress_ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         // Tokio's first interval tick is immediate, unlike Go's `NewTicker`.
         progress_ticker.tick().await;
         let mut stop_producer = stop.subscribe();

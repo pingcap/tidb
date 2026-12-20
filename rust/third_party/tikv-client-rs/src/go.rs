@@ -75,17 +75,303 @@ fn task_runtime() -> &'static tokio::runtime::Handle {
         .expect("a client task outside a runtime needs go::set_task_runtime")
 }
 
-/// `tokio::spawn` that needs no current runtime: the caller's runtime when
-/// it is in one, else the task runtime ([`set_task_runtime`]).
-#[track_caller]
-pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+/// Go `go f()` for a task the client may stop or wait for: a goroutine of
+/// the embedder's when the caller is one (work a statement starts), else a
+/// tokio task on the caller's runtime or the task runtime
+/// ([`set_task_runtime`]). Dropping the [`Task`] detaches it, as dropping a
+/// `JoinHandle` does.
+#[inline(never)]
+pub(crate) fn spawn<F>(future: F) -> Task<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.spawn(future),
-        Err(_) => task_runtime().spawn(future),
+    spawn_on(future, spawner())
+}
+
+/// [`spawn`] for a long-lived background loop (PD discovery, TSO and router
+/// loops, region-cache refresh, the oracle's updater, resource-group
+/// control): a goroutine of the embedder's whenever it installed a spawner,
+/// whoever starts it, so these loops share the embedder's workers instead of
+/// waking tokio's threads.
+#[inline(never)]
+pub(crate) fn spawn_background<F>(future: F) -> Task<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    spawn_on(future, SPAWNER.get())
+}
+
+fn spawn_on<F>(future: F, spawner: Option<&'static Spawner>) -> Task<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let Some(spawner) = spawner else {
+        // Without the embedder's goroutines a tokio task is the task.
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn(future),
+            Err(_) => task_runtime().spawn(future),
+        };
+        return Task(TaskInner::Tokio(handle));
+    };
+    let state = std::sync::Arc::new(TaskState::<F::Output>::default());
+    // The future goes straight from the argument into its heap slot.
+    let mut slot = Box::<TaskBody<F>>::new_uninit();
+    let body = slot.as_mut_ptr();
+    // SAFETY: `body` points at the uninitialized allocation; each field is
+    // written once, through a raw pointer, before anything reads it.
+    unsafe {
+        std::ptr::addr_of_mut!((*body).future).write(future);
+        std::ptr::addr_of_mut!((*body).state).write(std::sync::Arc::clone(&state));
+    }
+    // SAFETY: both fields were written above.
+    (spawner.spawn)(Box::into_pin(unsafe { slot.assume_init() }));
+    Task(TaskInner::Go(state))
+}
+
+/// What a [`Task`] and its body share: one allocation per task, as a tokio
+/// task is one.
+struct TaskState<T> {
+    finished: std::sync::atomic::AtomicBool,
+    aborted: std::sync::atomic::AtomicBool,
+    /// The body's waker, so `abort` stops it at once.
+    body: futures::task::AtomicWaker,
+    /// The awaiting handle's waker.
+    handle: futures::task::AtomicWaker,
+    outcome: std::sync::Mutex<Option<std::thread::Result<T>>>,
+}
+
+impl<T> Default for TaskState<T> {
+    fn default() -> Self {
+        Self {
+            finished: std::sync::atomic::AtomicBool::new(false),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            body: futures::task::AtomicWaker::new(),
+            handle: futures::task::AtomicWaker::new(),
+            outcome: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<T> TaskState<T> {
+    fn finish(&self, outcome: Option<std::thread::Result<T>>) {
+        *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
+        self.handle.wake();
+    }
+}
+
+/// A spawned task's body: the future, stopped when aborted, its output or
+/// panic handed to the [`Task`].
+#[pin_project::pin_project]
+struct TaskBody<F: Future> {
+    #[pin]
+    future: F,
+    state: std::sync::Arc<TaskState<F::Output>>,
+}
+
+impl<F: Future> Future for TaskBody<F> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        let this = self.project();
+        let state = &**this.state;
+        if state.finished.load(std::sync::atomic::Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        state.body.register(cx.waker());
+        if state.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            state.finish(None);
+            return Poll::Ready(());
+        }
+        match poll_catching(this.future, cx) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => {
+                state.finish(Some(Ok(output)));
+                Poll::Ready(())
+            }
+            Err(panic) => {
+                state.finish(Some(Err(panic)));
+                Poll::Ready(())
+            }
+        }
+    }
+}
+
+/// Polls `future`, catching a panic. Its own frame: inlined into the task's
+/// poll, the future's poll locals stayed in that frame (on top of the
+/// runtime's) and deepened every poll.
+#[inline(never)]
+fn poll_catching<F: Future>(
+    future: Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+) -> std::thread::Result<Poll<F::Output>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.poll(cx)))
+}
+
+/// A task [`spawn`] started (tokio's `JoinHandle`): awaiting it gives its
+/// output, or why it has none.
+pub(crate) struct Task<T>(TaskInner<T>);
+
+enum TaskInner<T> {
+    Tokio(tokio::task::JoinHandle<T>),
+    Go(std::sync::Arc<TaskState<T>>),
+}
+
+impl<T> Task<T> {
+    /// Stops the task at its next suspension point.
+    pub(crate) fn abort(&self) {
+        match &self.0 {
+            TaskInner::Tokio(handle) => handle.abort(),
+            TaskInner::Go(state) => {
+                state.aborted.store(true, std::sync::atomic::Ordering::Release);
+                state.body.wake();
+            }
+        }
+    }
+
+    /// Whether the task has ended (returned, panicked or been aborted).
+    pub(crate) fn is_finished(&self) -> bool {
+        match &self.0 {
+            TaskInner::Tokio(handle) => handle.is_finished(),
+            TaskInner::Go(state) => state.finished.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
+impl<T> Future for Task<T> {
+    type Output = std::result::Result<T, TaskError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let state = match &mut self.0 {
+            TaskInner::Tokio(handle) => {
+                return Pin::new(handle).poll(cx).map(|joined| {
+                    joined.map_err(|error| {
+                        if error.is_panic() { TaskError::Panicked(error.into_panic()) } else { TaskError::Cancelled }
+                    })
+                });
+            }
+            TaskInner::Go(state) => &**state,
+        };
+        if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
+            state.handle.register(cx.waker());
+            if !state.finished.load(std::sync::atomic::Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        let outcome = state.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        Poll::Ready(match outcome {
+            Some(Ok(output)) => Ok(output),
+            Some(Err(panic)) => Err(TaskError::Panicked(panic)),
+            None => Err(TaskError::Cancelled),
+        })
+    }
+}
+
+/// Why a [`Task`] gave no output (tokio's `JoinError`).
+pub(crate) enum TaskError {
+    /// It was aborted.
+    Cancelled,
+    /// It panicked with this payload.
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+impl TaskError {
+    pub(crate) fn is_panic(&self) -> bool {
+        matches!(self, Self::Panicked(_))
+    }
+
+    /// The panic's payload; a cancelled task's is a message saying so.
+    pub(crate) fn into_panic(self) -> Box<dyn std::any::Any + Send> {
+        match self {
+            Self::Panicked(panic) => panic,
+            Self::Cancelled => Box::new("task cancelled"),
+        }
+    }
+}
+
+impl std::fmt::Debug for TaskError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("task cancelled"),
+            Self::Panicked(_) => formatter.write_str("task panicked"),
+        }
+    }
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, formatter)
+    }
+}
+
+impl From<TaskError> for Error {
+    fn from(error: TaskError) -> Self {
+        Error::StringError(error.to_string())
+    }
+}
+
+/// How an [`Interval`] treats ticks it missed (tokio's `MissedTickBehavior`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissedTick {
+    /// Fire the missed ticks at once, keeping the original schedule.
+    Burst,
+    /// Restart the schedule a period after the late tick.
+    Delay,
+    /// Drop the missed ticks; the next one keeps the original phase.
+    Skip,
+}
+
+/// Go's `time.Ticker` (tokio's `Interval`) on the embedder's goroutine
+/// timers ([`transport::sleep_until`]): a loop that ticks needs no tokio
+/// runtime. `tick` is cancel-safe: a tick abandoned in a `select!` fires on
+/// the next call.
+pub(crate) struct Interval {
+    period: std::time::Duration,
+    next: tokio::time::Instant,
+    missed: MissedTick,
+}
+
+/// An [`Interval`] whose first tick fires at once.
+pub(crate) fn interval(period: std::time::Duration) -> Interval {
+    interval_at(tokio::time::Instant::now(), period)
+}
+
+/// An [`Interval`] whose first tick fires at `start`.
+pub(crate) fn interval_at(start: tokio::time::Instant, period: std::time::Duration) -> Interval {
+    assert!(!period.is_zero(), "`period` must be non-zero.");
+    Interval { period, next: start, missed: MissedTick::Burst }
+}
+
+impl Interval {
+    pub(crate) fn set_missed_tick_behavior(&mut self, missed: MissedTick) {
+        self.missed = missed;
+    }
+
+    /// Restarts the schedule a period from now.
+    pub(crate) fn reset(&mut self) {
+        self.next = tokio::time::Instant::now() + self.period;
+    }
+
+    /// Waits for the next tick and returns when it was due.
+    pub(crate) async fn tick(&mut self) -> tokio::time::Instant {
+        if self.next > tokio::time::Instant::now() {
+            transport::sleep_until(self.next).await;
+        }
+        let due = self.next;
+        let now = tokio::time::Instant::now();
+        self.next = match self.missed {
+            MissedTick::Burst => due + self.period,
+            MissedTick::Delay => now + self.period,
+            MissedTick::Skip => {
+                let late = now.saturating_duration_since(due);
+                let periods = late.as_nanos() / self.period.as_nanos() + 1;
+                due + self.period * u32::try_from(periods).unwrap_or(u32::MAX)
+            }
+        };
+        due
     }
 }
 
@@ -112,14 +398,32 @@ impl<F: Future> Future for InTaskRuntime<F> {
     }
 }
 
+/// `future` as a [`Job`], written from the argument straight into its heap
+/// slot: `Box::pin(future)` kept a copy of it in the caller's frame (a
+/// commit's detached secondaries are kilobytes, and the caller is deep in a
+/// statement).
+fn boxed_in_place<F>(future: F) -> Job
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut slot = Box::<F>::new_uninit();
+    slot.write(future);
+    // SAFETY: written just above.
+    Box::into_pin(unsafe { slot.assume_init() })
+}
+
 /// Go `go f()` for a goroutine nobody waits for.
+#[inline(never)]
 pub(crate) fn go_detached<F>(future: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
     match spawner() {
-        Some(spawner) => (spawner.spawn)(Box::pin(future)),
-        None => drop(spawn(future)),
+        Some(spawner) => (spawner.spawn)(boxed_in_place(future)),
+        None => match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn(future)),
+            Err(_) => drop(task_runtime().spawn(future)),
+        },
     }
 }
 

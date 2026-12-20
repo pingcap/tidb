@@ -17,7 +17,6 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use prost::Message;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 use tonic::Request as TonicRequest;
@@ -590,7 +589,7 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
     compatible_loader: AsyncMutex<Option<Arc<dyn SafePointKv>>>,
     compatible_mode: AtomicBool,
     cancellation: Cancellation,
-    tasks: AsyncMutex<Vec<JoinHandle<()>>>,
+    tasks: AsyncMutex<Vec<crate::go::Task<()>>>,
     closed: AtomicBool,
     endpoints: Vec<String>,
     security: Arc<SecurityManager>,
@@ -675,7 +674,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
     async fn start_workers(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let cancellation = self.cancellation.clone();
-        let safe_point_task = crate::go::spawn(async move {
+        let safe_point_task = crate::go::spawn_background(async move {
             let mut delay = POLL_TXN_SAFE_POINT_INTERVAL;
             loop {
                 tokio::select! {
@@ -698,7 +697,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
 
         let weak = Arc::downgrade(self);
         let cancellation = self.cancellation.clone();
-        let safe_ts_task = crate::go::spawn(async move {
+        let safe_ts_task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,

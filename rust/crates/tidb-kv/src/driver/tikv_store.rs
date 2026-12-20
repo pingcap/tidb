@@ -234,34 +234,15 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // worker and a reply is handled where its socket is polled. On
             // tokio's threads each request and each reply woke a sleeping
             // thread (3-5 of a write transaction's voluntary context
-            // switches came from those two threads). They keep the store
-            // runtime's context for their timers.
-            tikv_client::pd_home::set_home(|job| {
-                let handle = tidb_goruntime::proc::background_runtime().expect("PD runtime").handle().clone();
-                tidb_goruntime::proc::spawn_io_shared(InRuntime { handle, job });
-            });
+            // switches came from those two threads).
+            // They need no tokio runtime: their timers are the workers'
+            // (the shared transport's) and what they spawn are goroutines.
+            tikv_client::pd_home::set_home(|job| tidb_goruntime::proc::spawn_io_shared(job));
             let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
             tikv_client::go::set_task_runtime(runtime.handle().clone());
             Ok(runtime)
         })
         .clone()
-}
-
-/// A PD client goroutine polled in the store runtime's context, where its
-/// timers register.
-struct InRuntime {
-    handle: tokio::runtime::Handle,
-    job: tikv_client::pd_home::Job,
-}
-
-impl std::future::Future for InRuntime {
-    type Output = ();
-
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let this = &mut *self;
-        let _context = this.handle.enter();
-        this.job.as_mut().poll(cx)
-    }
 }
 
 impl TikvStore {
@@ -556,6 +537,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The calling thread's span is the operation's Go `ctx` span: under a
     /// traced statement the client spans it opens report under it
     /// ([`crate::rpc::trace::with_span_ctx`]).
+    #[inline(never)]
     pub fn block_on<F>(&self, operation: F) -> F::Output
     where
         F: std::future::Future + Send,
@@ -571,14 +553,14 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// [`Self::block_on`] for an operation that is the client's own (a call
     /// into `tikv_client`): on a goroutine it is polled in place in no
     /// tokio runtime, which the client does not need.
+    #[inline(always)]
     pub fn block_on_client<F>(&self, operation: F) -> F::Output
     where
         F: std::future::Future + Send,
         F::Output: Send,
     {
         if tidb_goruntime::proc::is_goroutine() {
-            let span = tidb_tracing::current_span();
-            return tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation));
+            return block_on_goroutine(operation);
         }
         self.block_on(operation)
     }
@@ -785,6 +767,14 @@ pub fn new_pd_http_client_with_mock_service_discovery(
             .collect(),
     });
     pd_http::new_client_with_service_discovery(source, sd, opts).map_err(|error| error.to_string())
+}
+
+/// [`TikvStore::block_on_client`] on a goroutine: its own frame, so the
+/// caller's holds only one of the two waits' futures.
+#[inline(never)]
+fn block_on_goroutine<F: std::future::Future>(operation: F) -> F::Output {
+    let span = tidb_tracing::current_span();
+    tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation))
 }
 
 /// [`TikvStore::block_on`] on `runtime`.
