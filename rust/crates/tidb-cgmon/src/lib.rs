@@ -26,15 +26,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tidb_goruntime::chan::{self as mpsc, RecvTimeoutError, Sender};
 #[cfg(target_os = "linux")]
 use tidb_goruntime::sync::Mutex;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
-#[cfg(any(target_os = "linux", test))]
-use prometheus::{Gauge, Opts};
 
 #[cfg(target_os = "linux")]
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -43,28 +41,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 static LAST_CPU: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(target_os = "linux", test))]
 static LAST_MEMORY_LIMIT: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(any(target_os = "linux", test))]
-fn registered_gauge(name: &str, help: &str) -> Gauge {
-    let gauge = Gauge::with_opts(Opts::new(name, help).namespace("tidb").subsystem("server"))
-        .expect("cgroup monitor gauge definition must be valid");
-    prometheus::default_registry()
-        .register(Box::new(gauge.clone()))
-        .expect("cgroup monitor gauge must register once");
-    gauge
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn max_procs_gauge() -> &'static Gauge {
-    static GAUGE: OnceLock<Gauge> = OnceLock::new();
-    GAUGE.get_or_init(|| registered_gauge("maxprocs", "The value of GOMAXPROCS."))
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn memory_limit_gauge() -> &'static Gauge {
-    static GAUGE: OnceLock<Gauge> = OnceLock::new();
-    GAUGE.get_or_init(|| registered_gauge("memory_quota_bytes", "The value of memory quota bytes."))
-}
 
 #[cfg(any(target_os = "linux", test))]
 fn refresh_cpu(get_period_and_quota: impl FnOnce() -> io::Result<(i64, i64)>) -> io::Result<()> {
@@ -80,7 +56,7 @@ fn refresh_cpu(get_period_and_quota: impl FnOnce() -> io::Result<(i64, i64)>) ->
     }
     if quota != LAST_CPU.load(Ordering::Relaxed) {
         tracing::info!(quota, "set the maxprocs");
-        max_procs_gauge().set(quota as f64);
+        tidb_metrics::server::MAXPROCS.set(quota as f64);
         LAST_CPU.store(quota, Ordering::Relaxed);
     }
     result.map(|_| ())
@@ -97,7 +73,7 @@ fn refresh_memory(get_cgroup_limit: impl FnOnce() -> io::Result<u64>) -> io::Res
     }
     if memory_limit != LAST_MEMORY_LIMIT.load(Ordering::Relaxed) {
         tracing::info!(memory_limit, "set the memory limit");
-        memory_limit_gauge().set(memory_limit as f64);
+        tidb_metrics::server::MEMORY_QUOTA_BYTES.set(memory_limit as f64);
         LAST_MEMORY_LIMIT.store(memory_limit, Ordering::Relaxed);
     }
     result.map(|_| ())
@@ -190,5 +166,19 @@ mod tests {
             tidb_memory::host_memory_total().unwrap(),
             LAST_MEMORY_LIMIT.load(Ordering::Relaxed)
         );
+    }
+
+    /// Go's cgmon sets `metrics.MaxProcs` and `metrics.MemoryLimit`, which
+    /// the server registers at startup: a refresh after that registration
+    /// updates those gauges.
+    #[test]
+    fn a_refresh_sets_the_servers_registered_gauges() {
+        tidb_metrics::server::register_metrics();
+        LAST_CPU.store(0, Ordering::Relaxed);
+        LAST_MEMORY_LIMIT.store(0, Ordering::Relaxed);
+        let _ = refresh_cpu(|| Err(io::Error::other("no cgroup")));
+        let _ = refresh_memory(|| Err(io::Error::other("no cgroup")));
+        assert_eq!(tidb_metrics::server::MAXPROCS.get() as usize, LAST_CPU.load(Ordering::Relaxed));
+        assert_eq!(tidb_metrics::server::MEMORY_QUOTA_BYTES.get() as u64, LAST_MEMORY_LIMIT.load(Ordering::Relaxed));
     }
 }

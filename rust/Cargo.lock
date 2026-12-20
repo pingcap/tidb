@@ -5119,7 +5119,6 @@ dependencies = [
 name = "tidb-cgmon"
 version = "0.0.0"
 dependencies = [
- "prometheus",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
@@ -5129,6 +5128,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-memory",
+ "tidb-metrics",
  "tidb-sqlkiller",
  "tidb-tracing",
  "tracing",

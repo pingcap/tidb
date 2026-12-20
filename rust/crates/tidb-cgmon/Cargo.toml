@@ -14,7 +14,7 @@ workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-memory = { path = "../tidb-memory" }
-prometheus = { version = "0.14", default-features = false }
+tidb-metrics = { path = "../tidb-metrics" }
 tracing = "0.1"
 
 [dev-dependencies]

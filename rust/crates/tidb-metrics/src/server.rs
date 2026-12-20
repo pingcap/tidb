@@ -341,9 +341,9 @@ pub static SLOW_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     ))
 });
 
-/// Go `metrics.MaxProcs`.
-pub static MAXPROCS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+/// Go `metrics.MaxProcs`, which `cgmon` sets.
+pub static MAXPROCS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    register(prometheus::Gauge::new(
         "tidb_server_maxprocs",
         "The value of GOMAXPROCS.",
     ))
@@ -470,11 +470,11 @@ pub static RC_CHECK_TS_CONFLICT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|
     ))
 });
 
-/// Go `metrics.MemoryLimit`.
-pub static MEMORY_QUOTA_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+/// Go `metrics.MemoryLimit`, which `cgmon` sets.
+pub static MEMORY_QUOTA_BYTES: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    register(prometheus::Gauge::new(
         "tidb_server_memory_quota_bytes",
-        "Memory quota for the server, read from the configuration.",
+        "The value of memory quota bytes.",
     ))
 });
 
