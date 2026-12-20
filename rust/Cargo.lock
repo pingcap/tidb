@@ -1568,24 +1568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "etcd-client"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef5da6e9a6ae89f4a91f80ba1caae45a5a924397a19947e18f5121a43285e9bc"
-dependencies = [
- "http",
- "prost",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tonic-prost",
- "tonic-prost-build",
- "tower",
- "tower-service",
-]
-
-[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6446,7 +6428,6 @@ dependencies = [
  "equivalent",
  "erased-serde",
  "errno",
- "etcd-client",
  "event-listener",
  "event-listener-strategy",
  "fail",
@@ -11798,11 +11779,12 @@ dependencies = [
 name = "tidb-pd-client"
 version = "0.0.0"
 dependencies = [
- "etcd-client",
+ "futures",
  "rustls",
  "tidb-ddl-util",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-grpc-transport",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",

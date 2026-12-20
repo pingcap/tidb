@@ -63,6 +63,27 @@ blocks its OS thread) is in the Decision Log and gated by
    Port Go's value semantics.
 2. read_only throughput at 16 threads (was 1.8k vs Go 2.5k TPS): latency,
    not CPU; re-measure, then profile the range queries.
+3. No tokio runtime in a SQL server (Go has one runtime). Measured
+   2026-12-20 on a fresh playground (1 PD, 1 TiKV), `sample <pid>`: 222 OS
+   threads at idle; about 40 belong to tokio runtimes:
+   - etcd (`tidb-pd-client/src/etcd.rs`, ~24): a multi-thread runtime for
+     KV (`etcd-kv-io`), a current-thread runtime per watcher (`etcd-watch`)
+     and per lease session, all over `etcd-client`'s tonic channels.
+     Replace `etcd-client` with a client over `tidb_proto::etcdserverpb`
+     stubs on the goroutine HTTP/2 driver; workers become goroutines.
+     The driver (`tidb-kv/src/driver/transport.rs`) moves to a crate below
+     `tidb-pd-client` so the etcd client can dial with it.
+   - `tidb-diagnostics-client` (4), `tidb-autoid` (2), `tidb-status` (the
+     status HTTP/gRPC listener, hyper + tonic server), `topsql-single-target`,
+     `reqwest-internal-sync-runtime` (2), two unnamed `tokio-rt-worker`.
+   - `tidb-background` (2): the goroutine runtime's own tokio runtime, used
+     for DNS and TLS-file reads at dial time; start it on first use.
+   Done when `sample` of an idle server on a playground shows no thread with
+   a `tokio::runtime` frame. Step 1 of this goal (hot-path tokio channel and
+   Notify replaced by `tidb_goruntime::chan` / `notify`) landed 7ce87d9961.
+4. The other ~167 OS threads at idle are background loops (`etcd-watch`
+   callers, `mvservice-task`, `stats-sync-load`, `ttl-worker`, owner
+   campaign and lease, dxf scheduler loops, ...) that Go runs as goroutines.
 
 ## Findings
 

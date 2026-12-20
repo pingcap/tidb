@@ -16,7 +16,7 @@ fn client_with_worker(
             security: Arc::new(ClusterSecurity::plaintext()),
             commands,
             shutdown,
-            worker: Mutex::new(Some(std::thread::spawn(move || work(receiver)))),
+            worker: Mutex::new(Some(tidb_goruntime::proc::go(1 << 20, move || work(receiver)).unwrap())),
         }),
     }
 }

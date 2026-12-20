@@ -691,7 +691,8 @@ impl WorkerSleep {
         Self { deadline: nanotime().saturating_add(nanos), registration: None }
     }
 
-    fn until(at: std::time::Instant) -> Self {
+    /// Expire at `at` (at once when it has passed).
+    pub fn until(at: std::time::Instant) -> Self {
         Self::new(at.saturating_duration_since(std::time::Instant::now()))
     }
 }
@@ -966,6 +967,12 @@ pub use netpoll::{Fd, TcpStream};
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
 pub struct JoinHandle<T> {
     inner: Arc<JoinInner<T>>,
+}
+
+impl<T> std::fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("JoinHandle").finish_non_exhaustive()
+    }
 }
 
 /// What a goroutine and its [`JoinHandle`] share: one allocation holding
