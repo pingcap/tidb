@@ -627,6 +627,19 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 	return errors.Trace(e.createTableWithInfoPost(ctx, mlogTableInfo, jobW.SchemaID, scatterScope))
 }
 
+const (
+	mviewColumnKeyFlags    = mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	mviewSourceColumnFlags = mviewColumnKeyFlags | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag |
+		mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag
+)
+
+// MV outputs have their own constraints and defaults, independent of the source columns.
+func materializedViewOutputColumnDef(name ast.CIStr, resultType *types.FieldType) *ast.ColumnDef {
+	ft := resultType.Clone()
+	ft.DelFlag(mviewSourceColumnFlags | mysql.NoDefaultValueFlag)
+	return &ast.ColumnDef{Name: &ast.ColumnName{Name: name}, Tp: ft}
+}
+
 func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateMaterializedViewStmt) error {
 	if err := checkMaterializedViewEnabled(ctx); err != nil {
 		return err
@@ -783,12 +796,7 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 
 	colDefs := make([]*ast.ColumnDef, 0, len(resultFields))
 	for i, rf := range resultFields {
-		ft := rf.Column.FieldType
-		ft.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag | mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag)
-		colDefs = append(colDefs, &ast.ColumnDef{
-			Name: &ast.ColumnName{Name: s.Cols[i]},
-			Tp:   &ft,
-		})
+		colDefs = append(colDefs, materializedViewOutputColumnDef(s.Cols[i], &rf.Column.FieldType))
 	}
 
 	// Build group-key index for one-row-per-group semantics (PK when all keys are NOT NULL, else UNIQUE).

@@ -762,10 +762,19 @@ func updateDependentMaterializedViewColumns(
 	if len(resultTypes) != len(mview.Columns) {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view output schema mismatch")
 	}
+	buildCtx := NewMetaBuildContextWithSctx(sctx)
 	outputChanges := make([]mvColumnChange, 0, len(resultTypes))
 	for offset, fieldType := range resultTypes {
 		oldCol := mview.Columns[offset]
-		newType := fieldTypeForMVRelatedColumn(oldCol, &model.ColumnInfo{FieldType: *fieldType})
+		// Apply the same column rules as CREATE MATERIALIZED VIEW, including
+		// TEXT length adjustment and defaults, but keep the MV's current indexes.
+		def := materializedViewOutputColumnDef(oldCol.Name, fieldType)
+		col, _, err := buildColumnAndConstraint(buildCtx, offset, def, nil, mview.Charset, mview.Collate)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		newType := col.FieldType
+		newType.AddFlag(oldCol.GetFlag() & mviewColumnKeyFlags)
 		if oldCol.FieldType.Equals(&newType) {
 			continue
 		}
@@ -816,10 +825,8 @@ func initMViewDefinitionSession(sctx sessionctx.Context, info *model.Materialize
 
 func fieldTypeForMVRelatedColumn(oldRelatedCol *model.ColumnInfo, baseNewCol *model.ColumnInfo) parser_types.FieldType {
 	newFieldType := baseNewCol.FieldType
-	keyFlags := oldRelatedCol.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
-	newFieldType.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag |
-		mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag | mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag)
-	newFieldType.AddFlag(keyFlags)
+	newFieldType.DelFlag(mviewSourceColumnFlags)
+	newFieldType.AddFlag(oldRelatedCol.GetFlag() & mviewColumnKeyFlags)
 	return newFieldType
 }
 

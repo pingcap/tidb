@@ -620,7 +620,7 @@ func TestMaterializedViewDDLProtectsGroupKeyIndex(t *testing.T) {
 }
 
 func TestMaterializedViewBaseCompatibleTypeChange(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_schema (id int primary key, k int not null, v int not null, f int not null, index idx_k(k))")
@@ -628,6 +628,7 @@ func TestMaterializedViewBaseCompatibleTypeChange(t *testing.T) {
 	tk.MustExec("insert into t_schema values (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1)")
 	tk.MustExec("create materialized view mv_schema_count (k, cnt_v, cnt) as select k, count(v), count(1) from t_schema where f > 0 group by k")
 	tk.MustExec("create materialized view mv_schema_minmax (k, min_v, max_v, cnt) as select k, min(v), max(v), count(1) from t_schema group by k")
+	tk.MustExec("create index idx_min_v on mv_schema_minmax(min_v)")
 
 	tk.MustExec("set sql_mode = 'STRICT_ALL_TABLES,NO_UNSIGNED_SUBTRACTION'")
 	tk.MustExec("set time_zone = '+08:00'")
@@ -644,6 +645,12 @@ func TestMaterializedViewBaseCompatibleTypeChange(t *testing.T) {
 	showCreate = tk.MustQuery("show create table mv_schema_minmax").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "`min_v` bigint")
 	require.Contains(t, showCreate, "`max_v` bigint")
+	mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_schema_minmax"))
+	require.NoError(t, err)
+	require.True(t, mysql.HasPriKeyFlag(mv.Meta().Columns[0].GetFlag()))
+	minFlags := mv.Meta().Columns[1].GetFlag()
+	require.True(t, mysql.HasMultipleKeyFlag(minFlags))
+	require.False(t, mysql.HasNoDefaultValueFlag(minFlags))
 	tk.MustQuery("select * from mv_schema_count order by k").Check(testkit.Rows("1 1 1", "2 1 1"))
 	tk.MustQuery("select * from mv_schema_minmax order by k").Check(testkit.Rows("1 10 20 2", "2 30 30 1"))
 
@@ -678,6 +685,61 @@ func TestMaterializedViewBaseCompatibleTypeChange(t *testing.T) {
 	tk.MustExec("delete from t_schema_text where v = 'b'")
 	tk.MustExec("refresh materialized view mv_schema_text fast")
 	tk.MustQuery("select * from mv_schema_text").Check(testkit.Rows("1 bbbbbbbbbbbbbbbbbbbb 1"))
+}
+
+func TestMaterializedViewModifyColumnTextAggregate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_text (k int not null, f int not null, txt text, index(k)) charset=utf8mb4")
+	tk.MustExec("create materialized view log on t_text (k, f, txt)")
+	tk.MustExec("create materialized view mv_text (k, lo, hi, cnt) as select k, min(txt), max(txt), count(1) from t_text where f > 0 group by k")
+	const aggregateTypes = "select column_name, column_type from information_schema.columns where table_schema='test' and table_name='mv_text' and column_name in ('lo', 'hi') order by ordinal_position"
+	before := tk.MustQuery(aggregateTypes).Rows()
+	require.Len(t, before, 2)
+	tk.MustExec("alter table t_text modify column f bigint not null")
+	tk.MustQuery(aggregateTypes).Check(before)
+	tk.MustExec("alter table t_text modify column k bigint not null")
+	tk.MustQuery(aggregateTypes).Check(before)
+	tk.MustQuery("select data_type from information_schema.columns where table_schema='test' and table_name='mv_text' and column_name='k'").Check(testkit.Rows("bigint"))
+}
+
+func TestMaterializedViewModifyColumnFilterOnly(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_filter (k int not null default 1, f int not null)")
+	tk.MustExec("create materialized view log on t_filter (k, f)")
+	tk.MustExec("create materialized view mv_filter (k, cnt) as select k, count(1) from t_filter where f > 0 group by k")
+	tk.MustExec("create materialized view log on mv_filter (k, cnt)")
+	tk.MustExec("create materialized view mv_child (k, cnt) as select k, count(1) from mv_filter where cnt > 0 group by k")
+
+	ctx := context.Background()
+	tableInfo := func(name string) *model.TableInfo {
+		t.Helper()
+		tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr(name))
+		require.NoError(t, err)
+		return tbl.Meta()
+	}
+	tk.MustExec("alter table t_filter modify column f bigint not null")
+	cols := tableInfo("mv_filter").Columns
+	require.True(t, mysql.HasNoDefaultValueFlag(cols[0].GetFlag()))
+	require.True(t, mysql.HasNoDefaultValueFlag(cols[1].GetFlag()))
+	// Only the base table and its log should be published for a filter-only change.
+	mlogID := tableInfo("$mlog$t_filter").ID
+	jobID, err := strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		diff, err := meta.NewMutator(txn).GetSchemaDiff(job.BinlogInfo.SchemaVersion)
+		require.NoError(t, err)
+		require.NotNil(t, diff)
+		require.Equal(t, model.ActionModifyColumn, diff.Type)
+		require.Len(t, diff.AffectedOpts, 1)
+		require.Equal(t, mlogID, diff.AffectedOpts[0].TableID)
+		return nil
+	}))
 }
 
 func TestMaterializedViewSchemaInferenceIsolation(t *testing.T) {
