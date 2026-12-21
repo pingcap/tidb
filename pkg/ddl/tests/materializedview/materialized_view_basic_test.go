@@ -397,6 +397,17 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	tk.MustExec("insert into t (a) values (1)")
 	tk.MustQuery("select b, default(b) from t").Check(testkit.Rows("1 1"))
 
+	tk.MustExec(`create table t_gen (
+		k int not null, v int default 1,
+		g int as (default(v)) virtual,
+		x int as (coalesce(default(v), 0)) virtual, h int as (x + 1) virtual,
+		s int as (default(v)) stored, i int as (s + 1) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (k, v, g, h, s, i)")
+	tk.MustExec("insert into t_gen (k) values (1)")
+	// Stored values stop the dependency chain. The unused virtual columns must not block this view.
+	tk.MustExec("create materialized view mv_stored (k, cnt) as select k, count(1) from t_gen where s = 1 and i = 2 group by k")
+	tk.MustQuery("select * from mv_stored").Check(testkit.Rows("1 1"))
+
 	tests := []struct {
 		name    string
 		sql     string
@@ -420,6 +431,21 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 		{
 			name:    "default group key",
 			sql:     "create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual predicate column",
+			sql:     "create materialized view mv_gen_filter (k, cnt) as select k, count(1) from t_gen where v = 1 and g = 1 group by k",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default through an unlogged virtual column",
+			sql:     "create materialized view mv_gen_key (h, cnt) as select h, count(1) from t_gen group by h",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual aggregate input",
+			sql:     "create materialized view mv_gen_count (k, c, cnt) as select k, count(h), count(1) from t_gen group by k",
 			errPart: "does not support DEFAULT",
 		},
 		{
