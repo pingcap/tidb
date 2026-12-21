@@ -826,6 +826,32 @@ func (b *executorBuilder) buildDeallocate(v *plannercore.Deallocate) exec.Execut
 	return e
 }
 
+// validateNativeSelectForShareTxnMode enforces transaction-mode restrictions even
+// when planning folds the query to TableDual (for example LIMIT 0) or skips locks
+// on temporary tables.
+func validateNativeSelectForShareTxnMode(sctx sessionctx.Context, e exec.Executor) error {
+	vars := sctx.GetSessionVars()
+	stmtCtx := vars.StmtCtx
+	if !stmtCtx.HasNativeSelectForShare {
+		return nil
+	}
+	switch x := e.(type) {
+	case *PrepareExec, *DDLExec:
+		return nil
+	case *ExplainExec:
+		if x.explain != nil && !x.explain.Analyze {
+			return nil
+		}
+	}
+	if !vars.PessimisticLockEligible() {
+		return nil
+	}
+	if vars.TxnCtx == nil || !vars.TxnCtx.IsPessimistic || !(vars.IsIsolation(ast.ReadCommitted) || vars.IsIsolation(ast.RepeatableRead)) {
+		return plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SELECT FOR SHARE outside pessimistic READ COMMITTED or REPEATABLE READ transactions")
+	}
+	return nil
+}
+
 func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Executor {
 	if !b.inSelectLockStmt {
 		b.inSelectLockStmt = true
@@ -6321,7 +6347,8 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		keepOrder:          plan.KeepOrder,
 		desc:               plan.Desc,
 		lock:               plan.Lock,
-		waitTime:           plan.LockWaitTime,
+		inShareMode:        plan.InShareMode,
+		waitTime:           physicalop.ResolveLockWaitTime(plan.LockWaitTime, b.sctx.GetSessionVars().LockWaitTimeout),
 		columns:            plan.Columns,
 		handles:            handles,
 		idxVals:            plan.IndexValues,

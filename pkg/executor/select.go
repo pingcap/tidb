@@ -298,7 +298,7 @@ func (e *SelectLockExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	for id := range e.tblID2Handle {
 		e.UpdateDeltaForTableID(id)
 	}
-	lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, len(e.keys), false)
+	lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, len(e.keys), e.Ctx().GetSessionVars().UseSelectForShare(e.Lock))
 	if err != nil {
 		return err
 	}
@@ -334,6 +334,16 @@ func checkMaxExecutionTimeExceeded(sctx sessionctx.Context) error {
 	}
 
 	return nil
+}
+
+func newSelectLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inShareMode bool) (*tikvstore.LockCtx, error) {
+	lockCtx, err := newLockCtx(sctx, lockWaitTime, numKeys, inShareMode)
+	if err != nil || !inShareMode {
+		return lockCtx, err
+	}
+	lockCtx.AllowSharedLockPrimary = true
+	lockCtx.AllowSharedLockUpgrade = true
+	return lockCtx, nil
 }
 
 func newLockCtx(sctx sessionctx.Context, lockWaitTime int64, numKeys int, inSharedMode bool) (*tikvstore.LockCtx, error) {
@@ -406,11 +416,18 @@ func doLockKeys(ctx context.Context, se sessionctx.Context, lockCtx *tikvstore.L
 	keys = filterTemporaryTableKeys(sessVars, keys)
 
 	keys = filterLockTableKeys(sessVars.StmtCtx, keys)
+	if lockCtx.InShareMode && len(keys) > 0 {
+		sessVars.TxnCtx.UsedSelectForShare.Store(true)
+	}
 	var lockKeyStats *tikvutil.LockKeysDetails
 	ctx = context.WithValue(ctx, tikvutil.LockKeysDetailCtxKey, &lockKeyStats)
 	err = txn.LockKeys(tikvutil.SetSessionID(ctx, se.GetSessionVars().ConnectionID), lockCtx, keys...)
 	if lockKeyStats != nil {
-		sctx.MergeLockKeysExecDetails(lockKeyStats)
+		if lockCtx.InShareMode {
+			sctx.MergeSharedLockKeysExecDetails(lockKeyStats)
+		} else {
+			sctx.MergeLockKeysExecDetails(lockKeyStats)
+		}
 	}
 	return err
 }
@@ -639,10 +656,24 @@ func init() {
 		if e.err != nil {
 			return nil, e.err
 		}
+		// SET can execute a locking subquery before ExecStmt.buildExecutor.
+		if e.hasLock {
+			if err := validateNativeSelectForShareTxnMode(sctx, executor); err != nil {
+				return nil, err
+			}
+		}
+		// Planning bypasses handlePessimisticLockError. Map deadlocks before
+		// redaction so the session can still recognize a transaction abort.
+		subqueryError := func(err error) error {
+			if _, ok := errors.Cause(err).(*tikverr.ErrDeadlock); ok {
+				return exeerrors.ErrDeadlock
+			}
+			return pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 		err = exec.Open(ctx, executor)
 		defer func() { terror.Log(exec.Close(executor)) }()
 		if err != nil {
-			return nil, pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+			return nil, subqueryError(err)
 		}
 		if pi, ok := sctx.(processinfoSetter); ok {
 			// Before executing the sub-query, we need update the processinfo to make the progress bar more accurate.
@@ -652,7 +683,7 @@ func init() {
 		chk := exec.TryNewCacheChunk(executor)
 		err = exec.Next(ctx, executor, chk)
 		if err != nil {
-			return nil, pctx.GetSessionVars().StmtCtx.RedactExecError(err)
+			return nil, subqueryError(err)
 		}
 		if chk.NumRows() == 0 {
 			return nil, nil

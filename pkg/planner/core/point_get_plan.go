@@ -112,21 +112,26 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = nil
 			}
 		}()
+		privs := []mysql.PrivilegeType{mysql.SelectPriv}
+		if x.LockInfo.IsForShare() && isForSharePromoted(ctx.GetSessionVars()) {
+			privs = append(privs, mysql.DeletePriv|mysql.UpdatePriv|mysql.LockTablesPriv)
+		}
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, mysql.SelectPriv) != nil {
+			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
 				return
 			}
 			if metadef.IsMemDB(fp.DBName) {
 				return nil
 			}
 			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.InShareMode = ctx.GetSessionVars().UseSelectForShare(x.LockInfo)
 			p = fp
 			return
 		}
-		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(x.LockInfo)); fp != nil {
-			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, mysql.SelectPriv) != nil {
+		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(ctx, x.LockInfo)); fp != nil {
+			if checkFastPlanPrivilege(ctx, fp.DBName, fp.TblInfo.Name.L, privs...) != nil {
 				return nil
 			}
 			if metadef.IsMemDB(fp.DBName) {
@@ -140,6 +145,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				return
 			}
 			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.InShareMode = ctx.GetSessionVars().UseSelectForShare(x.LockInfo)
 			p = fp
 			return
 		}
@@ -166,6 +172,8 @@ func getLockWaitTime(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock b
 					waitTime = int64(lockInfo.WaitSec * 1000)
 				} else if lockInfo.LockType == ast.SelectLockForUpdateNoWait || lockInfo.LockType == ast.SelectLockForShareNoWait {
 					waitTime = tikvstore.LockNoWait
+				} else if sessVars.UseSelectForShare(lockInfo) {
+					waitTime = physicalop.SessionLockWaitTimeout
 				}
 			}
 		}
