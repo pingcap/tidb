@@ -290,6 +290,9 @@ func (s *Server) getToken() *util.Token {
 }
 
 func (s *Server) releaseToken(token *util.Token) {
+	if token == nil {
+		return
+	}
 	s.concurrentLimiter.Put(token)
 	metrics.TokenGauge.Dec()
 }
