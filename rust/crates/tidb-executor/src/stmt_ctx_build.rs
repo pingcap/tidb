@@ -931,7 +931,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tidb_datatype::SessionTimeZone::Local => ("Local".to_owned(), 0),
             tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => {
                 if name.parse::<chrono_tz::Tz>().is_ok() {
-                    (name, 0)
+                    (name.into_owned(), 0)
                 } else {
                     (String::new(), i64::from(offset_secs))
                 }

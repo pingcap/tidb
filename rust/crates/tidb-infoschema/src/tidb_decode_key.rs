@@ -351,7 +351,7 @@ mod tests {
     use super::*;
 
     const UTC: SessionTimeZone = SessionTimeZone::Fixed {
-        name: String::new(),
+        name: std::borrow::Cow::Borrowed(""),
         offset_secs: 0,
     };
 

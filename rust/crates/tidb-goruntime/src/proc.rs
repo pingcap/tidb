@@ -68,6 +68,9 @@ struct Running {
     /// runs ([`Task::resume`]).
     #[cfg(feature = "count-allocations")]
     allocation_counts: Cell<(u64, u64)>,
+    /// Test builds: the goroutine's lock count, swapped in while it runs.
+    #[cfg(feature = "lock-count")]
+    lock_count: Cell<u64>,
     /// Its scheduler entry ([`set_priority`]); set once the entry exists.
     g: Cell<*const G>,
     /// [`yield_now`] asked to run again after the others (Go `Gosched`).
@@ -333,7 +336,11 @@ impl Task {
         reconcile_entered(&task.running.entered.borrow());
         #[cfg(feature = "count-allocations")]
         let worker_counts = tidb_jemalloc::exchange_thread_counts(task.running.allocation_counts.get());
+        #[cfg(feature = "lock-count")]
+        let worker_locks = crate::golock::count::exchange_thread_locks(task.running.lock_count.get());
         let resumed = task.coroutine.resume(());
+        #[cfg(feature = "lock-count")]
+        task.running.lock_count.set(crate::golock::count::exchange_thread_locks(worker_locks));
         #[cfg(feature = "count-allocations")]
         task.running.allocation_counts.set(tidb_jemalloc::exchange_thread_counts(worker_counts));
         current.set(previous);
@@ -522,6 +529,8 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
             shared: WORKER.with(|worker| Arc::clone(&worker.get().expect("a goroutine starts on its worker").shared)),
             #[cfg(feature = "count-allocations")]
             allocation_counts: Cell::new((0, 0)),
+            #[cfg(feature = "lock-count")]
+            lock_count: Cell::new(0),
             g: Cell::new(std::ptr::null()),
             yielded: Cell::new(false),
             stack: bounds,

@@ -1639,7 +1639,7 @@ use tidb_exprctx::ErrorLevel;
         for zone in [
             SessionTimeZone::utc(),
             SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: "+08:00".into(),
                 offset_secs: 8 * 3600,
             },
         ] {
@@ -1884,7 +1884,7 @@ use tidb_exprctx::ErrorLevel;
         ];
         let ctx = tidb_sessionctx::StmtContext::default().with_time_zone(
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: "+08:00".into(),
                 offset_secs: 8 * 3600,
             },
         );

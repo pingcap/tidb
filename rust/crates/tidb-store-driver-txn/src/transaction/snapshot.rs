@@ -188,39 +188,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             (state.rpc_interceptor.clone().unwrap_or_default(), state.kv_context.clone())
         };
         self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
-        let snapshot = self.union.inner().get_snapshot();
-        if let Some(cell) = cell {
-            cell.with(|context| {
-            if let Some(caller) = &context.caller_context {
-                snapshot.set_caller_context(caller.clone());
-            }
-            if let Some(ru_details) = &context.ru_details {
-                snapshot.set_ru_details(Arc::clone(ru_details));
-            }
-            if let Some(exec_details) = &context.exec_details {
-                snapshot.set_exec_details(Arc::clone(exec_details));
-            }
-            if let Some(tagger) = &context.resource_group_tagger {
-                let tagger = Arc::clone(tagger);
-                snapshot.set_resource_group_tagger(Some(Arc::new(
-                    move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                    },
-                )));
-            }
-            if let Some(source_type) = &context.request_source_type {
-                snapshot.set_request_source_type(source_type.to_string());
-            }
-            if let Some(name) = &context.resource_group_name {
-                snapshot.set_resource_group_name(name.clone());
-            }
-            });
-        }
-        snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
-        );
+        apply_statement_kv_context(self.union.inner().get_snapshot(), cell.as_ref());
     }
 
     /// Go `tikvSnapshot.Get`: one key at this snapshot's timestamp.
@@ -292,3 +260,45 @@ impl<S: PdClient> TikvSnapshot<S> {
             .collect())
     }
 }
+
+/// Go's statement ctx on a read (`SetOption` on the `KVSnapshot` before it
+/// reads): the caller ctx, `RUDetails`, `ExecDetails`, tagger, request
+/// source and resource group the session's statement holds, and the async
+/// batch-get switch.
+pub(crate) fn apply_statement_kv_context<S: PdClient>(
+    snapshot: &tikv_client::transaction::KvSnapshot<S>,
+    cell: Option<&tidb_kv::StatementKvContextCell>,
+) {
+    if let Some(cell) = cell {
+        cell.with(|context| {
+            if let Some(caller) = &context.caller_context {
+                snapshot.set_caller_context(caller.clone());
+            }
+            if let Some(ru_details) = &context.ru_details {
+                snapshot.set_ru_details(Arc::clone(ru_details));
+            }
+            if let Some(exec_details) = &context.exec_details {
+                snapshot.set_exec_details(Arc::clone(exec_details));
+            }
+            if let Some(tagger) = &context.resource_group_tagger {
+                let tagger = Arc::clone(tagger);
+                snapshot.set_resource_group_tagger(Some(Arc::new(
+                    move |request: &mut dyn tikv_client::tikv::Request| {
+                        tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
+                    },
+                )));
+            }
+            if let Some(source_type) = &context.request_source_type {
+                snapshot.set_request_source_type(source_type.to_string());
+            }
+            if let Some(name) = &context.resource_group_name {
+                snapshot.set_resource_group_name(name.clone());
+            }
+            });
+        }
+        snapshot.set_enable_async_batch_get(
+            tidb_config::config_tree::config::get_global_config()
+                .performance
+                .enable_async_batch_get,
+        );
+    }

@@ -593,6 +593,13 @@ pub mod count {
         LOCKS.with(Cell::get)
     }
 
+    /// Replaces this thread's lock count with `count` and returns the one it
+    /// held: [`crate::proc`] swaps a goroutine's own count in while it runs,
+    /// so a goroutine's count is its own and not its worker's.
+    pub(crate) fn exchange_thread_locks(count: u64) -> u64 {
+        LOCKS.with(|locks| locks.replace(count))
+    }
+
     /// Runs `run` and returns the locks this thread took in it by the source
     /// line that took them, most first.
     pub fn sites<R>(run: impl FnOnce() -> R) -> (R, Vec<(String, u64)>) {

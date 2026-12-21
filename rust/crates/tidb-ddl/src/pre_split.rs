@@ -129,7 +129,7 @@ pub fn system_session_zone() -> tidb_datatype::SessionTimeZone {
         tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(calls_of(&info).len(), 1);
 
         // timestamp policy keeps defining time zone, literal and expression
-        let plus8 = SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        let plus8 = SessionTimeZone::Fixed { name: ("+08:00".to_owned()).into(), offset_secs: 8 * 3600 };
         for create_sql in [
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between ('2020-01-01 00:00:00') and ('2020-01-02 00:00:00') regions 4",
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between (from_unixtime(1577836800)) and (from_unixtime(1577923200)) regions 4",

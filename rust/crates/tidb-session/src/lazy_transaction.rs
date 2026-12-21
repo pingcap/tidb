@@ -331,10 +331,10 @@ impl LazyClusterTransaction {
             return self.shared.with_open(|transaction| make(transaction));
         }
         Ok(Box::new(LazySnapshot {
-            inner: Mutex::new(LazySnapshotState {
+            opened: std::sync::OnceLock::new(),
+            pending: Mutex::new(LazySnapshotState {
                 shared: Arc::clone(&self.shared),
                 make: Some(Box::new(make)),
-                opened: None,
                 read_options: None,
                 kv_context: None,
             }),
@@ -600,47 +600,56 @@ type SnapshotMaker =
 struct LazySnapshotState {
     shared: Arc<Shared>,
     make: Option<SnapshotMaker>,
-    opened: Option<Box<dyn ClusterSnapshot>>,
     read_options: Option<tidb_kv::SnapshotReadOptions>,
     kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
-impl LazySnapshotState {
-    /// Activates the transaction and builds the statement's snapshot over it.
-    fn open(&mut self) -> Result<&mut dyn ClusterSnapshot, StorageError> {
-        if self.opened.is_none() {
-            let make = self.make.take().ok_or_else(|| {
-                StorageError::Backend("the snapshot was already consumed".to_owned())
-            })?;
-            let snapshot = self
-                .shared
-                .with_open(|transaction| make(transaction))
-                .map_err(StorageError::Backend)?;
-            // Read once, here: the snapshot opens once (`make` is consumed).
-            if let Some(options) = self.read_options.take() {
-                snapshot.set_snapshot_read_options(options);
-            }
-            if let Some(context) = &self.kv_context {
-                snapshot.set_statement_kv_context(context);
-            }
-            self.opened = Some(snapshot);
-        }
-        Ok(self.opened.as_deref_mut().expect("just opened"))
-    }
-}
-
 /// One statement's read handle over a transaction that may still be pending:
-/// the first act that reads opens the transaction.
+/// the first act that reads opens the transaction. Once open, the snapshot
+/// is read with no lock, by any number of readers at once (Go's snapshot
+/// reads take none); the mutex guards only the open and the settings kept
+/// for it.
 struct LazySnapshot {
-    inner: Mutex<LazySnapshotState>,
+    opened: std::sync::OnceLock<Box<dyn ClusterSnapshot>>,
+    pending: Mutex<LazySnapshotState>,
 }
 
 impl LazySnapshot {
     #[track_caller]
-    fn state(&self) -> MutexGuard<'_, LazySnapshotState> {
-        self.inner
+    fn pending(&self) -> MutexGuard<'_, LazySnapshotState> {
+        self.pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The opened snapshot, opening it (activating the transaction) on the
+    /// first call.
+    fn open(&self) -> Result<&dyn ClusterSnapshot, StorageError> {
+        if let Some(opened) = self.opened.get() {
+            return Ok(&**opened);
+        }
+        let mut pending = self.pending();
+        // Another reader may have opened it while this one waited.
+        if let Some(opened) = self.opened.get() {
+            return Ok(&**opened);
+        }
+        let make = pending.make.take().ok_or_else(|| {
+            StorageError::Backend("the snapshot was already consumed".to_owned())
+        })?;
+        let snapshot = pending
+            .shared
+            .with_open(|transaction| make(transaction))
+            .map_err(StorageError::Backend)?;
+        // Read once, here: the snapshot opens once (`make` is consumed).
+        if let Some(options) = pending.read_options.take() {
+            snapshot.set_snapshot_read_options(options);
+        }
+        if let Some(context) = &pending.kv_context {
+            snapshot.set_statement_kv_context(context);
+        }
+        // Set under the lock, so a setter that takes it next finds it.
+        let _ = self.opened.set(snapshot);
+        Ok(&**self.opened.get().expect("just opened"))
     }
 }
 
@@ -648,42 +657,39 @@ impl fmt::Debug for LazySnapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LazySnapshot")
-            .field("opened", &self.state().opened.is_some())
+            .field("opened", &self.opened.get().is_some())
             .finish()
     }
 }
 
 impl ClusterSnapshot for LazySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        let mut state = self.state();
+        let mut pending = self.pending();
         // Kept only for the open still to come.
-        match state.opened.as_mut() {
+        match self.opened.get() {
             Some(opened) => opened.set_snapshot_read_options(options),
-            None => state.read_options = Some(options),
+            None => pending.read_options = Some(options),
         }
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        let mut state = self.state();
-        if let Some(opened) = state.opened.as_mut() {
+        let mut pending = self.pending();
+        if let Some(opened) = self.opened.get() {
             opened.set_statement_kv_context(context);
         }
-        state.kv_context = Some(context.clone());
+        pending.kv_context = Some(context.clone());
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.state().open()?.stmt_for_update_ts()
+        self.open()?.stmt_for_update_ts()
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
-        self.state().open()?.stmt_read_ts()
+        self.open()?.stmt_read_ts()
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.state()
-            .opened
-            .as_mut()
-            .map_or((0, 0), |opened| opened.point_rpc_counts())
+        self.opened.get().map_or((0, 0), |opened| opened.point_rpc_counts())
     }
 
     fn lock_keys(
@@ -691,15 +697,15 @@ impl ClusterSnapshot for LazySnapshot {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
     ) -> Result<(), StorageError> {
-        self.state().open()?.lock_keys(lock_ctx, keys)
+        self.open()?.lock_keys(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.state().open()?.get(key)
+        self.open()?.get(key)
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.batch_get(keys)
+        self.open()?.batch_get(keys)
     }
 
     fn scan(
@@ -708,7 +714,7 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.scan(start, end, limit)
+        self.open()?.scan(start, end, limit)
     }
 
     fn scan_committed(
@@ -717,18 +723,18 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.scan_committed(start, end, limit)
+        self.open()?.scan_committed(start, end, limit)
     }
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.state().open()?.get_committed(key)
+        self.open()?.get_committed(key)
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.batch_get_committed(keys)
+        self.open()?.batch_get_committed(keys)
     }
 
     fn start_ts(&self) -> u64 {
-        self.state().open().map_or(0, |opened| opened.start_ts())
+        self.open().map_or(0, |opened| opened.start_ts())
     }
 }

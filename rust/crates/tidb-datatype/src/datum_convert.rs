@@ -2167,7 +2167,7 @@ mod tests {
     fn session_now_lands_on_the_zones_own_calendar_day() {
         let at = |name: &str, offset_secs: i32| {
             session_now(&SessionTimeZone::Fixed {
-                name: name.to_owned(),
+                name: name.to_owned().into(),
                 offset_secs,
             })
             .date_naive()
@@ -2180,7 +2180,7 @@ mod tests {
         let year = FieldType::new(FieldTypeCode::Year);
         let time = Datum::new_duration(MySqlDuration::new(0, 20, 12, 0, 0).unwrap());
         let zone = SessionTimeZone::Fixed {
-            name: "+05:30".to_owned(),
+            name: "+05:30".into(),
             offset_secs: 5 * 3600 + 1800,
         };
 

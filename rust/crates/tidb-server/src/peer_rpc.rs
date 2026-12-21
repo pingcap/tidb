@@ -116,7 +116,7 @@ impl PeerService {
             tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
             tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
             tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                SessionTimeZone::Fixed { name, offset_secs }
+                SessionTimeZone::Fixed { name: name.into(), offset_secs }
             }
         };
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.

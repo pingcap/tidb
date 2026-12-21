@@ -547,7 +547,7 @@ mod tests {
             (SessionTimeZone::Named(chrono_tz::Asia::Shanghai), 11),
             (
                 SessionTimeZone::Fixed {
-                    name: String::new(),
+                    name: "".into(),
                     offset_secs: 3600,
                 },
                 4,

@@ -326,7 +326,7 @@ fn encode_timestamp_in_utc_skips_timezone_validation() {
         Err(CodecError::InvalidMysqlTimestamp(invalid))
     );
     let session_fixed_zero = SessionTimeZone::Fixed {
-        name: "+00:00".to_owned(),
+        name: "+00:00".into(),
         offset_secs: 0,
     };
     assert_eq!(
@@ -650,7 +650,7 @@ fn test_decode_range_restores_index_field_types() {
     let float = 1.234_567_890_123_f64;
     let double = 9.876_543_210_987_f64;
     let east_eight = SessionTimeZone::Fixed {
-        name: "+08:00".to_owned(),
+        name: "+08:00".into(),
         offset_secs: 8 * 60 * 60,
     };
     let mut encoded = encode_key_in_timezone(

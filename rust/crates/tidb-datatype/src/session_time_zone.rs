@@ -51,8 +51,9 @@ pub enum SessionTimeZone {
     Local,
     /// A fixed offset east of UTC with its display name.
     Fixed {
-        /// The zone's display name.
-        name: String,
+        /// The zone's display name (borrowed for the zones the code names,
+        /// so a clone or a `UTC` copies no text).
+        name: std::borrow::Cow<'static, str>,
         /// Seconds east of UTC.
         offset_secs: i32,
     },
@@ -65,7 +66,7 @@ impl SessionTimeZone {
     #[must_use]
     pub fn utc() -> Self {
         Self::Fixed {
-            name: "UTC".to_owned(),
+            name: std::borrow::Cow::Borrowed("UTC"),
             offset_secs: 0,
         }
     }
@@ -106,7 +107,7 @@ impl SessionTimeZone {
                 if name.starts_with(['+', '-']) {
                     String::new()
                 } else {
-                    name.clone()
+                    name.to_string()
                 },
                 i64::from(*offset_secs),
             ),
@@ -185,7 +186,7 @@ impl TimeZone for SessionTimeZone {
 
     fn from_offset(offset: &Self::Offset) -> Self {
         Self::Fixed {
-            name: offset.fixed.to_string(),
+            name: offset.fixed.to_string().into(),
             offset_secs: offset.fixed.local_minus_utc(),
         }
     }
@@ -258,7 +259,7 @@ mod tests {
     #[test]
     fn fixed_zone_projects_like_its_offset() {
         let zone = SessionTimeZone::Fixed {
-            name: "+08:00".to_owned(),
+            name: "+08:00".into(),
             offset_secs: 8 * 3600,
         };
         let utc = naive("2020-01-03 07:16:59");
@@ -314,12 +315,12 @@ mod tests {
         assert!(SessionTimeZone::Named(chrono_tz::UTC).is_utc());
         assert!(!SessionTimeZone::Named(chrono_tz::America::Los_Angeles).is_utc());
         assert!(!SessionTimeZone::Fixed {
-            name: "+00:00".to_owned(),
+            name: "+00:00".into(),
             offset_secs: 0,
         }
         .is_utc());
         assert!(!SessionTimeZone::Fixed {
-            name: "+08:00".to_owned(),
+            name: "+08:00".into(),
             offset_secs: 8 * 3600,
         }
         .is_utc());
@@ -331,7 +332,7 @@ mod tests {
         for zone in [
             SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
             SessionTimeZone::Fixed {
-                name: "-07:00".to_owned(),
+                name: "-07:00".into(),
                 offset_secs: -7 * 3600,
             },
         ] {

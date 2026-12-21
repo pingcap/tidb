@@ -227,7 +227,7 @@ fn session_time_zone(location: &TimeZone) -> SessionTimeZone {
         TimeZone::Local => SessionTimeZone::Local,
         TimeZone::Named(zone) => SessionTimeZone::Named(*zone),
         TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed {
-            name: name.clone(),
+            name: name.clone().into(),
             offset_secs: *offset_secs,
         },
     }

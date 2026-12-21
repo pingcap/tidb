@@ -355,7 +355,7 @@ fn select_normal_chunk_size_honors_the_go_required_rows_ladder() {
 
 fn statement_zone() -> SessionTimeZone {
     SessionTimeZone::Fixed {
-        name: "+01:00".to_owned(),
+        name: "+01:00".into(),
         offset_secs: 3600,
     }
 }

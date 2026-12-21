@@ -118,7 +118,7 @@ impl TimeZoneSpec {
     fn resolve(&self) -> Result<tidb_datatype::SessionTimeZone, String> {
         match self {
             Self::FixedOffset(offset) => Ok(tidb_datatype::SessionTimeZone::Fixed {
-                name: "UTC".to_owned(),
+                name: "UTC".to_owned().into(),
                 offset_secs: i32::try_from(*offset)
                     .map_err(|_| format!("invalid time zone offset {offset}"))?,
             }),
@@ -1517,7 +1517,7 @@ mod tests {
         assert_eq!(
             context.time_zone.resolve().expect("fixed zone"),
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "UTC".to_owned(),
+                name: "UTC".to_owned().into(),
                 offset_secs: 3600,
             }
         );

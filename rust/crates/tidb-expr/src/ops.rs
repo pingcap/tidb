@@ -1581,7 +1581,7 @@ mod tests {
     fn time_comparison_uses_statement_timezone_for_offset_text() {
         let utc = tidb_datatype::SessionTimeZone::utc();
         let plus_two = tidb_datatype::SessionTimeZone::Fixed {
-            name: "+02:00".to_owned(),
+            name: "+02:00".into(),
             offset_secs: 2 * 60 * 60,
         };
         let left = Datum::new_time(

@@ -3559,7 +3559,7 @@ fn cluster_create_persists_a_literal_timestamp_in_utc_from_the_session_zone() {
         .with_strict(true)
         .with_date_modes(tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE)
         .with_time_zone(tidb_datatype::SessionTimeZone::Fixed {
-            name: "+08:00".to_owned(),
+            name: ("+08:00".to_owned()).into(),
             offset_secs: 8 * 60 * 60,
         });
     let sql = "CREATE TABLE u6.t (a TIMESTAMP DEFAULT '2020-01-02 08:00:00')";
@@ -3597,7 +3597,7 @@ fn cluster_create_folds_a_timestamp_expression_in_the_session_zone() {
 
     assert_eq!(
         stored(tidb_datatype::SessionTimeZone::Fixed {
-            name: "+02:00".to_owned(),
+            name: ("+02:00".to_owned()).into(),
             offset_secs: 2 * 60 * 60,
         }),
         b"2024-01-01 11:00:00"

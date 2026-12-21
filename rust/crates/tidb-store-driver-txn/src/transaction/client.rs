@@ -181,6 +181,54 @@ impl<S: PdClient> TikvTxn<S> {
         Self::new_opened_with(store, start_ts, read_only, None, authority_id)
     }
 
+    /// Go `store.GetSnapshot(kv.MaxVersion).Get(ctx, key)` for an autocommit
+    /// point read at MaxTS: one `KVSnapshot` with the reads' settings and the
+    /// statement ctx, read on the calling goroutine (no union store, reader
+    /// wrapper or settings lock around it). Returns the value and the Get
+    /// RPCs the read sent.
+    pub(crate) fn max_ts_point_get(
+        store: &TikvStore<S>,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        let mut snapshot = store.store().kv_snapshot(Timestamp::from_version(u64::MAX));
+        let calls = CallSlot::default();
+        let mut chain = tikv_client::RpcInterceptorChain::new();
+        chain.link(calls.interceptor());
+        snapshot.set_rpc_interceptor_chain(Some(chain));
+        Self::apply_snapshot_read_options(&mut snapshot, options);
+        let stats = options
+            .runtime_stats
+            .as_ref()
+            .map(|stats| Arc::clone(&stats.0))
+            .unwrap_or_else(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        // A transaction's `set_resource_group_name` drops the read options'
+        // interceptor along with the options it last applied.
+        let interceptor = match resource_group_name {
+            Some(name) => {
+                snapshot.set_resource_group_name(name);
+                tidb_kv::RpcInterceptorOption::default()
+            }
+            None => options.rpc_interceptor.clone(),
+        };
+        calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        super::snapshot::apply_statement_kv_context(&snapshot, options.kv_context.as_ref());
+        let before = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+        let span = tidb_tracing::current_span();
+        let value = tikv_client::transaction::in_runtime_unless_goroutine(store.runtime(), || {
+            tidb_kv::rpc::trace::with_span_ctx_blocking(span, || snapshot.get_blocking(key.to_vec(), &[]))
+        })
+        .map_err(Self::client_read_error)?;
+        let rpc_count = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get).saturating_sub(before);
+        // The snapshot served this one read; it is freed after the response,
+        // as Go's collector frees it.
+        tidb_goruntime::deferred_drop::defer_drop(snapshot);
+        Ok((value.map(|entry| entry.value), rpc_count))
+    }
+
     /// Go `store.GetSnapshot(kv.MaxVersion)` for an autocommit read at MaxTS:
     /// a snapshot carrying the reads' settings, not a transaction (whose
     /// MemDB, commit state and interceptor chain a read never uses).

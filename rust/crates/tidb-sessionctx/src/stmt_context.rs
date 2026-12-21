@@ -1041,6 +1041,7 @@ struct ReusableStmtCells {
     cop_warnings: WarningCollector,
     cop_lite_worker: Arc<AtomicBool>,
     keys_read: KeysReadBudget,
+    statement_clock_cell: Arc<OnceLock<(i64, u32, i32)>>,
 }
 
 impl ReusableStmtCells {
@@ -1059,6 +1060,7 @@ impl ReusableStmtCells {
             cop_warnings: WarningCollector::new(),
             cop_lite_worker: Arc::default(),
             keys_read: KeysReadBudget::default(),
+            statement_clock_cell: Arc::default(),
         }
     }
 }
@@ -3136,6 +3138,10 @@ pub struct StmtContextData {
     /// `StatementContext` itself.
     cop_warnings: WarningCollector,
     cop_lite_worker: Arc<AtomicBool>,
+    /// The cell [`Self::statement_clock`] points at when the statement has a
+    /// lazy clock: reset in place by the pooled reset (Go keeps the clock
+    /// in the `StmtCtx` it reuses), not allocated per statement.
+    statement_clock_cell: Arc<OnceLock<(i64, u32, i32)>>,
     /// The statement's session variables (Go reads them off `SessionVars`):
     /// one pointer to values the session parses once per variable-table
     /// generation, shared by every statement until the next `SET`.
@@ -3177,6 +3183,11 @@ impl StmtContextData {
         });
         reset_arc(&mut self.statement_priority, |p| {
             *p.get_mut() = priority_code(tidb_ast::StatementPriority::None);
+        });
+        // The statement's pointer goes first, so the cell is unshared.
+        self.statement_clock = None;
+        reset_arc(&mut self.statement_clock_cell, |lock| {
+            let _ = lock.take();
         });
         reset_arc(&mut self.stmt_safe_ts, |lock| {
             let _ = lock.take();
@@ -4090,7 +4101,7 @@ context_configuration! {
         timestamp: Option<f64>,
         time_zone: tidb_datatype::SessionTimeZone,
     ) -> Self {
-        self.statement_clock = Some(Arc::new(OnceLock::new()));
+        self.statement_clock = Some(Arc::clone(&self.statement_clock_cell));
         self.statement_timestamp = timestamp;
         self.time_zone = Some(time_zone);
         self
@@ -4877,6 +4888,7 @@ statement_context_fields! {
         chunk_alloc_valid,
         cop_warnings,
         cop_lite_worker,
+        statement_clock_cell,
     ],
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -9245,12 +9257,7 @@ impl Columns for StmtContext {
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.time_zone
-            .clone()
-            .unwrap_or_else(|| tidb_datatype::SessionTimeZone::Fixed {
-                name: "UTC".to_owned(),
-                offset_secs: 0,
-            })
+        self.time_zone.clone().unwrap_or_else(tidb_datatype::SessionTimeZone::utc)
     }
 
     fn like_default_escape(&self) -> u8 {
@@ -9934,7 +9941,7 @@ mod tests {
         let ctx = StmtContext::for_query().with_lazy_clock(
             Some(1_700_000_000.654_321),
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+00:00".to_owned(),
+                name: ("+00:00".to_owned()).into(),
                 offset_secs: 0,
             },
         );

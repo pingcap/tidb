@@ -2475,7 +2475,7 @@ mod version_one_value_tests {
     fn timestamp_statistics_use_the_statement_timezone() {
         for zone in [
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: "+08:00".into(),
                 offset_secs: 8 * 3600,
             },
             tidb_datatype::SessionTimeZone::Named("America/New_York".parse().unwrap()),

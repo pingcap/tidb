@@ -63,7 +63,7 @@ pub(crate) fn on_bridged_goroutine() -> bool {
 /// its waits park through the bridge and need no tokio context, and a
 /// runtime guard held across a park would be dropped out of order once
 /// another goroutine on the same thread entered its own.
-pub(crate) fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
+pub fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
     if on_bridged_goroutine() {
         return run();
     }

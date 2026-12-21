@@ -1024,7 +1024,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
             Ok(tidb_timeutil::TimeZone::Named(zone)) => return SessionTimeZone::Named(zone),
             Ok(tidb_timeutil::TimeZone::Fixed { offset_secs, .. }) => {
                 return SessionTimeZone::Fixed {
-                    name: written.to_owned(),
+                    name: written.to_owned().into(),
                     offset_secs,
                 };
             }
@@ -1039,7 +1039,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name, offset_secs }
+            SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }

@@ -204,7 +204,7 @@ fn select_sends_the_built_request_and_returns_the_transport_iterator() {
 #[test]
 fn select_result_context_carries_the_statement_zone_into_default_decode() {
     let zone = SessionTimeZone::Fixed {
-        name: "+08:00".to_owned(),
+        name: "+08:00".into(),
         offset_secs: 8 * 60 * 60,
     };
     let mut timestamp = parse_datetime("2026-08-12 14:30:00", &zone, true, false)
