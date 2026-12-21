@@ -3239,9 +3239,10 @@ impl StmtContextData {
         self.mpp_query_info.0 = None;
         self.memory = StatementMemorySlot(None);
         self.runaway = empty_statement_runaway();
-        self.connection_info = None;
+        // The session's own handles (user, connection, roles, column-usage
+        // updater) stay for its next statement, which sets the same ones
+        // again without a count written (`keep_or_set`).
         self.table_lock_context = None;
-        self.active_roles = None;
         self.selected_lock_keys = None;
         self.statement_clock = None;
         self.dynamic_privilege = None;
@@ -3266,7 +3267,6 @@ impl StmtContextData {
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
         self.sequences = None;
-        self.column_stats_usage = None;
         self.index_usage_collector = None;
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;
@@ -3517,8 +3517,8 @@ context_configuration! {
 
     /// Attaches Go's per-session predicate-column usage collector.
     #[must_use]
-    pub fn with_column_stats_usage(mut self, usage: Option<ColStatsUsageUpdater>) -> Self {
-        self.column_stats_usage = usage;
+    pub fn with_column_stats_usage(mut self, usage: Option<&ColStatsUsageUpdater>) -> Self {
+        keep_or_set(&mut self.column_stats_usage, usage);
         self
     }
 
@@ -4008,8 +4008,8 @@ context_configuration! {
 
     /// Go `SessionVars.ConnectionInfo` and `SessionVars.User.AuthPlugin`.
     #[must_use]
-    pub fn with_connection_info(mut self, info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: &str) -> Self {
-        self.connection_info = info;
+    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: &str) -> Self {
+        keep_or_set(&mut self.connection_info, info);
         self.auth_plugin = static_or_owned(
             plugin,
             &["mysql_native_password", "caching_sha2_password", "tidb_sm3_password", "auth_socket", "tidb_auth_token", "authentication_ldap_sasl", "authentication_ldap_simple", ""],
@@ -4024,17 +4024,17 @@ context_configuration! {
     }
 
     /// Go `SessionVars.User`.
-    pub fn with_user(mut self, current_user: Option<Arc<str>>, login_user: Option<Arc<str>>) -> Self {
-        self.current_user = current_user;
-        self.login_user = login_user;
+    pub fn with_user(mut self, current_user: Option<&Arc<str>>, login_user: Option<&Arc<str>>) -> Self {
+        keep_or_set(&mut self.current_user, current_user);
+        keep_or_set(&mut self.login_user, login_user);
         self
     }
 
 
     /// Attaches Go's typed `SessionVars.ActiveRoles` authority.
     #[must_use]
-    pub fn with_active_roles(mut self, active_roles: Option<Arc<Vec<(String, String)>>>) -> Self {
-        self.active_roles = active_roles;
+    pub fn with_active_roles(mut self, active_roles: Option<&Arc<Vec<(String, String)>>>) -> Self {
+        keep_or_set(&mut self.active_roles, active_roles);
         self
     }
 
@@ -4837,6 +4837,7 @@ macro_rules! statement_context_fields {
     (
         params($cells:ident, $division_by_zero:ident, $truncate:ident, $strict:ident, $ignore_err:ident, $memory:ident, $session:ident),
         cells[$($cell:ident),* $(,)?],
+        sticky{$($sticky:ident : $sticky_value:expr),* $(,)?},
         fields{$($field:ident : $value:expr),* $(,)?}
     ) => {
         impl StmtContext {
@@ -4851,6 +4852,7 @@ macro_rules! statement_context_fields {
             ) -> StmtContextData {
                 StmtContextData {
                     $($cell: $cells.$cell,)*
+                    $($sticky: $sticky_value,)*
                     $($field: $value,)*
                 }
             }
@@ -4858,7 +4860,8 @@ macro_rules! statement_context_fields {
 
         impl StmtContextData {
             /// [`StmtContext::build_data`]'s values for every field but the
-            /// reusable cells, assigned in place.
+            /// reusable cells and the sticky session handles, assigned in
+            /// place.
             fn reset_fields(
                 &mut self,
                 $division_by_zero: ErrorLevel,
@@ -4890,6 +4893,16 @@ statement_context_fields! {
         cop_lite_worker,
         statement_clock_cell,
     ],
+    // The session's handles a reused context keeps for the session's next
+    // statement: every acquisition sets them again (`keep_or_set`), so an
+    // unchanged handle costs no count.
+    sticky{
+        current_user: None,
+        login_user: None,
+        connection_info: None,
+        active_roles: None,
+        column_stats_usage: None,
+    },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
             scope: session.scope,
@@ -4919,11 +4932,7 @@ statement_context_fields! {
             string_type_flags: tidb_datatype::ConversionFlags::default(),
             reorg: false,
             current_db: None,
-            current_user: None,
             auth_plugin: std::borrow::Cow::Borrowed(""),
-            connection_info: None,
-            active_roles: None,
-            login_user: None,
             table_lock_context: None,
             connection_id: None,
             selected_lock_keys: None,
@@ -5035,7 +5044,6 @@ statement_context_fields! {
             max_execution_time_ms: 0,
             dml_max_execution_time_ms: 0,
             dml_timeout_exempt: DmlTimeoutExempt::default(),
-            column_stats_usage: None,
             index_usage_collector: None,
             executor_runtime_stats_source: None,
             explain_target_memory: None,
@@ -10090,6 +10098,31 @@ mod tests {
         assert_eq!(query.type_flags().bits(), 30);
     }
 
+    /// A reused context keeps the session's handles for the next statement
+    /// (an unchanged one is not cloned again), and every acquisition sets
+    /// them again: a changed handle replaces the kept one, an absent one
+    /// clears it.
+    #[test]
+    fn cached_stmt_ctx_keeps_session_handles_and_replaces_changed_ones() {
+        let cache = CachedStmtCtx::new();
+        let first: Arc<str> = Arc::from("u1@%");
+        let second: Arc<str> = Arc::from("u2@%");
+        let acquire = || cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
+        // Two slots alternate; run each slot once with `first`.
+        drop(acquire().with_user(Some(&first), Some(&first)));
+        drop(acquire().with_user(Some(&first), Some(&first)));
+        let ctx = acquire();
+        assert_eq!(ctx.current_user_name(), Some("u1@%"), "the reused slot keeps the session's handle");
+        let ctx = ctx.with_user(Some(&first), Some(&first));
+        assert_eq!(Arc::strong_count(&first), 1 + 2 * 2);
+        drop(ctx);
+        let ctx = acquire().with_user(Some(&second), Some(&second));
+        assert_eq!(ctx.current_user_name(), Some("u2@%"));
+        drop(ctx);
+        let ctx = acquire().with_user(None, None);
+        assert_eq!(ctx.current_user_name(), None);
+    }
+
     #[test]
     fn cached_stmt_ctx_reuses_two_slots_and_resets_state() {
         let cache = CachedStmtCtx::new();
@@ -10320,6 +10353,16 @@ const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
 
 /// A session string the statement keeps: one of the variable's own spellings
 /// is borrowed, anything else copied.
+/// Sets `slot` to `next`, keeping the handle it holds when `next` is that
+/// same handle: a reused context's unchanged session handle costs no count.
+fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
+    match (slot.as_ref(), next) {
+        (Some(kept), Some(next)) if Arc::ptr_eq(kept, next) => {}
+        (None, None) => {}
+        _ => *slot = next.cloned(),
+    }
+}
+
 fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'static, str> {
     statics
         .iter()

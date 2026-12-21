@@ -483,11 +483,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         }
     }
 
-    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater> {
+    fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater> {
         self.statement_handles
             .column_stats_usage
             .get_or_init(|| tidb_executor::stmt_ctx_build::col_stats_usage_updater(&self.stats_collector))
-            .clone()
+            .as_ref()
     }
 
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints {

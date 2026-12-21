@@ -2069,12 +2069,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     
                     .with_current_db(current_db)
-                    .with_user(self.session_vars().current_user.clone(), self.session_vars().login_user.clone())
-                    .with_connection_info(self.session_vars().connection_info.clone(), &self.session_vars().auth_plugin)
+                    .with_user(self.session_vars().current_user.as_ref(), self.session_vars().login_user.as_ref())
+                    .with_connection_info(self.session_vars().connection_info.as_ref(), &self.session_vars().auth_plugin)
                     .with_active_roles(
                         self.session_vars().current_user
                             .as_ref()
-                            .map(|_| Arc::clone(&self.session_vars().active_roles)),
+                            .map(|_| &self.session_vars().active_roles),
                     )
                     .with_connection_id(self.session_vars().connection_id)
                     .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
@@ -2231,17 +2231,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 
                 .with_current_db(current_db)
                 .with_user(
-                    self.session_vars().current_user.clone(),
-                    self.session_vars().login_user.clone(),
+                    self.session_vars().current_user.as_ref(),
+                    self.session_vars().login_user.as_ref(),
                 )
                 .with_connection_info(
-                    self.session_vars().connection_info.clone(),
+                    self.session_vars().connection_info.as_ref(),
                     &self.session_vars().auth_plugin,
                 )
                 .with_active_roles(
                     self.session_vars().current_user
                         .as_ref()
-                        .map(|_| Arc::clone(&self.session_vars().active_roles)),
+                        .map(|_| &self.session_vars().active_roles),
                 )
                 .with_connection_id(self.session_vars().connection_id)
                 .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
@@ -2861,7 +2861,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn current_db_shared(&self) -> Option<Arc<str>>;
     /// Go `StmtCtx.ColStatsUsage`'s sink: the session statistics
     /// collector's `UpdateColStatsUsage` ([`col_stats_usage_updater`]).
-    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater>;
+    fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, read.
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
