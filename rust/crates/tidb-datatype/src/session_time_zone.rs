@@ -70,6 +70,14 @@ impl SessionTimeZone {
         }
     }
 
+    /// [`Self::utc`], borrowed: for a caller that only reads the zone (no
+    /// allocation per use).
+    #[must_use]
+    pub fn utc_ref() -> &'static Self {
+        static UTC: std::sync::LazyLock<SessionTimeZone> = std::sync::LazyLock::new(SessionTimeZone::utc);
+        &UTC
+    }
+
     /// Go `timeutil.Zone`: the `(TimeZoneName, TimeZoneOffset)` pair a
     /// coprocessor request carries, which is how the REGION is told which
     /// zone to evaluate a pushed condition in.

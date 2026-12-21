@@ -38,7 +38,7 @@ pub fn point_get_value_overflowed(column: &FieldType, value: &Datum) -> bool {
     match value.convert_to_in_context(
         column,
         &tidb_datatype::ConversionContext::strict(),
-        &tidb_datatype::SessionTimeZone::utc(),
+        tidb_datatype::SessionTimeZone::utc_ref(),
     ) {
         Ok(converted) => converted
             .error

@@ -1644,10 +1644,18 @@ impl Session {
     /// (`vars.KVVars.KillSignalHandler = &vars.SQLKiller`).
     #[must_use]
     pub fn kv_kill_signal(&self) -> tidb_store_driver_txn::session_commit_protocol::KvKillSignal {
-        let killer = self.sql_killer();
-        tidb_store_driver_txn::session_commit_protocol::KvKillSignal {
-            killed: Arc::clone(&killer.signal),
-            handler: Arc::new(SqlKillerSignalHandler(killer)),
+        let killer = self.session_memory.sql_killer();
+        let mut cached = self.statement_handles.kv_kill_signal.borrow_mut();
+        match &*cached {
+            Some(signal) if Arc::ptr_eq(&signal.killed, &killer.signal) => signal.clone(),
+            _ => {
+                let signal = tidb_store_driver_txn::session_commit_protocol::KvKillSignal {
+                    killed: Arc::clone(&killer.signal),
+                    handler: Arc::new(SqlKillerSignalHandler(Arc::clone(killer))),
+                };
+                *cached = Some(signal.clone());
+                signal
+            }
         }
     }
 
@@ -4303,7 +4311,9 @@ struct PipelinedDmlDecision {
     internal: bool,
     in_txn: bool,
     autocommit: bool,
-    phases: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
+    /// The running statement's phases, which hold its tables; weak, so a
+    /// decision kept for the next statement keeps no statement's phases.
+    phases: Option<std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
 }
 
 impl std::fmt::Debug for PipelinedDmlDecision {
@@ -4390,7 +4400,7 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             warn("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode");
             return None;
         };
-        let tables = self.phases.as_ref().map(|phases| {
+        let tables = self.phases.as_ref().and_then(std::sync::Weak::upgrade).map(|phases| {
             phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tables.clone()
         });
         for table in tables.unwrap_or_default() {
@@ -4458,11 +4468,36 @@ impl Session {
     /// Go `session.PrepareTSFuture`'s session half for the statement about to
     /// run (see [`PipelinedDmlDecision`]).
     pub(crate) fn pipelined_dml_decision(&self) -> Arc<dyn tidb_sessionctx::SessionTxnFuture> {
-        Arc::new(PipelinedDmlDecision::from_session(self))
+        let decision = PipelinedDmlDecision::from_session(self);
+        let mut cached = self.statement_handles.pipelined_dml_decision.borrow_mut();
+        // The facts rarely change between statements: the previous decision
+        // serves when they are the same.
+        if let Some(kept) = cached.as_ref().filter(|kept| kept.same_facts(&decision)) {
+            return Arc::clone(kept) as Arc<dyn tidb_sessionctx::SessionTxnFuture>;
+        }
+        let decision = Arc::new(decision);
+        *cached = Some(Arc::clone(&decision));
+        decision
     }
 }
 
 impl PipelinedDmlDecision {
+    fn same_facts(&self, other: &Self) -> bool {
+        self.bulk_dml_enabled == other.bulk_dml_enabled
+            && self.config == other.config
+            && self.read_only == other.read_only
+            && self.in_dml_stmt == other.in_dml_stmt
+            && self.batch_dml == other.batch_dml
+            && self.internal == other.internal
+            && self.in_txn == other.in_txn
+            && self.autocommit == other.autocommit
+            && match (&self.phases, &other.phases) {
+                (Some(a), Some(b)) => std::sync::Weak::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     fn from_session(session: &Session) -> Self {
         let this = session;
         let (batch_commit, batch_delete, dml_batch_size) =
@@ -4478,7 +4513,7 @@ impl PipelinedDmlDecision {
             internal: this.vars.restricted_sql,
             in_txn: this.in_transaction(),
             autocommit: this.is_autocommit(),
-            phases: this.statement_observation.as_ref().map(|observation| Arc::clone(&observation.phases)),
+            phases: this.statement_observation.as_ref().map(|observation| Arc::downgrade(&observation.phases)),
         }
     }
 }
@@ -4487,6 +4522,12 @@ impl PipelinedDmlDecision {
 /// callbacks over them, built once rather than per statement (Go's
 /// `StmtCtx` reaches them through the session).
 pub(crate) struct StatementHandles {
+    /// The last statement's [`PipelinedDmlDecision`], which the next one
+    /// with the same facts shares.
+    pipelined_dml_decision: std::cell::RefCell<Option<Arc<PipelinedDmlDecision>>>,
+    /// Go `vars.KVVars.Killed` / `KillSignalHandler = &vars.SQLKiller`,
+    /// set once for the session's killer.
+    pub(crate) kv_kill_signal: std::cell::RefCell<Option<tidb_store_driver_txn::session_commit_protocol::KvKillSignal>>,
     /// The last statement's sequence snapshot, which the next one over the
     /// same catalog image reuses (Go reads the session's infoschema in
     /// place).
@@ -4561,6 +4602,8 @@ impl Default for StatementHandles {
             std::sync::Arc::default();
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
+            pipelined_dml_decision: Default::default(),
+            kv_kill_signal: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
             ddl_owner_manager: None,
             ddl_owner_info: Self::owner_info(None),
