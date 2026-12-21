@@ -553,7 +553,7 @@ func (iw *indexHashJoinInnerWorker) run(ctx context.Context, cancelFunc context.
 	var task *indexHashJoinTask
 	// Release the last task's memory on every exit path (error, cancel, panic).
 	defer func() {
-		if task != nil && task.memTracker != nil {
+		if task != nil && task.lookUpJoinTask != nil && task.memTracker != nil {
 			task.memTracker.Detach()
 		}
 	}()
