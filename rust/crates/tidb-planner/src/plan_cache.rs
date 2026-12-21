@@ -1701,6 +1701,9 @@ impl PlanCacheStmt {
             }
         }
 
+        // The resolved tables were only needed for the walk above; the rest
+        // of the lookup (planning on a miss included) runs without the lock.
+        drop(resolved);
         let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
             let slice = &mut relate_stack[..relate_len];
             if slice.len() > 1 {
