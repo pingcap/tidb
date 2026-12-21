@@ -26,6 +26,8 @@ pub mod ddl;
 pub mod distsql;
 #[doc(hidden)]
 pub use prometheus::{Counter, Histogram};
+/// The per-thread sharded counters for series every worker writes per statement.
+pub use tikv_client::metrics::ShardedCounter;
 pub mod domain;
 pub mod executor;
 pub mod external_workload;

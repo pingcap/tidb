@@ -25,9 +25,9 @@ impl SieveStatusHook for () {}
 /// bound once (`newSieveStatusHookImpl`), not resolved per lookup.
 #[derive(Debug)]
 pub(crate) struct MetricsHook {
-    evict: tidb_metrics::Counter,
-    hit: tidb_metrics::Counter,
-    miss: tidb_metrics::Counter,
+    evict: tidb_metrics::ShardedCounter,
+    hit: tidb_metrics::ShardedCounter,
+    miss: tidb_metrics::ShardedCounter,
 }
 
 impl MetricsHook {

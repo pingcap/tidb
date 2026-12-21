@@ -74,8 +74,10 @@ pub static INFOCACHE_HIT_TS: LazyLock<IntCounter> =
     LazyLock::new(|| INFOCACHE_COUNTERS.with_label_values(&["hit", "ts"]));
 
 /// Go `InfoSchemaV2CacheCounter` (`pkg/metrics`).
-pub static INFOSCHEMA_V2_CACHE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+///
+/// Counted at every catalog lookup from every worker: sharded per thread.
+pub static INFOSCHEMA_V2_CACHE_COUNTER: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new(
             "tidb_domain_infoschema_v2_cache",
             "infoschema cache v2 hit, evict and miss number",

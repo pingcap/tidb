@@ -37,16 +37,24 @@ pub const LBL_CTE_TYPE: &str = "cte_type";
 pub const LBL_ACCOUNT_LOCK: &str = "account_lock";
 
 /// Go `TelemetrySQLCTECnt`.
-pub static TELEMETRY_SQL_CTE_CNT: LazyLock<CounterVec> =
-    LazyLock::new(|| counter_vec("non_recursive_cte_usage", "Counter of usage of CTE", LBL_CTE_TYPE));
+///
+/// Counted at every user statement from every worker: sharded per thread.
+pub static TELEMETRY_SQL_CTE_CNT: LazyLock<tikv_client::metrics::ShardedCounterVec> =
+    LazyLock::new(|| {
+        tikv_client::metrics::ShardedCounterVec::new(
+            Opts::new("tidb_telemetry_non_recursive_cte_usage", "Counter of usage of CTE"),
+            &[LBL_CTE_TYPE],
+        )
+        .expect("valid metric definition")
+    });
 /// Go session metrics' `TelemetryCTEUsageRecurCTE`.
-pub static TELEMETRY_CTE_USAGE_RECUR_CTE: LazyLock<Counter> =
+pub static TELEMETRY_CTE_USAGE_RECUR_CTE: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"]));
 /// Go session metrics' `TelemetryCTEUsageNonRecurCTE`.
-pub static TELEMETRY_CTE_USAGE_NON_RECUR_CTE: LazyLock<Counter> =
+pub static TELEMETRY_CTE_USAGE_NON_RECUR_CTE: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"]));
 /// Go session metrics' `TelemetryCTEUsageNotCTE`.
-pub static TELEMETRY_CTE_USAGE_NOT_CTE: LazyLock<Counter> =
+pub static TELEMETRY_CTE_USAGE_NOT_CTE: LazyLock<tikv_client::metrics::ShardedCounter> =
     LazyLock::new(|| TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"]));
 /// Go `TelemetryMultiSchemaChangeCnt`.
 pub static TELEMETRY_MULTI_SCHEMA_CHANGE_CNT: LazyLock<Counter> =
@@ -201,9 +209,9 @@ impl CteUsageCounter {
 #[must_use]
 pub fn get_cte_counter() -> CteUsageCounter {
     CteUsageCounter {
-        non_recursive_cte_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"])),
-        recursive_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"])),
-        non_cte_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"])),
+        non_recursive_cte_used: TELEMETRY_CTE_USAGE_NON_RECUR_CTE.get() as i64,
+        recursive_used: TELEMETRY_CTE_USAGE_RECUR_CTE.get() as i64,
+        non_cte_used: TELEMETRY_CTE_USAGE_NOT_CTE.get() as i64,
     }
 }
 
