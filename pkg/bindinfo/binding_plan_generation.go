@@ -15,8 +15,8 @@
 package bindinfo
 
 import (
-	"container/list"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +27,8 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 )
@@ -288,11 +290,16 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 		return nil, err
 	}
 	sctx.GetSessionVars().CurrentDB = defaultSchema
+	// The session comes from a pool: put back everything plan generation changes on it, so the
+	// next user of the session does not inherit the explored values.
+	defer restoreExploredSettings(sctx.GetSessionVars())()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
 		return nil, err
 	}
+	// The optimizer records every variable relevant to this statement; only tune the known ones.
+	vars, fixes = explorableVarsAndFixes(vars, fixes)
 	tableNames := extractSelectTableNames(defaultSchema, stmt)
 	possibleLeading2 := make([][2]*tableName, 0, 8) // enumerate all possible leading-2 table pairs
 	for i := range tableNames {
@@ -313,7 +320,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	// init BFS structures
 	visitedStates := make(map[string]struct{})  // map[encodedState]struct{}, all visited states
 	visitedPlans := make(map[string]*genedPlan) // map[planDigest]plan, all visited plans
-	stateList := list.New()                     // states in queue to explore
+	var stateList stateQueue                    // states in queue to explore, most promising tier first
 
 	// init the start state and push it into the BFS list
 	// start state: no specified leading hint + default values of all variables and fix-controls
@@ -322,30 +329,43 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 		return nil, err
 	}
 	visitedStates[startState.Encode()] = struct{}{}
-	stateList.PushBack(startState)
+	stateList.push(startState)
 
+	// Fix controls that plan generation does not tune keep the values the session came with.
+	baseFixControl := sctx.GetSessionVars().OptimizerFixControl
 	maxPlans, maxExploreState := 30, 10000
-	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState && stateList.Len() > 0 {
-		currState := stateList.Remove(stateList.Front()).(*state)
-		plan, err := genPlanUnderState(sctx, stmt, currState)
+	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState {
+		currState := stateList.pop()
+		if currState == nil {
+			break
+		}
+		plan, err := genPlanUnderState(sctx, stmt, currState, baseFixControl)
 		if err != nil {
 			return nil, err
 		}
+		_, planSeen := visitedPlans[plan.planDigest]
+		// Cost adjustments only re-rank alternatives. Starting them from a state whose plan is
+		// already known mostly repeats the search made from the state that found that plan, so
+		// only the first state to reach a plan gets cost-tier children. A cost-tier state keeps
+		// expanding even when its plan is known: a factor is raised in steps, and the plan often
+		// changes only after several steps or with two factors raised together.
+		skipCostChildren := planSeen && currState.tier() < tierCost
 		visitedPlans[plan.planDigest] = plan
 
-		// in each step, adjust one variable or fix or join-order
+		// In each step, adjust one variable or fix or hint. The queue orders the new states by
+		// tier (see exploreTier), not by the order they are generated in here.
 		for _, qbName := range possibleNoDecorrelateQBs {
 			newState := newStateWithNoDecorrelateQB(currState, qbName)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for _, leading2 := range possibleLeading2 {
 			newState := newStateWithLeading2(currState, leading2)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for tableIdx := range indexHintOptions {
@@ -353,12 +373,15 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 				newState := newStateWithIndexHint(currState, tableIdx, indexHint)
 				if _, ok := visitedStates[newState.Encode()]; !ok {
 					visitedStates[newState.Encode()] = struct{}{}
-					stateList.PushBack(newState)
+					stateList.push(newState)
 				}
 			}
 		}
 		for i := range vars {
 			varName, varVal := vars[i], currState.varValues[i]
+			if skipCostChildren && exploreVars[varName].tier == tierCost {
+				continue
+			}
 			newVarVal, err := adjustVar(varName, varVal)
 			if err != nil {
 				return nil, err
@@ -366,11 +389,14 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 			newState := newStateWithNewVar(currState, varName, newVarVal)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 		for i := range fixes {
 			fixID, fixVal := fixes[i], currState.fixValues[i]
+			if skipCostChildren && explorableFixes[fixID].tier == tierCost {
+				continue
+			}
 			newFixVal, err := adjustFix(fixID, fixVal)
 			if err != nil {
 				return nil, err
@@ -378,7 +404,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 			newState := newStateWithNewFix(currState, fixID, newFixVal)
 			if _, ok := visitedStates[newState.Encode()]; !ok {
 				visitedStates[newState.Encode()] = struct{}{}
-				stateList.PushBack(newState)
+				stateList.push(newState)
 			}
 		}
 	}
@@ -394,64 +420,13 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 }
 
 // genPlanUnderState returns a plan generated under the given state (vars and fix-controls).
-func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state) (plan *genedPlan, err error) {
+func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state, baseFixControl map[uint64]string) (plan *genedPlan, err error) {
 	for i, varName := range state.varNames {
-		switch varName {
-		case vardef.TiDBOptIndexScanCostFactor:
-			sctx.GetSessionVars().IndexScanCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptIndexReaderCostFactor:
-			sctx.GetSessionVars().IndexReaderCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTableReaderCostFactor:
-			sctx.GetSessionVars().TableReaderCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTableFullScanCostFactor:
-			sctx.GetSessionVars().TableFullScanCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTableRangeScanCostFactor:
-			sctx.GetSessionVars().TableRangeScanCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTableRowIDScanCostFactor:
-			sctx.GetSessionVars().TableRowIDScanCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTableTiFlashScanCostFactor:
-			sctx.GetSessionVars().TableTiFlashScanCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptIndexLookupCostFactor:
-			sctx.GetSessionVars().IndexLookupCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptIndexMergeCostFactor:
-			sctx.GetSessionVars().IndexMergeCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptSortCostFactor:
-			sctx.GetSessionVars().SortCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptTopNCostFactor:
-			sctx.GetSessionVars().TopNCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptLimitCostFactor:
-			sctx.GetSessionVars().LimitCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptStreamAggCostFactor:
-			sctx.GetSessionVars().StreamAggCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptHashAggCostFactor:
-			sctx.GetSessionVars().HashAggCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptMergeJoinCostFactor:
-			sctx.GetSessionVars().MergeJoinCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptHashJoinCostFactor:
-			sctx.GetSessionVars().HashJoinCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptIndexJoinCostFactor:
-			sctx.GetSessionVars().IndexJoinCostFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptOrderingIdxSelRatio:
-			sctx.GetSessionVars().OptOrderingIdxSelRatio = state.varValues[i].(float64)
-		case vardef.TiDBOptRiskEqSkewRatio:
-			sctx.GetSessionVars().RiskEqSkewRatio = state.varValues[i].(float64)
-		case vardef.TiDBOptRiskGroupNDVSkewRatio:
-			sctx.GetSessionVars().RiskGroupNDVSkewRatio = state.varValues[i].(float64)
-		case vardef.TiDBOptRiskRangeSkewRatio:
-			sctx.GetSessionVars().RiskRangeSkewRatio = state.varValues[i].(float64)
-		case vardef.TiDBOptPreferRangeScan:
-			sctx.GetSessionVars().SetAllowPreferRangeScan(state.varValues[i].(bool))
-		case vardef.TiDBOptEnableNoDecorrelateInSelect:
-			sctx.GetSessionVars().EnableNoDecorrelateInSelect = state.varValues[i].(bool)
-		case vardef.TiDBOptEnableSemiJoinRewrite:
-			sctx.GetSessionVars().EnableSemiJoinRewrite = state.varValues[i].(bool)
-		case vardef.TiDBOptSelectivityFactor:
-			sctx.GetSessionVars().SelectivityFactor = state.varValues[i].(float64)
-		case vardef.TiDBOptEnableAlternativeLogicalPlans:
-			sctx.GetSessionVars().EnableAlternativeLogicalPlans = state.varValues[i].(bool)
-		default:
+		ev, ok := exploreVars[varName]
+		if !ok {
 			return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
 		}
+		ev.set(sctx.GetSessionVars(), state.varValues[i])
 	}
 
 	fixControlStrBuilder := strings.Builder{}
@@ -461,10 +436,15 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 		}
 		fmt.Fprintf(&fixControlStrBuilder, "%v:%v", fixID, state.fixValues[i])
 	}
-	fixControlMap, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
+	exploredFixControl, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
 	if err != nil {
 		return nil, err
 	}
+	// Overlay the explored values on a copy of the session's own map, so the fix controls that
+	// are not explored keep their configured values instead of falling back to their defaults.
+	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(exploredFixControl))
+	maps.Copy(fixControlMap, baseFixControl)
+	maps.Copy(fixControlMap, exploredFixControl)
 	sctx.GetSessionVars().OptimizerFixControl = fixControlMap
 
 	if sel, isSel := stmt.(*ast.SelectStmt); isSel {
@@ -533,34 +513,240 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state)
 	}, nil
 }
 
+// exploreVar describes how plan generation explores one optimizer variable.
+type exploreVar struct {
+	def    any                                     // value in the start state
+	get    func(vars *variable.SessionVars) any    // reads the session's current value
+	set    func(vars *variable.SessionVars, v any) // applies a value to the session
+	adjust func(v any) any                         // next value to try from v
+	tier   exploreTier                             // how early plan generation explores it
+}
+
+// exploreTier orders plan generation. A state belongs to the latest tier among the things it
+// changes from the start state, and every state of a tier is explored before any state of the
+// next one. The plan and state budgets are therefore spent on the changes that open up the
+// most different plans first:
+//
+//  1. rewrites: switches and hints that make the optimizer build a different logical plan, such
+//     as decorrelating a subquery or not. No cost adjustment can reach these plans.
+//  2. other ON/OFF switches.
+//  3. join order.
+//  4. access paths: an index hint forces a path that cost adjustments may never reach.
+//  5. cost factors, ratios and thresholds, which only re-rank the alternatives the tiers above
+//     have already opened up.
+type exploreTier int
+
+const (
+	tierRewrite exploreTier = iota
+	tierSwitch
+	tierJoinOrder
+	tierAccessPath
+	tierCost
+	numExploreTiers
+)
+
+// stateQueue is the queue of states to explore: first in, first out within a tier, and a tier
+// is drained before the next one is touched.
+type stateQueue [numExploreTiers][]*state
+
+func (q *stateQueue) push(s *state) {
+	tier := s.tier()
+	q[tier] = append(q[tier], s)
+}
+
+// pop returns the next state to explore, or nil when the queue is empty.
+func (q *stateQueue) pop() *state {
+	for tier := range q {
+		if len(q[tier]) > 0 {
+			s := q[tier][0]
+			q[tier] = q[tier][1:]
+			return s
+		}
+	}
+	return nil
+}
+
+// tier returns the latest tier among the things the state changes from the start state.
+func (s *state) tier() exploreTier {
+	tier := tierRewrite
+	if s.leading2[0] != nil && s.leading2[1] != nil {
+		tier = max(tier, tierJoinOrder)
+	}
+	for _, hint := range s.indexHints {
+		if hint != nil {
+			tier = max(tier, tierAccessPath)
+		}
+	}
+	for i, name := range s.varNames {
+		if ev, ok := exploreVars[name]; ok && s.varValues[i] != ev.def {
+			tier = max(tier, ev.tier)
+		}
+	}
+	for i, fixID := range s.fixIDs {
+		if fix, ok := explorableFixes[fixID]; ok && s.fixValues[i] != fix.def {
+			tier = max(tier, fix.tier)
+		}
+	}
+	return tier
+}
+
+// exploreVars lists the optimizer variables that plan generation knows how to tune.
+// The optimizer may record more variables as relevant to a statement than are listed here
+// (see SessionVars.RecordRelevantOptVar); those are reported to the user but left untouched.
+var exploreVars = map[string]exploreVar{
+	vardef.TiDBOptIndexScanCostFactor:        costFactorVar(vardef.DefOptIndexScanCostFactor, func(v *variable.SessionVars) *float64 { return &v.IndexScanCostFactor }),
+	vardef.TiDBOptIndexReaderCostFactor:      costFactorVar(vardef.DefOptIndexReaderCostFactor, func(v *variable.SessionVars) *float64 { return &v.IndexReaderCostFactor }),
+	vardef.TiDBOptTableReaderCostFactor:      costFactorVar(vardef.DefOptTableReaderCostFactor, func(v *variable.SessionVars) *float64 { return &v.TableReaderCostFactor }),
+	vardef.TiDBOptTableFullScanCostFactor:    costFactorVar(vardef.DefOptTableFullScanCostFactor, func(v *variable.SessionVars) *float64 { return &v.TableFullScanCostFactor }),
+	vardef.TiDBOptTableRangeScanCostFactor:   costFactorVar(vardef.DefOptTableRangeScanCostFactor, func(v *variable.SessionVars) *float64 { return &v.TableRangeScanCostFactor }),
+	vardef.TiDBOptTableRowIDScanCostFactor:   costFactorVar(vardef.DefOptTableRowIDScanCostFactor, func(v *variable.SessionVars) *float64 { return &v.TableRowIDScanCostFactor }),
+	vardef.TiDBOptTableTiFlashScanCostFactor: costFactorVar(vardef.DefOptTableTiFlashScanCostFactor, func(v *variable.SessionVars) *float64 { return &v.TableTiFlashScanCostFactor }),
+	vardef.TiDBOptIndexLookupCostFactor:      costFactorVar(vardef.DefOptIndexLookupCostFactor, func(v *variable.SessionVars) *float64 { return &v.IndexLookupCostFactor }),
+	vardef.TiDBOptIndexMergeCostFactor:       costFactorVar(vardef.DefOptIndexMergeCostFactor, func(v *variable.SessionVars) *float64 { return &v.IndexMergeCostFactor }),
+	vardef.TiDBOptSortCostFactor:             costFactorVar(vardef.DefOptSortCostFactor, func(v *variable.SessionVars) *float64 { return &v.SortCostFactor }),
+	vardef.TiDBOptTopNCostFactor:             costFactorVar(vardef.DefOptTopNCostFactor, func(v *variable.SessionVars) *float64 { return &v.TopNCostFactor }),
+	vardef.TiDBOptLimitCostFactor:            costFactorVar(vardef.DefOptLimitCostFactor, func(v *variable.SessionVars) *float64 { return &v.LimitCostFactor }),
+	vardef.TiDBOptStreamAggCostFactor:        costFactorVar(vardef.DefOptStreamAggCostFactor, func(v *variable.SessionVars) *float64 { return &v.StreamAggCostFactor }),
+	vardef.TiDBOptHashAggCostFactor:          costFactorVar(vardef.DefOptHashAggCostFactor, func(v *variable.SessionVars) *float64 { return &v.HashAggCostFactor }),
+	vardef.TiDBOptMergeJoinCostFactor:        costFactorVar(vardef.DefOptMergeJoinCostFactor, func(v *variable.SessionVars) *float64 { return &v.MergeJoinCostFactor }),
+	vardef.TiDBOptHashJoinCostFactor:         costFactorVar(vardef.DefOptHashJoinCostFactor, func(v *variable.SessionVars) *float64 { return &v.HashJoinCostFactor }),
+	vardef.TiDBOptIndexJoinCostFactor:        costFactorVar(vardef.DefOptIndexJoinCostFactor, func(v *variable.SessionVars) *float64 { return &v.IndexJoinCostFactor }),
+
+	vardef.TiDBOptOrderingIdxSelRatio:   ratioVar(vardef.DefTiDBOptOrderingIdxSelRatio, func(v *variable.SessionVars) *float64 { return &v.OptOrderingIdxSelRatio }),
+	vardef.TiDBOptRiskEqSkewRatio:       ratioVar(vardef.DefOptRiskEqSkewRatio, func(v *variable.SessionVars) *float64 { return &v.RiskEqSkewRatio }),
+	vardef.TiDBOptRiskRangeSkewRatio:    ratioVar(vardef.DefOptRiskRangeSkewRatio, func(v *variable.SessionVars) *float64 { return &v.RiskRangeSkewRatio }),
+	vardef.TiDBOptRiskGroupNDVSkewRatio: ratioVar(vardef.DefOptRiskGroupNDVSkewRatio, func(v *variable.SessionVars) *float64 { return &v.RiskGroupNDVSkewRatio }),
+	vardef.TiDBOptSelectivityFactor:     ratioVar(vardef.DefOptSelectivityFactor, func(v *variable.SessionVars) *float64 { return &v.SelectivityFactor }),
+
+	vardef.TiDBOptPreferRangeScan: {
+		def:    vardef.DefOptPreferRangeScan,
+		get:    func(vars *variable.SessionVars) any { return vars.GetAllowPreferRangeScan() },
+		set:    func(vars *variable.SessionVars, v any) { vars.SetAllowPreferRangeScan(v.(bool)) },
+		adjust: flipSwitch,
+		tier:   tierSwitch,
+	},
+	vardef.TiDBOptEnableNoDecorrelateInSelect:   rewriteVar(vardef.DefOptEnableNoDecorrelateInSelect, func(v *variable.SessionVars) *bool { return &v.EnableNoDecorrelateInSelect }),
+	vardef.TiDBOptEnableSemiJoinRewrite:         rewriteVar(vardef.DefOptEnableSemiJoinRewrite, func(v *variable.SessionVars) *bool { return &v.EnableSemiJoinRewrite }),
+	vardef.TiDBOptEnableAlternativeLogicalPlans: rewriteVar(vardef.DefOptEnableAlternativeLogicalPlans, func(v *variable.SessionVars) *bool { return &v.EnableAlternativeLogicalPlans }),
+
+	// tidb_opt_always_keep_join_key is recorded as relevant but deliberately not explored: it
+	// changes which join conditions the plan keeps, and the hints of a generated binding cannot
+	// reproduce that.
+
+	// tidb_opt_cartesian_join_order_threshold is not listed: plan generation has no adjustment
+	// step for it, so it is left at the session's value like any other untunable variable.
+}
+
+// costFactorVar is a cost factor: each step adds a penalty of 5 times its current value.
+func costFactorVar(def float64, field func(*variable.SessionVars) *float64) exploreVar {
+	return exploreVar{
+		def: def,
+		get: func(vars *variable.SessionVars) any { return *field(vars) },
+		set: func(vars *variable.SessionVars, v any) { *field(vars) = v.(float64) },
+		adjust: func(val any) any {
+			v := val.(float64)
+			if v >= 1e6 { // avoid too large penalty.
+				return v
+			}
+			return v * 5
+		},
+		tier: tierCost,
+	}
+}
+
+// ratioVar is a ratio in [0, 1] where "<=0" means disabled: each step increases it by 0.1.
+func ratioVar(def float64, field func(*variable.SessionVars) *float64) exploreVar {
+	return exploreVar{
+		def: def,
+		get: func(vars *variable.SessionVars) any { return *field(vars) },
+		set: func(vars *variable.SessionVars, v any) { *field(vars) = v.(float64) },
+		adjust: func(val any) any {
+			v := val.(float64)
+			if v <= 0 {
+				return 0.1
+			} else if v+0.1 > 1 {
+				return v
+			}
+			return v + 0.1
+		},
+		tier: tierCost,
+	}
+}
+
+// switchVar is an ON/OFF switch: each step flips it.
+func switchVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
+	return exploreVar{
+		def:    def,
+		get:    func(vars *variable.SessionVars) any { return *field(vars) },
+		set:    func(vars *variable.SessionVars, v any) { *field(vars) = v.(bool) },
+		adjust: flipSwitch,
+		tier:   tierSwitch,
+	}
+}
+
+// rewriteVar is a switch that makes the optimizer build a different logical plan.
+func rewriteVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
+	ev := switchVar(def, field)
+	ev.tier = tierRewrite
+	return ev
+}
+
+func flipSwitch(v any) any { return !v.(bool) }
+
+// explorableFixes lists the fix-controls that plan generation knows how to tune, with their
+// values in the start state.
+var explorableFixes = map[uint64]exploreFix{
+	fixcontrol.Fix44855: {def: "OFF", tier: tierSwitch},
+	fixcontrol.Fix45132: {def: "1000", tier: tierCost},
+	fixcontrol.Fix52869: {def: "OFF", tier: tierSwitch},
+}
+
+// exploreFix describes how plan generation explores one fix-control.
+type exploreFix struct {
+	def  string      // value in the start state
+	tier exploreTier // how early plan generation explores it
+}
+
+// restoreExploredSettings saves everything plan generation may change on the session and returns
+// a function that puts it back.
+func restoreExploredSettings(vars *variable.SessionVars) (restore func()) {
+	costModelVersion := vars.CostModelVersion
+	fixControl := vars.OptimizerFixControl
+	values := make(map[string]any, len(exploreVars))
+	for name, ev := range exploreVars {
+		values[name] = ev.get(vars)
+	}
+	return func() {
+		vars.CostModelVersion = costModelVersion
+		vars.OptimizerFixControl = fixControl
+		for name, ev := range exploreVars {
+			ev.set(vars, values[name])
+		}
+	}
+}
+
+// explorableVarsAndFixes drops the variables and fix-controls that plan generation cannot tune.
+func explorableVarsAndFixes(vars []string, fixes []uint64) (explorableVars []string, explorableFixIDs []uint64) {
+	for _, varName := range vars {
+		if _, ok := exploreVars[varName]; ok {
+			explorableVars = append(explorableVars, varName)
+		}
+	}
+	for _, fixID := range fixes {
+		if _, ok := explorableFixes[fixID]; ok {
+			explorableFixIDs = append(explorableFixIDs, fixID)
+		}
+	}
+	return
+}
+
 // adjustVar returns the new value of the variable for plan generation.
 func adjustVar(varName string, varVal any) (newVarVal any, err error) {
-	switch varName {
-	case vardef.TiDBOptIndexScanCostFactor, vardef.TiDBOptIndexReaderCostFactor, vardef.TiDBOptTableReaderCostFactor,
-		vardef.TiDBOptTableFullScanCostFactor, vardef.TiDBOptTableRangeScanCostFactor, vardef.TiDBOptTableRowIDScanCostFactor,
-		vardef.TiDBOptTableTiFlashScanCostFactor, vardef.TiDBOptIndexLookupCostFactor, vardef.TiDBOptIndexMergeCostFactor,
-		vardef.TiDBOptSortCostFactor, vardef.TiDBOptTopNCostFactor, vardef.TiDBOptLimitCostFactor,
-		vardef.TiDBOptStreamAggCostFactor, vardef.TiDBOptHashAggCostFactor, vardef.TiDBOptMergeJoinCostFactor,
-		vardef.TiDBOptHashJoinCostFactor, vardef.TiDBOptIndexJoinCostFactor:
-		// for cost factors, we add add some penalties (5 tims of its current cost) in each step.
-		v := varVal.(float64)
-		if v >= 1e6 { // avoid too large penalty.
-			return v, nil
-		}
-		return v * 5, nil
-	case vardef.TiDBOptOrderingIdxSelRatio, vardef.TiDBOptRiskEqSkewRatio, vardef.TiDBOptRiskRangeSkewRatio, vardef.TiDBOptRiskGroupNDVSkewRatio, vardef.TiDBOptSelectivityFactor: // range [0, 1], "<=0" means disable
-		v := varVal.(float64)
-		if v <= 0 {
-			return 0.1, nil
-		} else if v+0.1 > 1 {
-			return v, nil
-		}
-		// increase 0.1 each step
-		return v + 0.1, nil
-	case vardef.TiDBOptPreferRangeScan, vardef.TiDBOptEnableNoDecorrelateInSelect, vardef.TiDBOptAlwaysKeepJoinKey, vardef.TiDBOptEnableSemiJoinRewrite, vardef.TiDBOptEnableAlternativeLogicalPlans: // flip the switch
-		return !varVal.(bool), nil
+	ev, ok := exploreVars[varName]
+	if !ok {
+		return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
 	}
-	return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
+	return ev.adjust(varVal), nil
 }
 
 // adjustFix returns the new value of the fix-control for plan generation.
@@ -595,79 +781,19 @@ func getStartState(vars []string, fixes []uint64, indexHintCount int) (*state, e
 		indexHints: make([]*indexHint, indexHintCount),
 	}
 	for _, varName := range vars {
-		switch varName {
-		case vardef.TiDBOptIndexScanCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptIndexScanCostFactor)
-		case vardef.TiDBOptIndexReaderCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptIndexReaderCostFactor)
-		case vardef.TiDBOptTableReaderCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTableReaderCostFactor)
-		case vardef.TiDBOptTableFullScanCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTableFullScanCostFactor)
-		case vardef.TiDBOptTableRangeScanCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTableRangeScanCostFactor)
-		case vardef.TiDBOptTableRowIDScanCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTableRowIDScanCostFactor)
-		case vardef.TiDBOptTableTiFlashScanCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTableTiFlashScanCostFactor)
-		case vardef.TiDBOptIndexLookupCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptIndexLookupCostFactor)
-		case vardef.TiDBOptIndexMergeCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptIndexMergeCostFactor)
-		case vardef.TiDBOptSortCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptSortCostFactor)
-		case vardef.TiDBOptTopNCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptTopNCostFactor)
-		case vardef.TiDBOptLimitCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptLimitCostFactor)
-		case vardef.TiDBOptStreamAggCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptStreamAggCostFactor)
-		case vardef.TiDBOptHashAggCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptHashAggCostFactor)
-		case vardef.TiDBOptMergeJoinCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptMergeJoinCostFactor)
-		case vardef.TiDBOptHashJoinCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptHashJoinCostFactor)
-		case vardef.TiDBOptIndexJoinCostFactor:
-			s.varValues = append(s.varValues, vardef.DefOptIndexJoinCostFactor)
-		case vardef.TiDBOptOrderingIdxSelRatio:
-			s.varValues = append(s.varValues, vardef.DefTiDBOptOrderingIdxSelRatio)
-		case vardef.TiDBOptRiskEqSkewRatio:
-			s.varValues = append(s.varValues, vardef.DefOptRiskEqSkewRatio)
-		case vardef.TiDBOptRiskRangeSkewRatio:
-			s.varValues = append(s.varValues, vardef.DefOptRiskRangeSkewRatio)
-		case vardef.TiDBOptRiskGroupNDVSkewRatio:
-			s.varValues = append(s.varValues, vardef.DefOptRiskGroupNDVSkewRatio)
-		case vardef.TiDBOptPreferRangeScan:
-			s.varValues = append(s.varValues, vardef.DefOptPreferRangeScan)
-		case vardef.TiDBOptEnableNoDecorrelateInSelect:
-			s.varValues = append(s.varValues, vardef.DefOptEnableNoDecorrelateInSelect)
-		case vardef.TiDBOptEnableSemiJoinRewrite:
-			s.varValues = append(s.varValues, vardef.DefOptEnableSemiJoinRewrite)
-		case vardef.TiDBOptAlwaysKeepJoinKey:
-			s.varValues = append(s.varValues, vardef.DefOptAlwaysKeepJoinKey)
-		case vardef.TiDBOptSelectivityFactor:
-			s.varValues = append(s.varValues, vardef.DefOptSelectivityFactor)
-		case vardef.TiDBOptCartesianJoinOrderThreshold:
-			s.varValues = append(s.varValues, vardef.DefOptCartesianJoinOrderThreshold)
-		case vardef.TiDBOptEnableAlternativeLogicalPlans:
-			s.varValues = append(s.varValues, vardef.DefOptEnableAlternativeLogicalPlans)
-		default:
+		ev, ok := exploreVars[varName]
+		if !ok {
 			return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
 		}
+		s.varValues = append(s.varValues, ev.def)
 	}
 
 	for _, fixID := range fixes {
-		switch fixID {
-		case fixcontrol.Fix44855:
-			s.fixValues = append(s.fixValues, "OFF")
-		case fixcontrol.Fix45132:
-			s.fixValues = append(s.fixValues, "1000")
-		case fixcontrol.Fix52869:
-			s.fixValues = append(s.fixValues, "OFF")
-		default:
+		fix, ok := explorableFixes[fixID]
+		if !ok {
 			return nil, fmt.Errorf("unsupported fix-control %d in plan generation", fixID)
 		}
+		s.fixValues = append(s.fixValues, fix.def)
 	}
 	return s, nil
 }
@@ -816,6 +942,118 @@ func extractNoDecorrelateQBs(node ast.StmtNode) []ast.CIStr {
 	return qbNames
 }
 
+// maxIndexHintsPerTable caps the indexes plan generation hints for one table.
+const maxIndexHintsPerTable = 5
+
+// indexHintCandidate is an index that plan generation may force with an index hint.
+type indexHintCandidate struct {
+	name string
+	// matched holds the leading index columns that appear in the predicates of the statement.
+	matched map[string]struct{}
+	// keepsOrder is true if the index can return rows in the ORDER BY order of an ORDER BY ...
+	// LIMIT statement, once the leading columns restricted by predicates are skipped.
+	keepsOrder bool
+}
+
+func newIndexHintCandidate(index *model.IndexInfo, predicateCols map[string]struct{}, orderCols []string) *indexHintCandidate {
+	c := &indexHintCandidate{name: index.Name.O, matched: make(map[string]struct{})}
+	prefix := 0
+	for ; prefix < len(index.Columns); prefix++ {
+		col := index.Columns[prefix].Name.L
+		if _, ok := predicateCols[col]; !ok {
+			break
+		}
+		c.matched[col] = struct{}{}
+	}
+	if len(orderCols) > 0 {
+		// The ORDER BY columns may follow the whole matched prefix or any shorter one: a column
+		// with a predicate can also be the first sort column.
+		for start := 0; start <= prefix && !c.keepsOrder; start++ {
+			if start+len(orderCols) > len(index.Columns) {
+				break
+			}
+			c.keepsOrder = true
+			for i, orderCol := range orderCols {
+				// A prefix column sorts on the prefix only, so it cannot supply the full order.
+				idxCol := index.Columns[start+i]
+				if idxCol.Name.L != orderCol || idxCol.Length != types.UnspecifiedLength {
+					c.keepsOrder = false
+					break
+				}
+			}
+		}
+	}
+	return c
+}
+
+// pruneIndexHintCandidates drops the indexes that are unlikely to give a useful plan, and keeps
+// at most maxIndexHintsPerTable of the rest.
+// An index is dropped if another candidate matches a strict superset of its predicate columns:
+// on a table where every index starts with the same column, an index that matches nothing but
+// that column loses to any index that matches one more. An index that supplies the order of an
+// ORDER BY ... LIMIT statement is kept anyway, since it may stop early without a sort.
+func pruneIndexHintCandidates(candidates []*indexHintCandidate) []*indexHintCandidate {
+	kept := make([]*indexHintCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		dominated := false
+		for _, other := range candidates {
+			if other != c && len(other.matched) > len(c.matched) && isSubset(c.matched, other.matched) {
+				dominated = true
+				break
+			}
+		}
+		if !dominated || c.keepsOrder {
+			kept = append(kept, c)
+		}
+	}
+	// Indexes that keep the order first, then the ones that match more predicate columns. The
+	// sort is stable, so ties stay in the order the table defines its indexes.
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].keepsOrder != kept[j].keepsOrder {
+			return kept[i].keepsOrder
+		}
+		return len(kept[i].matched) > len(kept[j].matched)
+	})
+	if len(kept) > maxIndexHintsPerTable {
+		kept = kept[:maxIndexHintsPerTable]
+	}
+	return kept
+}
+
+func isSubset(a, b map[string]struct{}) bool {
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// orderByLimitColumns returns the ORDER BY columns of an ORDER BY ... LIMIT statement if all of
+// them are plain columns of the target table sorted in the same direction, and nil otherwise.
+func orderByLimitColumns(selStmt *ast.SelectStmt, target *tableName, allowAnyTable bool) []string {
+	if selStmt.Limit == nil || selStmt.OrderBy == nil || len(selStmt.OrderBy.Items) == 0 {
+		return nil
+	}
+	cols := make([]string, 0, len(selStmt.OrderBy.Items))
+	for _, item := range selStmt.OrderBy.Items {
+		colExpr, ok := item.Expr.(*ast.ColumnNameExpr)
+		if !ok || colExpr.Name == nil || item.Desc != selStmt.OrderBy.Items[0].Desc {
+			return nil
+		}
+		name := colExpr.Name
+		if allowAnyTable {
+			if name.Schema.L != "" && name.Schema.L != target.schema {
+				return nil
+			}
+		} else if !matchesColumnTable(target, name) {
+			return nil
+		}
+		cols = append(cols, name.Name.L)
+	}
+	return cols
+}
+
 type predicateColumnExtractor struct {
 	table         *tableName
 	columns       map[string]struct{}
@@ -960,7 +1198,8 @@ func extractSelectIndexHints(sctx sessionctx.Context, defaultSchema string, node
 			continue
 		}
 		useInvisible := sctx.GetSessionVars().OptimizerUseInvisibleIndexes
-		seen := make(map[string]struct{})
+		orderCols := orderByLimitColumns(selStmt, target, allowAnyTable)
+		candidates := make([]*indexHintCandidate, 0, 8)
 		for _, index := range tblInfo.Indices {
 			if index.State != model.StatePublic {
 				continue
@@ -977,18 +1216,14 @@ func extractSelectIndexHints(sctx sessionctx.Context, defaultSchema string, node
 			if len(index.Columns) == 0 {
 				continue
 			}
-			if _, ok := extractor.columns[index.Columns[0].Name.L]; !ok {
+			candidate := newIndexHintCandidate(index, extractor.columns, orderCols)
+			if len(candidate.matched) == 0 && !candidate.keepsOrder {
 				continue
 			}
-			hint := &indexHint{
-				table: target,
-				index: index.Name.O,
-			}
-			if _, ok := seen[hint.index]; ok {
-				continue
-			}
-			seen[hint.index] = struct{}{}
-			options = append(options, hint)
+			candidates = append(candidates, candidate)
+		}
+		for _, candidate := range pruneIndexHintCandidates(candidates) {
+			options = append(options, &indexHint{table: target, index: candidate.name})
 		}
 		hintOptions = append(hintOptions, options)
 	}

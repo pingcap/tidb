@@ -252,6 +252,38 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 	return expand, newGbyItems, nil
 }
 
+// skewDistinctAggApplicable reports whether the skew distinct rewrite can apply to these aggregate
+// functions, on any store. It mirrors the checks in SkewDistinctAggRewriter: exactly one DISTINCT
+// aggregate, and every aggregate is a supported function over at most one column or constant.
+func skewDistinctAggApplicable(aggFuncList []*ast.AggregateFuncExpr) bool {
+	nDistinct := 0
+	for _, f := range aggFuncList {
+		if f.Distinct {
+			nDistinct++
+		}
+		if f.Order != nil || len(f.Args) > 1 {
+			return false
+		}
+		for _, arg := range f.Args {
+			switch arg.(type) {
+			case *ast.ColumnNameExpr, ast.ValueExpr:
+			default:
+				return false
+			}
+		}
+		switch strings.ToLower(f.F) {
+		case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMax, ast.AggFuncMin:
+		case ast.AggFuncAvg:
+			if !f.Distinct {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return nDistinct == 1
+}
+
 func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, aggFuncList []*ast.AggregateFuncExpr, gbyItems []expression.Expression,
 	correlatedAggMap, havingMap, orderMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[int]int, error) {
 	b.optFlag |= rule.FlagBuildKeyInfo
@@ -265,6 +297,9 @@ func (b *PlanBuilder) buildAggregation(ctx context.Context, p base.LogicalPlan, 
 	b.optFlag |= rule.FlagEliminateAgg
 	b.optFlag |= rule.FlagEliminateProjection
 
+	if len(gbyItems) > 0 && skewDistinctAggApplicable(aggFuncList) {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptSkewDistinctAgg)
+	}
 	if b.ctx.GetSessionVars().EnableSkewDistinctAgg {
 		b.optFlag |= rule.FlagSkewDistinctAgg
 	}
@@ -4885,6 +4920,9 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 }
 
 func (b *PlanBuilder) tryToBuildSequence(ctes []*cteInfo, p base.LogicalPlan) base.LogicalPlan {
+	if len(ctes) > 0 {
+		b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnableMPPSharedCTEExecution)
+	}
 	if !b.ctx.GetSessionVars().EnableMPPSharedCTEExecution {
 		return p
 	}
@@ -5298,6 +5336,11 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 				globalStatsReady := tblStats.IsAnalyzed()
 				skipMissingPartition := b.ctx.GetSessionVars().SkipMissingPartitionStats
 				// If we already enabled the tidb_skip_missing_partition_stats, the global stats can be treated as exist.
+				b.ctx.GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix44262, variable.BoolToOnOff(skipMissingPartition))
+				if _, set := b.ctx.GetSessionVars().GetOptimizerFixControlMap()[fixcontrol.Fix44262]; !set {
+					// The variable supplies the value while the fix control is unset.
+					b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBSkipMissingPartitionStats)
+				}
 				allowDynamicWithoutStats := fixcontrol.GetBoolWithDefault(b.ctx.GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix44262, skipMissingPartition)
 
 				// If dynamic partition prune isn't enabled or global stats is not ready, we won't enable dynamic prune mode in query
@@ -7425,6 +7468,15 @@ func sortWindowSpecs(groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, ord
 func (b *PlanBuilder) buildWindowFunctions(ctx context.Context, p base.LogicalPlan, groupedFuncs map[*ast.WindowSpec][]*ast.WindowFuncExpr, orderedSpec []*ast.WindowSpec, aggMap map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, map[*ast.WindowFuncExpr]int, error) {
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
+	}
+	// Deriving a TopN needs a window function; the rule itself only visits the plan when the
+	// variable is on, so record it here to cover the default OFF case as well. A WINDOW clause
+	// that no function refers to builds no window operator.
+	for _, funcs := range groupedFuncs {
+		if len(funcs) > 0 {
+			b.ctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDeriveTopN)
+			break
+		}
 	}
 	args := make([]ast.ExprNode, 0, 4)
 	windowMap := make(map[*ast.WindowFuncExpr]int)

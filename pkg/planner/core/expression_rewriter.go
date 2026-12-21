@@ -1970,6 +1970,10 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 	// The second plan evaluates the original comparisons before deduplication.
 	// Grouping by handle keeps distinct outer rows with identical values.
 	// If neither plan is safe, fall back to SemiApply.
+	if !v.Not && !asScalar && len(corCols) == 0 && !sessVars.StmtCtx.HasAllowInSubqToJoinAndAggHint {
+		// A USE_TOJA hint overrides the variable, which then has no effect on this statement.
+		sessVars.RecordRelevantOptVar(vardef.TiDBOptInSubqToJoinAndAgg)
+	}
 	if sessVars.GetAllowInSubqToJoinAndAgg() && !v.Not && !asScalar && len(corCols) == 0 &&
 		sliceutil.AllOf(onConds, expression.IsImmutableFunc) && projectionIsImmutable(planCtx.plan) && projectionIsImmutable(np) {
 		// The correlate alternative skips both rewrites so CorrelateSolver can

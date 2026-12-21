@@ -134,6 +134,36 @@ func TestExplainExploreIndexHints(t *testing.T) {
 	require.True(t, hasIndexB, "expected index b plan in explain explore output")
 }
 
+func TestExplainExploreIndexHintPruning(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t (w int, a int, b int, c int, d int,
+		key w_only(w), key w_b(w, b), key w_d(w, d), key w_a(w, a), key w_c(w, c))`)
+
+	usedIndexes := func(sql string) map[string]bool {
+		used := make(map[string]bool)
+		for _, row := range tk.MustQuery(`explain explore ` + sql).Rows() {
+			for _, name := range []string{"w_only", "w_b", "w_d", "w_a", "w_c"} {
+				if strings.Contains(row[2].(string), "index:"+name+"(") {
+					used[name] = true
+				}
+			}
+		}
+		return used
+	}
+	// Every index matches w. Only w_a matches a second predicate column, so the others are not
+	// hinted, except w_c, which returns the rows in the ORDER BY order.
+	used := usedIndexes(`select * from t where w = 1 and a = 1 order by c limit 10`)
+	require.True(t, used["w_a"], used)
+	require.True(t, used["w_c"], used)
+	require.False(t, used["w_only"] || used["w_b"] || used["w_d"], used)
+	// The hints are per table: with two predicate columns on each of two indexes, both are kept.
+	used = usedIndexes(`select * from t where w = 1 and a = 1 and b = 1`)
+	require.True(t, used["w_a"] && used["w_b"], used)
+	require.False(t, used["w_only"] || used["w_d"] || used["w_c"], used)
+}
+
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -359,6 +389,23 @@ func runExplainVars(tk *testkit.TestKit, explainSQL string) map[string][]any {
 	return got
 }
 
+func TestExplainExploreIgnoresUntunableVars(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t1 (a int, b int, c int, key(a), key(b))`)
+
+	// The optimizer records tidb_opt_enable_skip_scan as relevant to this statement, but plan
+	// generation has no way to tune it. It must skip such variables instead of failing.
+	sql := "select /*+ skip_scan(t1) */ * from t1 where b = 1"
+	stmt, err := parser.New().ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	vars, _, err := bindinfo.RecordRelevantOptVarsAndFixes(tk.Session(), stmt)
+	require.NoError(t, err)
+	require.Contains(t, vars, vardef.TiDBOptEnableSkipScan)
+	require.NotEmpty(t, tk.MustQuery("explain explore "+sql).Rows())
+}
+
 func TestExplainFormatVars(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -400,6 +447,58 @@ func TestExplainFormatVars(t *testing.T) {
 	tk.MustExec("analyze table t1, t2 all columns")
 	got = explainVars("select * from t1 join t2 on t1.a = t2.a and t1.c = t2.c where t1.b = 1")
 	require.Equal(t, []any{"OFF,ON", "OFF,ON"}, got["fix_control:44855"])
+
+	// Recording covers switches and rule-level variables, not only cost factors.
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a where t1.b = 1")
+	require.Equal(t, []any{"ON", "ON"}, got["variable:"+vardef.TiDBOptEnableHashJoin])
+	// The join reorder threshold picks the reorder algorithm even for a two-table join.
+	require.Contains(t, got, "variable:"+vardef.TiDBOptJoinReorderThreshold)
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
+	got = explainVars("select sum(t1.a) from t1 join t2 on t1.a = t2.a")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptAggPushDown)
+
+	// A variable that a hint overrides, or whose code path builds nothing, is not relevant.
+	got = explainVars("select * from t1 where a in (select a from t2)")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptInSubqToJoinAndAgg)
+	got = explainVars("select /*+ use_toja(false) */ * from t1 where a in (select a from t2)")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptInSubqToJoinAndAgg)
+	got = explainVars("select a, row_number() over w from t1 window w as (partition by a)")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
+	got = explainVars("select a from t1 window w as (partition by a)")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptDeriveTopN)
+	got = explainVars("select * from t1 join t2 on t1.a = t2.a")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptEnableHashJoin)
+	got = explainVars("select /*+ no_hash_join(t1, t2) */ * from t1 join t2 on t1.a = t2.a")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptEnableHashJoin)
+
+	// The skew distinct rewrite applies on TiKV as well, and is relevant even while it is OFF.
+	got = explainVars("select b, count(distinct a) from t1 group by b")
+	require.Equal(t, []any{"OFF", "OFF"}, got["variable:"+vardef.TiDBOptSkewDistinctAgg])
+	got = explainVars("select b, count(a) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+	// The rewrite rejects these aggregates, so the switch cannot change their plans.
+	got = explainVars("select b, group_concat(distinct a) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+	got = explainVars("select b, count(distinct a), sum(distinct c) from t1 group by b")
+	require.NotContains(t, got, "variable:"+vardef.TiDBOptSkewDistinctAgg)
+
+	// While fix control 44262 is unset, tidb_skip_missing_partition_stats supplies its value.
+	tk.MustExec(`create table tp (a int, b int) partition by hash(a) partitions 4`)
+	got = explainVars("select * from tp where a = 1")
+	require.Equal(t, []any{"ON", "ON"}, got["fix_control:44262"])
+	require.Contains(t, got, "variable:"+vardef.TiDBSkipMissingPartitionStats)
+	tk.MustExec("set tidb_opt_fix_control = '44262:OFF'")
+	got = explainVars("select * from tp where a = 1")
+	require.Equal(t, []any{"OFF", "ON"}, got["fix_control:44262"])
+	require.NotContains(t, got, "variable:"+vardef.TiDBSkipMissingPartitionStats)
+	tk.MustExec("set tidb_opt_fix_control = '44855:ON'")
+
+	// The join reorder threshold also adjusts the estimate of a join with several join keys,
+	// including outer joins, which are not reordered by it.
+	got = explainVars("select * from t1 left join t2 on t1.a = t2.a and t1.b = t2.b")
+	require.Contains(t, got, "variable:"+vardef.TiDBOptJoinReorderThreshold)
+
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
 }
