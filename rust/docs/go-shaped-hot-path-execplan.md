@@ -822,6 +822,13 @@ scheduling applies to every KV wait.
   `send_shard_first` call the synchronous attempt, and TiDB's
   `TikvSnapshot::get` calls a synchronous `KvSnapshot::get` without the
   `store_runtime` closure, `Traced` and task-local wrappers.
+- [ ] G1 (2026-12-21) point_select worst-case latency: testbed g45 at 256
+  threads, max 52 ms against Go's 30 ms (p99 4.1 ms against Go's 9.2;
+  write_only max 118 ms against 113). Find what stalls a worker for tens of
+  milliseconds at 132k queries/s (a background loop, a schema or stats
+  reload, a stack growth, a long goroutine poll without a preemption point)
+  with `sysbench --histogram` plus sysmon's blocked-worker reports, then fix
+  the cause.
 
 ## Surprises & Discoveries
 
