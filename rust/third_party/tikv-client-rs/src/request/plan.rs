@@ -2599,6 +2599,10 @@ where
         let mut forked_backoff = Some(forked_backoff);
         let first_pass = relocated_from.is_none();
         let mut join_set = GoSet::new();
+        // The first shard runs on this goroutine once the others are
+        // spawned: the caller would only wait for them, and one goroutine
+        // (its stack, its boxed future, its join) is saved per fan-out.
+        let mut inline = None;
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut clone = current_plan.clone_then_apply_shard(shard);
@@ -2627,6 +2631,10 @@ where
             };
             if let Some(owner) = backoff.snapshot_retry_owner() {
                 clone.set_snapshot_retry_owner(owner);
+            }
+            if idx == 0 {
+                inline = Some((clone, region, backoff));
+                continue;
             }
             let permits = permits.clone();
             // The shard's work goes to the heap once, before the context
@@ -2661,6 +2669,29 @@ where
         }
 
         let mut state = Self::shard_results(shards_len, snapshot_region_scope);
+        if let Some((mut clone, region, mut forked)) = inline {
+            let first = match Self::send_shard_first_blocking(pd_client, &mut clone, &region, &forked, Some(&**permits), first_pass) {
+                ShardFirst::Done(result) => Err(result),
+                ShardFirst::Answered(first) => Ok(Some(first)),
+                ShardFirst::NotSent => Ok(None),
+            };
+            let result = match first {
+                Err(result) => result,
+                Ok(first) => crate::go::block_on(Self::traced_single_shard_handler(
+                    pd_client,
+                    &mut clone,
+                    region,
+                    &mut forked,
+                    Some(permits),
+                    concurrency,
+                    preserve_region_results,
+                    one_region,
+                    record_async_batch_get_metric,
+                    first,
+                )),
+            };
+            Self::record_shard_result(&mut state, current_plan, &cancel, 0, result, forked);
+        }
         while let Some(joined) = crate::go::block_on(join_set.join_next()) {
             let (index, (result, forked)) = joined?;
             Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
