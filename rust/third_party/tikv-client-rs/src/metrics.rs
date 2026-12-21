@@ -546,10 +546,14 @@ impl SummaryObserver {
 
 #[repr(align(64))]
 #[derive(Debug)]
+/// One shard's counters, all in whole cache lines of its own: slot 0 holds
+/// the sum's bits, slots `1..=n` the `n` buckets and slot `n + 1` the
+/// observations above every bound (and NaN). The count is the bucket slots'
+/// total, so an observation writes two counters, both the shard's own (the
+/// count and sum beside the bucket pointer put two shards' headers on one
+/// line, which two CPUs wrote).
 struct HistogramShard {
-    count: std::sync::atomic::AtomicU64,
-    sum_bits: std::sync::atomic::AtomicU64,
-    buckets: ShardBuckets,
+    slots: ShardBuckets,
 }
 
 /// Eight bucket counters on a cache line of their own.
@@ -580,19 +584,26 @@ impl ShardBuckets {
     fn get(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
         &self.lines[index / 8].0[index % 8]
     }
-
-    fn iter(&self) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
-        self.lines.iter().flat_map(|line| line.0.iter()).take(self.len)
-    }
 }
 
 impl HistogramShard {
     fn new(bucket_count: usize) -> Self {
-        Self {
-            count: std::sync::atomic::AtomicU64::new(0),
-            sum_bits: std::sync::atomic::AtomicU64::new(0),
-            buckets: ShardBuckets::new(bucket_count),
-        }
+        Self { slots: ShardBuckets::new(bucket_count + 2) }
+    }
+
+    fn sum_bits(&self) -> &std::sync::atomic::AtomicU64 {
+        self.slots.get(0)
+    }
+
+    /// Bucket `index`; `index == n` is the slot above every bound.
+    fn bucket(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        self.slots.get(1 + index)
+    }
+
+    fn count(&self) -> u64 {
+        (1..self.slots.len())
+            .map(|slot| self.slots.get(slot).load(std::sync::atomic::Ordering::Relaxed))
+            .fold(0u64, u64::wrapping_add)
     }
 }
 
@@ -613,17 +624,17 @@ impl ShardedHistogramValue {
 
     fn observe(&self, value: f64) {
         let shard = &self.shards[SummaryValue::shard_index()];
-        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if !value.is_nan() {
-            let idx = self.upper_bounds.partition_point(|&bound| value > bound);
-            if idx < shard.buckets.len() {
-                shard.buckets.get(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
+        let idx = if value.is_nan() {
+            self.upper_bounds.len()
+        } else {
+            self.upper_bounds.partition_point(|&bound| value > bound)
+        };
+        shard.bucket(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sum_bits = shard.sum_bits();
+        let mut current = sum_bits.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let next = (f64::from_bits(current) + value).to_bits();
-            match shard.sum_bits.compare_exchange_weak(
+            match sum_bits.compare_exchange_weak(
                 current,
                 next,
                 std::sync::atomic::Ordering::Relaxed,
@@ -638,7 +649,7 @@ impl ShardedHistogramValue {
     fn sample_count(&self) -> u64 {
         let mut count = 0u64;
         for shard in self.shards.iter() {
-            count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
+            count = count.wrapping_add(shard.count());
         }
         count
     }
@@ -646,7 +657,7 @@ impl ShardedHistogramValue {
     fn sample_sum(&self) -> f64 {
         let mut sum = 0.0f64;
         for shard in self.shards.iter() {
-            sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
+            sum += f64::from_bits(shard.sum_bits().load(std::sync::atomic::Ordering::Relaxed));
         }
         sum
     }
@@ -656,10 +667,10 @@ impl ShardedHistogramValue {
         let mut sum = 0.0f64;
         let mut bucket_counts = vec![0u64; self.upper_bounds.len()];
         for shard in self.shards.iter() {
-            count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
-            sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
-            for (slot, atomic) in bucket_counts.iter_mut().zip(shard.buckets.iter()) {
-                *slot = slot.wrapping_add(atomic.load(std::sync::atomic::Ordering::Relaxed));
+            count = count.wrapping_add(shard.count());
+            sum += f64::from_bits(shard.sum_bits().load(std::sync::atomic::Ordering::Relaxed));
+            for (index, slot) in bucket_counts.iter_mut().enumerate() {
+                *slot = slot.wrapping_add(shard.bucket(index).load(std::sync::atomic::Ordering::Relaxed));
             }
         }
         let mut cumulative = 0u64;
@@ -1778,10 +1789,10 @@ mod tests {
             let value = ShardedHistogramValue::new(&(0..buckets).map(|bound| bound as f64).collect::<Vec<_>>());
             let mut lines = std::collections::HashSet::new();
             for shard in value.shards.iter() {
-                let first = shard.buckets.get(0) as *const _ as usize;
+                let first = shard.slots.get(0) as *const _ as usize;
                 assert_eq!(first % 64, 0, "{buckets} buckets: a shard's counters start a line");
-                for index in 0..shard.buckets.len() {
-                    let line = shard.buckets.get(index) as *const _ as usize / 64;
+                for index in 0..shard.slots.len() {
+                    let line = shard.slots.get(index) as *const _ as usize / 64;
                     lines.insert((line, std::ptr::addr_of!(*shard) as usize));
                 }
             }
@@ -1792,6 +1803,31 @@ mod tests {
             value.observe(0.5);
             assert_eq!(value.sample_count(), 1);
         }
+    }
+
+    /// The count is every observation's, the buckets cumulative over the
+    /// bounds, and the sum every value's: one below the first bound, one on
+    /// a bound, one above every bound and a NaN (counted, in no bucket, and
+    /// making the sum NaN, as prometheus' histogram does).
+    #[test]
+    fn histogram_counts_every_observation_and_buckets_by_bound() {
+        let value = ShardedHistogramValue::new(&[1.0, 2.0]);
+        for observed in [0.5, 2.0, 7.0] {
+            value.observe(observed);
+        }
+        let proto = value.to_proto();
+        assert_eq!(proto.get_sample_count(), 3);
+        assert_eq!(proto.get_sample_sum(), 9.5);
+        let cumulative: Vec<u64> = proto.get_bucket().iter().map(|bucket| bucket.cumulative_count()).collect();
+        assert_eq!(cumulative, vec![1, 2]);
+        value.observe(f64::NAN);
+        assert_eq!(value.sample_count(), 4);
+        assert!(value.sample_sum().is_nan());
+        let plain = prometheus::Histogram::with_opts(prometheus::HistogramOpts::new("h", "h").buckets(vec![1.0, 2.0])).unwrap();
+        for observed in [0.5, 2.0, 7.0, f64::NAN] {
+            plain.observe(observed);
+        }
+        assert_eq!(plain.get_sample_count(), value.sample_count());
     }
 
     /// A sharded counter vector exports what a plain counter vector does
