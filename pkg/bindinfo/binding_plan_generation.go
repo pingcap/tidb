@@ -29,26 +29,24 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 )
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
 // It generates new plans via adjusting the optimizer variables and fixes.
-type planGenerator struct {
-	sPool util.DestroyableSessionPool
-}
+type planGenerator struct{}
 
 // Generate generates new plans for the given SQL statement.
-// redactLog is the caller's tidb_redact_log value. Plan text must follow it:
-// pooled sessions otherwise keep the process default, which does not match the
-// session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+// sctx is the session that issued EXPLAIN EXPLORE, and the plans are generated on it rather than
+// on a pooled internal session. An internal session plans differently from a user session: the
+// optimizer treats all column statistics as invalid for it, and it never loads the global
+// variables, so the plan it picks under default settings is not the plan the user gets.
+func (*planGenerator) Generate(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -57,12 +55,7 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 		return nil, nil // not a SELECT statement
 	}
 
-	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
-		vars := sctx.GetSessionVars()
-		origRedactLog := vars.EnableRedactLog
-		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
-
+	err = func() error {
 		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
 		if err != nil {
 			return err
@@ -89,7 +82,7 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 			plans = append(plans, plan)
 		}
 		return nil
-	})
+	}()
 	return
 }
 
@@ -289,11 +282,13 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
-	// The session comes from a pool: put back everything plan generation changes on it, so the
-	// next user of the session does not inherit the explored values.
+	// This is the user's own session: put back everything plan generation changes on it, so the
+	// statements that follow do not inherit the explored values.
 	defer restoreExploredSettings(sctx.GetSessionVars())()
+	sctx.GetSessionVars().CurrentDB = defaultSchema
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
+	// Every state must be planned from scratch: a cached plan would hide the effect of the state.
+	sctx.GetSessionVars().EnableNonPreparedPlanCache = false
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
 		return nil, err
@@ -414,7 +409,10 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state,
 
 	fixControlStrBuilder := strings.Builder{}
 	for i, fixID := range state.fixIDs {
-		if i > 0 {
+		if state.fixValues[i] == fixUnset {
+			continue
+		}
+		if fixControlStrBuilder.Len() > 0 {
 			fixControlStrBuilder.WriteString(",")
 		}
 		fmt.Fprintf(&fixControlStrBuilder, "%v:%v", fixID, state.fixValues[i])
@@ -599,23 +597,40 @@ func flipSwitch(v any) any { return !v.(bool) }
 // explorableFixes lists the fix-controls that plan generation knows how to tune, with their
 // values in the start state.
 var explorableFixes = map[uint64]string{
-	fixcontrol.Fix44855: "OFF",
+	// 44855 and 52869 start unset. The optimizer reads each of them at more than one place and
+	// with different defaults, so neither "ON" nor "OFF" gives the plan of the default settings.
+	fixcontrol.Fix44855: fixUnset,
 	fixcontrol.Fix45132: "1000",
-	fixcontrol.Fix52869: "OFF",
+	fixcontrol.Fix52869: fixUnset,
 }
+
+// fixUnset is the value of a fix-control that a state leaves out of the fix-control map.
+const fixUnset = ""
 
 // restoreExploredSettings saves everything plan generation may change on the session and returns
 // a function that puts it back.
 func restoreExploredSettings(vars *variable.SessionVars) (restore func()) {
+	currentDB := vars.CurrentDB
 	costModelVersion := vars.CostModelVersion
+	nonPreparedPlanCache := vars.EnableNonPreparedPlanCache
 	fixControl := vars.OptimizerFixControl
+	// Plan generation optimizes the statement many times inside the EXPLAIN EXPLORE statement, on
+	// its statement context. Keep the warnings and the plan format of the outer statement.
+	stmtCtx := vars.StmtCtx
+	warnings, extraWarnings := stmtCtx.GetWarnings(), stmtCtx.GetExtraWarnings()
+	ignoreExplainIDSuffix := stmtCtx.IgnoreExplainIDSuffix
 	values := make(map[string]any, len(exploreVars))
 	for name, ev := range exploreVars {
 		values[name] = ev.get(vars)
 	}
 	return func() {
+		vars.CurrentDB = currentDB
 		vars.CostModelVersion = costModelVersion
+		vars.EnableNonPreparedPlanCache = nonPreparedPlanCache
 		vars.OptimizerFixControl = fixControl
+		stmtCtx.SetWarnings(warnings)
+		stmtCtx.SetExtraWarnings(extraWarnings)
+		stmtCtx.IgnoreExplainIDSuffix = ignoreExplainIDSuffix
 		for name, ev := range exploreVars {
 			ev.set(vars, values[name])
 		}
@@ -651,7 +666,7 @@ func adjustFix(fixID uint64, fixVal string) (newFixVal string, err error) {
 	switch fixID {
 	case fixcontrol.Fix44855, fixcontrol.Fix52869: // flip the switch
 		fixVal = strings.ToUpper(strings.TrimSpace(fixVal))
-		if fixVal == vardef.Off {
+		if fixVal == fixUnset || fixVal == vardef.Off {
 			return vardef.On, nil
 		}
 		return vardef.Off, nil

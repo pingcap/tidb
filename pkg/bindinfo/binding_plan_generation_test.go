@@ -111,7 +111,12 @@ func TestStartState(t *testing.T) {
 
 	state, err := getStartState(vars, fixes, 0)
 	require.NoError(t, err)
-	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,OFF,1000,OFF")
+	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,,1000,")
+
+	// 44855 and 52869 start unset, and the first step turns them on.
+	v, err := adjustFix(fixcontrol.Fix52869, fixUnset)
+	require.NoError(t, err)
+	require.Equal(t, "ON", v)
 }
 
 func TestExploreVarsRegistry(t *testing.T) {

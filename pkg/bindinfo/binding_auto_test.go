@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -471,4 +472,47 @@ func TestExplainFormatVars(t *testing.T) {
 
 	tk.MustGetErrMsg("explain analyze format='vars' select * from t1",
 		"'explain format=vars' only works on a statement, without 'analyze' or 'explore'")
+}
+
+func TestExplainExploreOnCallerSession(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`use test`)
+	tk.MustExec(`create table t (a int, b int, c int, key(a))`)
+	values := make([]string, 0, 200)
+	for i := range 200 {
+		values = append(values, fmt.Sprintf("(%d, %d, 1)", i, i))
+	}
+	tk.MustExec(`insert into t values ` + strings.Join(values, ","))
+	tk.MustExec(`analyze table t all columns`)
+
+	// Plans are generated on the session that runs EXPLAIN EXPLORE, so they are costed with the
+	// column statistics a user session sees: all 200 rows match c = 1. An internal session takes
+	// column statistics as invalid and would estimate this filter with the pseudo selectivity.
+	sql := `select * from t where c = 1`
+	want := tk.MustQuery(`explain format='brief' ` + sql).Rows()[0][1]
+	require.Equal(t, "200.00", want)
+	rows := tk.MustQuery(`explain explore ` + sql).Rows()
+	require.NotEmpty(t, rows)
+	found := false
+	for _, row := range rows {
+		if strings.Contains(row[2].(string), "TableReader\t200.00") {
+			found = true
+		}
+	}
+	require.True(t, found, rows)
+
+	// Plan generation changes settings on the session and puts all of them back.
+	tk.MustExec(`set tidb_opt_index_scan_cost_factor = 3`)
+	tk.MustExec(`set tidb_opt_fix_control = '44855:ON'`)
+	tk.MustExec(`set tidb_cost_model_version = 1`)
+	tk.MustExec(`set tidb_enable_non_prepared_plan_cache = 1`)
+	require.NotEmpty(t, tk.MustQuery(`explain explore select * from t where a = 1 and c = 1`).Rows())
+	tk.MustQuery(`show warnings`).Check(testkit.Rows())
+	tk.MustQuery(`select @@tidb_opt_index_scan_cost_factor, @@tidb_opt_fix_control, @@tidb_cost_model_version, @@tidb_enable_non_prepared_plan_cache, database()`).
+		Check(testkit.Rows("3 44855:ON 1 1 test"))
+	require.Equal(t, 3.0, tk.Session().GetSessionVars().IndexScanCostFactor)
+	require.Equal(t, 1, tk.Session().GetSessionVars().CostModelVersion)
+	require.True(t, tk.Session().GetSessionVars().EnableNonPreparedPlanCache)
+	require.Equal(t, map[uint64]string{fixcontrol.Fix44855: "ON"}, tk.Session().GetSessionVars().OptimizerFixControl)
 }
