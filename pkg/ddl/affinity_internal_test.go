@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -59,7 +58,6 @@ type contextAffinityPDClient struct {
 	pdhttp.Client
 	calls       int
 	hasDeadline bool
-	deadline    time.Time
 }
 
 func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context, _ []string, _ bool) error {
@@ -67,7 +65,7 @@ func (c *contextAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context,
 	if _, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://pd/affinity-groups", nil); err != nil {
 		return err
 	}
-	c.deadline, c.hasDeadline = ctx.Deadline()
+	_, c.hasDeadline = ctx.Deadline()
 	return ctx.Err()
 }
 
@@ -100,58 +98,6 @@ func TestAffinityDeleteWithTimeoutContext(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("mixed_cluster_fresh_cleanup_budget_after_topology_lookup", func(t *testing.T) {
-		cli := &contextAffinityPDClient{}
-		affinity.InitManager(cli)
-		t.Cleanup(func() { affinity.InitManager(nil) })
-
-		job := &model.Job{
-			Version:    model.JobVersion2,
-			ID:         77,
-			Type:       model.ActionDropTable,
-			TableID:    10,
-			BinlogInfo: &model.HistoryInfo{},
-		}
-		job.FinishTableJob(model.JobStateDone, model.StateNone, 1, &model.TableInfo{
-			ID:       10,
-			Name:     ast.NewCIStr("t"),
-			Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
-		})
-		job.FillFinishedArgs(&model.DropTableArgs{})
-
-		jobCtx := &jobContext{ctx: context.Background(), store: &mockStoreWithCodec{}}
-		for _, tc := range []struct {
-			topology gcAffinityTopology
-			err      error
-		}{
-			{gcAffinityTopologyAllSupported, nil},
-			{gcAffinityTopologyUnknown, nil},
-			{gcAffinityTopologyUnknown, context.DeadlineExceeded},
-		} {
-			cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) (gcAffinityTopology, error) {
-				_, hasDeadline := ctx.Deadline()
-				require.True(t, hasDeadline)
-				return tc.topology, tc.err
-			})
-		}
-		require.Zero(t, cli.calls, "all-supported or unknown topology must skip post-commit PD delete")
-
-		var capturedTopoCtx context.Context
-		start := time.Now()
-		cleanupRetiredAffinityGroupsWithCheck(jobCtx, job, func(ctx context.Context) (gcAffinityTopology, error) {
-			capturedTopoCtx = ctx
-			_, hasDeadline := ctx.Deadline()
-			require.True(t, hasDeadline)
-			time.Sleep(100 * time.Millisecond)
-			return gcAffinityTopologyHasIncompatible, nil
-		})
-		require.ErrorIs(t, capturedTopoCtx.Err(), context.Canceled)
-		require.Equal(t, 1, cli.calls)
-		require.True(t, cli.hasDeadline)
-		require.GreaterOrEqual(t, cli.deadline.Sub(start), affinityCleanupTimeout+80*time.Millisecond,
-			"DeleteGroupsWithRetry must receive a fresh cleanup deadline after topology lookup returns")
-	})
 }
 
 func TestResolveDropSchemaAffinityGroupsLargeSchema(t *testing.T) {
@@ -271,43 +217,6 @@ func TestResolveDropTableAffinityGroupIDs(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestCheckGCAffinityTopology(t *testing.T) {
-	ctx := context.Background()
-
-	// A confirmed incompatible serving node returns HasIncompatible regardless of
-	// Go map iteration order even when another entry unmarshals as nil.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"corrupt\":null,\"old\":{}}`)")
-	for range 32 {
-		topo, err := checkGCAffinityTopology(ctx)
-		require.NoError(t, err)
-		require.Equal(t, gcAffinityTopologyHasIncompatible, topo)
-	}
-
-	for _, topoJSON := range []string{
-		`{}`,
-		`{"br":{"disable_rpc":true},"assumed":{"assumed_keyspace":"SYSTEM"}}`,
-		`{"corrupt":null,"n1":{"gc_affinity_groups":true}}`,
-	} {
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-			"return(`"+topoJSON+"`)")
-		topo, err := checkGCAffinityTopology(ctx)
-		require.NoError(t, err)
-		require.Equal(t, gcAffinityTopologyUnknown, topo, topoJSON)
-	}
-
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("invalid json")`)
-	topo, err := checkGCAffinityTopology(ctx)
-	require.Error(t, err)
-	require.Equal(t, gcAffinityTopologyUnknown, topo)
-
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"n1\":{\"gc_affinity_groups\":true},\"n2\":{\"gc_affinity_groups\":true},\"br\":{\"disable_rpc\":true},\"assumed\":{\"assumed_keyspace\":\"SYSTEM\"}}`)")
-	topo, err = checkGCAffinityTopology(ctx)
-	require.NoError(t, err)
-	require.Equal(t, gcAffinityTopologyAllSupported, topo)
 }
 
 func TestAffinityApplyInFlightJobRow(t *testing.T) {
@@ -785,15 +694,11 @@ func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testin
 		"_tidb_ks2_t_10",
 		"_tidb_ks2_pt_10_p9",
 	}
-	var gotStrict, gotWithParent []string
+	var got []string
 	for _, gid := range candidates {
-		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, false) {
-			gotStrict = append(gotStrict, gid)
-		}
-		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, true) {
-			gotWithParent = append(gotWithParent, gid)
+		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet) {
+			got = append(got, gid)
 		}
 	}
-	require.Equal(t, []string{wantTable}, gotStrict)
-	require.Equal(t, []string{wantTable, wantPart}, gotWithParent)
+	require.Equal(t, []string{wantTable, wantPart}, got)
 }

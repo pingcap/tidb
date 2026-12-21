@@ -768,7 +768,6 @@ func (w *worker) transitOneJobStep(
 			if job.Type == model.ActionAlterTableAffinity {
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}
-			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
 		}
 		// Inject the failpoint to prevent the progress of index creation.

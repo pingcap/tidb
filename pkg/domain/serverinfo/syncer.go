@@ -614,7 +614,6 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string) *S
 			AssumedKeyspace:      assumedKS,
 			ServerIDGetter:       serverIDGetter,
 			StorageClassInterval: true,
-			GCAffinityGroups:     true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),
