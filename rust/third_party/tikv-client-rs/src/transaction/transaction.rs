@@ -1409,7 +1409,6 @@ pub(crate) struct DirectGetResume<PdC: PdClient> {
 /// synchronous scope must not stay installed while the goroutine parks, or
 /// the worker's other goroutines would read it.
 pub(crate) struct DirectGetAttempt<PdC: PdClient> {
-    rpc: Arc<PdC>,
     plan: PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget>,
     hints: crate::transaction::ReadLockHintsInRequest,
     killed: bool,
@@ -1420,14 +1419,14 @@ pub(crate) struct DirectGetAttempt<PdC: PdClient> {
 impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
     /// client-go `KVSnapshot.get`'s first pass on the caller's goroutine.
     pub(crate) fn run(self) -> Result<DirectGet<PdC>> {
-        let Self { rpc, mut plan, hints, killed, visibility_validator, snapshot_version } = self;
+        let Self { mut plan, hints, killed, visibility_validator, snapshot_version } = self;
             let retry = |mut plan: PlanBuilder<PdC, Dispatch<kvrpcpb::GetRequest>, NoTarget>| {
                 Ok(DirectGet::Retry(Key::from(std::mem::take(&mut plan.plan_mut().request.key))))
             };
             if killed {
                 return retry(plan);
             }
-            let dispatch = plan.plan_mut();
+            let (rpc, dispatch) = plan.pd_client_and_plan_mut();
             let region = {
                 let key: &Key = (&dispatch.request.key).into();
                 crate::go::block_on(rpc.region_for_key(key))?
@@ -1764,7 +1763,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             String::new()
         };
         let mut plan = plan_with_keyspace_name(
-            Arc::clone(&rpc),
+            rpc,
             keyspace,
             keyspace_name,
             rpc_interceptor.cloned(),
@@ -1797,7 +1796,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         // client-go `sendReqState.next` stops a killed query before a send;
         // the plan reports it.
         let killed = killed_before_send(variables);
-        DirectGetAttempt { rpc, plan, hints, killed, visibility_validator, snapshot_version }
+        DirectGetAttempt { plan, hints, killed, visibility_validator, snapshot_version }
     }
 
     /// Builds the Get synchronously and returns the single boxed execution

@@ -531,6 +531,12 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         &mut self.plan
     }
 
+    /// The PD/KV client beside the plan, borrowed together: a caller that
+    /// drives the plan by hand needs both.
+    pub(crate) fn pd_client_and_plan_mut(&mut self) -> (&Arc<PdC>, &mut P) {
+        (&self.pd_client, &mut self.plan)
+    }
+
     /// Attaches this request tree to a shared source-compatible RPC
     /// canceller. `cancel_all` aborts current physical shards and makes later
     /// plans attached to the same owner fail immediately.
