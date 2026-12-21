@@ -50,7 +50,7 @@ go_test(
     ],
     embed = [":schematracker"],
     flaky = True,
-    shard_count = 17,
+    shard_count = 18,
     deps = [
         "//pkg/executor",
         "//pkg/infoschema",
@@ -61,6 +61,7 @@ go_test(
         "//pkg/planner/core/resolve",
         "//pkg/sessionctx",
         "//pkg/util/chunk",
+        "//pkg/util/dbterror",
         "//pkg/util/mock",
         "//pkg/util/sqlexec",
         "@com_github_stretchr_testify//require",
