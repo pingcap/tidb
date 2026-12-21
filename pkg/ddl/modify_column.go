@@ -900,7 +900,14 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	oldType, newType := oldCol.FieldType, newCol.FieldType
 	oldType.DelFlag(mysql.NoDefaultValueFlag)
 	newType.DelFlag(mysql.NoDefaultValueFlag)
-	if oldType.Equals(&newType) {
+	sameType := oldType.Equals(&newType)
+	// A virtual column is recomputed on read. Even with the same expression,
+	// widening its type can expose values that were truncated in the MV.
+	if (oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated()) &&
+		(!sameType || oldCol.GeneratedExprString != newCol.GeneratedExprString) {
+		return nil, c.unsupportedChange(change)
+	}
+	if sameType {
 		return nil, nil
 	}
 	return change, nil

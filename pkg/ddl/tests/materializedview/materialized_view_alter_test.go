@@ -844,6 +844,34 @@ func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
 	tk.MustExec("refresh materialized view mv fast")
 	tk.MustQuery(query).Check(testkit.Rows("1 1"))
 	tk.MustQuery("select * from mv").Check(testkit.Rows("1 1"))
+
+	tk.MustExec(`create table t_gen (
+		v int, ts datetime(6), g int as (v + 1) virtual,
+		d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,
+		unused int as (v) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (g, d, s, unused)")
+	tk.MustExec("insert into t_gen (v, ts) values (0, '2026-01-01 00:00:00.123456')")
+	const genQuery = "select d, s, count(1) from t_gen where g = 1 group by d, s"
+	tk.MustExec("create materialized view mv_gen (d, s, cnt) as " + genQuery)
+	tk.MustExec("alter table t_gen modify column g int as (v + 1) virtual comment 'same expression'")
+	tk.MustExec("alter table t_gen modify column unused int as (v + 2) virtual")
+	// Widening the stored group key only pads the existing value with zeros.
+	tk.MustExec("alter table t_gen modify column s datetime(6) as (ts) stored")
+	for _, alter := range []string{
+		"modify column g int as (v + 2) virtual",
+		"change column g g bigint as (v + 1) virtual",
+		// Recomputing the group key at higher precision would expose the fractional seconds.
+		"modify column d datetime(6) as (ts) virtual",
+	} {
+		t.Run(alter, func(t *testing.T) {
+			err := tk.ExecToErr("alter table t_gen " + alter)
+			require.ErrorContains(t, err, "materialized view expression")
+		})
+	}
+	tk.MustExec("refresh materialized view mv_gen fast")
+	expected := testkit.RowsWithSep("|", "2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1")
+	tk.MustQuery(genQuery).Check(expected)
+	tk.MustQuery("select * from mv_gen").Check(expected)
 }
 
 func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
