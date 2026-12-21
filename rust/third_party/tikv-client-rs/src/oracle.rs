@@ -359,11 +359,19 @@ mod tests {
 /// client's TSO directly.
 #[derive(Clone, Default)]
 pub struct StoreOracle {
-    installed: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn Oracle>>>>,
+    installed: std::sync::Arc<InstalledOracle>,
     pd_oracle: Option<std::sync::Arc<dyn Oracle>>,
     /// With no oracle: the last timestamp read from the PD client, which
     /// stands for client-go `pdOracle`'s `lastTS`.
     last_ts: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+}
+
+/// [`StoreOracle`]'s `SetOracle` slot, shared by its clones, and whether it
+/// was ever filled (it is never emptied).
+#[derive(Default)]
+struct InstalledOracle {
+    slot: std::sync::RwLock<Option<std::sync::Arc<dyn Oracle>>>,
+    set: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for StoreOracle {
@@ -386,15 +394,23 @@ impl StoreOracle {
 
     /// client-go `KVStore.SetOracle`.
     pub fn set(&self, oracle: std::sync::Arc<dyn Oracle>) {
-        *self
+        let mut slot = self
             .installed
+            .slot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(oracle);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(oracle);
+        self.installed.set.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// The installed oracle, if any.
+    /// The installed oracle, if any. Every read asks; with none installed
+    /// (the store's PD oracle serves) it answers without the shared lock.
     pub fn installed(&self) -> Option<std::sync::Arc<dyn Oracle>> {
+        if !self.installed.set.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         self.installed
+            .slot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

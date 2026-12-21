@@ -479,26 +479,69 @@ pub async fn load_safe_point(kv: &dyn SafePointKv) -> Result<u64> {
 /// `time.Since`: a wall-clock step (a suspended machine, a clock adjustment)
 /// does not age the cache.
 pub struct TxnSafePointCache {
-    state: RwLock<(u64, Instant)>,
+    /// A sequence lock over the pair: odd while an update writes it. Every
+    /// read checks visibility, so readers only load (client-go's
+    /// `spMutex.RLock` writes the lock word every reader shares); the pair
+    /// changes once per safe-point refresh.
+    seq: std::sync::atomic::AtomicU64,
+    safe_point: std::sync::atomic::AtomicU64,
+    /// When the safe point was read, in nanoseconds from [`Self::base`]
+    /// (negative for an instant before it).
+    updated_ns: std::sync::atomic::AtomicI64,
+    base: Instant,
+    /// Serializes updates (the sequence admits one writer).
+    write: std::sync::Mutex<()>,
 }
 
 impl TxnSafePointCache {
     pub fn new(safe_point: u64, now: Instant) -> Self {
         Self {
-            state: RwLock::new((safe_point, now)),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            safe_point: std::sync::atomic::AtomicU64::new(safe_point),
+            updated_ns: std::sync::atomic::AtomicI64::new(0),
+            base: now,
+            write: std::sync::Mutex::new(()),
         }
     }
 
     pub fn update(&self, safe_point: u64, now: Instant) {
-        *self.state.write().expect("safe-point cache lock poisoned") = (safe_point, now);
+        use std::sync::atomic::Ordering;
+        let _write = self.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let updated_ns = match now.checked_duration_since(self.base) {
+            Some(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+            None => -i64::try_from(self.base.duration_since(now).as_nanos()).unwrap_or(i64::MAX),
+        };
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.safe_point.store(safe_point, Ordering::Relaxed);
+        self.updated_ns.store(updated_ns, Ordering::Relaxed);
+        self.seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// The pair as one update left it.
+    fn read(&self) -> (u64, Instant) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            let safe_point = self.safe_point.load(Ordering::Relaxed);
+            let updated_ns = self.updated_ns.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if before % 2 == 0 && self.seq.load(Ordering::Relaxed) == before {
+                let offset = std::time::Duration::from_nanos(updated_ns.unsigned_abs());
+                let updated = if updated_ns >= 0 { self.base + offset } else { self.base - offset };
+                return (safe_point, updated);
+            }
+            std::hint::spin_loop();
+        }
     }
 
     pub fn safe_point(&self) -> u64 {
-        self.state.read().expect("safe-point cache lock poisoned").0
+        self.read().0
     }
 
     pub fn check_visibility_at(&self, start_timestamp: u64, now: Instant) -> Result<()> {
-        let (safe_point, updated) = *self.state.read().expect("safe-point cache lock poisoned");
+        let (safe_point, updated) = self.read();
         let elapsed = now.saturating_duration_since(updated);
         if elapsed > GC_STATE_CACHE_INTERVAL - GC_CPU_TIME_INACCURACY_BOUND {
             return Err(crate::error::new_pd_server_timeout(
@@ -2829,6 +2872,40 @@ mod tests {
             cache.check_visibility_at(100, stale),
             Err(Error::PdServerTimeout(_))
         ));
+    }
+
+    /// An update is read back whole: its instant (also one before the
+    /// cache was made) and its safe point together, never a mix of two
+    /// updates, while another thread updates.
+    #[test]
+    fn safe_point_updates_are_read_whole() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let cache = TxnSafePointCache::new(100, now);
+        let earlier = now - Duration::from_secs(5);
+        cache.update(200, earlier);
+        assert_eq!(cache.read(), (200, earlier));
+        assert!(cache.check_visibility_at(200, now).is_ok());
+        assert!(matches!(
+            cache.check_visibility_at(200, earlier + GC_STATE_CACHE_INTERVAL),
+            Err(Error::PdServerTimeout(_))
+        ));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for k in 0..20_000u64 {
+                    cache.update(k, now + Duration::from_nanos(k));
+                }
+            });
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        let (safe_point, updated) = cache.read();
+                        if updated >= now {
+                            assert_eq!(updated - now, Duration::from_nanos(safe_point));
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]

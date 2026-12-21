@@ -129,8 +129,16 @@ impl StandbyController for Arc<LoadKeyspaceController> {
 /// Go `svr.StandbyController`.
 static SERVER_CONTROLLER: RwLock<Option<Arc<dyn StandbyController>>> = RwLock::new(None);
 
+/// Whether [`SERVER_CONTROLLER`] holds one, written under its lock: every
+/// command asks (`OnConnActive`), and a node not in standby mode answers
+/// without the process-wide lock.
+static HAS_SERVER_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Go `svr.StandbyController`, nil unless the node started in standby mode.
 pub(crate) fn server_standby_controller() -> Option<Arc<dyn StandbyController>> {
+    if !HAS_SERVER_CONTROLLER.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     SERVER_CONTROLLER
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -139,9 +147,11 @@ pub(crate) fn server_standby_controller() -> Option<Arc<dyn StandbyController>> 
 
 /// Go `svr.StandbyController = standbyController`.
 pub(crate) fn set_server_standby_controller(controller: Option<Arc<dyn StandbyController>>) {
-    *SERVER_CONTROLLER
+    let mut slot = SERVER_CONTROLLER
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HAS_SERVER_CONTROLLER.store(controller.is_some(), std::sync::atomic::Ordering::Release);
+    *slot = controller;
 }
 
 /// Go `mysql.ComSleep` / `mysql.ComQuery`.
