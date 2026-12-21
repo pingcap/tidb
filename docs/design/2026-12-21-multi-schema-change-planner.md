@@ -134,7 +134,7 @@ Additionally, combining `READ WRITE` / `READ ONLY` with other clauses when table
 ### Rolling Upgrade Compatibility
 
 - **Old submitter -> New owner**: 100% compatible (no persisted job format changes).
-- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until Phase 2—both should only be used after all DDL owners are upgraded.
+- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until Phase 2—both should only be used after all DDL owners are upgraded. The same restriction applies to `DROP FOREIGN KEY` with `DROP INDEX` on its supporting index. The new owner defers FK removal until Phase 2, so a failed backfill leaves both objects intact.
 
 ## Test Design
 

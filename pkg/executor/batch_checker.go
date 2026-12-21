@@ -160,30 +160,24 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 		}
 	}
 
-	// extraColumns is used to fetch values while processing "add/drop/modify/change column" operation.
-	extraColumns := 0
-	for _, col := range t.WritableCols() {
-		// if there is a changing column, append the dependency column for index fetch values
-		if col.ChangeStateInfo != nil && col.State != model.StatePublic {
-			value, err := table.CastValue(ctx, row[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+	probeRow := row
+	publicLen, writable := len(t.Cols()), t.WritableCols()
+	if len(writable) > publicLen {
+		// An explicit _tidb_rowid follows the public columns in row. Keep it
+		// separate from the non-public values AddRecord writes at those offsets.
+		probeRow = make([]types.Datum, len(writable))
+		copy(probeRow, row[:publicLen])
+		for _, col := range writable {
+			if col.State == model.StatePublic {
+				continue
+			}
+			if col.ChangeStateInfo != nil {
+				probeRow[col.Offset], err = table.CastValue(ctx, probeRow[col.DependencyColumnOffset], col.ColumnInfo, false, false)
+			} else {
+				probeRow[col.Offset], err = table.GetColOriginDefaultValue(ctx.GetExprCtx(), col.ToInfo())
+			}
 			if err != nil {
 				return nil, err
-			}
-			row = append(row, value)
-			extraColumns++
-			continue
-		}
-
-		if col.State != model.StatePublic {
-			// only append origin default value for index fetch values
-			if col.Offset >= len(row) {
-				value, err := table.GetColOriginDefaultValue(ctx.GetExprCtx(), col.ToInfo())
-				if err != nil {
-					return nil, err
-				}
-
-				row = append(row, value)
-				extraColumns++
 			}
 		}
 	}
@@ -198,14 +192,14 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 		if t.Meta().IsCommonHandle && v.Meta().Primary {
 			continue
 		}
-		ok, err1 := v.MeetPartialCondition(row)
+		ok, err1 := v.MeetPartialCondition(probeRow)
 		if err1 != nil {
 			return nil, err1
 		}
 		if !ok {
 			continue
 		}
-		colVals, err1 := v.FetchValues(row, nil)
+		colVals, err1 := v.FetchValues(probeRow, nil)
 		if err1 != nil {
 			return nil, err1
 		}
@@ -236,7 +230,6 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 			})
 		}
 	}
-	row = row[:len(row)-extraColumns]
 	result = append(result, toBeCheckedRow{
 		row:        row,
 		handleKey:  handleKey,

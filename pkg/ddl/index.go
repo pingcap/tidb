@@ -2574,9 +2574,12 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, false, errors.Trace(err)
 		}
 
-		// Double check for drop index needed in foreign key.
-		if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
-			return nil, nil, false, errors.Trace(err)
+		// An earlier DROP FOREIGN KEY only takes effect in Phase 2. Check
+		// its supporting index when the drop actually starts, not on cancellation.
+		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
+			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
+				return nil, nil, false, errors.Trace(err)
+			}
 		}
 		indexInfos = append(indexInfos, indexInfo)
 	}

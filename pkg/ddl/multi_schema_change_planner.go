@@ -858,6 +858,9 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		idx.State = baseIdx.State
 		return false
 	})
+	if err := checkInvisibleIndexOnPK(t); err != nil {
+		return err
+	}
 	for _, idx := range p.origTable.Indices {
 		if p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
 			drop := idx.Clone()

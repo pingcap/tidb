@@ -105,14 +105,10 @@ func discardRevertibleSubJobFailure(
 		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
 			if subIdx < len(restored.MultiSchemaInfo.SubJobs) {
 				dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-				if postSubSnapshot.State == model.JobStateCancelled ||
+				// A cancelled sub-job with staged metadata still needs its cancel
+				// handler. Preserve an explicit rollback only if there is work to undo.
+				if (postSubSnapshot.State == model.JobStateCancelled && dstSub.SchemaState == model.StateNone) ||
 					(postSubSnapshot.State == model.JobStateRollingback && dstSub.SchemaState != model.StateNone) {
-					// Keep Rollingback when the failed sub-job already published
-					// non-public metadata in an earlier step (e.g. ActionAddForeignKey
-					// in StateWriteOnly, whose cancel handler rolls forward instead of
-					// dropping the FK). Sub-jobs still at StateNone fall through to
-					// Cancelling so convertJob2RollbackJob can cancel them directly
-					// without publishing a no-op rollback schema version.
 					dstSub.State = postSubSnapshot.State
 				}
 			}
