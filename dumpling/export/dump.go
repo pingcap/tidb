@@ -72,6 +72,7 @@ type Dumper struct {
 	tidbPDClientForGC             pd.Client
 	newCollationEnabled           *bool
 	characterSetResults           string
+	skipStringKeySamples          bool
 	tidbUseKeyspaceGC             bool
 	tidbKeyspaceName              string
 	tidbKeyspaceID                uint32
@@ -325,9 +326,43 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 		}
 	}()
 
-	metaConn, err = createConnWithConsistency(tctx, pool, repeatableRead)
+	// Sample values become SQL literals on the writers. Keep generated SQL in
+	// UTF-8 without changing the result charset of the exported rows.
+	params := conf.SessionParams
+	customCharset := params["character_set_client"] != nil || params["character_set_connection"] != nil ||
+		params["character_set_results"] != nil || params["collation_connection"] != nil
+	sampling := customCharset && conf.SQL == "" && !conf.NoData && conf.ServerInfo.ServerType == version.ServerTypeTiDB &&
+		conf.ServerInfo.ServerVersion != nil && conf.ServerInfo.ServerVersion.Compare(*tableSampleVersion) >= 0
+	var metaCharset, writerCharset string
+	if sampling && conf.Where == "" {
+		metaCharset = "SET NAMES utf8mb4"
+		writerCharset = "SET character_set_client=utf8mb4, character_set_connection=utf8mb4"
+	}
+	openConn := func(ctx context.Context, setup string) (*sql.Conn, error) {
+		c, err := createConnWithConsistency(ctx, pool, repeatableRead)
+		if err != nil || setup == "" {
+			return c, err
+		}
+		if _, err = c.ExecContext(ctx, setup); err != nil {
+			_ = c.Close()
+			return nil, errors.Trace(err)
+		}
+		return c, nil
+	}
+	metaConn, err = openConn(tctx, metaCharset)
 	if err != nil {
 		return nil, err
+	}
+	if sampling && conf.Where != "" {
+		// A user predicate must run with its original charset. Avoid mixing
+		// differently encoded sample literals into that same statement.
+		const query = "SELECT @@character_set_client, @@character_set_results"
+		var client string
+		var results sql.NullString
+		if err = metaConn.QueryRowContext(tctx, query).Scan(&client, &results); err != nil {
+			return nil, errors.Trace(err)
+		}
+		d.skipStringKeySamples = client != results.String && !(parsermysql.IsUTF8Charset(client) && parsermysql.IsUTF8Charset(results.String))
 	}
 	// for consistency lock, we can write snapshot info after all tables are locked.
 	// the binlog pos may changed because there is still possible write between we lock tables and write master status.
@@ -360,14 +395,14 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 
 	atomic.StoreInt64(&d.totalTables, int64(calculateTableCount(conf.Tables)))
 
-	rebuildMetaConn := func(conn *sql.Conn, updateMeta bool) (*sql.Conn, error) {
+	rebuild := func(conn *sql.Conn, updateMeta bool, setup string) (*sql.Conn, error) {
 		_ = conn.Raw(func(any) error {
 			// return an `ErrBadConn` to ensure close the connection, but do not put it back to the pool.
 			// if we choose to use `Close`, it will always put the connection back to the pool.
 			return driver.ErrBadConn
 		})
 
-		newConn, err1 := createConnWithConsistency(tctx, pool, repeatableRead)
+		newConn, err1 := openConn(tctx, setup)
 		if err1 != nil {
 			return conn, errors.Trace(err1)
 		}
@@ -388,13 +423,15 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 		if err1 != nil {
 			return conn, errors.Trace(err1)
 		}
-		return rebuildMetaConn(conn, updateMeta)
+		return rebuild(conn, updateMeta, writerCharset)
 	}
 
-	baseConn = newBaseConn(metaConn, true, rebuildMetaConn)
+	baseConn = newBaseConn(metaConn, true, func(conn *sql.Conn, updateMeta bool) (*sql.Conn, error) {
+		return rebuild(conn, updateMeta, metaCharset)
+	})
 	return &dumpSource{
 		newWriter: func(writerCtx *tcontext.Context, id int64) (*Writer, error) {
-			conn, err := createConnWithConsistency(writerCtx, pool, repeatableRead)
+			conn, err := openConn(writerCtx, writerCharset)
 			if err != nil {
 				return nil, err
 			}
@@ -1370,6 +1407,9 @@ func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, m
 }
 
 func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partitions ...string) ([][]string, error) {
+	if tm, ok := meta.(*tableMeta); d.skipStringKeySamples && ok && len(tm.pkCollations) > 0 && !meta.HasImplicitRowID() {
+		return nil, nil
+	}
 	collators, err := d.samplePrefixCollators(tctx, conn, meta, pkFields)
 	if err != nil {
 		return nil, err

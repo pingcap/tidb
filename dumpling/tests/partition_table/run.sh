@@ -56,12 +56,42 @@ run_sql "create table t_gbk (
   id int not null, primary key (k, id) clustered
 ) partition by hash(id) partitions 3"
 run_sql "insert into t_gbk values ('中',0),('中',3),('文',4),('新',2)"
-set -- --params 'character_set_results=gbk,character_set_connection=gbk,character_set_client=gbk' \
-  --column-filter '{ matcher = ["partition_table_ci.t_gbk"], columns = ["id"] }'
-DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/split" run_dumpling "$@" --rows 1
-DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/sequential" run_dumpling "$@"
-for mode in split sequential; do
-  awk '/^\(/ { sub(/[,;]$/, ""); print }' "$DUMPLING_OUTPUT_DIR/$mode"/partition_table_ci.t_gbk.[0-9]*.sql | sort > "$DUMPLING_OUTPUT_DIR/$mode/actual"
-  printf '%s\n' '(0)' '(2)' '(3)' '(4)' | diff -u - "$DUMPLING_OUTPUT_DIR/$mode/actual"
-done
+check_charset() {
+  client=$1
+  results=$2
+  shift 2
+  out="$DUMPLING_OUTPUT_DIR/$client-$results"
+  mkdir -p "$out"
+  printf '%s\n' "$@" | sort > "$out/expected"
+  set -- --params "character_set_client=$client,character_set_connection=$client,character_set_results=$results"
+  if [ "$client" = "$results" ]; then
+    set -- "$@" --column-filter '{ matcher = ["partition_table_ci.t_gbk"], columns = ["id"] }'
+  fi
+  DUMPLING_OUTPUT_DIR="$out/split" run_dumpling "$@" --rows 1
+  DUMPLING_OUTPUT_DIR="$out/sequential" run_dumpling "$@"
+  set -- "$out/split"/partition_table_ci.t_gbk.[0-9]*.sql
+  [ "$#" -gt 1 ]
+  for mode in split sequential; do
+    awk '/^\(/ { sub(/[,;]$/, ""); print }' "$out/$mode"/partition_table_ci.t_gbk.[0-9]*.sql | sort > "$out/$mode/actual"
+    diff -u "$out/expected" "$out/$mode/actual"
+  done
+}
+check_charset gbk gbk '(0)' '(2)' '(3)' '(4)'
+
+# Reading the sampled bytes in the wrong charset reverses these boundaries.
+run_sql "truncate table t_gbk"
+run_sql "insert into t_gbk values ('山文',0),('川文',1)"
+check_charset gbk utf8mb4 "('山文',0)" "('川文',1)"
+run_sql "truncate table t_gbk"
+run_sql "insert into t_gbk values ('姘存枃',0),('鍖椾含',1)"
+# The GBK result bytes for these keys spell 水文 and 北京 in UTF-8.
+check_charset utf8mb4 gbk "('水文',0)" "('北京',1)"
+
+# User SQL must still see the requested session charsets.
+params='character_set_client=gbk,character_set_connection=gbk,character_set_results=utf8mb4'
+matches="@@character_set_client='gbk' and @@character_set_connection='gbk' and @@character_set_results='utf8mb4'"
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/where" run_dumpling --params "$params" --where "$matches and id=1"
+[ "$(grep -h '^(' "$DUMPLING_OUTPUT_DIR/where"/partition_table_ci.t_gbk.[0-9]*.sql)" = "('鍖椾含',1);" ]
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/sql" run_dumpling --params "$params" --sql "select $matches"
+[ "$(sed -n '2p' "$DUMPLING_OUTPUT_DIR/sql/result.000000000.csv" | tr -d '\r')" = 1 ]
 run_sql "drop database partition_table_ci"
