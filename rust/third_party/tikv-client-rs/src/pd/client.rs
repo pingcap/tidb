@@ -105,6 +105,14 @@ pub trait PdClient: Send + Sync + 'static {
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
     fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send;
 
+    /// The region of `key` if the region cache answers without a load;
+    /// `None` when only [`Self::region_for_key`] can (a miss, or a cached
+    /// region due for a reload). A client without a cache has none.
+    fn cached_region_for_key(&self, key: &Key) -> Option<RegionWithLeader> {
+        let _ = key;
+        None
+    }
+
     /// [`Self::region_for_key`] on the caller's goroutine (client-go
     /// `LocateKey`, a plain call): a cached region answers without a wait.
     fn region_for_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
@@ -1947,6 +1955,10 @@ where
 
     fn region_for_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
         self.region_cache.get_region_by_key_blocking(key)
+    }
+
+    fn cached_region_for_key(&self, key: &Key) -> Option<RegionWithLeader> {
+        self.region_cache.get_cached_region_by_key(key)
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

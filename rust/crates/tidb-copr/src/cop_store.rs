@@ -260,85 +260,20 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
         kv_context: &tidb_kv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
-        self.block_on_client(with_statement_kv_context(kv_context, async {
-            let pd = self.store().pd_client();
-            let codec = match self.store().keyspace() {
-                tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                    tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
-                ),
-                _ => None,
-            };
-            let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
-            let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
-            let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
-            // The physical bounds of the location in use (Go's `loc`).
-            let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
-            for (start, end) in ranges {
-                if current.as_ref().is_some_and(|bounds| {
-                    location_covers_logical_range(bounds, start, end, prefix)
-                }) {
-                    continue;
-                }
-                // Go `CodecPDClient`: TiDB sees logical boundaries, while
-                // the native client's region cache retains physical keys.
-                let (mut next, end) = if let Some(codec) = &codec {
-                    let (start, end) = codec.encode_range(start, end);
-                    (Cow::Owned(start), Cow::Owned(end))
-                } else {
-                    (Cow::Borrowed(start), Cow::Borrowed(end))
-                };
-                loop {
-                    // Go `SplitKeyRangesByLocations`: a key the current
-                    // location contains stays with it, and only a key past it
-                    // is located again. Two locations therefore never overlap,
-                    // however the region cache changed between two lookups (a
-                    // split of the table being read).
-                    if let Some((_, current_end)) = current
-                        .as_ref()
-                        .filter(|(start, end)| location_contains(start, end, &next))
-                    {
-                        if current_end.is_empty()
-                            || (!end.is_empty() && current_end.as_slice() >= end.as_ref())
-                        {
-                            break;
-                        }
-                        next = Cow::Owned(current_end.clone());
-                        continue;
-                    }
-                    let lookup_key = tikv_client::Key::from(next.into_owned());
-                    let mut region = pd.region_for_key(&lookup_key).await?;
-                    let located_from: &[u8] = (&lookup_key).into();
-                    let region_end = region.region.end_key.clone();
-                    // A location refreshed since the previous one was read may
-                    // begin before that one ends; it is used from this key on.
-                    if region.region.start_key.as_slice() < located_from
-                        && current.as_ref().is_some_and(|(_, current_end)| {
-                            region.region.start_key < *current_end
-                        })
-                    {
-                        region.region.start_key.clear();
-                        region.region.start_key.extend_from_slice(located_from);
-                    }
-                    current = Some((region.region.start_key.clone(), region_end.clone()));
-                    if regions.last().is_none_or(|last| last.region.id != region.region.id) {
-                        if let Some(codec)=&codec {
-                            (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
-                            if let Some(buckets)=&mut region.buckets {
-                                let wire=tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
-                                let encoded=buckets.keys.iter().map(|key|wire.encode_region_key(key)).collect::<Vec<_>>();
-                                buckets.keys=codec.decode_bucket_keys(&encoded)?;
-                            }
-                        }
-                        regions.push(region);
-                    }
-                    if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() >= end.as_ref()) {
-                        break;
-                    }
-                    next = Cow::Owned(region_end);
-                }
-            }
-            Ok(regions)
-        }))
+        let bounds: Vec<(&[u8], &[u8])> = ranges.collect();
+        let pd = self.store().pd_client();
+        // Go `SplitKeyRangesByLocations` is a walk of the region cache: a
+        // warm cache answers every location without a wait.
+        if let Some(regions) = locate_bounds(self, &bounds, &mut |key| Ok(pd.cached_region_for_key(key)))? {
+            return Ok(regions);
+        }
+        // A location the cache lacks (or must reload) loads from PD with
+        // the `bo` whose ctx holds `kv_context`: its PD waits are the
+        // statement's.
+        locate_bounds(self, &bounds, &mut |key| {
+            self.block_on_client(with_statement_kv_context(kv_context, pd.region_for_key(key))).map(Some)
+        })
+        .map(|regions| regions.expect("every location loads"))
     }
 
     fn send(
@@ -599,4 +534,92 @@ mod location_tests {
             }
         }
     }
+}
+
+/// [`NativeCopStore::locate`]'s walk over `bounds` with `lookup` locating
+/// each key the current location does not cover; `None` when `lookup` has
+/// no location for one.
+fn locate_bounds<PdC: tikv_client::PdClient>(
+    store: &TikvStore<PdC>,
+    bounds: &[(&[u8], &[u8])],
+    lookup: &mut dyn FnMut(&tikv_client::Key) -> Result<Option<tikv_client::RegionWithLeader>, tikv_client::Error>,
+) -> Result<Option<Vec<tikv_client::RegionWithLeader>>, tikv_client::Error> {
+    let codec = match store.store().keyspace() {
+        tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
+        ),
+        _ => None,
+    };
+    let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
+    let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
+    let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
+    // The physical bounds of the location in use (Go's `loc`).
+    let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
+    for &(start, end) in bounds {
+        if current.as_ref().is_some_and(|bounds| {
+            location_covers_logical_range(bounds, start, end, prefix)
+        }) {
+            continue;
+        }
+        // Go `CodecPDClient`: TiDB sees logical boundaries, while
+        // the native client's region cache retains physical keys.
+        let (mut next, end) = if let Some(codec) = &codec {
+            let (start, end) = codec.encode_range(start, end);
+            (Cow::Owned(start), Cow::Owned(end))
+        } else {
+            (Cow::Borrowed(start), Cow::Borrowed(end))
+        };
+        loop {
+            // Go `SplitKeyRangesByLocations`: a key the current
+            // location contains stays with it, and only a key past it
+            // is located again. Two locations therefore never overlap,
+            // however the region cache changed between two lookups (a
+            // split of the table being read).
+            if let Some((_, current_end)) = current
+                .as_ref()
+                .filter(|(start, end)| location_contains(start, end, &next))
+            {
+                if current_end.is_empty()
+                    || (!end.is_empty() && current_end.as_slice() >= end.as_ref())
+                {
+                    break;
+                }
+                next = Cow::Owned(current_end.clone());
+                continue;
+            }
+            let lookup_key = tikv_client::Key::from(next.into_owned());
+            let Some(mut region) = lookup(&lookup_key)? else {
+                return Ok(None);
+            };
+            let located_from: &[u8] = (&lookup_key).into();
+            let region_end = region.region.end_key.clone();
+            // A location refreshed since the previous one was read may
+            // begin before that one ends; it is used from this key on.
+            if region.region.start_key.as_slice() < located_from
+                && current.as_ref().is_some_and(|(_, current_end)| {
+                    region.region.start_key < *current_end
+                })
+            {
+                region.region.start_key.clear();
+                region.region.start_key.extend_from_slice(located_from);
+            }
+            current = Some((region.region.start_key.clone(), region_end.clone()));
+            if regions.last().is_none_or(|last| last.region.id != region.region.id) {
+                if let Some(codec)=&codec {
+                    (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
+                    if let Some(buckets)=&mut region.buckets {
+                        let wire=tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
+                        let encoded=buckets.keys.iter().map(|key|wire.encode_region_key(key)).collect::<Vec<_>>();
+                        buckets.keys=codec.decode_bucket_keys(&encoded)?;
+                    }
+                }
+                regions.push(region);
+            }
+            if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() >= end.as_ref()) {
+                break;
+            }
+            next = Cow::Owned(region_end);
+        }
+    }
+    Ok(Some(regions))
 }

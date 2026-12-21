@@ -1826,6 +1826,21 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    /// The cached region of `key` when it answers without a load (client-go
+    /// `SplitKeyRangesByLocations` over a warm cache); `None` when a load
+    /// or reload is due.
+    pub fn get_cached_region_by_key(&self, key: &Key) -> Option<RegionWithLeader> {
+        // A peek: a region due for a reload is left flagged, for the
+        // lookup that loads it (`searchCachedRegionByKey` takes the flags).
+        let cache = self.read_regions();
+        let version = cache.key_to_ver_id.range::<Key, _>(..=key).next_back().map(|(_, version)| version)?;
+        let region = cache.ver_id_to_region.get(version)?;
+        (region.region.contains(key)
+            && region.check_ttl(now_epoch_secs())
+            && !region.has_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY))
+            .then(|| region.region.clone())
+    }
+
     /// Source `searchCachedRegionByKey` (`mu.RLock`; the entry's TTL and
     /// sync flags are atomics): the cached region of `key`, or what a load
     /// must reload (`None` when nothing usable is cached).
@@ -4978,6 +4993,30 @@ mod test {
         async fn load_keyspace(&self, _keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
             unimplemented!()
         }
+    }
+
+    /// The cache-only probe answers a warm region and refuses one marked
+    /// for reload without consuming the mark: the lookup after it still
+    /// reloads from PD (client-go's `searchCachedRegionByKey` takes the flag
+    /// only where it reloads).
+    #[tokio::test]
+    async fn cached_probe_leaves_a_reload_mark_for_the_lookup() {
+        let client = Arc::new(MockRetryClient::default());
+        client
+            .get_region_responses
+            .lock()
+            .await
+            .extend([Ok(region_with_leader(42, b"a", b"z")), Ok(region_with_leader(42, b"a", b"z"))]);
+        let cache = RegionCache::new(client.clone());
+        let key: Key = b"b".to_vec().into();
+        let region = cache.get_region_by_key(&key).await.unwrap();
+        assert_eq!(client.get_region_count.load(SeqCst), 1);
+        assert_eq!(cache.get_cached_region_by_key(&key).map(|region| region.id()), Some(42));
+        assert!(cache.mark_region_reload_on_access(&region.ver_id()).await);
+        assert!(cache.get_cached_region_by_key(&key).is_none());
+        assert!(cache.get_cached_region_by_key(&key).is_none(), "the probe keeps the mark");
+        cache.get_region_by_key(&key).await.unwrap();
+        assert_eq!(client.get_region_count.load(SeqCst), 2, "the lookup reloads the marked region");
     }
 
     #[tokio::test]
