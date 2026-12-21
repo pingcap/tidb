@@ -129,29 +129,6 @@ func (b *memKVsAndBuffers) build(ctx context.Context) {
 	b.kvsPerFile = nil
 }
 
-// EngineConfig is the configuration used to create an external engine
-// that reads globally sorted KV files.
-type EngineConfig struct {
-	ExtStore  storeapi.Storage
-	DataFiles []string
-	StatFiles []string
-	StartKey  []byte
-	EndKey    []byte
-	JobKeys   [][]byte
-	SplitKeys [][]byte
-	// TotalFileSize can be an estimated value.
-	TotalFileSize int64
-	// TotalKVCount can be an estimated value.
-	TotalKVCount int64
-	CheckHotspot bool
-	// MemCapacity is the memory capacity for the whole subtask.
-	MemCapacity int64
-	// OnDup is the action when a duplicate key is found during global sort.
-	OnDup engineapi.OnDuplicateKey
-	// this is the prefix of files recording conflicted KVs
-	FilePrefix string
-}
-
 // Engine stored sorted key/value pairs in an external storage.
 type Engine struct {
 	storage           storeapi.Storage
@@ -213,31 +190,41 @@ const (
 	smallBlockSize = units.MiB
 )
 
-// NewExternalEngine creates an (external) engine that reads the globally sorted
-// KV files described by cfg. ts is the commit TS of the ingested data. The
-// caller owns the returned engine and must close it.
+// NewExternalEngine creates an (external) engine.
 func NewExternalEngine(
 	ctx context.Context,
-	cfg *EngineConfig,
+	storage storeapi.Storage,
+	dataFiles []string,
+	statsFiles []string,
+	startKey []byte,
+	endKey []byte,
+	jobKeys [][]byte,
+	splitKeys [][]byte,
 	workerConcurrency int,
 	ts uint64,
+	totalKVSize int64,
+	totalKVCount int64,
+	checkHotspot bool,
+	memCapacity int64,
+	onDup engineapi.OnDuplicateKey,
+	filePrefix string,
 ) *Engine {
-	memLimit := getEngineMemoryLimit(cfg.MemCapacity)
+	memLimit := getEngineMemoryLimit(memCapacity)
 	logutil.Logger(ctx).Info("create external engine",
 		zap.String("memLimitForLoadRange", units.BytesSize(float64(memLimit))),
-		zap.Int("dataFileCount", len(cfg.DataFiles)),
-		zap.Int("jobKeysCount", len(cfg.JobKeys)),
-		zap.Int("splitKeysCount", len(cfg.SplitKeys)),
+		zap.Int("dataFileCount", len(dataFiles)),
+		zap.Int("jobKeysCount", len(jobKeys)),
+		zap.Int("splitKeysCount", len(splitKeys)),
 	)
 	memLimiter := membuf.NewLimiter(memLimit)
 	return &Engine{
-		storage:    cfg.ExtStore,
-		dataFiles:  cfg.DataFiles,
-		statsFiles: cfg.StatFiles,
-		startKey:   cfg.StartKey,
-		endKey:     cfg.EndKey,
-		jobKeys:    cfg.JobKeys,
-		splitKeys:  cfg.SplitKeys,
+		storage:    storage,
+		dataFiles:  dataFiles,
+		statsFiles: statsFiles,
+		startKey:   startKey,
+		endKey:     endKey,
+		jobKeys:    jobKeys,
+		splitKeys:  splitKeys,
 		smallBlockBufPool: membuf.NewPool(
 			membuf.WithBlockNum(0),
 			membuf.WithPoolMemoryLimiter(memLimiter),
@@ -248,17 +235,17 @@ func NewExternalEngine(
 			membuf.WithPoolMemoryLimiter(memLimiter),
 			membuf.WithBlockSize(simplesst.ConcurrentReaderBufferSizePerConc),
 		),
-		checkHotspot:      cfg.CheckHotspot,
+		checkHotspot:      checkHotspot,
 		workerConcurrency: *atomic.NewInt32(int32(workerConcurrency)),
 		readyCh:           make(chan struct{}),
 		ts:                ts,
-		totalKVSize:       cfg.TotalFileSize,
-		totalKVCount:      cfg.TotalKVCount,
+		totalKVSize:       totalKVSize,
+		totalKVCount:      totalKVCount,
 		importedKVSize:    atomic.NewInt64(0),
 		importedKVCount:   atomic.NewInt64(0),
 		memLimit:          memLimit,
-		onDup:             cfg.OnDup,
-		filePrefix:        cfg.FilePrefix,
+		onDup:             onDup,
+		filePrefix:        filePrefix,
 		dataReleaseCh:     make(chan struct{}, 1),
 	}
 }
@@ -336,23 +323,28 @@ func (e *Engine) loadRangeBatchData(
 	readDurHist.Observe(readSecond)
 
 	sortStart := time.Now()
-	sorty.SortMG(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
-		failpoint.InjectCall("duringSortKVs", e)
-		if bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key) < 0 {
+	oldSortyGor := sorty.MaxGor
+	sorty.MaxGor = uint64(e.workerConcurrency.Load() * 2)
+	var dupKey, dupVal atomic.Pointer[[]byte]
+	sorty.Sort(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
+		cmp := bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key)
+		if cmp < 0 { // strict comparator like < or >
 			if r != s {
 				e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
 			}
 			return true
 		}
-		return false
-	}, int(e.workerConcurrency.Load())*2)
-	dupIdx := -1
-	for i := 1; i < len(e.memKVsAndBuffers.kvs); i++ {
-		if bytes.Equal(e.memKVsAndBuffers.kvs[i-1].Key, e.memKVsAndBuffers.kvs[i].Key) {
-			dupIdx = i
-			break
+		if cmp == 0 && i != k {
+			if dupKey.Load() == nil {
+				key := slices.Clone(e.memKVsAndBuffers.kvs[i].Key)
+				dupKey.Store(&key)
+				value := slices.Clone(e.memKVsAndBuffers.kvs[i].Value)
+				dupVal.Store(&value)
+			}
 		}
-	}
+		return false
+	})
+	sorty.MaxGor = oldSortyGor
 	sortDur := time.Since(sortStart)
 	sortSecond := sortDur.Seconds()
 	sortDurHist.Observe(sortSecond)
@@ -361,13 +353,11 @@ func (e *Engine) loadRangeBatchData(
 	// of OnDuplicateKeyError, but to make keep compatible with the old code, we
 	// keep this behavior.
 	// TODO: remove this when we have have fully integrated the OnDuplicateKey.
-	if dupIdx >= 0 {
-		dup := &e.memKVsAndBuffers.kvs[dupIdx]
+	if k, v := dupKey.Load(), dupVal.Load(); k != nil {
 		if e.onDup == engineapi.OnDuplicateKeyIgnore {
-			return errors.Errorf("duplicate key found: %s", hex.EncodeToString(dup.Key))
+			return errors.Errorf("duplicate key found: %s", hex.EncodeToString(*k))
 		} else if e.onDup == engineapi.OnDuplicateKeyError {
-			// The error can outlive the buffers holding the sorted KVs.
-			return common.ErrFoundDuplicateKeys.FastGenByArgs(slices.Clone(dup.Key), slices.Clone(dup.Value))
+			return common.ErrFoundDuplicateKeys.FastGenByArgs(*k, *v)
 		}
 	}
 	readAndSortSecond := time.Since(readStart).Seconds()
@@ -384,7 +374,7 @@ func (e *Engine) loadRangeBatchData(
 		deduplicateDur        time.Duration
 	)
 	deduplicatedKVs = e.memKVsAndBuffers.kvs
-	dupFound := dupIdx >= 0
+	dupFound := dupKey.Load() != nil
 	if dupFound {
 		start := time.Now()
 		if e.onDup == engineapi.OnDuplicateKeyRecord {

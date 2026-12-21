@@ -481,15 +481,6 @@ func (op *DataSource) Hash64(h base.Hasher) {
 			one.Hash64(h)
 		}
 	}
-	if op.TiFlashLMFilterColumnIDs == nil {
-		h.HashByte(base.NilFlag)
-	} else {
-		h.HashByte(base.NotNilFlag)
-		h.HashInt(len(op.TiFlashLMFilterColumnIDs))
-		for _, one := range op.TiFlashLMFilterColumnIDs {
-			h.HashInt64(int64(one))
-		}
-	}
 	if op.AllConds == nil {
 		h.HashByte(base.NilFlag)
 	} else {
@@ -502,7 +493,6 @@ func (op *DataSource) Hash64(h base.Hasher) {
 	h.HashInt64(int64(op.PhysicalTableID))
 	h.HashInt64(int64(op.PreferStoreType))
 	h.HashBool(op.IsForUpdateRead)
-	op.hashFTSQuery(h)
 }
 
 // Equals implements the Hash64Equals interface, only receive *DataSource pointer.
@@ -534,14 +524,6 @@ func (op *DataSource) Equals(other any) bool {
 			return false
 		}
 	}
-	if (op.TiFlashLMFilterColumnIDs == nil && op2.TiFlashLMFilterColumnIDs != nil) || (op.TiFlashLMFilterColumnIDs != nil && op2.TiFlashLMFilterColumnIDs == nil) || len(op.TiFlashLMFilterColumnIDs) != len(op2.TiFlashLMFilterColumnIDs) {
-		return false
-	}
-	for i, one := range op.TiFlashLMFilterColumnIDs {
-		if one != op2.TiFlashLMFilterColumnIDs[i] {
-			return false
-		}
-	}
 	if (op.AllConds == nil && op2.AllConds != nil) || (op.AllConds != nil && op2.AllConds == nil) || len(op.AllConds) != len(op2.AllConds) {
 		return false
 	}
@@ -557,9 +539,6 @@ func (op *DataSource) Equals(other any) bool {
 		return false
 	}
 	if op.IsForUpdateRead != op2.IsForUpdateRead {
-		return false
-	}
-	if !op.equalFTSQuery(op2) {
 		return false
 	}
 	return true

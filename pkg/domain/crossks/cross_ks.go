@@ -40,12 +40,10 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema/validatorapi"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	kvstore "github.com/pingcap/tidb/pkg/store"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -476,8 +474,6 @@ func (*Manager) createSessionManager(
 		return nil, nil, errors.Trace(err)
 	}
 	failpoint.InjectCall("injectETCDCli", &etcdCli, ks)
-	// Service discovery and connection creation are deferred until ID allocation.
-	autoidClient := autoid.NewClientDiscover(etcdCli)
 	ctx, cancel := context.WithCancel(context.Background())
 	var svrInfoSyncer *serverinfo.Syncer
 	serverInfoRegistered := false
@@ -492,7 +488,6 @@ func (*Manager) createSessionManager(
 			if err2 != nil {
 				logutil.BgLogger().Warn("failed to close etcd client", zap.Error(err2))
 			}
-			autoidClient.ResetConn(nil)
 		}
 	}()
 
@@ -531,7 +526,7 @@ func (*Manager) createSessionManager(
 			return coordinator
 		},
 		schemaVerSyncer,
-		autoidClient, nil,
+		nil, nil,
 	)
 	if err = isSyncer.Reload(); err != nil {
 		return nil, nil, errors.Trace(err)
@@ -555,7 +550,6 @@ func (*Manager) createSessionManager(
 		exitCh:            make(chan struct{}),
 		store:             store,
 		etcdCli:           etcdCli,
-		autoidClient:      autoidClient,
 		schemaVerSyncer:   schemaVerSyncer,
 		serverStateSyncer: serverStateSyncer,
 		infoCache:         infoCache,
@@ -567,7 +561,6 @@ func (*Manager) createSessionManager(
 		ddlClient:         ddlClient,
 	}
 
-	mgr.globalVarCache = newGlobalVarCache(ctx, ks, sessPool, etcdCli)
 	return mgr, func() {
 		mgr.startWorkers(minJobIDRefresher)
 		failpoint.InjectCall("afterStartRuntimeWorkers", ks)
@@ -769,13 +762,11 @@ type SessionManager struct {
 	exitCh            chan struct{}
 	store             kv.Storage
 	etcdCli           *clientv3.Client
-	autoidClient      *autoid.ClientDiscover
 	schemaVerSyncer   schemaver.Syncer
 	serverStateSyncer serverstate.Syncer
 	infoCache         *infoschema.InfoCache
 	isSyncer          *issyncer.Syncer
 	sessPool          util.DestroyableSessionPool
-	globalVarCache    *globalVarCache
 	coordinator       *schemaCoordinator
 	isValidator       validatorapi.Validator
 	svrInfoSyncer     *serverinfo.Syncer
@@ -790,12 +781,6 @@ func (m *SessionManager) Store() kv.Storage {
 // InfoCache returns the InfoCache instance used by the session manager.
 func (m *SessionManager) InfoCache() *infoschema.InfoCache {
 	return m.infoCache
-}
-
-// GlobalVarAccessor returns the global variable accessor of the sessions of
-// the runtime.
-func (m *SessionManager) GlobalVarAccessor() variable.GlobalVarAccessor {
-	return m.globalVarCache
 }
 
 // SysSessionPool returns the session pool used by the session manager.
@@ -814,7 +799,6 @@ func (m *SessionManager) Coordinator() sessmgr.InfoSchemaCoordinator {
 
 // startWorkers must run after the runtime is published in Manager.runtimes.
 func (m *SessionManager) startWorkers(minJobIDRefresher *systable.MinJobIDRefresher) {
-	m.wg.RunWithLog(m.globalVarCache.refreshLoop)
 	m.wg.RunWithLog(func() {
 		m.svrInfoSyncer.ServerInfoSyncLoop(m.ctx, m.store, m.exitCh)
 	})
@@ -851,12 +835,9 @@ func (m *SessionManager) close(afterWorkersStopped func()) {
 		m.svrInfoSyncer.RevokeSession()
 	}
 	m.schemaVerSyncer.Close()
-	// Close etcd first, so an auto-ID allocation that looks up the leader fails
-	// instead of holding the client while it is reset, or connecting again.
 	if err := m.etcdCli.Close(); err != nil {
 		logger.Warn("failed to close etcd client", zap.Error(err))
 	}
-	m.autoidClient.ResetConn(nil)
 	// lifecycle of SYSTEM store is managed outside, skip close.
 	needCloseStore := ks != keyspace.System
 	failpoint.InjectCall("skipCloseStore", &needCloseStore)

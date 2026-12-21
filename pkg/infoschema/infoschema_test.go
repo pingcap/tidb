@@ -289,39 +289,6 @@ func TestBasic(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, tb)
 
-	tb, err = is.TableByName(context.Background(), ast.NewCIStr("information_schema"), ast.NewCIStr(infoschema.TableTiDBMLogs))
-	require.NoError(t, err)
-	col := tb.Meta().FindPublicColumnByName("base_table_id")
-	require.NotNil(t, col)
-	require.Equal(t, mysql.TypeLonglong, col.GetType())
-	for _, colName := range []string{
-		"table_catalog", "table_schema", "mlog_id", "mlog_name", "mlog_columns",
-		"base_table_catalog", "base_table_schema", "base_table_id", "base_table_name",
-	} {
-		col = tb.Meta().FindPublicColumnByName(colName)
-		require.NotNil(t, col)
-		require.True(t, mysql.HasNotNullFlag(col.GetFlag()), colName)
-	}
-	for _, colName := range []string{"purge_method", "purge_start", "purge_next"} {
-		col = tb.Meta().FindPublicColumnByName(colName)
-		require.NotNil(t, col)
-		require.False(t, mysql.HasNotNullFlag(col.GetFlag()), colName)
-	}
-	tb, err = is.TableByName(context.Background(), ast.NewCIStr("information_schema"), ast.NewCIStr(infoschema.TableTiDBTableMViewDependencies))
-	require.NoError(t, err)
-	col = tb.Meta().FindPublicColumnByName("mview_id")
-	require.NotNil(t, col)
-	require.Equal(t, mysql.TypeLonglong, col.GetType())
-	for _, colName := range []string{
-		"table_catalog", "table_schema", "table_id", "table_name",
-		"mlog_id", "mlog_name",
-		"mview_catalog", "mview_schema", "mview_id", "mview_name",
-	} {
-		col = tb.Meta().FindPublicColumnByName(colName)
-		require.NotNil(t, col)
-		require.True(t, mysql.HasNotNullFlag(col.GetFlag()), colName)
-	}
-
 	require.NoError(t, err)
 	txn, err = re.Store().Begin()
 	require.NoError(t, err)
@@ -651,9 +618,7 @@ func TestBuildSchemaWithGlobalTemporaryTable(t *testing.T) {
 	require.True(t, ok)
 	schemaCacheSize = vardef.SchemaCacheSize.Load()
 	builder = infoschema.NewBuilder(re, schemaCacheSize, nil, data, schemaCacheSize > 0)
-	maskingPolicies, err := newIS.AllMaskingPolicies(context.Background())
-	require.NoError(t, err)
-	err = builder.InitWithDBInfos([]*model.DBInfo{newDB}, newIS.AllPlacementPolicies(), newIS.AllResourceGroups(), maskingPolicies, newIS.SchemaMetaVersion())
+	err = builder.InitWithDBInfos([]*model.DBInfo{newDB}, newIS.AllPlacementPolicies(), newIS.AllResourceGroups(), newIS.AllMaskingPolicies(), newIS.SchemaMetaVersion())
 	require.NoError(t, err)
 	require.True(t, builder.Build(math.MaxUint64).HasTemporaryTable())
 
@@ -785,9 +750,7 @@ func TestBuildBundle(t *testing.T) {
 	}
 	schemaCacheSize := vardef.SchemaCacheSize.Load()
 	builder := infoschema.NewBuilder(dom, schemaCacheSize, nil, infoschema.NewData(), schemaCacheSize > 0)
-	maskingPolicies, err := is.AllMaskingPolicies(context.Background())
-	require.NoError(t, err)
-	err = builder.InitWithDBInfos([]*model.DBInfo{db}, is.AllPlacementPolicies(), is.AllResourceGroups(), maskingPolicies, is.SchemaMetaVersion())
+	err = builder.InitWithDBInfos([]*model.DBInfo{db}, is.AllPlacementPolicies(), is.AllResourceGroups(), is.AllMaskingPolicies(), is.SchemaMetaVersion())
 	require.NoError(t, err)
 	is2 := builder.Build(math.MaxUint64)
 	assertBundle(is2, tbl1.Meta().ID, tb1Bundle)

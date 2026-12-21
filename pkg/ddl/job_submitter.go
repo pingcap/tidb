@@ -146,12 +146,7 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 		return jobWs, nil
 	}
 	resJobWs := make([]*JobWrapper, 0, len(jobWs))
-	type mergeKey struct {
-		schema              string
-		checkSchemaReadOnly bool
-		defaultWeekFormat   string
-	}
-	mergeableJobWs := make(map[mergeKey][]*JobWrapper, len(jobWs))
+	mergeableJobWs := make(map[string][]*JobWrapper, len(jobWs))
 	for _, jobW := range jobWs {
 		// we don't merge jobs with ID pre-allocated.
 		if jobW.Type != model.ActionCreateTable || jobW.IDAllocated {
@@ -164,14 +159,8 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 			resJobWs = append(resJobWs, jobW)
 			continue
 		}
-		// The merged job keeps the first job's SessionVars, so its captured week
-		// mode must describe every CREATE in the batch.
-		key := mergeKey{
-			schema:              jobW.SchemaName,
-			checkSchemaReadOnly: jobW.CheckSchemaReadOnly,
-			defaultWeekFormat:   jobW.SessionVars[vardef.DefaultWeekFormat],
-		}
-		mergeableJobWs[key] = append(mergeableJobWs[key], jobW)
+		// CreateTables only support tables of same schema now.
+		mergeableJobWs[jobW.Job.SchemaName] = append(mergeableJobWs[jobW.Job.SchemaName], jobW)
 	}
 
 	for schema, jobs := range mergeableJobWs {
@@ -190,7 +179,7 @@ func mergeCreateTableJobs(jobWs []*JobWrapper) ([]*JobWrapper, error) {
 				return nil, err
 			}
 			start += batchSize
-			logutil.DDLLogger().Info("merge create table jobs", zap.String("schema", schema.schema),
+			logutil.DDLLogger().Info("merge create table jobs", zap.String("schema", schema),
 				zap.Int("total", total), zap.Int("batch_size", batchSize))
 			resJobWs = append(resJobWs, newJobW)
 		}

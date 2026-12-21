@@ -59,7 +59,6 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
-	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
@@ -137,58 +136,14 @@ import (
 // }
 
 func skipIfNotStarterForFTS(t *testing.T) {
-	t.Helper()
-	if !kerneltype.IsNextGen() {
-		t.Skip("starter deploy mode is nextgen-only")
+	if !deploymode.IsStarter() {
+		t.Skip("full text search is only supported in starter deployment mode")
 	}
-	previous := deploymode.Get()
-	require.NoError(t, deploymode.Set(deploymode.Starter))
-	t.Cleanup(func() { require.NoError(t, deploymode.Set(previous)) })
-}
-
-func TestSoundex(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-
-	tk.MustQuery("select soundex('Hello'), soundex('Quadratically'), soundex('Tymczak'), soundex('a'), soundex('')").Check(
-		testkit.Rows("H400 Q36324 T520 A000 "))
-	tk.MustQuery("select soundex(null), soundex(12345), soundex('日本語')").Check(testkit.Rows("<nil>  日000"))
-	tk.MustQuery("select soundex(_binary 'Hello'), hex(soundex(_binary 0xE9616263))").Check(testkit.Rows("H400 41313230"))
-	tk.MustQuery("select charset(soundex('a')), charset(soundex(_binary 'a'))").Check(testkit.Rows("utf8mb4 binary"))
-
-	// A Latin-1 argument is read byte by byte and its letters are kept as they are, as MySQL 8.0.46 does.
-	tk.MustQuery("select hex(soundex(_latin1 0xE9616263)), hex(soundex(_latin1 0xC3A9616263)), hex(soundex(_latin1 0x61E9626364))").Check(
-		testkit.Rows("E9313230 C3313230 41313233"))
-	tk.MustExec("create table l (a varchar(10) character set latin1)")
-	tk.MustExec("insert into l values (0xE9616263), (0xC3A9616263), (0x61E9626364), ('abc')")
-	tk.MustQuery("select hex(soundex(a)) from l order by a").Check(testkit.Rows("41313230", "41313233", "C3313230", "E9313230"))
-
-	// MySQL classifies Latin-1 bytes with its own table: 0xD7 and 0xF7 are signs, not letters, and 0x8A and 0x9F are letters.
-	tk.MustQuery("select hex(soundex(_latin1 0xD7616263)), hex(soundex(_latin1 0xF7616263)), hex(soundex(_latin1 0x8A616263)), hex(soundex(_latin1 0x9F616263)), hex(soundex(_latin1 0x80616263))").Check(
-		testkit.Rows("41313230 41313230 8A313230 9F313230 41313230"))
-	tk.MustExec("create table l2 (id int primary key, a varchar(10) character set latin1)")
-	tk.MustExec("insert into l2 values (1, 0xD7616263), (2, 0xF7616263), (3, 0x8A616263), (4, 0x9F616263), (5, 0xD8616263)")
-	tk.MustQuery("select id, hex(soundex(a)) from l2 order by id").Check(
-		testkit.Rows("1 41313230", "2 41313230", "3 8A313230", "4 9F313230", "5 D8313230"))
-
-	// The collation of the result comes from the argument.
-	tk.MustQuery("select collation(soundex(_utf8mb4'abc' collate utf8mb4_unicode_ci)), coercibility(soundex(_utf8mb4'abc' collate utf8mb4_unicode_ci))").Check(
-		testkit.Rows("utf8mb4_unicode_ci 0"))
-	tk.MustQuery("select collation(soundex(_latin1'abc')), charset(soundex(_latin1'abc'))").Check(testkit.Rows("latin1_bin latin1"))
-
-	tk.MustExec("create table t (id int primary key, a varchar(100) character set utf8 collate utf8_unicode_ci)")
-	tk.MustExec("insert into t values (1, 'Test'), (2, 'Text'), (3, 'Other'), (4, null)")
-	tk.MustQuery("select id from t where soundex(a) = soundex('Test') order by id").Check(testkit.Rows("1", "2"))
-	tk.MustQuery("select id, soundex(a) from t order by id").Check(testkit.Rows("1 T230", "2 T230", "3 O360", "4 <nil>"))
-	tk.MustQuery("select collation(soundex(a)), coercibility(soundex(a)) from t limit 1").Check(testkit.Rows("utf8_unicode_ci 2"))
-
-	tk.MustGetErrCode("select soundex()", errno.ErrWrongParamcountToNativeFct)
-	tk.MustGetErrCode("select soundex('a', 'b')", errno.ErrWrongParamcountToNativeFct)
 }
 
 func TestFTSParser(t *testing.T) {
 	skipIfNotStarterForFTS(t)
+
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -233,20 +188,12 @@ func TestFTSParser(t *testing.T) {
 	))
 	tk.MustExec("drop table tx")
 
-	tk.MustExec("create table tx (a TEXT, FULLTEXT (a) WITH PARSER `multilingual`)")
-	tk.MustQuery("show create table tx").Check(testkit.Rows(
-		"tx CREATE TABLE `tx` (\n" +
-			"  `a` text DEFAULT NULL,\n" +
-			"  FULLTEXT INDEX `a`(`a`) WITH PARSER MULTILINGUAL\n" +
-			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-	))
-	tk.MustExec("drop table tx")
-
 	tk.MustContainErrMsg("create table tx (a TEXT, FULLTEXT (a) WITH PARSER abc)", "Unsupported parser 'abc'")
 }
 
 func TestFTSSyntax(t *testing.T) {
 	skipIfNotStarterForFTS(t)
+
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -264,35 +211,30 @@ func TestFTSSyntax(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess"))
 	}()
 
-	tk.MustExec("create table t(title TEXT, body TEXT, FULLTEXT INDEX(title WITH (standard), body WITH (multilingual, exact)))")
+	tk.MustExec("create table t(title TEXT, body TEXT, FULLTEXT INDEX(title))")
 	tbl, _ := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	tbl.Meta().TiFlashReplica = &model.TiFlashReplicaInfo{
 		Count:     1,
 		Available: true,
 	}
 
-	// Parser-less queries use the first parser of each column: STANDARD for title,
-	// MULTILINGUAL for body. Exact equality is the supported filter on EXACT fields.
 	tk.MustQuery("select * from t where fts_match_word('hello', title)")
-	tk.MustQuery("select * from t where fts_match_word('hello', body)")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title, body)")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title WITH PARSER STANDARD, body)")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', body WITH PARSER MULTILINGUAL)")
 	tk.MustQuery("select * from t where fts_match_word('hello', title) AND body = ''")
-
-	tk.MustContainErrMsg("select * from t where fts_match_word('hello', body WITH PARSER EXACT)", "FTS_MATCH_WORD does not support fields using the EXACT parser")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title, body WITH PARSER EXACT)", "FTS_MATCH_WORD does not support fields using the EXACT parser")
-	tk.MustContainErrMsg("select * from t where (fts_match_word('hello', title)) > 0", "matching current TiFlash full-text index path")
+	// tk.MustContainErrMsg("select * from t where (fts_match_word('hello', title)) > 0", "Currently 'FTS_MATCH_WORD()' must be used alone")
+	// tk.MustContainErrMsg("select (fts_match_word('hello', title)) AS score from t where fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' cannot be used in SELECT fields")
 	tk.MustContainErrMsg("select * from t where match() against ('hello')", `You have an error in your SQL syntax`)
+	// Test MATCH...AGAINST with alternative plans - LIKE fallback competes on cost
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans=ON")
 	tk.MustQuery("select * from t where match(title) against ('hello' in boolean mode)")
 	tk.MustExec("set @@tidb_opt_enable_alternative_logical_plans=OFF")
 	tk.MustContainErrMsg("select * from t where fts_match_word(title, body)", `match against a non-constant string`)
 	tk.MustContainErrMsg("select * from t where fts_match_word(45.67, body)", `match against a non-constant string`)
+	tk.MustContainErrMsg("select * from t where fts_match_word('hello', title, body)", `Incorrect parameter count in the call to native function`)
 }
 
 func TestFTSIndexSyntax(t *testing.T) {
 	skipIfNotStarterForFTS(t)
+
 	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -310,65 +252,29 @@ func TestFTSIndexSyntax(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess"))
 	}()
 
-	// Multi-column FULLTEXT indexes are now accepted.
-	tk.MustExec("create table t(title TEXT, body TEXT, FULLTEXT KEY (`title`, `body`))")
-	tk.MustExec("drop table t")
-	// Legacy FULLTEXT definitions on binary string columns must remain
-	// replayable through SHOW CREATE.
-	tk.MustExec("create table t_legacy_blob (b BLOB, FULLTEXT KEY ft_b (b))")
-	tk.MustQuery("show create table t_legacy_blob").Check(testkit.Rows("t_legacy_blob CREATE TABLE `t_legacy_blob` (\n  `b` blob DEFAULT NULL,\n  FULLTEXT INDEX `ft_b`(`b`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustExec("create table t_legacy_blob_replay (b BLOB, FULLTEXT INDEX ft_b (b) WITH PARSER STANDARD)")
-	tk.MustExec("drop table t_legacy_blob, t_legacy_blob_replay")
-	// Expression keys, prefix length and ASC/DESC ordering are no longer part of the FULLTEXT grammar.
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY ((`title`)))", `You have an error in your SQL syntax`)
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title(5)))", `You have an error in your SQL syntax`)
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title DESC))", `You have an error in your SQL syntax`)
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title ASC))", `You have an error in your SQL syntax`)
-	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, c INT, FULLTEXT KEY (c))", `can only be used on a string-like column`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (`title`, `body`))", `FULLTEXT index must specify one column name`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY ((`title`)))", `FULLTEXT index must specify one column name`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title(5)))", `FULLTEXT index does not support prefix length`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, FULLTEXT KEY (title DESC))", `FULLTEXT index does not support DESC order`)
+	tk.MustContainErrMsg("create table t(title TEXT, body TEXT, c INT, FULLTEXT KEY (c))", `only support string type`)
 	tk.MustContainErrMsg("create table t1(title TEXT, body TEXT, FULLTEXT KEY (title) WITH PARSER ngramx)", `Unsupported parser`)
 
 	tk.MustExec("create table t1(title TEXT, body TEXT, FULLTEXT KEY (title))")
 	tk.MustQuery("show create table t1").Check(testkit.Rows("t1 CREATE TABLE `t1` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `title`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustQuery("show index from t1").Check(testkit.Rows("t1 1 title 1 title A 0 <nil> <nil> YES FULLTEXT   YES <nil> NO NO"))
 	tk.MustExec("create table t2(title TEXT, body TEXT, FULLTEXT (title))")
 	tk.MustQuery("show create table t2").Check(testkit.Rows("t2 CREATE TABLE `t2` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `title`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 	tk.MustExec("create table t3(title TEXT, body TEXT, FULLTEXT KEY `idx` (title))")
 	tk.MustQuery("show create table t3").Check(testkit.Rows("t3 CREATE TABLE `t3` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 	tk.MustExec("create table t4(title TEXT, body TEXT, FULLTEXT KEY `idx` (`title`))")
 	tk.MustQuery("show create table t4").Check(testkit.Rows("t4 CREATE TABLE `t4` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustExec("create table t5(title TEXT, body TEXT, FULLTEXT KEY `idx` (title, body) WITH PARSER multilingual)")
-	tk.MustQuery("show create table t5").Check(testkit.Rows("t5 CREATE TABLE `t5` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`,`body`) WITH PARSER MULTILINGUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustExec("create table t6(title TEXT, body TEXT, FULLTEXT KEY `idx` (title WITH (multilingual, ngram(min_gram=3, max_gram=4)), body WITH (exact, path_hierarchy(delimiter='/'))))")
-	tk.MustQuery("show create table t6").Check(testkit.Rows("t6 CREATE TABLE `t6` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title` WITH (MULTILINGUAL, NGRAM(MIN_GRAM = 3, MAX_GRAM = 4, GRANULARITY = 'word')),`body` WITH (EXACT, PATH_HIERARCHY(DELIMITER = '/')))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	t6, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t6"))
-	require.NoError(t, err)
-	ftsInfo := t6.Meta().Indices[0].FullTextInfo
-	require.Empty(t, ftsInfo.ParserType)
-	require.Len(t, ftsInfo.IndexFields, 4)
-	require.Equal(t, ast.FullTextParserTypeMultilingualV1, ftsInfo.IndexFields[0].IndexFieldOption.AnalyzerType)
-	require.Equal(t, ast.FullTextParserTypeNgramV1, ftsInfo.IndexFields[1].IndexFieldOption.AnalyzerType)
-	require.Equal(t, ast.FullTextParserTypeExactV1, ftsInfo.IndexFields[2].IndexFieldOption.AnalyzerType)
-	require.Equal(t, ast.FullTextParserTypePathHierarchyV1, ftsInfo.IndexFields[3].IndexFieldOption.AnalyzerType)
-	tk.MustExec("create table t7(title TEXT, body TEXT, FULLTEXT KEY `idx` (title) WITH PARSER ngram (MIN_GRAM = 2, MAX_GRAM = 2, LOWER_CASE = false))")
-	tk.MustQuery("show create table t7").Check(testkit.Rows("t7 CREATE TABLE `t7` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`) WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 2, GRANULARITY = 'word', LOWER_CASE = FALSE)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-
-	tk.MustExec("drop table t1, t2, t3, t4, t5, t6, t7")
-
-	tk.MustExec("create table t5(title TEXT, body TEXT, FULLTEXT KEY `idx` (title))")
+	tk.MustExec("create table t5(title TEXT, body TEXT, FULLTEXT KEY `idx` (title ASC))")
 	tk.MustQuery("show create table t5").Check(testkit.Rows("t5 CREATE TABLE `t5` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustExec("create table t6(title TEXT, body TEXT, FULLTEXT KEY `idx` (title) WITH PARSER standard)")
+	tk.MustExec("create table t6(title TEXT, body TEXT, FULLTEXT KEY `idx` (title ASC) WITH PARSER standard)")
 	tk.MustQuery("show create table t6").Check(testkit.Rows("t6 CREATE TABLE `t6` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`title`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 
-	// PATH_HIERARCHY delimiters must be escaped according to the session SQL mode.
-	tk.MustExec("set session sql_mode = 'NO_BACKSLASH_ESCAPES'")
-	tk.MustExec("create table t7(p TEXT, FULLTEXT KEY idx (p WITH (PATH_HIERARCHY(DELIMITER='a\\b'))))")
-	tk.MustQuery("show create table t7").Check(testkit.Rows("t7 CREATE TABLE `t7` (\n  `p` text DEFAULT NULL,\n  FULLTEXT INDEX `idx`(`p` WITH (PATH_HIERARCHY(DELIMITER = 'a\\b')))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-	tk.MustExec("set session sql_mode = default")
-	tk.MustExec("drop table t7")
-
-	tk.MustExec("drop table t5, t6")
+	tk.MustExec("drop table t1, t2, t3, t4, t5, t6")
 	tk.MustExec("create table t1(title TEXT, body TEXT)")
-	tk.MustContainErrMsg("alter table t1 add FULLTEXT INDEX (body)", "columnar replica must exist to create vector index, columnar index or fulltext index")
+	tk.MustContainErrMsg("alter table t1 add FULLTEXT INDEX (body)", "columnar replica must exist to create")
 	tk.MustExec("alter table t1 set tiflash replica 1")
 	tk.MustExec("alter table t1 add FULLTEXT INDEX (body)")
 	tk.MustQuery("show create table t1").Check(testkit.Rows("t1 CREATE TABLE `t1` (\n  `title` text DEFAULT NULL,\n  `body` text DEFAULT NULL,\n  FULLTEXT INDEX `body`(`body`) WITH PARSER STANDARD\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
@@ -1666,62 +1572,14 @@ func TestGetLock(t *testing.T) {
 
 	// Test someone else has the lock with short timeout.
 	tk2 := testkit.NewTestKit(t, store)
-	dom := domain.GetDomain(tk.Session())
-	// Keep an unrelated checkout registered so the test cannot rely on a global count.
-	backgroundSession, err := dom.SysSessionPool().Get()
-	require.NoError(t, err)
-	defer dom.SysSessionPool().Put(backgroundSession)
-	sessionManager := dom.InfoSyncer().GetSessionManager()
-	type lockSession struct {
-		session  any
-		returned bool
-	}
-	var mu sync.Mutex
-	var sessions []*lockSession
-	active := make(map[any]*lockSession)
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/session/afterGetAdvisoryLockSession", func(owner, internal any) {
-		if owner != tk.Session() && owner != tk2.Session() {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		tracked := &lockSession{session: internal}
-		sessions = append(sessions, tracked)
-		active[internal] = tracked
-	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/testkit/afterDeleteInternalSession", func(internal any) {
-		mu.Lock()
-		defer mu.Unlock()
-		if tracked := active[internal]; tracked != nil {
-			tracked.returned = true
-			delete(active, internal)
-		}
-	})
-	checkSessions := func(returned ...bool) {
-		t.Helper()
-		mu.Lock()
-		defer mu.Unlock()
-		require.Len(t, sessions, len(returned))
-		for i, expected := range returned {
-			require.Equal(t, expected, sessions[i].returned, "advisory lock attempt %d", i+1)
-			if !expected {
-				require.True(t, sessionManager.ContainsInternalSession(sessions[i].session))
-			}
-		}
-	}
 	tk2.MustQuery("SELECT get_lock('mygloballock', 1)").Check(testkit.Rows("1"))
-	checkSessions(false)
-	tk.MustQuery("SELECT get_lock('mygloballock', 1)").Check(testkit.Rows("0")) // someone else has the lock
-	checkSessions(false, true)
+	tk.MustQuery("SELECT get_lock('mygloballock', 1)").Check(testkit.Rows("0"))  // someone else has the lock
 	tk.MustQuery("SELECT release_lock('mygloballock')").Check(testkit.Rows("0")) // never had the lock
 	// try again
-	tk.MustQuery("SELECT get_lock('mygloballock', 0)").Check(testkit.Rows("0")) // someone else has the lock
-	checkSessions(false, true, true)
+	tk.MustQuery("SELECT get_lock('mygloballock', 0)").Check(testkit.Rows("0"))  // someone else has the lock
 	tk.MustQuery("SELECT release_lock('mygloballock')").Check(testkit.Rows("0")) // never had the lock
 	// release it
 	tk2.MustQuery("SELECT release_lock('mygloballock')").Check(testkit.Rows("1")) // works
-	// The deletion event is recorded before the session becomes available for reuse.
-	checkSessions(true, true, true)
 
 	// Confirm all locks are released
 	tk2.MustQuery("SELECT release_all_locks()").Check(testkit.Rows("0"))
@@ -4642,50 +4500,6 @@ func TestIssue57608(t *testing.T) {
 	}
 }
 
-func TestMaterializedScheduleRuntimeEvalUsesScheduleSQLMode(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	evalTK := testkit.NewTestKit(t, store)
-
-	allowInvalidDatesMode, err := mysql.GetSQLMode("ALLOW_INVALID_DATES")
-	require.NoError(t, err)
-	strictMode, err := mysql.GetSQLMode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO")
-	require.NoError(t, err)
-
-	nextExpr := "CAST('2026-02-31' AS DATE)"
-	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnMViewMaintenance)
-	evalTK.MustExec("set @@session.sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'")
-	nextAt, shouldUpdate, err := expression.DeriveMaterializedScheduleNextTime(
-		ctx,
-		evalTK.Session(),
-		nextExpr,
-		allowInvalidDatesMode,
-	)
-	require.NoError(t, err)
-	require.True(t, shouldUpdate)
-	require.NotNil(t, nextAt)
-
-	evalTK.MustExec("set @@session.sql_mode='ALLOW_INVALID_DATES'")
-	_, _, err = expression.DeriveMaterializedScheduleNextTime(
-		ctx,
-		evalTK.Session(),
-		"'2026-02-31 00:00:00'",
-		strictMode,
-	)
-	require.ErrorContains(t, err, "expected DATE/DATETIME/TIMESTAMP")
-
-	dateExpr := "CAST('2026-02-28' AS DATE)"
-	nextAt, shouldUpdate, err = expression.DeriveMaterializedScheduleNextTime(
-		ctx,
-		evalTK.Session(),
-		dateExpr,
-		strictMode,
-	)
-	require.NoError(t, err)
-	require.True(t, shouldUpdate)
-	require.NotNil(t, nextAt)
-	require.Equal(t, mysql.TypeDate, nextAt.Type())
-}
-
 // This is a testcase for issue #57608, which is to ensure that the return type
 // of expression is deep copied correctly when it needs to be modified.
 func TestDeepCopyRetType(t *testing.T) {
@@ -4974,97 +4788,4 @@ func enableNonStarterDeployModeForEmbeddingTest(t *testing.T) {
 	t.Cleanup(func() {
 		require.NoError(t, deploymode.Set(originalMode))
 	})
-}
-
-func TestFTSUnsupportedCases(t *testing.T) {
-	skipIfNotStarterForFTS(t)
-	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-
-	tiflash := infosync.NewMockTiFlash()
-	infosync.SetMockTiFlash(tiflash)
-	defer func() {
-		tiflash.Lock()
-		tiflash.StatusServer.Close()
-		tiflash.Unlock()
-	}()
-
-	failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", `return(1)`)
-	defer func() {
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess"))
-	}()
-
-	tk.MustExec("create table t(title TEXT, body TEXT)")
-	tk.MustExec("insert into t values ('title 1', 'hello world'), ('title 2', 'hello TiDB')")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "matching current TiFlash full-text index path")
-	tk.MustExec("drop table t")
-
-	tk.MustExec(`create table t(
-		id INT, title TEXT, body TEXT,
-		FULLTEXT KEY (title)
-	)`)
-	tbl, _ := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
-	tbl.Meta().TiFlashReplica = &model.TiFlashReplicaInfo{
-		Count:     1,
-		Available: true,
-	}
-
-	tk.MustContainErrMsg("explain select fts_match_word('hello', title) from t", "'FTS_MATCH_WORD()' in SELECT requires a matching 'FTS_MATCH_WORD()' in WHERE")
-	tk.MustQuery("explain select fts_match_word('hello', title) from t where fts_match_word('hello', title)")
-	tk.MustQuery("explain select fts_match_word('hello', title), fts_match_word('hello', title) from t where fts_match_word('hello', title)")
-	tk.MustContainErrMsg("explain select fts_match_word('hello', title)*2 from t where fts_match_word('hello', title)", "'FTS_MATCH_WORD()' in SELECT must not be wrapped in expressions")
-	tk.MustContainErrMsg("explain select fts_match_word('hello world', title) from t where fts_match_word('hello', title)", "'FTS_MATCH_WORD()' in SELECT must match the one in WHERE")
-
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title)")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title) AND id > 10")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body)", "full-text search index title does not cover column test.t.body")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body) OR id > 10", "full-text search index title does not cover column test.t.body")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) OR id > 10", "matching current TiFlash full-text index path")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) > 0", "matching current TiFlash full-text index path")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)", "Currently 'FTS_MATCH_WORD()' must be used alone")
-
-	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title) limit 10", "It must be used with a WHERE clause and must be used alone")
-	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")
-	tk.MustContainErrMsg("explain select * from t order by 1, fts_match_word('hello', title) limit 5", "FTS_MATCH_WORD() must be used as the first item in ORDER BY")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title) order by fts_match_word('hello', title) limit 10")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) order by fts_match_word('hello world', title) limit 10", "'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE")
-
-	tk.MustExec("set @@tidb_isolation_read_engines='tidb,tiflash'")
-	tk.MustQuery("explain select * from t where fts_match_word('hello', title)")
-
-	tk.MustExec("set @@tidb_isolation_read_engines='tidb,tikv'")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "requires TiFlash in tidb_isolation_read_engines")
-
-	tk.MustExec("alter table t set tiflash replica 0")
-	tk.MustExec("set @@tidb_isolation_read_engines='tidb,tikv'")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "requires an available TiFlash replica")
-	tk.MustExec("set @@tidb_isolation_read_engines='tidb,tikv,tiflash'")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title)", "requires an available TiFlash replica")
-}
-
-func TestGetLockIsNotRunWhilePlanning(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	other := testkit.NewTestKit(t, store)
-	free := func(name string) string {
-		return fmt.Sprint(other.MustQuery("select is_free_lock(?)", name).Rows()[0][0])
-	}
-	// A lock function with constant arguments must not be folded: preparing the
-	// statement would take the lock, and executing it would take it again.
-	tk.MustExec("prepare st from 'select get_lock(''plan_lock'', 0)'")
-	require.Equal(t, "1", free("plan_lock"))
-	tk.MustQuery("execute st").Check(testkit.Rows("1"))
-	require.Equal(t, "0", free("plan_lock"))
-	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("1"))
-	require.Equal(t, "1", free("plan_lock"))
-
-	tk.MustQuery("execute st").Check(testkit.Rows("1"))
-	tk.MustExec("prepare rel from 'select release_lock(''plan_lock'')'")
-	require.Equal(t, "0", free("plan_lock"))
-	tk.MustQuery("execute rel").Check(testkit.Rows("1"))
-	require.Equal(t, "1", free("plan_lock"))
-	// Nothing is left to release.
-	tk.MustQuery("select release_lock('plan_lock')").Check(testkit.Rows("0"))
 }

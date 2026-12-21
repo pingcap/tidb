@@ -659,15 +659,11 @@ var functionSetForReturnTypeNotNullOnNotNull = set.StringSet{
 // any set there.
 var funcs = map[string]functionClass{
 	// common functions
-	ast.Coalesce:    &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
-	ast.IsNull:      &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
-	ast.Greatest:    &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
-	ast.Least:       &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
-	ast.Interval:    &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
-	ast.MaskFull:    &maskFullFunctionClass{baseFunctionClass{ast.MaskFull, 1, 1}},
-	ast.MaskPartial: &maskPartialFunctionClass{baseFunctionClass{ast.MaskPartial, 4, 4}},
-	ast.MaskNull:    &maskNullFunctionClass{baseFunctionClass{ast.MaskNull, 1, 1}},
-	ast.MaskDate:    &maskDateFunctionClass{baseFunctionClass{ast.MaskDate, 2, 2}},
+	ast.Coalesce: &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
+	ast.IsNull:   &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
+	ast.Greatest: &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
+	ast.Least:    &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
+	ast.Interval: &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
 
 	// math functions
 	ast.Abs:      &absFunctionClass{baseFunctionClass{ast.Abs, 1, 1}},
@@ -807,7 +803,6 @@ var funcs = map[string]functionClass{
 	ast.Repeat:          &repeatFunctionClass{baseFunctionClass{ast.Repeat, 2, 2}},
 	ast.Replace:         &replaceFunctionClass{baseFunctionClass{ast.Replace, 3, 3}},
 	ast.Reverse:         &reverseFunctionClass{baseFunctionClass{ast.Reverse, 1, 1}},
-	ast.Soundex:         &soundexFunctionClass{baseFunctionClass{ast.Soundex, 1, 1}},
 	ast.Right:           &rightFunctionClass{baseFunctionClass{ast.Right, 2, 2}},
 	ast.RTrim:           &rTrimFunctionClass{baseFunctionClass{ast.RTrim, 1, 1}},
 	ast.Rpad:            &rpadFunctionClass{baseFunctionClass{ast.Rpad, 3, 3}},
@@ -845,9 +840,6 @@ var funcs = map[string]functionClass{
 	ast.RowCount:     &rowCountFunctionClass{baseFunctionClass{ast.RowCount, 0, 0}},
 	ast.SessionUser:  &userFunctionClass{baseFunctionClass{ast.SessionUser, 0, 0}},
 	ast.SystemUser:   &userFunctionClass{baseFunctionClass{ast.SystemUser, 0, 0}},
-
-	// See https://dev.mysql.com/doc/refman/8.4/en/information-functions.html#function_version-with-update
-	ast.VersionWithUpdate: &versionWithUpdateFunctionClass{baseFunctionClass{ast.VersionWithUpdate, 0, 0}},
 
 	// See https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html
 	ast.FormatBytes:    &formatBytesFunctionClass{baseFunctionClass{ast.FormatBytes, 1, 1}},
@@ -990,7 +982,7 @@ var funcs = map[string]functionClass{
 	ast.EmbedText:               &embedTextFunctionClass{baseFunctionClass{ast.EmbedText, 2, 3}},
 
 	// fts functions
-	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, -1}},
+	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, 2}},
 	ast.FTSMysqlMatchAgainst: &ftsMysqlMatchAgainstFunctionClass{baseFunctionClass{ast.FTSMysqlMatchAgainst, 2, -1}},
 
 	// TiDB internal function.

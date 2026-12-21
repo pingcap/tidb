@@ -68,11 +68,6 @@ func NewBinaryLiteralFromUint(value uint64, byteSize int) BinaryLiteral {
 	return buf
 }
 
-// EncodeBitValue encodes an integer as a binary literal sized to the declared BIT width.
-func EncodeBitValue(value uint64, bitWidth int) BinaryLiteral {
-	return NewBinaryLiteralFromUint(value, (bitWidth+7)>>3)
-}
-
 // String implements fmt.Stringer interface.
 func (b BinaryLiteral) String() string {
 	if len(b) == 0 {

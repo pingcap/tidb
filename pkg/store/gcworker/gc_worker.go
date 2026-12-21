@@ -539,36 +539,19 @@ func (w *GCWorker) checkPrepare(ctx context.Context) (bool, uint64, error) {
 	if err != nil || !ok {
 		return false, 0, errors.Trace(err)
 	}
-	advanced, safePoint, err := w.calcNewTxnSafePoint(ctx, now)
-	if err != nil {
-		return false, 0, errors.Trace(err)
-	}
-	if !advanced {
-		if safePoint == 0 {
-			return false, 0, nil
-		}
-		hasPending, err := w.hasPendingDeleteRanges(ctx, safePoint)
-		if err != nil {
-			return false, 0, errors.Trace(err)
-		}
-		if !hasPending {
-			return false, 0, nil
-		}
-		logutil.Logger(ctx).Info("retrying pending delete ranges under stalled txn safe point",
-			zap.String("category", "gc worker"),
-			zap.String("uuid", w.uuid),
-			zap.Uint64("txnSafePoint", safePoint))
-	}
-	safePointTime := oracle.GetTimeFromTS(safePoint)
-	err = w.saveTimeIfNewer(ctx, gcSafePointKey, safePointTime)
-	if err != nil {
+	newSafePoint, newSafePointValue, err := w.calcNewTxnSafePoint(ctx, now)
+	if err != nil || newSafePoint == nil {
 		return false, 0, errors.Trace(err)
 	}
 	err = w.saveTime(gcLastRunTimeKey, now)
 	if err != nil {
 		return false, 0, errors.Trace(err)
 	}
-	return true, safePoint, nil
+	err = w.saveTime(gcSafePointKey, *newSafePoint)
+	if err != nil {
+		return false, 0, errors.Trace(err)
+	}
+	return true, newSafePointValue, nil
 }
 
 func (w *GCWorker) getOracleTime() (time.Time, error) {
@@ -689,55 +672,56 @@ func (w *GCWorker) validateGCLifeTime(lifeTime time.Duration) (time.Duration, er
 	return gcMinLifeTime, err
 }
 
-func (w *GCWorker) calcNewTxnSafePoint(ctx context.Context, now time.Time) (advanced bool, safePoint uint64, err error) {
+func (w *GCWorker) calcNewTxnSafePoint(ctx context.Context, now time.Time) (*time.Time, uint64, error) {
 	lifeTime, err := w.loadDurationWithDefault(gcLifeTimeKey, gcDefaultLifeTime)
 	if err != nil {
-		return false, 0, errors.Trace(err)
+		return nil, 0, errors.Trace(err)
 	}
 	*lifeTime, err = w.validateGCLifeTime(*lifeTime)
 	if err != nil {
-		return false, 0, err
+		return nil, 0, err
 	}
 	metrics.GCConfigGauge.WithLabelValues(gcLifeTimeKey).Set(lifeTime.Seconds())
 
 	// The target value we try to advance the txn safe point.
 	target := oracle.GoTimeToTS(now.Add(-*lifeTime))
 
-	newTxnSafePoint, oldTxnSafePoint, err := w.advanceTxnSafePoint(ctx, target)
+	newTxnSafePoint, err := w.advanceTxnSafePoint(ctx, target)
 	if err != nil {
 		// Temporary solution. This code should be refactored when errors returned by PD client can be typed.
 		if strings.Contains(err.Error(), "PD:gc:ErrDecreasingTxnSafePoint") {
-			logutil.BgLogger().Info("txn safe point target is smaller than current value", zap.Error(err))
-			persistedSP, spErr := w.currentPersistedTxnSafePoint(ctx)
-			if spErr != nil {
-				return false, 0, errors.Trace(spErr)
-			}
-			return false, persistedSP, nil
+			logutil.BgLogger().Info("set gc worker service safe point is causing decreasing, the GC will be skipped", zap.Error(err))
+			return nil, 0, nil
 		}
-		return false, 0, errors.Trace(err)
+		return nil, 0, errors.Trace(err)
 	}
 	if newTxnSafePoint == 0 {
-		return false, oldTxnSafePoint, nil
+		return nil, 0, nil
 	}
 
-	return true, newTxnSafePoint, nil
+	// safe point is recorded in time.Time format which strips the logical part of the timestamp.
+	// To prevent the GC worker from keeping working due to the loss of logical part when the
+	// safe point isn't changed, we should compare them in time.Time format.
+	txnSafePointTime := oracle.GetTimeFromTS(newTxnSafePoint)
+	// We should never decrease safePoint.
+	return &txnSafePointTime, newTxnSafePoint, nil
 }
 
-func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newTxnSafePoint, oldTxnSafePoint uint64, err error) {
+func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newTxnSafePoint uint64, err error) {
 	result, err := w.pdGCControllerClient.AdvanceTxnSafePoint(ctx, target)
 	if err != nil {
-		return 0, 0, errors.Trace(err)
+		return 0, errors.Trace(err)
 	}
 
 	if result.NewTxnSafePoint <= result.OldTxnSafePoint {
-		logutil.BgLogger().Info("txn safe point not advanced. this may be caused by GC being blocked, or user enlarged GC life time.",
+		logutil.BgLogger().Info("txn safe point not advanced, GC will be skipped. this may be caused by GC being blocked, or user enlarged GC life time.",
 			zap.String("category", "gc worker"),
 			zap.String("uuid", w.uuid),
 			zap.Uint64("target", target),
 			zap.Uint64("oldTxnSafePoint", result.OldTxnSafePoint),
 			zap.Uint64("newTxnSafePoint", result.NewTxnSafePoint),
 			zap.String("blockerDesc", result.BlockerDescription))
-		return 0, result.OldTxnSafePoint, nil
+		return 0, nil
 	} else if result.NewTxnSafePoint != target {
 		logutil.BgLogger().Info("txn safe point not advanced to the expected value",
 			zap.String("category", "gc worker"),
@@ -748,7 +732,7 @@ func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newT
 			zap.String("blockerDesc", result.BlockerDescription))
 	}
 
-	return result.NewTxnSafePoint, result.OldTxnSafePoint, nil
+	return result.NewTxnSafePoint, nil
 }
 
 // setGCWorkerServiceSafePoint sets the given safePoint as TiDB's service safePoint to PD, and returns the current minimal
@@ -1601,90 +1585,6 @@ func (w *GCWorker) saveTime(key string, t time.Time) error {
 	return errors.Trace(err)
 }
 
-// saveTimeIfNewer atomically persists t under key in mysql.tidb only if no
-// valid timestamp is stored yet or the stored timestamp is strictly earlier than t.
-func (w *GCWorker) saveTimeIfNewer(ctx context.Context, key string, t time.Time) error {
-	t = t.Truncate(time.Millisecond)
-	value := t.Format(tikvutil.GCTimeFormat)
-	se := createSession(w.store)
-	defer se.Close()
-	execCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnGC)
-
-	const maxAttempts = 5
-	for attempt := range maxAttempts {
-		if _, err := se.ExecuteInternal(execCtx, "BEGIN PESSIMISTIC"); err != nil {
-			return errors.Trace(err)
-		}
-		rs, err := se.ExecuteInternal(execCtx, `SELECT HIGH_PRIORITY (variable_value) FROM mysql.tidb WHERE variable_name=%? FOR UPDATE`, key)
-		if err != nil {
-			if rs != nil {
-				terror.Call(rs.Close)
-			}
-			se.RollbackTxn(execCtx)
-			if kv.IsTxnRetryableError(err) && attempt+1 < maxAttempts {
-				continue
-			}
-			return errors.Trace(err)
-		}
-		req := rs.NewChunk(nil)
-		err = rs.Next(execCtx, req)
-		terror.Call(rs.Close)
-		if err != nil {
-			se.RollbackTxn(execCtx)
-			if kv.IsTxnRetryableError(err) && attempt+1 < maxAttempts {
-				continue
-			}
-			return errors.Trace(err)
-		}
-
-		if req.NumRows() == 0 {
-			// Use plain INSERT instead of ON DUPLICATE KEY UPDATE so a concurrent
-			// writer inserting a newer timestamp causes ErrKeyExists rather than
-			// being overwritten; the next attempt then locks and compares the row.
-			_, err = se.ExecuteInternal(execCtx, `INSERT HIGH_PRIORITY INTO mysql.tidb VALUES (%?, %?, %?)`,
-				key, value, gcVariableComments[key])
-		} else {
-			if !req.GetRow(0).IsNull(0) {
-				curStr := req.GetRow(0).GetString(0)
-				if curStr != "" {
-					curTime, parseErr := tikvutil.CompatibleParseGCTime(curStr)
-					if parseErr != nil {
-						logutil.Logger(execCtx).Warn("overwrite unparsable gc time",
-							zap.String("category", "gc worker"),
-							zap.String("key", key),
-							zap.String("value", curStr),
-							zap.Error(parseErr))
-					} else if !curTime.Before(t) {
-						se.RollbackTxn(execCtx)
-						return nil
-					}
-				}
-			}
-			_, err = se.ExecuteInternal(execCtx, `UPDATE HIGH_PRIORITY mysql.tidb SET variable_value = %?, comment = %? WHERE variable_name = %?`,
-				value, gcVariableComments[key], key)
-		}
-		if err != nil {
-			se.RollbackTxn(execCtx)
-			if (kv.ErrKeyExists.Equal(err) || kv.IsTxnRetryableError(err)) && attempt+1 < maxAttempts {
-				continue
-			}
-			return errors.Trace(err)
-		}
-		if err = se.CommitTxn(execCtx); err != nil {
-			se.RollbackTxn(execCtx)
-			if (kv.ErrKeyExists.Equal(err) || kv.IsTxnRetryableError(err)) && attempt+1 < maxAttempts {
-				continue
-			}
-			return errors.Trace(err)
-		}
-		logutil.BgLogger().Debug("save kv if newer", zap.String("category", "gc worker"),
-			zap.String("key", key),
-			zap.String("value", value))
-		return nil
-	}
-	return errors.Errorf("failed to atomically advance %s after %d attempts", key, maxAttempts)
-}
-
 func (w *GCWorker) loadTime(key string) (*time.Time, error) {
 	str, err := w.loadValueFromSysTable(key)
 	if err != nil {
@@ -1788,95 +1688,15 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 	// Get the job from the job history
 	var historyJob *model.Job
 	failpoint.Inject("mockHistoryJobForGC", func(v failpoint.Value) {
-		var mockJ *model.Job
-		switch x := v.(type) {
-		case int:
-			mockJ = &model.Job{
-				Version: model.GetJobVerInUse(),
-				ID:      dr.JobID,
-				Type:    model.ActionDropTable,
-				TableID: int64(x),
-			}
-			mockJ.FillFinishedArgs(&model.DropTableArgs{OldPartitionIDs: []int64{int64(x)}})
-		case string:
-			if strings.HasPrefix(x, "create-mv-rollback:") {
-				val := strings.TrimPrefix(x, "create-mv-rollback:")
-				tableID, convErr := strconv.ParseInt(val, 10, 64)
-				if convErr != nil {
-					return
-				}
-				mockJ = &model.Job{
-					Version: model.GetJobVerInUse(),
-					ID:      dr.JobID,
-					Type:    model.ActionCreateMaterializedView,
-					State:   model.JobStateRollbackDone,
-					TableID: tableID,
-				}
-			} else if strings.HasPrefix(x, "drop-mview:") || strings.HasPrefix(x, "drop-mlog:") {
-				prefix := "drop-mview:"
-				jobType := model.ActionDropMaterializedView
-				if strings.HasPrefix(x, "drop-mlog:") {
-					prefix = "drop-mlog:"
-					jobType = model.ActionDropMaterializedViewLog
-				}
-				tableID, convErr := strconv.ParseInt(strings.TrimPrefix(x, prefix), 10, 64)
-				if convErr != nil {
-					return
-				}
-				mockJ = &model.Job{
-					Version: model.GetJobVerInUse(),
-					ID:      dr.JobID,
-					Type:    jobType,
-					TableID: tableID,
-				}
-				mockJ.FillFinishedArgs(&model.DropTableArgs{})
-			} else if strings.HasPrefix(x, "mview-cutover:") {
-				values := strings.Split(strings.TrimPrefix(x, "mview-cutover:"), ":")
-				if len(values) < 2 || len(values) > 4 {
-					return
-				}
-				oldMViewID, oldErr := strconv.ParseInt(values[0], 10, 64)
-				shadowTableID, shadowErr := strconv.ParseInt(values[1], 10, 64)
-				if oldErr != nil || shadowErr != nil {
-					return
-				}
-				var oldMLogID int64
-				if len(values) >= 3 {
-					var logErr error
-					oldMLogID, logErr = strconv.ParseInt(values[2], 10, 64)
-					if logErr != nil {
-						return
-					}
-				}
-				mockJ = &model.Job{
-					Version: model.GetJobVerInUse(),
-					ID:      dr.JobID,
-					Type:    model.ActionMViewRefreshOutOfPlaceCutover,
-					TableID: oldMViewID,
-				}
-				var newMLogID int64
-				if len(values) == 4 {
-					var logErr error
-					newMLogID, logErr = strconv.ParseInt(values[3], 10, 64)
-					if logErr != nil {
-						return
-					}
-					mockJ.State = model.JobStateCancelled
-				}
-				mockJ.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
-					OldMViewID:    oldMViewID,
-					ShadowTableID: shadowTableID,
-					OldMLogID:     oldMLogID,
-					NewMLogID:     newMLogID,
-					BuildReadTSO:  1,
-				})
-			}
-		default:
-			return
+		mockJ := &model.Job{
+			Version: model.GetJobVerInUse(),
+			ID:      dr.JobID,
+			Type:    model.ActionDropTable,
+			TableID: int64(v.(int)),
 		}
-		if mockJ == nil {
-			return
-		}
+		mockJ.FillFinishedArgs(&model.DropTableArgs{
+			OldPartitionIDs: []int64{int64(v.(int))},
+		})
 		bytes, err1 := mockJ.Encode(true)
 		if err1 != nil {
 			return
@@ -1900,33 +1720,13 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 	// Notify PD to drop the placement rules of partition-ids and table-id, even if there may be no placement rules.
 	var physicalTableIDs []int64
 	switch historyJob.Type {
-	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow:
+	case model.ActionDropTable:
 		var args *model.DropTableArgs
 		args, err = model.GetFinishedDropTableArgs(historyJob)
 		if err != nil {
 			return
 		}
 		physicalTableIDs = append(args.OldPartitionIDs, historyJob.TableID)
-	case model.ActionCreateMaterializedView:
-		if historyJob.IsRollbackDone() && historyJob.TableID != 0 {
-			physicalTableIDs = append(physicalTableIDs, historyJob.TableID)
-		}
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		args, err2 := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(historyJob)
-		if err2 != nil {
-			return err2
-		}
-		if historyJob.IsCancelled() {
-			if args.NewMLogID != 0 {
-				physicalTableIDs = append(physicalTableIDs, args.NewMLogID)
-			}
-		} else {
-			physicalTableIDs = append(physicalTableIDs, args.OldMViewID)
-			if args.OldMLogID != 0 {
-				physicalTableIDs = append(physicalTableIDs, args.OldMLogID)
-			}
-		}
 	case model.ActionTruncateTable, model.ActionTruncateTablePartition:
 		var args *model.TruncateTableArgs
 		args, err = model.GetFinishedTruncateTableArgs(historyJob)
@@ -2017,10 +1817,7 @@ func (w *GCWorker) doGCLabelRules(dr util.DelRangeTask) (err error) {
 		}
 	}
 
-	if historyJob.Type == model.ActionDropTable ||
-		historyJob.Type == model.ActionDropMaterializedView ||
-		historyJob.Type == model.ActionDropMaterializedViewLog ||
-		historyJob.Type == model.ActionDropMaterializedViewShadow {
+	if historyJob.Type == model.ActionDropTable {
 		var (
 			args  *model.DropTableArgs
 			rules map[string]*label.Rule
@@ -2088,32 +1885,6 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 	return errors.Trace(affinity.DeleteGroups(ctx, groupIDs))
 }
 
-func (w *GCWorker) currentPersistedTxnSafePoint(ctx context.Context) (uint64, error) {
-	state, err := w.pdClient.GetGCStatesClient(w.keyspaceID).GetGCState(ctx)
-	if err != nil {
-		return 0, errors.Trace(err)
-	}
-	return state.TxnSafePoint, nil
-}
-
-func (w *GCWorker) hasPendingDeleteRanges(ctx context.Context, safePoint uint64) (bool, error) {
-	se := createSession(w.store)
-	defer se.Close()
-	execCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnGC)
-	rs, err := se.ExecuteInternal(execCtx, `SELECT HIGH_PRIORITY 1 FROM mysql.gc_delete_range WHERE ts < %? LIMIT 1`, safePoint)
-	if rs != nil {
-		defer terror.Call(rs.Close)
-	}
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	req := rs.NewChunk(nil)
-	if err := rs.Next(execCtx, req); err != nil {
-		return false, errors.Trace(err)
-	}
-	return req.NumRows() > 0, nil
-}
-
 func getGCRules(ids []int64, rules map[string]*label.Rule) []string {
 	oldRange := make(map[string]struct{})
 	for _, id := range ids {
@@ -2161,7 +1932,7 @@ func RunDistributedGCJob(ctx context.Context, regionLockResolver tikv.RegionLock
 		regionLockResolver:   regionLockResolver,
 	}
 
-	newTxnSafePoint, _, err := gcWorker.advanceTxnSafePoint(ctx, safePoint)
+	newTxnSafePoint, err := gcWorker.advanceTxnSafePoint(ctx, safePoint)
 	if err != nil {
 		return errors.Trace(err)
 	}

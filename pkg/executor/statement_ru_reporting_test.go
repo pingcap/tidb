@@ -30,29 +30,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (report *statementRUFullReport) matrix() (units [statementRUEngineCount][statementRUOperatorCount]ruv2.StmtUnits) {
-	for i := range report.count {
-		entry := report.at(i)
-		units[entry.engine][entry.operator] = entry.units
-	}
-	return units
-}
-
-func useStatementRUFormula(t *testing.T, tidb, tikv, tiflash string) {
-	t.Helper()
-	compiled, err := CompileFormula(tidb, tikv, tiflash, "tidbRU + tikvRU + tiflashRU")
-	require.NoError(t, err)
-	previous := StatementRUFormulaCalculator
-	StatementRUFormulaCalculator = compiled
-	t.Cleanup(func() { StatementRUFormulaCalculator = previous })
-}
-
 func requireStatementRUReportConservation(t *testing.T, finalized statementRUFinalizedSnapshot) {
 	t.Helper()
 	require.NotNil(t, finalized.report)
 	var total ruv2.StmtUnits
 	var engineRU [statementRUEngineCount]float64
-	for engine, operators := range finalized.report.matrix() {
+	for engine, operators := range finalized.report.units {
 		for _, units := range operators {
 			total = total.Add(units)
 			result, ok := ruv2.Calculate(units, currentStatementRUWeights())
@@ -92,11 +75,11 @@ func TestStatementRUReportingModes(t *testing.T) {
 			finalized, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, fixture.stmt.Ctx.GetSessionVars().RUV2Metrics,
 				statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 			require.True(t, ok)
-			require.Equal(t, statementRUEngineResult{TiDB: float64(len(statementRUSimpleSelectSQLForTest)), TiKV: 31}, finalized.engineRU)
+			require.Equal(t, statementRUEngineResult{TiDB: 1 + float64(len(statementRUSimpleSelectSQLForTest)), TiKV: 31}, finalized.engineRU)
 			if mode == config.RUReportModeFull {
 				requireStatementRUReportConservation(t, finalized)
-				require.Equal(t, float64(1), finalized.report.matrix()[statementRUTiKV][statementRURangeScan].OperatorNum)
-				require.Equal(t, float64(10), finalized.report.matrix()[statementRUTiKV][statementRUReader].ScanBytes)
+				require.Equal(t, float64(1), finalized.report.units[statementRUTiKV][statementRURangeScan].OperatorNum)
+				require.Equal(t, float64(10), finalized.report.units[statementRUTiKV][statementRUReader].ScanBytes)
 			} else {
 				require.Nil(t, finalized.report)
 			}
@@ -165,65 +148,16 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 			labels[label.GetName()] = label.GetValue()
 		}
 		require.Equal(t, map[string]string{"engine": "tidb", "opclass": "projection", "unit": "cpu_work"}, labels)
-		// Publishing an all-zero report must preserve the existing series.
-		zero := &statementRUFullReport{}
-		zero.add(statementRUTiDB, statementRUProjection, ruv2.StmtUnits{})
-		publishStatementRUFullMetrics(statementRUFinalizedSnapshot{report: zero, calibrationState: statementRUCalibrationIncomplete})
+		// A later zero contribution neither creates series nor removes accumulated work.
+		report.units[statementRUTiDB][statementRUProjection] = ruv2.StmtUnits{}
+		publishStatementRUFullMetrics(finalized)
 		after, err := registry.Gather()
 		require.NoError(t, err)
 		require.Equal(t, families, after)
-
-		// The same labels must now update the restored collector.
-		metrics.RUV2Unit = original
-		counter := original.WithLabelValues("tidb", "projection", metrics.LblRUV2UnitCPUWork)
-		before := testutil.ToFloat64(counter)
-		finalized.calibrationState = statementRUCalibrationComplete
-		complete := metrics.RUV2Statements.WithLabelValues("success", "complete")
-		completedBefore := testutil.ToFloat64(complete)
-		publishStatementRUFullMetrics(finalized)
-		require.Equal(t, before+3, testutil.ToFloat64(counter))
-		require.Equal(t, completedBefore+1, testutil.ToFloat64(complete))
-		after, err = registry.Gather()
-		require.NoError(t, err)
-		require.Equal(t, families, after)
-	})
-	t.Run("freeze adds three statement pairs at inline limit", func(t *testing.T) {
-		calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true, frontendCompileBytes: 11})
-		for _, op := range []statementRUOperator{statementRUProjection, statementRUSelection, statementRULimit, statementRUSort} {
-			calculator.report.add(statementRUTiDB, op, ruv2.StmtUnits{})
-		}
-		calculator.units.WriteStatement, calculator.units.WriteKeys = 1, 7
-		var frozen statementRUFinalizedSnapshot
-		allocs := testing.AllocsPerRun(100, func() {
-			frozen, _ = calculator.finalize()
-		})
-		// One allocation for the report and one for all three overflow entries.
-		require.LessOrEqual(t, allocs, 2.0)
-		require.Len(t, frozen.report.overflow, 3)
-		require.Empty(t, calculator.report.overflow)
-		requireStatementRUReportConservation(t, frozen)
-	})
-	t.Run("freeze overflow entries", func(t *testing.T) {
-		calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true})
-		// Pre-register frontend so finalize updates an existing entry: appending
-		// a new one could reallocate the overflow slice and hide an alias.
-		calculator.report.add(statementRUTiDB, statementRUFrontend, ruv2.StmtUnits{})
-		work := ruv2.StmtUnits{CPUWork: 1}
-		for _, op := range []statementRUOperator{statementRUProjection, statementRUSelection, statementRULimit, statementRUSort} {
-			calculator.units = calculator.units.Add(work)
-			calculator.recordOperatorUnits(statementRUTiDB, work)
-			calculator.report.add(statementRUTiDB, op, work)
-		}
-		require.Len(t, calculator.report.overflow, 1)
-		frozen, ok := calculator.finalize()
-		require.True(t, ok)
-		calculator.report.add(statementRUTiDB, statementRUSort, work)
-		require.Equal(t, 2.0, calculator.report.matrix()[statementRUTiDB][statementRUSort].CPUWork)
-		require.Equal(t, 1.0, frozen.report.matrix()[statementRUTiDB][statementRUSort].CPUWork)
 	})
 	calculator := newStatementRUCalculator(statementRUCalculationSetup{fullReport: true, frontendCompileBytes: 11})
-	local := ruv2.StmtUnits{CPUWork: 2, HashStateRows: 3, JoinOutputRows: 5, OperatorNum: 7, ExprUnits: ruv2.ExprUnits{ExprLike: 1, ExprHash: 1}}
-	remote := ruv2.StmtUnits{CPUWork: 13, HashStateRows: 17, OperatorNum: 19, ScanBytes: 23, NetBytes: 29, ExprUnits: ruv2.ExprUnits{ExprJSON: 2, ExprRegexp: 3}}
+	local := ruv2.StmtUnits{CPUWork: 2, HashStateRows: 3, JoinOutputRows: 5, OperatorNum: 7}
+	remote := ruv2.StmtUnits{CPUWork: 13, HashStateRows: 17, OperatorNum: 19, ScanBytes: 23, NetBytes: 29}
 	for engine, units := range []ruv2.StmtUnits{local, remote} {
 		calculator.units = calculator.units.Add(units)
 		calculator.recordOperatorUnits(statementRUEngine(engine), units)
@@ -236,9 +170,9 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, first, second)
 	requireStatementRUReportConservation(t, first)
-	require.Equal(t, float64(1), first.report.matrix()[statementRUTiDB][statementRUWrite].WriteStatement)
-	require.Equal(t, float64(31), first.report.matrix()[statementRUTiKV][statementRUKVWrite].WriteKeys)
-	require.Equal(t, float64(37), first.report.matrix()[statementRUTiKV][statementRUKVWrite].WriteBytes)
+	require.Equal(t, float64(1), first.report.units[statementRUTiDB][statementRUWrite].WriteStatement)
+	require.Equal(t, float64(31), first.report.units[statementRUTiKV][statementRUKVWrite].WriteKeys)
+	require.Equal(t, float64(37), first.report.units[statementRUTiKV][statementRUKVWrite].WriteBytes)
 	calculator.report.add(statementRUTiDB, statementRUHashAgg, local)
 	require.Equal(t, first, second)
 	requireStatementRUReportConservation(t, first)
@@ -247,10 +181,6 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 		want, before           float64
 	}{
 		{"tidb", "hash_agg", metrics.LblRUV2UnitCPUWork, 2, 0},
-		{"tidb", "hash_agg", metrics.LblRUV2UnitExprLike, 1, 0},
-		{"tidb", "hash_agg", metrics.LblRUV2UnitExprHash, 1, 0},
-		{"tikv", "hash_agg", metrics.LblRUV2UnitExprJSON, 2, 0},
-		{"tikv", "hash_agg", metrics.LblRUV2UnitExprRegexp, 3, 0},
 		{"tikv", "hash_agg", metrics.LblRUV2UnitScanBytes, 23, 0},
 		{"tikv", "hash_agg", metrics.LblRUV2UnitNetBytes, 29, 0},
 		{"tidb", "sql_frontend", metrics.LblRUV2UnitFrontendCompileBytes, 11, 0},
@@ -276,15 +206,6 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 	require.Equal(t, first.result, resultOnly.result)
 	require.Equal(t, first.engineRU, resultOnly.engineRU)
 	require.Nil(t, resultOnly.report)
-
-	t.Run("expression formula by engine", func(t *testing.T) {
-		const engine = "2 * expr_like + 3 * expr_json + 5 * expr_regexp + 7 * expr_hash"
-		useStatementRUFormula(t, engine, engine, engine)
-		priced, ok := calculator.finalize()
-		require.True(t, ok)
-		require.Equal(t, statementRUEngineResult{TiDB: 9, TiKV: 21}, priced.engineRU)
-		require.Equal(t, 30.0, priced.result.TotalRU)
-	})
 }
 
 func TestStatementRUReportingFailures(t *testing.T) {
@@ -366,10 +287,6 @@ func (c *statementRUReportingContextForTest) GetDistSQLCtx() *distsqlctx.DistSQL
 func (calculator *statementRUCalculator) recordOperatorUnits(engine statementRUEngine, units ruv2.StmtUnits) {
 	compute := &calculator.compute[engine]
 	compute.cpuWork += units.CPUWork
-	compute.ExprLike += units.ExprLike
-	compute.ExprJSON += units.ExprJSON
-	compute.ExprRegexp += units.ExprRegexp
-	compute.ExprHash += units.ExprHash
 	compute.hashStateRows += units.HashStateRows
 	compute.operatorNum += units.OperatorNum
 }

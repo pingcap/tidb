@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
-	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"go.uber.org/zap"
@@ -95,7 +94,6 @@ func convertAddIdxJob2RollbackJob(
 		return ver, errors.Trace(err1)
 	}
 	job.State = model.JobStateRollingback
-	keepRollbackTransition(jobCtx, ver)
 	// TODO(tangenta): get duplicate column and match index.
 	err = completeErr(err, allIndexInfos[0])
 	return ver, errors.Trace(err)
@@ -104,12 +102,6 @@ func convertAddIdxJob2RollbackJob(
 // convertNotReorgAddIdxJob2RollbackJob converts the add index job that are not started workers to rollingbackJob,
 // to rollback add index operations. job.SnapshotVer == 0 indicates the workers are not started.
 func convertNotReorgAddIdxJob2RollbackJob(jobCtx *jobContext, job *model.Job, occuredErr error) (ver int64, err error) {
-	if job.SchemaState == model.StateNone {
-		// This job has not published any index metadata. A same-named index
-		// may belong to an earlier job and must not be rolled back here.
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrCancelledDDLJob
-	}
 	schemaID := job.SchemaID
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, schemaID)
 	if err != nil {
@@ -251,8 +243,8 @@ func rollingbackDropColumn(jobCtx *jobContext, job *model.Job) (ver int64, err e
 	return ver, nil
 }
 
-func rollingbackDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	_, indexInfo, _, err := checkDropIndex(sctx, jobCtx.infoCache, jobCtx.metaMut, job)
+func rollingbackDropIndex(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	_, indexInfo, _, err := checkDropIndex(jobCtx.infoCache, jobCtx.metaMut, job)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -286,23 +278,6 @@ func rollingbackAddColumanrIndex(w *worker, jobCtx *jobContext, job *model.Job) 
 func rollingbackAddIndex(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	// add index's reorg workers are not running, remove the indexInfo in tableInfo.
 	return convertNotReorgAddIdxJob2RollbackJob(jobCtx, job, dbterror.ErrCancelledDDLJob)
-}
-
-func rollingbackCreateMaterializedView(_ *jobContext, job *model.Job) (ver int64, err error) {
-	if _, err = model.GetCreateMaterializedViewArgs(job); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-	switch job.SchemaState {
-	case model.StateNone:
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrCancelledDDLJob
-	case model.StateWriteReorganization:
-		job.State = model.JobStateRollingback
-		return ver, dbterror.ErrCancelledDDLJob
-	default:
-		return ver, dbterror.ErrCannotCancelDDLJob.GenWithStackByArgs(job.ID)
-	}
 }
 
 // rollbackExchangeTablePartition will clear the non-partitioned
@@ -358,7 +333,7 @@ func rollingbackTruncateTablePartition(jobCtx *jobContext, job *model.Job) (ver 
 
 func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, otherwiseErr error, tblInfo *model.TableInfo) (ver int64, err error) {
 	if !job.IsRollbackable() {
-		// Only StatePublic and StateWriteOnly can be rolled back, otherwise new partitions
+		// Only Original state and StateWrite can be rolled back, otherwise new partitions
 		// may have been used and new data would get lost.
 		// So we must continue to roll forward!
 		job.State = model.JobStateRunning
@@ -393,7 +368,6 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 			return ver, errors.Trace(err)
 		}
 		job.State = model.JobStateRollingback
-		keepRollbackTransition(jobCtx, ver)
 		return ver, errors.Trace(otherwiseErr)
 	}
 	// No change yet, just cancel the job.
@@ -417,7 +391,6 @@ func convertAddTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job,
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
-	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -452,31 +425,6 @@ func rollbackReorganizePartitionWithErr(jobCtx *jobContext, job *model.Job, othe
 	return convertReorgPartitionJob2RollbackJob(jobCtx, job, otherwiseErr, tblInfo)
 }
 
-// restoreOriginalPartitionDefinitions rebuilds the original partition list in
-// OriginalPartitionIDsOrder. LIST partitions may be nonadjacent, so the current
-// and dropping definitions alone cannot determine where to restore each partition.
-// Walking only the original IDs also excludes newly added replacement partitions.
-// RANGE/HASH/KEY have consecutive replacements, but use the same restoration logic.
-// Match by physical ID because replacement partitions may reuse original names.
-func restoreOriginalPartitionDefinitions(originalIDs []int64, current, dropping []model.PartitionDefinition) ([]model.PartitionDefinition, error) {
-	definitionsByID := make(map[int64]model.PartitionDefinition, len(current)+len(dropping))
-	for _, definition := range current {
-		definitionsByID[definition.ID] = definition
-	}
-	for _, definition := range dropping {
-		definitionsByID[definition.ID] = definition
-	}
-	restored := make([]model.PartitionDefinition, 0, len(originalIDs))
-	for _, id := range originalIDs {
-		definition, ok := definitionsByID[id]
-		if !ok {
-			return nil, errors.Errorf("Internal error, failed to find original partition definitions: missing partition ID %d", id)
-		}
-		restored = append(restored, definition)
-	}
-	return clonePartitionDefinitions(restored), nil
-}
-
 func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, otherwiseErr error, tblInfo *model.TableInfo) (ver int64, err error) {
 	pi := tblInfo.Partition
 	addingDefinitions := pi.AddingDefinitions
@@ -484,21 +432,33 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 	for _, pd := range addingDefinitions {
 		partNames = append(partNames, pd.Name.L)
 	}
+	var dropIndices []*model.IndexInfo
 	for _, indexInfo := range tblInfo.Indices {
-		switch getPartitionIndexRole(pi, indexInfo.ID) {
-		case partitionIndexOld:
+		if !indexInfo.Unique {
+			continue
+		}
+		isNew, ok := pi.DDLChangedIndex[indexInfo.ID]
+		if !ok {
+			// non-changed index
+			continue
+		}
+		if !isNew {
 			if pi.DDLState == model.StateDeleteReorganization {
 				// Revert the non-public state
 				indexInfo.State = model.StatePublic
 			}
-		case partitionIndexNew:
-			if indexInfo.State != model.StateDeleteOnly {
-				// A copy may be public in delete reorganization, so it keeps taking writes for one more
-				// schema version. rollbackLikeDropPartition then moves it to delete only and removes it.
-				// A copy still in delete only never took writes and stays as is.
+		} else {
+			if pi.DDLState == model.StateDeleteReorganization {
 				indexInfo.State = model.StateWriteOnly
+			} else {
+				dropIndices = append(dropIndices, indexInfo)
 			}
 		}
+	}
+	for _, indexInfo := range dropIndices {
+		DropIndexColumnFlag(tblInfo, indexInfo)
+		RemoveDependentHiddenColumns(tblInfo, indexInfo)
+		removeIndexInfo(tblInfo, indexInfo)
 	}
 	if pi.DDLState == model.StateDeleteReorganization {
 		// New partitions are public,
@@ -507,9 +467,39 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		// Remove the AddingDefinitions
 		// Add back the DroppingDefinitions
 		if job.Type == model.ActionReorganizePartition {
-			newDefs, err := restoreOriginalPartitionDefinitions(pi.OriginalPartitionIDsOrder, pi.Definitions, pi.DroppingDefinitions)
-			if err != nil {
-				return ver, errors.Trace(err)
+			// Reassemble the list of partitions in the OriginalPartitionIDsOrder
+			// Special handling, since for LIST partitioning,
+			// only pi.OriginalPartitionIDsOrder shows how to merge back the DroppingDefinitions.
+			// Implicitly it will also filter away AddingPartitions.
+			// pi.Definitions and pi.DroppingDefinitions contain the original partitions
+			// in the original order, but where the DroppingDefinitions should be placed,
+			// can only be known through pi.OriginalPartitionIDsOrder.
+			// RANGE/HASH/KEY would have consecutive added/dropped partitions, but use
+			// the same code to avoid confusion.
+			defPos := 0
+			dropPos := 0
+			newDefs := make([]model.PartitionDefinition, 0, len(pi.OriginalPartitionIDsOrder))
+			for _, id := range pi.OriginalPartitionIDsOrder {
+				if defPos < len(pi.Definitions) && pi.Definitions[defPos].ID == id {
+					newDefs = append(newDefs, pi.Definitions[defPos])
+					defPos++
+					continue
+				}
+				if dropPos < len(pi.DroppingDefinitions) && id == pi.DroppingDefinitions[dropPos].ID {
+					newDefs = append(newDefs, pi.DroppingDefinitions[dropPos])
+					dropPos++
+					continue
+				}
+				for {
+					defPos++
+					if defPos < len(pi.Definitions) && pi.Definitions[defPos].ID == id {
+						newDefs = append(newDefs, pi.Definitions[defPos])
+						break
+					}
+				}
+			}
+			if len(newDefs) != len(pi.OriginalPartitionIDsOrder) {
+				return ver, errors.Trace(errors.New("Internal error, failed to find original partition definitions"))
 			}
 			pi.Definitions = newDefs
 		} else {
@@ -539,7 +529,6 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
-	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -645,7 +634,7 @@ func rollingbackTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64, er
 func deleteAffinityGroupsOfCancelledJob(jobCtx *jobContext, job *model.Job) {
 	var err error
 	switch job.Type {
-	case model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
+	case model.ActionCreateTable:
 		var args *model.CreateTableArgs
 		if args, err = model.GetCreateTableArgs(job); err == nil {
 			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, []*model.TableInfo{args.TableInfo})
@@ -782,7 +771,61 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 }
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	ver, err = runCancelStep(w, jobCtx, job)
+	switch job.Type {
+	case model.ActionAddColumn:
+		ver, err = rollingbackAddColumn(jobCtx, job)
+	case model.ActionAddIndex:
+		ver, err = rollingbackAddIndex(jobCtx, job)
+	case model.ActionAddPrimaryKey:
+		ver, err = rollingbackAddIndex(jobCtx, job)
+	case model.ActionAddColumnarIndex:
+		ver, err = rollingbackAddColumanrIndex(w, jobCtx, job)
+	case model.ActionAddTablePartition:
+		ver, err = rollingbackAddTablePartition(jobCtx, job)
+	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
+		model.ActionAlterTablePartitioning:
+		ver, err = onRollbackReorganizePartition(jobCtx, job)
+	case model.ActionDropColumn:
+		ver, err = rollingbackDropColumn(jobCtx, job)
+	case model.ActionDropIndex, model.ActionDropPrimaryKey:
+		ver, err = rollingbackDropIndex(jobCtx, job)
+	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence:
+		err = rollingbackDropTableOrView(jobCtx, job)
+	case model.ActionDropTablePartition:
+		ver, err = rollingbackDropTablePartition(jobCtx, job)
+	case model.ActionExchangeTablePartition:
+		ver, err = rollingbackExchangeTablePartition(jobCtx, job)
+	case model.ActionDropSchema:
+		err = rollingbackDropSchema(jobCtx, job)
+	case model.ActionRenameIndex:
+		ver, err = rollingbackRenameIndex(jobCtx, job)
+	case model.ActionTruncateTable:
+		ver, err = rollingbackTruncateTable(jobCtx, job)
+	case model.ActionModifyColumn:
+		ver, err = rollingbackModifyColumn(jobCtx, job)
+	case model.ActionDropForeignKey:
+		ver, err = cancelOnlyNotHandledJob(job, model.StatePublic)
+	case model.ActionTruncateTablePartition:
+		ver, err = rollingbackTruncateTablePartition(jobCtx, job)
+	case model.ActionRebaseAutoID, model.ActionShardRowID, model.ActionAddForeignKey,
+		model.ActionRenameTable, model.ActionRenameTables,
+		model.ActionModifyTableCharsetAndCollate,
+		model.ActionModifySchemaCharsetAndCollate, model.ActionRepairTable,
+		model.ActionModifyTableAutoIDCache, model.ActionAlterIndexVisibility,
+		model.ActionModifySchemaDefaultPlacement, model.ActionRecoverSchema:
+		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
+	case model.ActionMultiSchemaChange:
+		err = rollingBackMultiSchemaChange(job)
+	case model.ActionAddCheckConstraint:
+		ver, err = rollingBackAddConstraint(jobCtx, job)
+	case model.ActionDropCheckConstraint:
+		ver, err = rollingBackDropConstraint(jobCtx, job)
+	case model.ActionAlterCheckConstraint:
+		ver, err = rollingBackAlterConstraint(jobCtx, job)
+	default:
+		job.State = model.JobStateCancelled
+		err = dbterror.ErrCancelledDDLJob
+	}
 
 	logger := jobCtx.logger
 	if err != nil {
@@ -807,9 +850,7 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			// Once the read-only flag was published, recovery must finish before
-			// the job can enter a terminal state, even after repeated failures.
-			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
+			if job.ErrorCount > errorCount {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -887,38 +928,4 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true)
 	return ver, errors.Trace(err)
-}
-
-func needsSchemaReadOnlyRollback(job *model.Job) bool {
-	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
-}
-
-func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	// The execution path records progress before writing database metadata.
-	// A cancelled queued job must not undo a preceding job's successful change.
-	if job.SchemaState == model.StateNone {
-		job.State = model.JobStateCancelled
-		return ver, dbterror.ErrCancelledDDLJob
-	}
-	dbInfo, err := jobCtx.metaMut.GetDatabase(job.SchemaID)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	args, err := model.GetModifySchemaArgs(job)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	dbInfo.ReadOnly = !args.ReadOnly
-	if err = jobCtx.metaMut.UpdateDatabase(dbInfo); err != nil {
-		return ver, errors.Trace(err)
-	}
-	if ver, err = updateSchemaVersion(jobCtx, job); err != nil {
-		return ver, errors.Trace(err)
-	}
-	job.State = model.JobStateRollbackDone
-	job.SchemaState = model.StateNone
-	if job.Error == nil {
-		job.Error = toTError(dbterror.ErrCancelledDDLJob)
-	}
-	return ver, nil
 }

@@ -45,10 +45,6 @@ var (
 const (
 	LblRUV2Unit = "unit"
 
-	LblRUV2UnitExprLike             = "expr_like"
-	LblRUV2UnitExprJSON             = "expr_json"
-	LblRUV2UnitExprRegexp           = "expr_regexp"
-	LblRUV2UnitExprHash             = "expr_hash"
 	LblRUV2UnitCPUWork              = "cpu_work"
 	LblRUV2UnitScanBytes            = "scan_bytes"
 	LblRUV2UnitNetBytes             = "net_bytes"

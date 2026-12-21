@@ -30,14 +30,7 @@ var UnCacheableFunctions = map[string]struct{}{
 	ast.LastInsertId:         {},
 	ast.RowCount:             {},
 	ast.Version:              {},
-	ast.VersionWithUpdate:    {},
 	ast.Like:                 {},
-	// SETVAR called by name is a user variable assignment, which is not cached
-	// either. Its masking policy check depends on the session planning it, and
-	// so do those of GET_LOCK and SETVAL.
-	ast.SetVar:  {},
-	ast.GetLock: {},
-	ast.SetVal:  {},
 
 	// functions below are incompatible with (non-prep) plan cache, we'll fix them one by one later.
 	ast.JSONObject:       {},
@@ -72,13 +65,6 @@ var unFoldableFunctions = map[string]struct{}{
 	ast.SetVal:    {},
 	ast.AnyValue:  {},
 	ast.EmbedText: {},
-	// The advisory lock functions act on the session. Folding one would run
-	// it while the statement is planned, for instance when it is prepared.
-	ast.GetLock:         {},
-	ast.ReleaseLock:     {},
-	ast.ReleaseAllLocks: {},
-	ast.IsFreeLock:      {},
-	ast.IsUsedLock:      {},
 }
 
 // DisableFoldFunctions stores functions which prevent child scope functions from being constant folded.
@@ -157,7 +143,6 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.UUIDShort:            {},
 	ast.Values:               {},
 	ast.Version:              {},
-	ast.VersionWithUpdate:    {},
 }
 
 // IsDeferredFunctions checks whether the function is in DeferredFunctions.
@@ -234,9 +219,7 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
-	// Equal column values can have different full-text analyzers and index coverage.
-	ast.FTSMatchWord: {},
-	ast.IsNull:       {},
+	ast.IsNull: {},
 }
 
 // mutableEffectsFunctions stores functions which are mutable or have side effects, specifically,
@@ -279,20 +262,8 @@ var mutableEffectsFunctions = map[string]struct{}{
 	ast.Sleep:       {},
 	ast.SetVar:      {},
 	ast.GetVar:      {},
-	// The sequence functions advance or observe the position of a sequence:
-	// evaluating one again, or in another place, changes its result.
-	ast.NextVal: {},
-	ast.SetVal:  {},
-	ast.LastVal: {},
-	// The advisory lock functions change or observe the lock state of the
-	// session: each call has to be evaluated, in its own place.
-	ast.GetLock:         {},
-	ast.ReleaseLock:     {},
-	ast.ReleaseAllLocks: {},
-	ast.IsFreeLock:      {},
-	ast.IsUsedLock:      {},
-	ast.AnyValue:        {},
-	ast.EmbedText:       {},
+	ast.AnyValue:    {},
+	ast.EmbedText:   {},
 }
 
 // some functions do NOT have right implementations, but may have noop ones(like with any inputs, always return 1)

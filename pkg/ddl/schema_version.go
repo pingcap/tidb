@@ -248,45 +248,17 @@ func SetSchemaDiffForPartitionModify(diff *model.SchemaDiff, job *model.Job, job
 // SetSchemaDiffForCreateTable set SchemaDiff for ActionCreateTable.
 func SetSchemaDiffForCreateTable(diff *model.SchemaDiff, job *model.Job, jobCtx *jobContext) error {
 	diff.TableID = job.TableID
-	if (job.Type == model.ActionCreateMaterializedView || job.Type == model.ActionCreateMaterializedViewLog) && job.State == model.JobStateRollbackDone {
-		diff.OldTableID = job.TableID
-		diff.TableID = 0
-		return nil
-	}
-	if job.Type == model.ActionCreateMaterializedView {
-		if job.SchemaState == model.StateWriteReorganization {
-			diff.OldTableID = job.TableID
-		}
-		return nil
-	}
-	if job.Type == model.ActionCreateMaterializedViewLog {
-		return nil
-	}
 	tbInfo := jobCtx.jobArgs.(*model.CreateTableArgs).TableInfo
 
 	// When create table with foreign key, there are two schema status change:
-	// 1. none -> delete-only
-	// 2. delete-only -> public
-	// In the second status change delete-only -> public, infoschema loader should apply drop old table first, then
+	// 1. none -> write-only
+	// 2. write-only -> public
+	// In the second status change write-only -> public, infoschema loader should apply drop old table first, then
 	// apply create new table. So need to set diff.OldTableID here to make sure it.
 	if tbInfo.State == model.StatePublic && len(tbInfo.ForeignKeys) > 0 {
 		diff.OldTableID = job.TableID
 	}
 	return nil
-}
-
-// SetSchemaDiffForMViewRefreshOutOfPlaceCutover sets the old and new table IDs
-// used by InfoSchema to atomically replace an MV with its shadow table.
-func SetSchemaDiffForMViewRefreshOutOfPlaceCutover(diff *model.SchemaDiff, jobCtx *jobContext) {
-	args := jobCtx.jobArgs.(*model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs)
-	diff.TableID = args.ShadowTableID
-	diff.OldTableID = args.OldMViewID
-	if args.OldMLogID != 0 {
-		diff.AffectedOpts = append(diff.AffectedOpts, &model.AffectedOption{
-			SchemaID: diff.SchemaID, OldSchemaID: diff.SchemaID,
-			TableID: args.NewMLogID, OldTableID: args.OldMLogID,
-		})
-	}
 }
 
 // SetSchemaDiffForRecoverSchema set SchemaDiff for ActionRecoverSchema.
@@ -375,16 +347,14 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 		SetSchemaDiffForDropTablePartition(diff, job, jobCtx)
 	case model.ActionRecoverTable:
 		SetSchemaDiffForRecoverTable(diff, job, jobCtx)
-	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
+	case model.ActionDropTable:
 		SetSchemaDiffForDropTable(diff, job, jobCtx)
 	case model.ActionReorganizePartition:
 		SetSchemaDiffForReorganizePartition(diff, job, jobCtx)
 	case model.ActionRemovePartitioning, model.ActionAlterTablePartitioning:
 		SetSchemaDiffForPartitionModify(diff, job, jobCtx)
-	case model.ActionCreateTable, model.ActionCreateMaterializedView, model.ActionCreateMaterializedViewLog, model.ActionCreateMaterializedViewShadow:
+	case model.ActionCreateTable:
 		err = SetSchemaDiffForCreateTable(diff, job, jobCtx)
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		SetSchemaDiffForMViewRefreshOutOfPlaceCutover(diff, jobCtx)
 	case model.ActionRecoverSchema:
 		err = SetSchemaDiffForRecoverSchema(diff, job)
 	case model.ActionFlashbackCluster:

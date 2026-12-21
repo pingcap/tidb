@@ -40,7 +40,7 @@ func isDiagnosticSQLAllowed(stmt ast.StmtNode, currentDB string, is infoschemact
 	switch node := stmt.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		checker := diagnosticSQLChecker{onlyAllowSystemTables: true, currentDB: ast.NewCIStr(currentDB), infoSchema: is}
-		ast.Walk(node, &checker)
+		node.Accept(&checker)
 		return !checker.denied && checker.hasTable
 	case *ast.UseStmt:
 		return true
@@ -49,7 +49,7 @@ func isDiagnosticSQLAllowed(stmt ast.StmtNode, currentDB string, is infoschemact
 			return false
 		}
 		checker := diagnosticSQLChecker{}
-		ast.Walk(node, &checker)
+		node.Accept(&checker)
 		return !checker.denied
 	case *ast.ExplainStmt:
 		if node.Analyze {
@@ -67,7 +67,7 @@ func isDiagnosticSQLAllowed(stmt ast.StmtNode, currentDB string, is infoschemact
 			return false
 		}
 		checker := diagnosticSQLChecker{}
-		ast.Walk(node, &checker)
+		node.Accept(&checker)
 		return !checker.denied
 	case *ast.RecommendIndexStmt:
 		return diagnosticRecommendIndexAllowed(node)
@@ -111,7 +111,7 @@ func diagnosticRecommendIndexQueryAllowed(stmt ast.StmtNode) bool {
 		return false
 	}
 	checker := diagnosticSQLChecker{allowSubqueries: true}
-	ast.Walk(stmt, &checker)
+	stmt.Accept(&checker)
 	return !checker.denied
 }
 
@@ -125,7 +125,7 @@ type diagnosticSQLChecker struct {
 	cteScopes             []map[string]bool
 }
 
-func (c *diagnosticSQLChecker) Enter(node ast.Node) (skipChildren bool) {
+func (c *diagnosticSQLChecker) Enter(node ast.Node) (ast.Node, bool) {
 	if c.onlyAllowSystemTables {
 		switch node.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
@@ -142,7 +142,7 @@ func (c *diagnosticSQLChecker) Enter(node ast.Node) (skipChildren bool) {
 		if n.Schema.L == "" {
 			for _, scope := range c.cteScopes {
 				if scope[n.Name.L] {
-					return false
+					return node, false
 				}
 			}
 		}
@@ -177,13 +177,13 @@ func (c *diagnosticSQLChecker) Enter(node ast.Node) (skipChildren bool) {
 		// scalar/EXISTS subquery. Walk its query directly so side effects in
 		// the definition are still checked without rejecting read-only CTEs.
 		if n.Query != nil && n.Query.Query != nil {
-			ast.Walk(n.Query.Query, c)
+			n.Query.Query.Accept(c)
 		}
 
 		if c.onlyAllowSystemTables {
 			c.cteScopes[len(c.cteScopes)-1][n.Name.L] = true
 		}
-		return true
+		return node, true
 	case *ast.SubqueryExpr:
 		// Non-CTE subqueries may be evaluated by the optimizer while it is
 		// compiling EXPLAIN. Reject them before compilation can start.
@@ -213,7 +213,7 @@ func (c *diagnosticSQLChecker) Enter(node ast.Node) (skipChildren bool) {
 			c.denied = true
 		}
 	}
-	return c.denied
+	return node, c.denied
 }
 
 func hasDiagnosticSQLSetVarHint(stmt *ast.SelectStmt) bool {
@@ -233,14 +233,14 @@ func hasDiagnosticSQLSetVarHint(stmt *ast.SelectStmt) bool {
 	return false
 }
 
-func (c *diagnosticSQLChecker) Leave(node ast.Node) (proceed bool) {
+func (c *diagnosticSQLChecker) Leave(node ast.Node) (ast.Node, bool) {
 	if c.onlyAllowSystemTables {
 		switch node.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
 			c.cteScopes = c.cteScopes[:len(c.cteScopes)-1]
 		}
 	}
-	return !c.denied
+	return node, !c.denied
 }
 
 var diagnosticSQLSideEffectFunctions = map[string]bool{

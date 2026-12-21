@@ -36,7 +36,6 @@ go_test(
         "//pkg/store/mockstore",
         "//pkg/tablecodec",
         "//pkg/testkit",
-        "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
         "//pkg/types",

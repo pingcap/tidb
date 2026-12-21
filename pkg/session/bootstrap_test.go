@@ -110,11 +110,7 @@ func TestBootstrap(t *testing.T) {
 	require.NotEqual(t, 0, req.NumRows())
 
 	rows := statistics.RowToDatums(req.GetRow(0), r.Fields())
-	match(t, rows, `%`, "root", "", "mysql_native_password",
-		"Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y",
-		"Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y",
-		"Y", "Y", "Y", "Y", "Y", "N",
-		"Y", "Y", "Y", "Y", "Y", nil, nil, nil, "", "N", time.Now(), nil, 0)
+	match(t, rows, `%`, "root", "", "mysql_native_password", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", nil, nil, nil, "", "N", time.Now(), nil, 0)
 	r.Close()
 
 	require.NoError(t, se.Auth(&auth.UserIdentity{Username: "root", Hostname: "anyhost"}, []byte(""), []byte(""), nil))
@@ -255,11 +251,7 @@ func TestBootstrapWithError(t *testing.T) {
 
 	row := req.GetRow(0)
 	rows := statistics.RowToDatums(row, r.Fields())
-	match(t, rows, `%`, "root", "", "mysql_native_password",
-		"Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y",
-		"Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y",
-		"Y", "Y", "Y", "Y", "Y", "N",
-		"Y", "Y", "Y", "Y", "Y", nil, nil, nil, "", "N", time.Now(), nil, 0)
+	match(t, rows, `%`, "root", "", "mysql_native_password", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", nil, nil, nil, "", "N", time.Now(), nil, 0)
 	require.NoError(t, r.Close())
 
 	MustExec(t, se, "USE test")
@@ -1944,7 +1936,7 @@ func TestVersionedBootstrapSchemas(t *testing.T) {
 	})
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
-		return meta.NewMutator(txn).SetNextGenBootTableVersion(meta.StorageClassTransitionNextGenBootTableVersion - 1)
+		return meta.NewMutator(txn).SetNextGenBootTableVersion(meta.MaskingPolicyNextGenBootTableVersion)
 	}))
 	require.NoError(t, bootstrapNextGenSchemas(store))
 	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
@@ -1961,34 +1953,6 @@ func TestVersionedBootstrapSchemas(t *testing.T) {
 		}))
 		return nil
 	}))
-
-	t.Run("materialized_view_refresh_source", func(t *testing.T) {
-		store, err := mockstore.NewMockStore()
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			require.NoError(t, store.Close())
-		})
-		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
-			m := meta.NewMutator(txn)
-			require.NoError(t, m.CreateSysDatabaseByIDIfNotExists(mysql.SystemDB, metadef.SystemDatabaseID))
-			return m.SetNextGenBootTableVersion(meta.MaterializedViewNextGenBootTableVersion)
-		}))
-		// A cluster that already created the MV maintenance tables must still
-		// create the refresh-source table under a new bootstrap table version.
-		require.NoError(t, bootstrapNextGenSchemas(store))
-		require.NoError(t, bootstrapNextGenSchemas(store))
-		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
-			m := meta.NewMutator(txn)
-			table, err := m.GetTable(metadef.SystemDatabaseID, metadef.TiDBMViewFastRefreshSourceInfoTableID)
-			require.NoError(t, err)
-			require.NotNil(t, table)
-			require.Equal(t, metadef.TiDBMViewFastRefreshSourceInfoTableName, table.Name.O)
-			ver, err := m.GetNextGenBootTableVersion()
-			require.NoError(t, err)
-			require.Greater(t, ver, meta.MaterializedViewNextGenBootTableVersion)
-			return nil
-		}))
-	})
 }
 
 func TestCheckSystemTableConstraint(t *testing.T) {

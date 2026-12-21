@@ -64,10 +64,6 @@ var (
 	AffectedRowsCounterNTDMLInsert prometheus.Counter
 	// AffectedRowsCounterNTDMLReplace records the number of NT-DML replace affected rows.
 	AffectedRowsCounterNTDMLReplace prometheus.Counter
-	// AffectedRowsCounterPurgeMLog records the number of purge materialized log affected rows.
-	AffectedRowsCounterPurgeMLog prometheus.Counter
-	// AffectedRowsCounterRefreshMV records the number of refresh materialized view affected rows.
-	AffectedRowsCounterRefreshMV prometheus.Counter
 
 	// NetworkTransmissionStats records the network transmission for queries
 	NetworkTransmissionStats *prometheus.CounterVec
@@ -162,8 +158,6 @@ func InitExecutorMetrics() {
 	AffectedRowsCounterNTDMLDelete = AffectedRowsCounter.WithLabelValues("NTDML-Delete")
 	AffectedRowsCounterNTDMLInsert = AffectedRowsCounter.WithLabelValues("NTDML-Insert")
 	AffectedRowsCounterNTDMLReplace = AffectedRowsCounter.WithLabelValues("NTDML-Replace")
-	AffectedRowsCounterPurgeMLog = AffectedRowsCounter.WithLabelValues("PurgeMLog")
-	AffectedRowsCounterRefreshMV = AffectedRowsCounter.WithLabelValues("RefreshMV")
 
 	NetworkTransmissionStats = metricscommon.NewCounterVec(
 		prometheus.CounterOpts{

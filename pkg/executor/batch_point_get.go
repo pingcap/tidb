@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
-	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -80,9 +79,6 @@ type BatchPointGetExec struct {
 
 	// virtualColumnRetFieldTypes records the RetFieldTypes of virtual columns.
 	virtualColumnRetFieldTypes []*types.FieldType
-
-	// MaskingExprs stores the masking expressions for columns that have masking policies.
-	MaskingExprs []expression.Expression
 
 	snapshot kv.Snapshot
 	stats    *runtimeStatsWithSnapshot
@@ -252,13 +248,6 @@ func (e *BatchPointGetExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
-
-	if e.MaskingExprs != nil && req.NumRows() > 0 {
-		if err := applyMaskingExprs(sctx, schema, e.MaskingExprs, req); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -334,12 +323,8 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		}
 
 		e.handles = make([]kv.Handle, 0, len(toFetchIndexKeys))
-		var ignoredPartitionIDs []int64
 		if e.tblInfo.Partition != nil {
 			e.planPhysIDs = e.planPhysIDs[:0]
-			if e.idxInfo.Global {
-				ignoredPartitionIDs = e.tblInfo.Partition.IDsInDDLToIgnore()
-			}
 		}
 		for _, key := range toFetchIndexKeys {
 			handleVal := handleVals[string(key)]
@@ -358,9 +343,6 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 						return err
 					}
 					if e.singlePartID != 0 && e.singlePartID != pid {
-						continue
-					}
-					if slices.Contains(ignoredPartitionIDs, pid) {
 						continue
 					}
 					if !matchPartitionNames(pid, e.partitionNames, e.tblInfo.GetPartitionInfo()) {

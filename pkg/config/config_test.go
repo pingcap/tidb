@@ -134,10 +134,7 @@ func TestLogConfig(t *testing.T) {
 		require.Equal(t, expectedDisableErrorStack, conf.Log.DisableErrorStack)
 		require.Equal(t, expectedEnableTimestamp, conf.Log.EnableTimestamp)
 		require.Equal(t, expectedDisableTimestamp, conf.Log.DisableTimestamp)
-		require.Equal(t, logutil.NewLogConfig("info", "text", "tidb-slow.log", "", conf.Log.File, resultedDisableTimestamp,
-			func(config *zaplog.Config) { config.DisableErrorVerbose = resultedDisableErrorVerbose },
-			func(config *zaplog.Config) { config.TimeoutAction = conf.Log.TimeoutAction },
-		), conf.Log.ToLogConfig())
+		require.Equal(t, logutil.NewLogConfig("info", "text", "tidb-slow.log", "", conf.Log.File, resultedDisableTimestamp, func(config *zaplog.Config) { config.DisableErrorVerbose = resultedDisableErrorVerbose }), conf.Log.ToLogConfig())
 		err := f.Truncate(0)
 		require.NoError(t, err)
 		_, err = f.Seek(0, 0)
@@ -176,24 +173,6 @@ disable-timestamp = true
 enable-error-stack = false
 disable-error-stack = false
 `, nbFalse, nbUnset, nbUnset, nbUnset, false, true)
-}
-
-func TestLogTimeoutAction(t *testing.T) {
-	conf := NewConfig()
-	require.Equal(t, zaplog.LogTimeoutActionPanic, conf.Log.TimeoutAction)
-	require.NoError(t, conf.Valid())
-	require.Equal(t, zaplog.LogTimeoutActionPanic, conf.Log.ToLogConfig().TimeoutAction)
-
-	conf.Log.TimeoutAction = zaplog.LogTimeoutActionDiscard
-	require.NoError(t, conf.Valid())
-	require.Equal(t, zaplog.LogTimeoutActionDiscard, conf.Log.ToLogConfig().TimeoutAction)
-
-	conf.Log.TimeoutAction = "DISCARD"
-	require.NoError(t, conf.Valid())
-	require.Equal(t, zaplog.LogTimeoutActionDiscard, conf.Log.TimeoutAction)
-
-	conf.Log.TimeoutAction = "invalid"
-	require.EqualError(t, conf.Valid(), "log.timeout-action should be one of [panic, discard]")
 }
 
 func TestErrorMessageExtensionConfig(t *testing.T) {
@@ -1042,31 +1021,6 @@ func TestDisableGCConfig(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	t.Run("RU formula defaults and config file", func(t *testing.T) {
-		conf := NewConfig()
-		require.Equal(t, RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}, conf.RUV2.RUFormula)
-		_, err := toml.Decode(`[ru-v2.ru_formula]
-total_ru = "cpuwork * 1.5 + scanbyte * 0.15"
-tidb_ru = "cpuwork * 2"
-tikv_ru = "scanbyte * 3"
-tiflash_ru = "cpuwork * 10"
-`, conf)
-		require.NoError(t, err)
-		require.Equal(t, RUFormula{
-			TotalRU: "cpuwork * 1.5 + scanbyte * 0.15", TiDBRU: "cpuwork * 2",
-			TiKVRU: "scanbyte * 3", TiFlashRU: "cpuwork * 10",
-		}, conf.RUV2.RUFormula)
-		data, err := json.Marshal(conf)
-		require.NoError(t, err)
-		require.NotContains(t, string(data), "ru_formula")
-		require.NotContains(t, string(data), "cpuwork * 1.5")
-
-		partial := NewConfig()
-		_, err = toml.Decode("[ru-v2.ru_formula]\ntidb_ru = \"cpuwork\"\n", partial)
-		require.NoError(t, err)
-		require.Equal(t, RUFormula{TotalRU: "0", TiDBRU: "cpuwork", TiKVRU: "0", TiFlashRU: "0"}, partial.RUV2.RUFormula)
-	})
-
 	t.Run("cross AZ weight is not configurable", func(t *testing.T) {
 		conf := NewConfig()
 		_, err := toml.Decode("[ru-v2.stmt-weights]\nCrossAZNetByte = 2\ncross-az-net-byte = 2\n", conf)
@@ -1186,14 +1140,7 @@ ingest-kv-bytes = 3
 			require.ErrorContains(t, conf.Valid(), "ru-v2.ddl-weights.ingest-kv-bytes")
 		}
 	})
-	require.Equal(t, 15, NewConfig().GracefulCloseConnectionsTimeout)
-	conf := NewConfig()
-	conf.GracefulCloseConnectionsTimeout = 0
-	require.NoError(t, conf.Valid())
-	conf.GracefulCloseConnectionsTimeout = -1
-	require.ErrorContains(t, conf.Valid(), "graceful-close-connections-timeout")
-
-	conf = new(Config)
+	conf := new(Config)
 	conf.TempStoragePath = tempStorageDirName
 	conf.Performance.TxnTotalSizeLimit = 1000
 	conf.TiKVClient.CommitTimeout = "10s"
@@ -1257,7 +1204,6 @@ repair-mode = true
 max-index-length = 3080
 index-limit = 70
 table-column-count-limit = 4000
-graceful-close-connections-timeout = 120
 skip-register-to-dashboard = true
 deprecate-integer-display-length = true
 enable-enum-length-limit = false
@@ -1346,7 +1292,6 @@ max_connections = 200
 	require.Equal(t, 3080, conf.MaxIndexLength)
 	require.Equal(t, 70, conf.IndexLimit)
 	require.Equal(t, uint32(4000), conf.TableColumnCountLimit)
-	require.Equal(t, 120, conf.GracefulCloseConnectionsTimeout)
 	require.True(t, conf.SkipRegisterToDashboard)
 	require.Equal(t, 3, len(conf.Labels))
 	require.Equal(t, "bar", conf.Labels["foo"])
@@ -1478,10 +1423,7 @@ grpc-keepalive-timeout = 0.01
 	require.Equal(t, GetGlobalConfig(), conf)
 
 	// Test for log config.
-	require.Equal(t, logutil.NewLogConfig("info", "text", "tidb-slow.log", "", conf.Log.File, false,
-		func(config *zaplog.Config) { config.DisableErrorVerbose = conf.Log.getDisableErrorStack() },
-		func(config *zaplog.Config) { config.TimeoutAction = conf.Log.TimeoutAction },
-	), conf.Log.ToLogConfig())
+	require.Equal(t, logutil.NewLogConfig("info", "text", "tidb-slow.log", "", conf.Log.File, false, func(config *zaplog.Config) { config.DisableErrorVerbose = conf.Log.getDisableErrorStack() }), conf.Log.ToLogConfig())
 
 	// Test for tracing config.
 	tracingConf := &tracing.Configuration{
@@ -2415,16 +2357,6 @@ func TestMetering(t *testing.T) {
 			uri:  "s3://test-bucket/test-prefix?region-id=test-region",
 			checkFunc: func(t *testing.T, mcfg *meter_config.MeteringConfig) {
 				require.Equal(t, "s3", string(mcfg.Type))
-				require.Equal(t, "test-bucket", mcfg.Bucket)
-				require.Equal(t, "test-prefix", mcfg.Prefix)
-				require.Equal(t, "test-region", mcfg.Region)
-			},
-		},
-		{
-			name: "tos",
-			uri:  "tos://test-bucket/test-prefix?region-id=test-region",
-			checkFunc: func(t *testing.T, mcfg *meter_config.MeteringConfig) {
-				require.Equal(t, "tos", string(mcfg.Type))
 				require.Equal(t, "test-bucket", mcfg.Bucket)
 				require.Equal(t, "test-prefix", mcfg.Prefix)
 				require.Equal(t, "test-region", mcfg.Region)

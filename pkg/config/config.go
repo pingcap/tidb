@@ -144,6 +144,7 @@ const (
 	maxOfMaxAllowedPacket = 1 << 30
 	// DefMaxAllowedPacket is the default value of max_allowed_packet.
 	DefMaxAllowedPacket = 64 << 20
+	UnavailableIP       = "<nil>"
 )
 
 // Valid config maps
@@ -256,9 +257,6 @@ type Config struct {
 	IndexLimit                 int                     `toml:"index-limit" json:"index-limit"`
 	TableColumnCountLimit      uint32                  `toml:"table-column-count-limit" json:"table-column-count-limit"`
 	GracefulWaitBeforeShutdown int                     `toml:"graceful-wait-before-shutdown" json:"graceful-wait-before-shutdown"`
-	// GracefulCloseConnectionsTimeout is the number of seconds the server waits during shutdown for running
-	// statements and open transactions to finish before it kills the remaining connections.
-	GracefulCloseConnectionsTimeout int `toml:"graceful-close-connections-timeout" json:"graceful-close-connections-timeout"`
 	// AlterPrimaryKey is used to control alter primary key feature.
 	AlterPrimaryKey bool `toml:"alter-primary-key" json:"alter-primary-key"`
 	// TreatOldVersionUTF8AsUTF8MB4 is use to treat old version table/column UTF8 charset as UTF8MB4. This is for compatibility.
@@ -378,15 +376,6 @@ type Config struct {
 	IsTiFlashComputeFixedPool    bool   `toml:"is-tiflashcompute-fixed-pool" json:"is-tiflashcompute-fixed-pool"`
 	AutoScalerClusterID          string `toml:"autoscaler-cluster-id" json:"autoscaler-cluster-id"`
 	UseAutoScaler                bool   `toml:"use-autoscaler" json:"use-autoscaler"`
-	// UseColumnar is used to control whether to enable columnar execution.
-	UseColumnar bool `toml:"use-columnar" json:"use-columnar"`
-	// UseColumnarFTS controls whether TiDB forwards full-text search (FTS) requests to columnar TiFlash nodes
-	// when TiDB is in disaggregated-tiflash mode.
-	//
-	// When DisaggregatedTiFlash=true, UseAutoScaler=true and UseColumnar=true, TiDB historically
-	// forces FTS requests to AutoScaler TiFlash nodes. Enable this config to route FTS requests to
-	// columnar TiFlash nodes instead.
-	UseColumnarFTS bool `toml:"use-columnar-fts" json:"use-columnar-fts"`
 
 	// TiDBMaxReuseChunk indicates max cached chunk num
 	TiDBMaxReuseChunk uint32 `toml:"tidb-max-reuse-chunk" json:"tidb-max-reuse-chunk"`
@@ -429,35 +418,19 @@ type RUV2Config struct {
 	// calculation outcomes; result reports total, SQL-type and per-engine RU consumption.
 	ReportMode string `toml:"report-mode" json:"report-mode"`
 
-	// RUFormula contains the startup-only statement RU formulas.
-	RUFormula RUFormula `toml:"ru_formula" json:"-"`
-
-	// StmtWeights retains the legacy statement RU configuration. Statement RU
-	// calculation uses a formula calculator instead; these weights remain validated for compatibility.
+	// Statement weights convert RU v2 raw work units to RU. They must be finite
+	// and non-negative; zero disables the corresponding charge. Their defaults
+	// are uncalibrated internal placeholders, not billing values.
 	ruv2.StmtWeights `toml:"stmt-weights" json:"stmt-weights"`
 
 	// DDLWeights convert DDL RU v2 byte units to RU.
 	DDLWeights ruv2.DDLWeights `toml:"ddl-weights" json:"ddl-weights"`
 }
 
-// RUFormula holds the startup-only statement RU formulas.
-type RUFormula struct {
-	TotalRU   string `toml:"total_ru" json:"-"`
-	TiDBRU    string `toml:"tidb_ru" json:"-"`
-	TiKVRU    string `toml:"tikv_ru" json:"-"`
-	TiFlashRU string `toml:"tiflash_ru" json:"-"`
-}
-
-// DefaultRUFormula returns formulas that charge zero RU.
-func DefaultRUFormula() RUFormula {
-	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
-}
-
 // DefaultRUV2Config returns the default legacy, statement, and DDL RU v2 configuration.
 func DefaultRUV2Config() RUV2Config {
 	return RUV2Config{
 		ReportMode: RUReportModeResult,
-		RUFormula:  DefaultRUFormula(),
 
 		StmtWeights: ruv2.DefaultWeights(),
 		DDLWeights:  ruv2.DefaultDDLWeights(),
@@ -668,11 +641,8 @@ type Log struct {
 	SlowThreshold       uint64     `toml:"slow-threshold" json:"slow-threshold"`
 	RecordPlanInSlowLog uint32     `toml:"record-plan-in-slow-log" json:"record-plan-in-slow-log"`
 
-	// Timeout is the maximum seconds allowed for a log write/sync operation.
+	// Make tidb panic if write log operation hang in `Timeout` seconds
 	Timeout int `toml:"timeout" json:"timeout"`
-	// TimeoutAction controls the action when log write/sync timeout occurs.
-	// Valid values: panic, discard.
-	TimeoutAction string `toml:"timeout-action" json:"timeout-action"`
 }
 
 // Instance is the section of instance scope system variables.
@@ -917,8 +887,7 @@ type Performance struct {
 	// Deprecated: this config has been deprecated. It has no effect.
 	AnalyzePartitionConcurrencyQuota  uint `toml:"analyze-partition-concurrency-quota" json:"analyze-partition-concurrency-quota"`
 	PlanReplayerDumpWorkerConcurrency uint `toml:"plan-replayer-dump-worker-concurrency" json:"plan-replayer-dump-worker-concurrency"`
-	// Deprecated: this config has no effect. The stats cache always uses its memory quota.
-	EnableStatsCacheMemQuota bool `toml:"enable-stats-cache-mem-quota" json:"enable-stats-cache-mem-quota"`
+	EnableStatsCacheMemQuota          bool `toml:"enable-stats-cache-mem-quota" json:"enable-stats-cache-mem-quota"`
 	// The following items are deprecated. We need to keep them here temporarily
 	// to support the upgrade process. They can be removed in future.
 
@@ -1221,7 +1190,6 @@ var defaultConf = Config{
 		QueryLogMaxLen:      logutil.DefaultQueryLogMaxLen,
 		RecordPlanInSlowLog: logutil.DefaultRecordPlanInSlowLog,
 		EnableSlowLog:       *NewAtomicBool(logutil.DefaultTiDBEnableSlowLog),
-		TimeoutAction:       zaplog.LogTimeoutActionPanic,
 	},
 	Instance: Instance{
 		TiDBGeneralLog:              false,
@@ -1363,7 +1331,6 @@ var defaultConf = Config{
 	TiDBEnableExitCheck:                  false,
 	InMemSlowQueryTopNNum:                30,
 	InMemSlowQueryRecentNum:              500,
-	GracefulCloseConnectionsTimeout:      15,
 	CSE: CSE{
 		ColumnarStoreType:      "tiflash",
 		ColumnarCollectTimeout: 5 * time.Second,
@@ -1759,10 +1726,6 @@ func (c *Config) Valid() error {
 	default:
 		return fmt.Errorf("invalid ru-v2.report-mode %q, expected result or full", c.RUV2.ReportMode)
 	}
-	formula := c.RUV2.RUFormula
-	if _, err := ruv2.CompileFormula(formula.TiDBRU, formula.TiKVRU, formula.TiFlashRU, formula.TotalRU); err != nil {
-		return fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
-	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")
 	}
@@ -1851,19 +1814,8 @@ func (c *Config) Valid() error {
 	if c.IndexLimit < DefIndexLimit || c.IndexLimit > DefMaxOfIndexLimit {
 		return fmt.Errorf("index-limit should be [%d, %d]", DefIndexLimit, DefMaxOfIndexLimit)
 	}
-	if c.GracefulCloseConnectionsTimeout < 0 {
-		return fmt.Errorf("graceful-close-connections-timeout should not be negative")
-	}
 	if c.Log.File.MaxSize > MaxLogFileSize {
 		return fmt.Errorf("invalid max log file size=%v which is larger than max=%v", c.Log.File.MaxSize, MaxLogFileSize)
-	}
-	switch strings.ToLower(c.Log.TimeoutAction) {
-	case "", zaplog.LogTimeoutActionPanic:
-		c.Log.TimeoutAction = zaplog.LogTimeoutActionPanic
-	case zaplog.LogTimeoutActionDiscard:
-		c.Log.TimeoutAction = zaplog.LogTimeoutActionDiscard
-	default:
-		return fmt.Errorf("log.timeout-action should be one of [%s, %s]", zaplog.LogTimeoutActionPanic, zaplog.LogTimeoutActionDiscard)
 	}
 	if c.TableColumnCountLimit < DefTableColumnCountLimit || c.TableColumnCountLimit > DefMaxOfTableColumnCountLimit {
 		return fmt.Errorf("table-column-limit should be [%d, %d]", DefIndexLimit, DefMaxOfTableColumnCountLimit)
@@ -1989,7 +1941,6 @@ func (l *Log) ToLogConfig() *logutil.LogConfig {
 	return logutil.NewLogConfig(l.Level, l.Format, l.SlowQueryFile, l.GeneralLogFile, l.File, l.getDisableTimestamp(),
 		func(config *zaplog.Config) { config.DisableErrorVerbose = l.getDisableErrorStack() },
 		func(config *zaplog.Config) { config.Timeout = l.Timeout },
-		func(config *zaplog.Config) { config.TimeoutAction = l.TimeoutAction },
 	)
 }
 

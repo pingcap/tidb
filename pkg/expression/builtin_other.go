@@ -98,15 +98,13 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 	if err != nil {
 		return nil, err
 	}
-	in := baseInSig{baseBuiltinFunc: bf, leafOnlyAtBuild: true}
 	for i := 1; i < len(args); i++ {
-		in.leafOnlyAtBuild = in.leafOnlyAtBuild && isInListLeaf(args[i])
 		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	bf.tp.SetFlen(1)
 	switch args[0].GetType(ctx.GetEvalCtx()).EvalType() {
 	case types.ETInt:
-		inInt := builtinInIntSig{baseInSig: in}
+		inInt := builtinInIntSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inInt.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inInt, err
@@ -114,7 +112,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 		sig = &inInt
 		sig.setPbCode(tipb.ScalarFuncSig_InInt)
 	case types.ETString:
-		inStr := builtinInStringSig{baseInSig: in}
+		inStr := builtinInStringSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inStr.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inStr, err
@@ -122,7 +120,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 		sig = &inStr
 		sig.setPbCode(tipb.ScalarFuncSig_InString)
 	case types.ETReal:
-		inReal := builtinInRealSig{baseInSig: in}
+		inReal := builtinInRealSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inReal.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inReal, err
@@ -130,7 +128,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 		sig = &inReal
 		sig.setPbCode(tipb.ScalarFuncSig_InReal)
 	case types.ETDecimal:
-		inDecimal := builtinInDecimalSig{baseInSig: in}
+		inDecimal := builtinInDecimalSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inDecimal.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inDecimal, err
@@ -138,7 +136,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 		sig = &inDecimal
 		sig.setPbCode(tipb.ScalarFuncSig_InDecimal)
 	case types.ETDatetime, types.ETTimestamp:
-		inTime := builtinInTimeSig{baseInSig: in}
+		inTime := builtinInTimeSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inTime.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inTime, err
@@ -146,7 +144,7 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 		sig = &inTime
 		sig.setPbCode(tipb.ScalarFuncSig_InTime)
 	case types.ETDuration:
-		inDuration := builtinInDurationSig{baseInSig: in}
+		inDuration := builtinInDurationSig{baseInSig: baseInSig{baseBuiltinFunc: bf}}
 		err := inDuration.buildHashMapForConstArgs(ctx)
 		if err != nil {
 			return &inDuration, err
@@ -193,50 +191,10 @@ type baseInSig struct {
 	// It works with builtinInXXXSig.hashset to accelerate 'eval'.
 	nonConstArgsIdx []int
 	hasNull         bool
-	leafOnlyAtBuild bool // Only plain constants and columns on the RHS after coercion.
 
 	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
 	// as this expression may be shared across sessions.
 	// If a field does not meet these requirements, set SafeToShareAcrossSession to false.
-}
-
-// HasLeafOnlyInList reports whether the IN signature knows that every list item
-// is a plain constant or column after coercion.
-func (sf *ScalarFunction) HasLeafOnlyInList() bool {
-	in, ok := sf.Function.(interface{ hasLeafOnlyInList() bool })
-	return ok && in.hasLeafOnlyInList()
-}
-
-func isInListLeaf(arg Expression) bool {
-	switch x := arg.(type) {
-	case *Column, *CorrelatedColumn:
-		return true
-	case *Constant:
-		return x.DeferredExpr == nil && x.ParamMarker == nil
-	default:
-		return false
-	}
-}
-
-func (b *baseInSig) hasLeafOnlyInList() bool {
-	if !b.leafOnlyAtBuild {
-		return false
-	}
-	// Projection elimination can replace columns after cloning. Recheck just
-	// their positions in the deduplicated list, leaving literals untouched.
-	for _, i := range b.nonConstArgsIdx {
-		if !isInListLeaf(b.args[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func (b *baseInSig) cloneFrom(from *baseInSig) {
-	b.baseBuiltinFunc.cloneFrom(&from.baseBuiltinFunc)
-	b.nonConstArgsIdx = slices.Clone(from.nonConstArgsIdx)
-	b.hasNull = from.hasNull
-	b.leafOnlyAtBuild = from.leafOnlyAtBuild
 }
 
 // builtinInIntSig see https://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_in
@@ -305,8 +263,10 @@ func (b *builtinInIntSig) buildHashMapForConstArgs(ctx BuildContext) error {
 
 func (b *builtinInIntSig) Clone() builtinFunc {
 	newSig := &builtinInIntSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 
@@ -432,8 +392,10 @@ func (b *builtinInStringSig) buildHashMapForConstArgs(ctx BuildContext) error {
 
 func (b *builtinInStringSig) Clone() builtinFunc {
 	newSig := &builtinInStringSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 
@@ -537,8 +499,10 @@ func (b *builtinInRealSig) buildHashMapForConstArgs(ctx BuildContext) error {
 
 func (b *builtinInRealSig) Clone() builtinFunc {
 	newSig := &builtinInRealSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 
@@ -646,8 +610,10 @@ func (b *builtinInDecimalSig) buildHashMapForConstArgs(ctx BuildContext) error {
 
 func (b *builtinInDecimalSig) Clone() builtinFunc {
 	newSig := &builtinInDecimalSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 
@@ -755,8 +721,10 @@ func (b *builtinInTimeSig) buildHashMapForConstArgs(ctx BuildContext) error {
 
 func (b *builtinInTimeSig) Clone() builtinFunc {
 	newSig := &builtinInTimeSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 
@@ -858,8 +826,10 @@ func (b *builtinInDurationSig) buildHashMapForConstArgs(ctx BuildContext) error 
 
 func (b *builtinInDurationSig) Clone() builtinFunc {
 	newSig := &builtinInDurationSig{}
-	newSig.cloneFrom(&b.baseInSig)
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	newSig.nonConstArgsIdx = slices.Clone(b.nonConstArgsIdx)
 	newSig.hashSet = b.hashSet
+	newSig.hasNull = b.hasNull
 	return newSig
 }
 

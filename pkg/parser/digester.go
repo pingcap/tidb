@@ -250,8 +250,7 @@ func (d *sqlDigester) normalize(sql string, redact string, keepHint bool, forBin
 				}
 			}
 
-			// FTS_MATCH_WORD was originally an identifier. Preserve existing statement digests.
-			if tok1 := d.lexer.isTokenIdentifier(currTok.lit, pos.Offset); tok1 != 0 && tok1 != builtinFTSMatchWord {
+			if tok1 := d.lexer.isTokenIdentifier(currTok.lit, pos.Offset); tok1 != 0 {
 				currTok.tok = tok1
 			}
 		}

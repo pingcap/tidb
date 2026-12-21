@@ -34,12 +34,6 @@ var (
 	_ DDLNode = &CreateIndexStmt{}
 	_ DDLNode = &CreateTableStmt{}
 	_ DDLNode = &CreateViewStmt{}
-	_ DDLNode = &CreateMaterializedViewStmt{}
-	_ DDLNode = &CreateMaterializedViewLogStmt{}
-	_ DDLNode = &AlterMaterializedViewStmt{}
-	_ DDLNode = &AlterMaterializedViewLogStmt{}
-	_ DDLNode = &DropMaterializedViewStmt{}
-	_ DDLNode = &DropMaterializedViewLogStmt{}
 	_ DDLNode = &CreateSequenceStmt{}
 	_ DDLNode = &CreatePlacementPolicyStmt{}
 	_ DDLNode = &CreateMaskingPolicyStmt{}
@@ -61,7 +55,6 @@ var (
 	_ Node = &ColumnOption{}
 	_ Node = &ColumnPosition{}
 	_ Node = &Constraint{}
-	_ Node = &FullTextIndexPartSpecification{}
 	_ Node = &IndexPartSpecification{}
 	_ Node = &ReferenceDef{}
 )
@@ -88,7 +81,6 @@ const (
 	DatabaseOptionCollate
 	DatabaseOptionEncryption
 	DatabaseSetTiFlashReplica
-	DatabaseOptionReadOnly
 	DatabaseOptionPlacementPolicy = DatabaseOptionType(PlacementOptionPolicy)
 )
 
@@ -135,10 +127,6 @@ func (n *DatabaseOption) Restore(ctx *format.RestoreCtx) error {
 			}
 			ctx.WriteString(v)
 		}
-	case DatabaseOptionReadOnly:
-		ctx.WriteKeyWord("READ ONLY")
-		ctx.WritePlain(" = ")
-		ctx.WritePlain(n.Value)
 	default:
 		return errors.Errorf("invalid DatabaseOptionType: %d", n.Tp)
 	}
@@ -541,8 +529,6 @@ const (
 	// MariaDB period markers for restore only; no engine semantics.
 	ColumnOptionMariaDBRowStart
 	ColumnOptionMariaDBRowEnd
-	// ColumnOptionSRID is the SRID attribute of a geometry column.
-	ColumnOptionSRID
 )
 
 var (
@@ -580,8 +566,6 @@ type ColumnOption struct {
 	ConstraintName      string
 	PrimaryKeyTp        PrimaryKeyType
 	SecondaryEngineAttr string
-	// SRID is only for ColumnOptionSRID.
-	SRID uint32
 }
 
 // Restore implements Node interface.
@@ -708,9 +692,6 @@ func (n *ColumnOption) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW START")
 	case ColumnOptionMariaDBRowEnd:
 		ctx.WriteKeyWord("GENERATED ALWAYS AS ROW END")
-	case ColumnOptionSRID:
-		ctx.WriteKeyWord("SRID ")
-		ctx.WritePlainf("%d", n.SRID)
 	default:
 		return errors.New("An error occurred while splicing ColumnOption")
 	}
@@ -752,202 +733,6 @@ const (
 	IndexVisibilityInvisible
 )
 
-// FullTextNgramParserParams contains only parameters accepted by NGRAM.
-// Pointer fields distinguish omitted parameters from explicitly supplied zero values.
-type FullTextNgramParserParams struct {
-	MinGram     *uint64 `json:"min_gram,omitempty"`
-	MaxGram     *uint64 `json:"max_gram,omitempty"`
-	Granularity *string `json:"granularity,omitempty"`
-	LowerCase   *bool   `json:"lower_case,omitempty"`
-}
-
-// FullTextPathHierarchyParserParams contains only parameters accepted by PATH_HIERARCHY.
-type FullTextPathHierarchyParserParams struct {
-	Delimiter *string `json:"delimiter,omitempty"`
-}
-
-// FullTextParserSpec is a typed FULLTEXT parser and its parser-specific options.
-type FullTextParserSpec struct {
-	// ParserName preserves an unsupported identifier until semantic validation.
-	ParserName    CIStr                              `json:"parser_name,omitempty"`
-	ParserType    FullTextParserType                 `json:"parser_type"`
-	Ngram         *FullTextNgramParserParams         `json:"ngram,omitempty"`
-	PathHierarchy *FullTextPathHierarchyParserParams `json:"path_hierarchy,omitempty"`
-
-	// noBackslashEscapes records whether NO_BACKSLASH_ESCAPES was active when
-	// this specification was parsed, so Restore escapes literals consistently.
-	noBackslashEscapes bool
-}
-
-// SetNoBackslashEscapes records the SQL mode used when parsing this
-// specification.
-func (n *FullTextParserSpec) SetNoBackslashEscapes(val bool) {
-	n.noBackslashEscapes = val
-}
-
-// ValidateParams returns the first parser-parameter conflict, or an empty string
-// when the parameters are supported by the selected parser. Parser-name
-// validity and numeric parameter validation are left to the callers.
-func (n *FullTextParserSpec) ValidateParams() string {
-	switch n.ParserType {
-	case FullTextParserTypeInvalid:
-		// Unsupported parser names are rejected by the parser preprocessor.
-		return ""
-	case FullTextParserTypeNgramV1:
-		if n.PathHierarchy != nil {
-			return "fulltext parser NGRAM does not support PATH_HIERARCHY parameters"
-		}
-	case FullTextParserTypePathHierarchyV1:
-		if n.Ngram != nil {
-			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
-		}
-	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1, FullTextParserTypeExactV1:
-		if n.Ngram != nil || n.PathHierarchy != nil {
-			return "fulltext parser " + n.ParserType.SQLName() + " does not support parameters"
-		}
-	}
-	return ""
-}
-
-// Restore restores a FULLTEXT parser specification.
-func (n *FullTextParserSpec) Restore(ctx *format.RestoreCtx) error {
-	if n.ParserType == FullTextParserTypeInvalid && n.ParserName.O != "" {
-		ctx.WriteName(n.ParserName.O)
-	} else {
-		ctx.WriteKeyWord(n.ParserType.SQLName())
-	}
-	switch n.ParserType {
-	case FullTextParserTypeNgramV1:
-		return n.restoreNgramParams(ctx)
-	case FullTextParserTypePathHierarchyV1:
-		return n.restorePathHierarchyParams(ctx)
-	default:
-		return nil
-	}
-}
-
-func (n *FullTextParserSpec) restoreNgramParams(ctx *format.RestoreCtx) error {
-	if n.Ngram == nil || (n.Ngram.MinGram == nil && n.Ngram.MaxGram == nil &&
-		n.Ngram.Granularity == nil && n.Ngram.LowerCase == nil) {
-		return nil
-	}
-	ctx.WritePlain("(")
-	written := false
-	writeSeparator := func() {
-		if written {
-			ctx.WritePlain(", ")
-		}
-		written = true
-	}
-	if n.Ngram.MinGram != nil {
-		writeSeparator()
-		ctx.WriteKeyWord("MIN_GRAM")
-		ctx.WritePlainf(" = %d", *n.Ngram.MinGram)
-	}
-	if n.Ngram.MaxGram != nil {
-		writeSeparator()
-		ctx.WriteKeyWord("MAX_GRAM")
-		ctx.WritePlainf(" = %d", *n.Ngram.MaxGram)
-	}
-	if n.Ngram.Granularity != nil {
-		writeSeparator()
-		ctx.WriteKeyWord("GRANULARITY")
-		ctx.WritePlain(" = ")
-		ctx.WriteString(*n.Ngram.Granularity)
-	}
-	if n.Ngram.LowerCase != nil {
-		writeSeparator()
-		ctx.WriteKeyWord("LOWER_CASE")
-		ctx.WritePlain(" = ")
-		if *n.Ngram.LowerCase {
-			ctx.WriteKeyWord("TRUE")
-		} else {
-			ctx.WriteKeyWord("FALSE")
-		}
-	}
-	ctx.WritePlain(")")
-	return nil
-}
-
-func (n *FullTextParserSpec) restorePathHierarchyParams(ctx *format.RestoreCtx) error {
-	if n.PathHierarchy == nil || n.PathHierarchy.Delimiter == nil {
-		return nil
-	}
-	ctx.WritePlain("(")
-	ctx.WriteKeyWord("DELIMITER")
-	ctx.WritePlain(" = ")
-	// Round-trip the delimiter in the source SQL mode. DefaultRestoreFlags does
-	// not escape backslashes, so a delimiter of `\` would otherwise restore to
-	// an invalid literal.
-	valueCtx := *ctx
-	if !n.noBackslashEscapes {
-		valueCtx.Flags |= format.RestoreStringEscapeBackslash
-	}
-	valueCtx.WriteString(*n.PathHierarchy.Delimiter)
-	ctx.WritePlain(")")
-	return nil
-}
-
-// FullTextIndexPartSpecification is one column and its parsers in a FULLTEXT index.
-// Unlike IndexPartSpecification, it intentionally does not support prefix lengths,
-// expressions, or ASC/DESC ordering.
-type FullTextIndexPartSpecification struct {
-	node
-
-	Column      *ColumnName
-	ParserSpecs []*FullTextParserSpec
-}
-
-// Restore implements Node interface.
-func (n *FullTextIndexPartSpecification) Restore(ctx *format.RestoreCtx) error {
-	if err := n.Column.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while splicing FullTextIndexPartSpecification")
-	}
-	if len(n.ParserSpecs) == 0 {
-		return nil
-	}
-	ctx.WriteKeyWord(" WITH ")
-	ctx.WritePlain("(")
-	for i, parserSpec := range n.ParserSpecs {
-		if i > 0 {
-			ctx.WritePlain(", ")
-		}
-		if err := parserSpec.Restore(ctx); err != nil {
-			return errors.Annotatef(err, "An error occurred while splicing FULLTEXT parser: [%v]", i)
-		}
-	}
-	ctx.WritePlain(")")
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *FullTextIndexPartSpecification) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*FullTextIndexPartSpecification)
-	node, ok := n.Column.Accept(v)
-	if !ok {
-		return n, false
-	}
-	n.Column = node.(*ColumnName)
-	return v.Leave(n)
-}
-
-// FullTextIndexPartsToIndexParts projects FULLTEXT parts to the column-only
-// representation used by shared index-building code.
-func FullTextIndexPartsToIndexParts(parts []*FullTextIndexPartSpecification) []*IndexPartSpecification {
-	result := make([]*IndexPartSpecification, 0, len(parts))
-	for _, part := range parts {
-		result = append(result, &IndexPartSpecification{
-			Column: part.Column,
-			Length: types.UnspecifiedLength,
-		})
-	}
-	return result
-}
-
 // IndexOption is the index options.
 //
 //	  KEY_BLOCK_SIZE [=] value
@@ -962,11 +747,9 @@ func FullTextIndexPartsToIndexParts(parts []*FullTextIndexPartSpecification) []*
 type IndexOption struct {
 	node
 
-	KeyBlockSize   uint64
-	Tp             IndexType
-	Comment        string
-	FullTextParser *FullTextParserSpec
-	// ParserName is the legacy DDL job wire field.
+	KeyBlockSize uint64
+	Tp           IndexType
+	Comment      string
 	ParserName   CIStr
 	Visibility   IndexVisibility
 	PrimaryKeyTp PrimaryKeyType
@@ -981,54 +764,13 @@ type IndexOption struct {
 	Condition                  ExprNode `json:"-"` // Condition contains expr nodes, which cannot marshal for DDL job arguments. It's used for partial index.
 }
 
-// FillLegacyFullTextParserName fills the legacy IndexOption representation
-// so an older TiDB binary can execute a legacy shared-parser FULLTEXT DDL job.
-// The old implementation only supports STANDARD and MULTILINGUAL.
-//
-// For NGRAM/PATH_HIERARCHY/EXACT or for column-level parsers the legacy field
-// is cleared, so an older owner that ignores FullTextParser and the typed parts
-// would build the index with STANDARD silently during a rolling upgrade. Such
-// jobs are only safe once every TiDB server understands the typed form, so
-// submission should be gated on the minimum cluster version before that.
-func (n *IndexOption) FillLegacyFullTextParserName() {
-	if n == nil || n.FullTextParser == nil {
-		return
-	}
-
-	switch n.FullTextParser.ParserType {
-	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1:
-		n.ParserName = NewCIStr(n.FullTextParser.ParserType.SQLName())
-	default:
-		n.ParserName = CIStr{}
-	}
-}
-
-// NormalizeLegacyFullTextParserName reconstructs the typed parser from a DDL
-// job submitted by an older TiDB binary. It is a no-op for newly encoded jobs.
-func (n *IndexOption) NormalizeLegacyFullTextParserName() {
-	if n == nil || n.FullTextParser != nil || (n.ParserName.O == "" && n.ParserName.L == "") {
-		return
-	}
-
-	parserName := n.ParserName.L
-	if parserName == "" {
-		parserName = n.ParserName.O
-	}
-	parserType := GetFullTextParserTypeBySQLName(parserName)
-	parserSpec := &FullTextParserSpec{ParserType: parserType}
-	if parserType == FullTextParserTypeInvalid {
-		parserSpec.ParserName = n.ParserName
-	}
-	n.FullTextParser = parserSpec
-}
-
 // IsEmpty is true if only default options are given
 // and it should not be added to the output
 func (n *IndexOption) IsEmpty() bool {
 	if n.PrimaryKeyTp != PrimaryKeyTypeDefault ||
 		n.KeyBlockSize > 0 ||
 		n.Tp != IndexTypeInvalid ||
-		n.FullTextParser != nil ||
+		len(n.ParserName.O) > 0 ||
 		n.Comment != "" ||
 		n.Global ||
 		n.Visibility != IndexVisibilityDefault ||
@@ -1075,14 +817,12 @@ func (n *IndexOption) Restore(ctx *format.RestoreCtx) error {
 		hasPrevOption = true
 	}
 
-	if n.FullTextParser != nil {
+	if len(n.ParserName.O) > 0 {
 		if hasPrevOption {
 			ctx.WritePlain(" ")
 		}
 		ctx.WriteKeyWord("WITH PARSER ")
-		if err := n.FullTextParser.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while splicing FULLTEXT parser option")
-		}
+		ctx.WriteName(n.ParserName.O)
 		hasPrevOption = true
 	}
 
@@ -1219,8 +959,6 @@ const (
 	// It will be rewritten into ConstraintColumnar after preprocessor phase.
 	ConstraintVector
 	ConstraintColumnar
-	// ConstraintSpatial is only used in AST. The preprocessor rejects it.
-	ConstraintSpatial
 )
 
 // Constraint is constraint for table definition.
@@ -1234,11 +972,7 @@ type Constraint struct {
 	Tp   ConstraintType
 	Name string
 
-	// Keys is used for PRIMARY KEY, UNIQUE, etc. For FULLTEXT constraints it is a
-	// derived column-only projection of FullTextIndexPartSpecifications (filled by
-	// the parser and refreshed by preprocess); do not edit one without the other.
-	Keys                            []*IndexPartSpecification
-	FullTextIndexPartSpecifications []*FullTextIndexPartSpecification // Used only for FULLTEXT indexes.
+	Keys []*IndexPartSpecification // Used for PRIMARY KEY, UNIQUE, ......
 
 	Refer *ReferenceDef // Used for foreign key.
 
@@ -1279,8 +1013,6 @@ func (n *Constraint) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteKeyWord("UNIQUE INDEX")
 	case ConstraintFulltext:
 		ctx.WriteKeyWord("FULLTEXT")
-	case ConstraintSpatial:
-		ctx.WriteKeyWord("SPATIAL")
 	case ConstraintCheck:
 		if n.Name != "" {
 			ctx.WriteKeyWord("CONSTRAINT ")
@@ -1327,23 +1059,12 @@ func (n *Constraint) Restore(ctx *format.RestoreCtx) error {
 	}
 
 	ctx.WritePlain("(")
-	if len(n.FullTextIndexPartSpecifications) > 0 {
-		for i, part := range n.FullTextIndexPartSpecifications {
-			if i > 0 {
-				ctx.WritePlain(", ")
-			}
-			if err := part.Restore(ctx); err != nil {
-				return errors.Annotatef(err, "An error occurred while splicing FULLTEXT Constraint Keys: [%v]", i)
-			}
+	for i, keys := range n.Keys {
+		if i > 0 {
+			ctx.WritePlain(", ")
 		}
-	} else {
-		for i, keys := range n.Keys {
-			if i > 0 {
-				ctx.WritePlain(", ")
-			}
-			if err := keys.Restore(ctx); err != nil {
-				return errors.Annotatef(err, "An error occurred while splicing Constraint Keys: [%v]", i)
-			}
+		if err := keys.Restore(ctx); err != nil {
+			return errors.Annotatef(err, "An error occurred while splicing Constraint Keys: [%v]", i)
 		}
 	}
 	ctx.WritePlain(")")
@@ -1372,27 +1093,12 @@ func (n *Constraint) Accept(v Visitor) (Node, bool) {
 		return v.Leave(newNode)
 	}
 	n = newNode.(*Constraint)
-	if len(n.FullTextIndexPartSpecifications) > 0 {
-		// FULLTEXT columns are exposed through both the typed parts and the generic
-		// Keys projection, sharing the same ColumnName pointers. Visit the typed
-		// parts only and refresh the projection afterwards; visiting both views
-		// would hand the same column to the visitor twice.
-		for i, val := range n.FullTextIndexPartSpecifications {
-			node, ok := val.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
+	for i, val := range n.Keys {
+		node, ok := val.Accept(v)
+		if !ok {
+			return n, false
 		}
-		n.refreshFullTextKeys()
-	} else {
-		for i, val := range n.Keys {
-			node, ok := val.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Keys[i] = node.(*IndexPartSpecification)
-		}
+		n.Keys[i] = node.(*IndexPartSpecification)
 	}
 	if n.Refer != nil {
 		node, ok := n.Refer.Accept(v)
@@ -1416,15 +1122,6 @@ func (n *Constraint) Accept(v Visitor) (Node, bool) {
 		n.Expr = node.(ExprNode)
 	}
 	return v.Leave(n)
-}
-
-// refreshFullTextKeys rebuilds the generic Keys projection from the typed
-// fulltext parts. Keeping it in a helper lets the generated in-place traversal
-// call it without containing a child writeback.
-func (n *Constraint) refreshFullTextKeys() {
-	if n.Keys != nil {
-		n.Keys = FullTextIndexPartsToIndexParts(n.FullTextIndexPartSpecifications)
-	}
 }
 
 // ColumnDef is used for parsing column definition from SQL.
@@ -2059,586 +1756,6 @@ func (n *CreateViewStmt) Accept(v Visitor) (Node, bool) {
 	return v.Leave(n)
 }
 
-// MViewRefreshMethod is the refresh method of a materialized view.
-type MViewRefreshMethod int
-
-const MViewRefreshMethodFast MViewRefreshMethod = iota
-
-func (m MViewRefreshMethod) String() string {
-	switch m {
-	case MViewRefreshMethodFast:
-		return "REFRESH FAST"
-	default:
-		return "UNKNOWN"
-	}
-}
-
-// MViewRefreshClause is the refresh clause in CREATE/ALTER MATERIALIZED VIEW.
-type MViewRefreshClause struct {
-	Method    MViewRefreshMethod
-	StartWith ExprNode
-	Next      ExprNode
-}
-
-// Restore implements Node interface.
-func (n *MViewRefreshClause) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord(n.Method.String())
-	if n.StartWith != nil {
-		ctx.WriteKeyWord(" START WITH ")
-		if err := n.StartWith.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore MViewRefreshClause.StartWith")
-		}
-	}
-	if n.Next != nil {
-		ctx.WriteKeyWord(" NEXT ")
-		if err := n.Next.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore MViewRefreshClause.Next")
-		}
-	}
-	return nil
-}
-
-// CreateMaterializedViewStmt is a statement to create a materialized view.
-type CreateMaterializedViewStmt struct {
-	ddlNode
-
-	IfNotExists bool
-	ViewName    *TableName
-	Cols        []CIStr
-	Comment     string
-	Refresh     *MViewRefreshClause
-	Attributes  string
-	Options     []*TableOption
-	Select      ResultSetNode
-}
-
-// Restore implements Node interface.
-func (n *CreateMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW ")
-	if n.IfNotExists {
-		ctx.WriteKeyWord("IF NOT EXISTS ")
-	}
-	if err := n.ViewName.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewStmt.ViewName")
-	}
-	ctx.WritePlain(" (")
-	for i, col := range n.Cols {
-		if i > 0 {
-			ctx.WritePlain(", ")
-		}
-		ctx.WriteName(col.O)
-	}
-	ctx.WritePlain(")")
-	if n.Comment != "" {
-		ctx.WriteKeyWord(" COMMENT ")
-		ctx.WritePlain("= ")
-		ctx.WriteString(n.Comment)
-	}
-	for i, option := range n.Options {
-		ctx.WritePlain(" ")
-		if err := option.Restore(ctx); err != nil {
-			return errors.Annotatef(err, "An error occurred while restore CreateMaterializedViewStmt.TableOption[%d]", i)
-		}
-	}
-	if n.Refresh != nil {
-		ctx.WritePlain(" ")
-		if err := n.Refresh.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewStmt.Refresh")
-		}
-	}
-	if n.Attributes != "" {
-		ctx.WriteKeyWord(" ATTRIBUTES ")
-		ctx.WritePlain("= ")
-		ctx.WriteString(n.Attributes)
-	}
-	ctx.WriteKeyWord(" AS ")
-	if err := n.Select.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewStmt.Select")
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *CreateMaterializedViewStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*CreateMaterializedViewStmt)
-	if n.ViewName != nil {
-		node, ok := n.ViewName.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.ViewName = node.(*TableName)
-	}
-	for i, option := range n.Options {
-		node, ok := option.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Options[i] = node.(*TableOption)
-	}
-	if n.Refresh != nil {
-		if n.Refresh.StartWith != nil {
-			node, ok := n.Refresh.StartWith.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Refresh.StartWith = node.(ExprNode)
-		}
-		if n.Refresh.Next != nil {
-			node, ok := n.Refresh.Next.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Refresh.Next = node.(ExprNode)
-		}
-	}
-	if n.Select != nil {
-		node, ok := n.Select.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Select = node.(ResultSetNode)
-	}
-	return v.Leave(n)
-}
-
-// MLogPurgeClause is the purge clause in CREATE/ALTER MATERIALIZED VIEW LOG.
-type MLogPurgeClause struct {
-	Immediate bool
-	StartWith ExprNode
-	Next      ExprNode
-}
-
-// Restore implements Node interface.
-func (n *MLogPurgeClause) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("PURGE")
-	if n.Immediate {
-		ctx.WriteKeyWord(" IMMEDIATE")
-		return nil
-	}
-	if n.StartWith != nil {
-		ctx.WriteKeyWord(" START WITH ")
-		if err := n.StartWith.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore MLogPurgeClause.StartWith")
-		}
-	}
-	if n.Next != nil {
-		ctx.WriteKeyWord(" NEXT ")
-		if err := n.Next.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore MLogPurgeClause.Next")
-		}
-	}
-	return nil
-}
-
-// MLogAccumulationAlertClause is the accumulation alert clause in CREATE MATERIALIZED VIEW LOG.
-type MLogAccumulationAlertClause struct {
-	Rows int64
-}
-
-// Restore implements Node interface.
-func (n *MLogAccumulationAlertClause) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("ALERT ROWS ")
-	ctx.WritePlainf("%d", n.Rows)
-	return nil
-}
-
-// CreateMaterializedViewLogStmt is a statement to create a materialized view log on a base table.
-type CreateMaterializedViewLogStmt struct {
-	ddlNode
-
-	IfNotExists       bool
-	Table             *TableName
-	Cols              []CIStr
-	Options           []*TableOption
-	Purge             *MLogPurgeClause
-	AccumulationAlert *MLogAccumulationAlertClause
-}
-
-// Restore implements Node interface.
-func (n *CreateMaterializedViewLogStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("CREATE MATERIALIZED VIEW LOG ")
-	if n.IfNotExists {
-		ctx.WriteKeyWord("IF NOT EXISTS ")
-	}
-	ctx.WriteKeyWord("ON ")
-	if err := n.Table.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewLogStmt.Table")
-	}
-	ctx.WritePlain(" (")
-	for i, col := range n.Cols {
-		if i > 0 {
-			ctx.WritePlain(", ")
-		}
-		ctx.WriteName(col.O)
-	}
-	ctx.WritePlain(")")
-	for i, option := range n.Options {
-		ctx.WritePlain(" ")
-		if err := option.Restore(ctx); err != nil {
-			return errors.Annotatef(err, "An error occurred while restore CreateMaterializedViewLogStmt.Options[%d]", i)
-		}
-	}
-	if n.Purge != nil {
-		ctx.WritePlain(" ")
-		if err := n.Purge.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewLogStmt.Purge")
-		}
-	}
-	if n.AccumulationAlert != nil {
-		ctx.WritePlain(" ")
-		if err := n.AccumulationAlert.Restore(ctx); err != nil {
-			return errors.Annotate(err, "An error occurred while restore CreateMaterializedViewLogStmt.AccumulationAlert")
-		}
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *CreateMaterializedViewLogStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*CreateMaterializedViewLogStmt)
-	if n.Table != nil {
-		node, ok := n.Table.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Table = node.(*TableName)
-	}
-	for i, option := range n.Options {
-		node, ok := option.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Options[i] = node.(*TableOption)
-	}
-	if n.Purge != nil {
-		if n.Purge.StartWith != nil {
-			node, ok := n.Purge.StartWith.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Purge.StartWith = node.(ExprNode)
-		}
-		if n.Purge.Next != nil {
-			node, ok := n.Purge.Next.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Purge.Next = node.(ExprNode)
-		}
-	}
-	return v.Leave(n)
-}
-
-// AlterMaterializedViewActionType is the type of ALTER MATERIALIZED VIEW action.
-type AlterMaterializedViewActionType int
-
-const (
-	AlterMaterializedViewActionComment AlterMaterializedViewActionType = iota
-	AlterMaterializedViewActionRefresh
-	AlterMaterializedViewActionAttributes
-)
-
-// AlterMaterializedViewAction is one action in ALTER MATERIALIZED VIEW.
-type AlterMaterializedViewAction struct {
-	node
-	Tp         AlterMaterializedViewActionType
-	Comment    string
-	Refresh    *MViewRefreshClause
-	Attributes string
-}
-
-// Restore implements Node interface.
-func (n *AlterMaterializedViewAction) Restore(ctx *format.RestoreCtx) error {
-	switch n.Tp {
-	case AlterMaterializedViewActionComment:
-		ctx.WriteKeyWord("COMMENT ")
-		ctx.WritePlain("= ")
-		ctx.WriteString(n.Comment)
-	case AlterMaterializedViewActionRefresh:
-		ctx.WriteKeyWord("REFRESH")
-		if n.Refresh != nil {
-			if n.Refresh.StartWith != nil {
-				ctx.WriteKeyWord(" START WITH ")
-				if err := n.Refresh.StartWith.Restore(ctx); err != nil {
-					return errors.Annotate(err, "An error occurred while restore AlterMaterializedViewAction.Refresh.StartWith")
-				}
-			}
-			if n.Refresh.Next != nil {
-				ctx.WriteKeyWord(" NEXT ")
-				if err := n.Refresh.Next.Restore(ctx); err != nil {
-					return errors.Annotate(err, "An error occurred while restore AlterMaterializedViewAction.Refresh.Next")
-				}
-			}
-		}
-	case AlterMaterializedViewActionAttributes:
-		ctx.WriteKeyWord("ATTRIBUTES ")
-		ctx.WritePlain("= ")
-		ctx.WriteString(n.Attributes)
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *AlterMaterializedViewAction) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*AlterMaterializedViewAction)
-	if n.Refresh != nil {
-		if n.Refresh.StartWith != nil {
-			node, ok := n.Refresh.StartWith.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Refresh.StartWith = node.(ExprNode)
-		}
-		if n.Refresh.Next != nil {
-			node, ok := n.Refresh.Next.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Refresh.Next = node.(ExprNode)
-		}
-	}
-	return v.Leave(n)
-}
-
-// AlterMaterializedViewStmt is a statement to alter a materialized view.
-type AlterMaterializedViewStmt struct {
-	ddlNode
-	ViewName *TableName
-	Actions  []*AlterMaterializedViewAction
-}
-
-// Restore implements Node interface.
-func (n *AlterMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("ALTER MATERIALIZED VIEW ")
-	if err := n.ViewName.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore AlterMaterializedViewStmt.ViewName")
-	}
-	ctx.WritePlain(" ")
-	for i, action := range n.Actions {
-		if i > 0 {
-			ctx.WritePlain(", ")
-		}
-		if err := action.Restore(ctx); err != nil {
-			return errors.Annotatef(err, "An error occurred while restore AlterMaterializedViewStmt.Actions[%d]", i)
-		}
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *AlterMaterializedViewStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*AlterMaterializedViewStmt)
-	if n.ViewName != nil {
-		node, ok := n.ViewName.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.ViewName = node.(*TableName)
-	}
-	for i, action := range n.Actions {
-		node, ok := action.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Actions[i] = node.(*AlterMaterializedViewAction)
-	}
-	return v.Leave(n)
-}
-
-// AlterMaterializedViewLogActionType is the type of ALTER MATERIALIZED VIEW LOG action.
-type AlterMaterializedViewLogActionType int
-
-const (
-	AlterMaterializedViewLogActionPurge AlterMaterializedViewLogActionType = iota
-	AlterMaterializedViewLogActionAddColumn
-)
-
-// AlterMaterializedViewLogAction is one action in ALTER MATERIALIZED VIEW LOG.
-type AlterMaterializedViewLogAction struct {
-	node
-	Tp    AlterMaterializedViewLogActionType
-	Purge *MLogPurgeClause
-	Cols  []CIStr
-}
-
-// Restore implements Node interface.
-func (n *AlterMaterializedViewLogAction) Restore(ctx *format.RestoreCtx) error {
-	switch n.Tp {
-	case AlterMaterializedViewLogActionPurge:
-		if n.Purge != nil {
-			return n.Purge.Restore(ctx)
-		}
-	case AlterMaterializedViewLogActionAddColumn:
-		ctx.WriteKeyWord("ADD COLUMN (")
-		for i, col := range n.Cols {
-			if i > 0 {
-				ctx.WritePlain(", ")
-			}
-			ctx.WriteName(col.O)
-		}
-		ctx.WritePlain(")")
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *AlterMaterializedViewLogAction) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*AlterMaterializedViewLogAction)
-	if n.Purge != nil {
-		if n.Purge.StartWith != nil {
-			node, ok := n.Purge.StartWith.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Purge.StartWith = node.(ExprNode)
-		}
-		if n.Purge.Next != nil {
-			node, ok := n.Purge.Next.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.Purge.Next = node.(ExprNode)
-		}
-	}
-	return v.Leave(n)
-}
-
-// AlterMaterializedViewLogStmt is a statement to alter a materialized view log.
-type AlterMaterializedViewLogStmt struct {
-	ddlNode
-	Table   *TableName
-	Actions []*AlterMaterializedViewLogAction
-}
-
-// Restore implements Node interface.
-func (n *AlterMaterializedViewLogStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("ALTER MATERIALIZED VIEW LOG ON ")
-	if err := n.Table.Restore(ctx); err != nil {
-		return errors.Annotate(err, "An error occurred while restore AlterMaterializedViewLogStmt.Table")
-	}
-	ctx.WritePlain(" ")
-	for i, action := range n.Actions {
-		if i > 0 {
-			ctx.WritePlain(", ")
-		}
-		if err := action.Restore(ctx); err != nil {
-			return errors.Annotatef(err, "An error occurred while restore AlterMaterializedViewLogStmt.Actions[%d]", i)
-		}
-	}
-	return nil
-}
-
-// Accept implements Node Accept interface.
-func (n *AlterMaterializedViewLogStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*AlterMaterializedViewLogStmt)
-	if n.Table != nil {
-		node, ok := n.Table.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Table = node.(*TableName)
-	}
-	for i, action := range n.Actions {
-		node, ok := action.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Actions[i] = node.(*AlterMaterializedViewLogAction)
-	}
-	return v.Leave(n)
-}
-
-// DropMaterializedViewStmt is a statement to drop a materialized view.
-type DropMaterializedViewStmt struct {
-	ddlNode
-	IfExists bool
-	ViewName *TableName
-}
-
-// Restore implements Node interface.
-func (n *DropMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("DROP MATERIALIZED VIEW ")
-	if n.IfExists {
-		ctx.WriteKeyWord("IF EXISTS ")
-	}
-	return n.ViewName.Restore(ctx)
-}
-
-// Accept implements Node Accept interface.
-func (n *DropMaterializedViewStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*DropMaterializedViewStmt)
-	if n.ViewName != nil {
-		node, ok := n.ViewName.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.ViewName = node.(*TableName)
-	}
-	return v.Leave(n)
-}
-
-// DropMaterializedViewLogStmt is a statement to drop a materialized view log.
-type DropMaterializedViewLogStmt struct {
-	ddlNode
-	IfExists bool
-	Table    *TableName
-}
-
-// Restore implements Node interface.
-func (n *DropMaterializedViewLogStmt) Restore(ctx *format.RestoreCtx) error {
-	ctx.WriteKeyWord("DROP MATERIALIZED VIEW LOG ")
-	if n.IfExists {
-		ctx.WriteKeyWord("IF EXISTS ")
-	}
-	ctx.WriteKeyWord("ON ")
-	return n.Table.Restore(ctx)
-}
-
-// Accept implements Node Accept interface.
-func (n *DropMaterializedViewLogStmt) Accept(v Visitor) (Node, bool) {
-	newNode, skipChildren := v.Enter(n)
-	if skipChildren {
-		return v.Leave(newNode)
-	}
-	n = newNode.(*DropMaterializedViewLogStmt)
-	if n.Table != nil {
-		node, ok := n.Table.Accept(v)
-		if !ok {
-			return n, false
-		}
-		n.Table = node.(*TableName)
-	}
-	return v.Leave(n)
-}
-
 // CreatePlacementPolicyStmt is a statement to create a policy.
 type CreatePlacementPolicyStmt struct {
 	ddlNode
@@ -2994,16 +2111,12 @@ type CreateIndexStmt struct {
 	// see https://mariadb.com/kb/en/library/create-index/
 	IfNotExists bool
 
-	IndexName string
-	Table     *TableName
-	// IndexPartSpecifications is the generic column list. For FULLTEXT indexes it is
-	// a derived projection of FullTextIndexPartSpecifications (filled by the parser
-	// and refreshed by preprocess); do not edit one without the other.
-	IndexPartSpecifications         []*IndexPartSpecification
-	FullTextIndexPartSpecifications []*FullTextIndexPartSpecification
-	IndexOption                     *IndexOption
-	KeyType                         IndexKeyType
-	LockAlg                         *IndexLockAndAlgorithm
+	IndexName               string
+	Table                   *TableName
+	IndexPartSpecifications []*IndexPartSpecification
+	IndexOption             *IndexOption
+	KeyType                 IndexKeyType
+	LockAlg                 *IndexLockAndAlgorithm
 }
 
 // Restore implements Node interface.
@@ -3032,23 +2145,12 @@ func (n *CreateIndexStmt) Restore(ctx *format.RestoreCtx) error {
 	}
 
 	ctx.WritePlain(" (")
-	if len(n.FullTextIndexPartSpecifications) > 0 {
-		for i, part := range n.FullTextIndexPartSpecifications {
-			if i != 0 {
-				ctx.WritePlain(", ")
-			}
-			if err := part.Restore(ctx); err != nil {
-				return errors.Annotatef(err, "An error occurred while restore CreateIndexStmt.FullTextIndexPartSpecifications: [%v]", i)
-			}
+	for i, indexColName := range n.IndexPartSpecifications {
+		if i != 0 {
+			ctx.WritePlain(", ")
 		}
-	} else {
-		for i, indexColName := range n.IndexPartSpecifications {
-			if i != 0 {
-				ctx.WritePlain(", ")
-			}
-			if err := indexColName.Restore(ctx); err != nil {
-				return errors.Annotatef(err, "An error occurred while restore CreateIndexStmt.IndexPartSpecifications: [%v]", i)
-			}
+		if err := indexColName.Restore(ctx); err != nil {
+			return errors.Annotatef(err, "An error occurred while restore CreateIndexStmt.IndexPartSpecifications: [%v]", i)
 		}
 	}
 	ctx.WritePlain(")")
@@ -3082,25 +2184,12 @@ func (n *CreateIndexStmt) Accept(v Visitor) (Node, bool) {
 		return n, false
 	}
 	n.Table = node.(*TableName)
-	if len(n.FullTextIndexPartSpecifications) > 0 {
-		// Same dual-view invariant as Constraint.Accept: visit the typed parts
-		// only, then refresh the generic projection.
-		for i, val := range n.FullTextIndexPartSpecifications {
-			node, ok = val.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.FullTextIndexPartSpecifications[i] = node.(*FullTextIndexPartSpecification)
+	for i, val := range n.IndexPartSpecifications {
+		node, ok = val.Accept(v)
+		if !ok {
+			return n, false
 		}
-		n.refreshFullTextIndexParts()
-	} else {
-		for i, val := range n.IndexPartSpecifications {
-			node, ok = val.Accept(v)
-			if !ok {
-				return n, false
-			}
-			n.IndexPartSpecifications[i] = node.(*IndexPartSpecification)
-		}
+		n.IndexPartSpecifications[i] = node.(*IndexPartSpecification)
 	}
 	if n.IndexOption != nil {
 		node, ok := n.IndexOption.Accept(v)
@@ -3117,15 +2206,6 @@ func (n *CreateIndexStmt) Accept(v Visitor) (Node, bool) {
 		n.LockAlg = node.(*IndexLockAndAlgorithm)
 	}
 	return v.Leave(n)
-}
-
-// refreshFullTextIndexParts rebuilds the generic IndexPartSpecifications
-// projection from the typed fulltext parts. Keeping it in a helper lets the
-// generated in-place traversal call it without containing a child writeback.
-func (n *CreateIndexStmt) refreshFullTextIndexParts() {
-	if n.IndexPartSpecifications != nil {
-		n.IndexPartSpecifications = FullTextIndexPartsToIndexParts(n.FullTextIndexPartSpecifications)
-	}
 }
 
 // DropIndexStmt is a statement to drop the index.

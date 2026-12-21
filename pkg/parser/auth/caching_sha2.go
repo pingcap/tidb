@@ -37,7 +37,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"hash"
 	"strconv"
 
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -69,8 +68,8 @@ func Sha256Hash(input []byte) []byte {
 	return res[:]
 }
 
-// hash and newHash must compute the same 32-byte digest, the same as SHA-256.
-func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) []byte, newHash func() hash.Hash) string {
+// 'hash' function should return an array with 32 bytes, the same as SHA-256
+func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) []byte) string {
 	// Numbers in the comments refer to the description of the algorithm on https://www.akkadia.org/drepper/SHA-crypt.txt
 
 	// 1, 2, 3
@@ -107,13 +106,12 @@ func hashCrypt(plaintext string, salt []byte, iterations int, hash func([]byte) 
 	bufA.Reset()
 
 	// 13, 14, 15
-	// Hash the repeated password without materializing len(plaintext)^2 bytes.
-	hasher := newHash()
-	plaintextBytes := []byte(plaintext)
-	for range plaintextBytes {
-		hasher.Write(plaintextBytes)
+	bufDP := bufA
+	for range []byte(plaintext) {
+		bufDP.WriteString(plaintext)
 	}
-	sumDP := hasher.Sum(nil)
+	sumDP := hash(bufDP.Bytes())
+	bufDP.Reset()
 
 	// 16
 	p := make([]byte, 0, sha256.Size)
@@ -213,9 +211,9 @@ func CheckHashingPassword(pwhash []byte, password string, hash string) (bool, er
 	var newHash string
 	switch hash {
 	case mysql.AuthCachingSha2Password:
-		newHash = hashCrypt(password, salt, int(iterations), Sha256Hash, sha256.New)
+		newHash = hashCrypt(password, salt, int(iterations), Sha256Hash)
 	case mysql.AuthTiDBSM3Password:
-		newHash = hashCrypt(password, salt, int(iterations), Sm3Hash, NewSM3)
+		newHash = hashCrypt(password, salt, int(iterations), Sm3Hash)
 	}
 
 	return bytes.Equal(pwhash, []byte(newHash)), nil
@@ -238,9 +236,9 @@ func NewHashPassword(pwd string, hash string) string {
 
 	switch hash {
 	case mysql.AuthCachingSha2Password:
-		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sha256Hash, sha256.New)
+		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sha256Hash)
 	case mysql.AuthTiDBSM3Password:
-		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sm3Hash, NewSM3)
+		return hashCrypt(pwd, salt, 5*ITERATION_MULTIPLIER, Sm3Hash)
 	default:
 		return ""
 	}

@@ -574,24 +574,18 @@ func (e *SimpleExec) setRoleNone(ctx context.Context) error {
 }
 
 func (e *SimpleExec) executeSetRole(ctx context.Context, s *ast.SetRoleStmt) error {
-	var err error
 	switch s.SetRoleOpt {
 	case ast.SetRoleRegular:
-		err = e.setRoleRegular(ctx, s)
+		return e.setRoleRegular(ctx, s)
 	case ast.SetRoleAll:
-		err = e.setRoleAll(ctx)
+		return e.setRoleAll(ctx)
 	case ast.SetRoleAllExcept:
-		err = e.setRoleAllExcept(ctx, s)
+		return e.setRoleAllExcept(ctx, s)
 	case ast.SetRoleNone:
-		err = e.setRoleNone(ctx)
+		return e.setRoleNone(ctx)
 	case ast.SetRoleDefault:
-		err = e.setRoleDefault(ctx)
+		return e.setRoleDefault(ctx)
 	}
-	if err != nil {
-		return err
-	}
-	// Active roles participate in masking policy expressions.
-	e.Ctx().GetSessionVars().SetMaskingPolicyExprCache(nil, 0)
 	return nil
 }
 
@@ -3434,7 +3428,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 			return nil
 		}
 	}
-	return domain.GetDomain(e.Ctx()).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
+	return domain.GetDomain(e.Ctx()).StatsHandle().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func broadcast(ctx context.Context, sctx sessionctx.Context, sql string) error {
@@ -3565,10 +3559,10 @@ func (e *SimpleExec) executeDropStats(ctx context.Context, s *ast.DropStatsStmt)
 			}
 		}
 	}
-	if err := h.GC().DeleteTableStatsFromKV(statsIDs, true); err != nil {
+	if err := h.DeleteTableStatsFromKV(statsIDs, true); err != nil {
 		return err
 	}
-	return h.Cache().Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
+	return h.Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
 }
 
 func (e *SimpleExec) autoNewTxn() bool {
@@ -3620,12 +3614,10 @@ func asyncDelayShutdown(p *os.Process, delay time.Duration) {
 	// Sending SIGKILL should not be needed as SIGTERM should cause a graceful shutdown after
 	// n seconds as configured by the GracefulWaitBeforeShutdown. This is here in case that doesn't
 	// work for some reason.
-	cfg := config.GetGlobalConfig()
-	graceTime := cfg.GracefulWaitBeforeShutdown
+	graceTime := config.GetGlobalConfig().GracefulWaitBeforeShutdown
 
-	// The shutdown is supposed to start at graceTime, drain clients for up to GracefulCloseConnectionsTimeout,
-	// and is allowed to take up to 10s more for the rest of the cleanup.
-	time.Sleep(time.Second * time.Duration(graceTime+cfg.GracefulCloseConnectionsTimeout+10))
+	// The shutdown is supposed to start at graceTime and is allowed to take up to 10s.
+	time.Sleep(time.Second * time.Duration(graceTime+10))
 	logutil.BgLogger().Info("Killing process as grace period is over", zap.Int("pid", p.Pid), zap.Int("graceTime", graceTime))
 	err = p.Kill()
 	if err != nil {

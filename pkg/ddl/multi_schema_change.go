@@ -15,12 +15,8 @@
 package ddl
 
 import (
-	"context"
-
-	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
-	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -48,84 +44,6 @@ func updateParentJobFromProxy(parentJob, proxyJob *model.Job) {
 	}
 }
 
-func resolvePanickedSubJobErr(runErr, defaultErr error, fallbackErrs ...*terror.Error) error {
-	if runErr != nil {
-		return runErr
-	}
-	for _, fallbackErr := range fallbackErrs {
-		if fallbackErr != nil {
-			return fallbackErr
-		}
-	}
-	return defaultErr
-}
-
-func preserveRetryableSubJobProgress(
-	restored *model.Job,
-	subIdx int,
-	prevSnapshotVer uint64,
-	postSubSnapshot model.SubJob,
-	runJobErr error,
-) {
-	if restored.MultiSchemaInfo == nil || subIdx >= len(restored.MultiSchemaInfo.SubJobs) {
-		return
-	}
-	dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-	if meta.ErrDDLReorgElementNotExist.Equal(runJobErr) && prevSnapshotVer != 0 && postSubSnapshot.SnapshotVer == 0 {
-		// getReorgInfo clears SnapshotVer when the reorg handle must be rebuilt.
-		dstSub.SnapshotVer = 0
-	}
-}
-
-func discardRevertibleSubJobFailure(
-	jobCtx *jobContext,
-	job *model.Job,
-	subIdx int,
-	prevSnapshotVer uint64,
-	sub *model.SubJob,
-	proxyJob *model.Job,
-	res runStepResult,
-) (int64, error) {
-	err := res.err
-	if res.panicked {
-		err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error)
-		// A panic in a revertible sub-job transitions the parent to rollback.
-		sub.State = model.JobStateCancelling
-	} else if err == nil {
-		err = proxyJob.Error
-	}
-	failedSubErr := proxyJob.Error
-	if failedSubErr == nil {
-		failedSubErr = toTError(err)
-	}
-	postSubSnapshot := *sub
-	handleRevertibleException(job, sub, failedSubErr)
-	outcome := discardStepOutcome(err, func(restored, _ *model.Job) {
-		if !res.panicked {
-			preserveRetryableSubJobProgress(restored, subIdx, prevSnapshotVer, postSubSnapshot, res.err)
-		}
-		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
-			if subIdx < len(restored.MultiSchemaInfo.SubJobs) {
-				dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-				if postSubSnapshot.State == model.JobStateCancelled ||
-					(postSubSnapshot.State == model.JobStateRollingback && dstSub.SchemaState != model.StateNone) {
-					// Keep Rollingback when the failed sub-job already published
-					// non-public metadata in an earlier step (e.g. ActionAddForeignKey
-					// in StateWriteOnly, whose cancel handler rolls forward instead of
-					// dropping the FK). Sub-jobs still at StateNone fall through to
-					// Cancelling so convertJob2RollbackJob can cancel them directly
-					// without publishing a no-op rollback schema version.
-					dstSub.State = postSubSnapshot.State
-				}
-			}
-			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
-		}
-	})
-	outcome.panicked = res.panicked
-	jobCtx.stepOutcome = outcome
-	return 0, err
-}
-
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false
@@ -148,19 +66,8 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 					continue
 				}
 				proxyJob := sub.ToProxyJob(job, i)
-				res := w.runOneJobStep(jobCtx, &proxyJob)
-				ver = res.ver
-				err = res.err
+				ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
 				updateParentJobFromProxy(job, &proxyJob)
-				if res.panicked {
-					// Keep pending rollback/cancelling work intact even past the error limit
-					// so durable non-public schema changes are never abandoned.
-					err = resolvePanickedSubJobErr(err, dbterror.ErrCancelledDDLJob, proxyJob.Error, job.Error)
-					outcome := discardStepOutcome(err, nil)
-					outcome.panicked = true
-					jobCtx.stepOutcome = outcome
-					return 0, err
-				}
 				err = handleRollbackException(err, proxyJob.Error)
 				if err != nil {
 					return ver, err
@@ -184,31 +91,15 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				continue
 			}
 			prevSubState := sub.State
-			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			res := w.runOneJobStep(jobCtx, &proxyJob)
-			subKeptRollback := res.outcome != nil && !res.outcome.discardWrites
-			ver, err = res.ver, res.err
+			ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
 			updateParentJobFromProxy(job, &proxyJob)
 			sub.FromProxyJob(&proxyJob, ver)
 			job.ResumeReason = proxyJob.ResumeReason
-			if res.panicked {
-				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
-			}
 			if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
-				jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 				return ver, nil
 			}
 			handleRevertibleException(job, sub, proxyJob.Error)
-			switch {
-			case err == nil && !job.IsCancelled() &&
-				!(proxyJob.Error != nil && sub.State == model.JobStateCancelled):
-				jobCtx.stepOutcome = keepStepOutcome(ver, res.updateRawArgs || !sub.IsNormal(), nil)
-			case err != nil && sub.State == model.JobStateRollingback && subKeptRollback:
-				jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
-			default:
-				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
-			}
 			return ver, err
 		}
 
@@ -225,16 +116,13 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 
 		var schemaVersionGenerated = false
-		discardBatch := func(err error) (int64, error) {
-			jobCtx.stepOutcome = discardStepOutcome(err, nil)
-			return 0, err
+		subJobs := make([]model.SubJob, len(job.MultiSchemaInfo.SubJobs))
+		processedSubJobs := make([]int, 0, len(job.MultiSchemaInfo.SubJobs))
+		restoreProcessedSubJobs := func() {
+			for _, i := range processedSubJobs {
+				job.MultiSchemaInfo.SubJobs[i] = &subJobs[i]
+			}
 		}
-		diff := &model.SchemaDiff{Type: job.Type, TableID: job.TableID, SchemaID: job.SchemaID}
-		SetSchemaDiffForMultiInfos(diff, collectAffectedTableInfosFromInvolving(jobCtx, job)...)
-		// Execution can discover related tables absent from the submitted involving set.
-		// Collect updates even from sub-jobs that skip schema version generation.
-		jobCtx.multiSchemaDiff = diff
-		defer func() { jobCtx.multiSchemaDiff = nil }()
 		// Step the sub-jobs to the non-revertible states all at once.
 		// We only generate 1 schema version for these sub-job.
 		actionTypes := make([]model.ActionType, 0, len(job.MultiSchemaInfo.SubJobs))
@@ -243,15 +131,14 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			if sub.IsFinished() {
 				continue
 			}
+			subJobs[i] = *sub
+			processedSubJobs = append(processedSubJobs, i)
 			prevSubState := sub.State
-			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
 			if schemaVersionGenerated {
 				proxyJob.MultiSchemaInfo.SkipVersion = true
 			}
-			res := w.runOneJobStep(jobCtx, &proxyJob)
-			proxyJobVer := res.ver
-			err = res.err
+			proxyJobVer, _, err := w.runOneJobStep(jobCtx, &proxyJob)
 			failpoint.InjectCall("beforeBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
 			updateParentJobFromProxy(job, &proxyJob)
 			failpoint.InjectCall("afterBatchedMultiSchemaParentJobUpdate", job, &proxyJob)
@@ -264,52 +151,55 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			job.ResumeReason = proxyJob.ResumeReason
 			if proxyJob.IsPausingOrPausedBySystemForKVDiskFull() {
 				// Promoting the pause commits changes made by preceding sub-jobs,
-				// so their deferred history and shared multi-table diff must be
-				// committed with them.
+				// so their deferred history must be committed with them.
 				jobCtx.deferStorageClassTransitionStaging = false
 				if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
-					return discardBatch(err)
-				}
-				if len(actionTypes) > 1 && ver != 0 {
-					diff.Version = ver
-					diff.SubActionTypes = actionTypes
-					if err = metaMut.SetSchemaDiff(diff); err != nil {
-						return discardBatch(err)
-					}
+					restoreProcessedSubJobs()
+					jobCtx.mustRollbackTxnOnError = true
+					return 0, err
 				}
 			}
 			if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
-				if ver != 0 || len(actionTypes) > 0 {
-					// Earlier batch sub-jobs already committed irreversible metadata changes;
-					// do not leave the parent marked revertible across the pause.
-					job.MarkNonRevertible()
-				}
-				jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 				return ver, nil
 			}
-			if err != nil || proxyJob.Error != nil || res.panicked {
-				return discardRevertibleSubJobFailure(jobCtx, job, i, prevSnapshotVer, sub, &proxyJob, res)
+			if err != nil || proxyJob.Error != nil {
+				restoreProcessedSubJobs()
+				// Use the failed sub-job state to decide rollback, then persist
+				// the restored sub-jobs together with the parent error.
+				handleRevertibleException(job, sub, proxyJob.Error)
+				jobCtx.mustRollbackTxnOnError = true
+				if err == nil {
+					err = proxyJob.Error
+				}
+				return 0, err
 			}
 			actionTypes = append(actionTypes, sub.Type)
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
 		if len(actionTypes) > 1 {
-			// Publish every related table updated under the shared schema version.
-			diff.Version = ver
-			diff.SubActionTypes = actionTypes
-			failpoint.InjectCall("beforeSetMultiSchemaDiff", job, &err)
-			if err == nil {
-				err = metaMut.SetSchemaDiff(diff)
-			}
-			if err != nil {
-				return discardBatch(err)
+			// only single table schema changes can be put into a multi-schema-change
+			// job except AddForeignKey which is handled separately in the first loop.
+			// so this diff is enough, but it wound be better to accumulate all the diffs,
+			// and then merge them into a single diff.
+			if err = metaMut.SetSchemaDiff(&model.SchemaDiff{
+				Version:        ver,
+				Type:           job.Type,
+				TableID:        job.TableID,
+				SchemaID:       job.SchemaID,
+				SubActionTypes: actionTypes,
+			}); err != nil {
+				restoreProcessedSubJobs()
+				jobCtx.mustRollbackTxnOnError = true
+				return 0, err
 			}
 		}
 		if err = w.flushPendingStorageClassTransitions(jobCtx); err != nil {
 			// Staging is part of the same transaction as the TableInfo changes.
-			// Outer stepSavepoint rolls the transaction and job state back so the
-			// whole batch retries cleanly.
-			return discardBatch(err)
+			// Restore the in-memory sub-jobs so the outer worker can roll the
+			// transaction back and retry the whole batch.
+			restoreProcessedSubJobs()
+			jobCtx.mustRollbackTxnOnError = true
+			return 0, err
 		}
 		// All the sub-jobs are non-revertible.
 		job.MarkNonRevertible()
@@ -322,56 +212,16 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		}
 		prevSubState := sub.State
 		proxyJob := sub.ToProxyJob(job, i)
-		res := w.runOneJobStep(jobCtx, &proxyJob)
-		ver, err = res.ver, res.err
+		ver, _, err = w.runOneJobStep(jobCtx, &proxyJob)
 		updateParentJobFromProxy(job, &proxyJob)
 		sub.FromProxyJob(&proxyJob, ver)
 		job.ResumeReason = proxyJob.ResumeReason
-		if res.panicked {
-			// Keep irreversible roll-forward work intact even past the error limit
-			// so already-committed non-public metadata is never left behind.
-			err = resolvePanickedSubJobErr(err, errors.New("panic in handling DDL logic"), proxyJob.Error)
-			outcome := discardStepOutcome(err, nil)
-			outcome.panicked = true
-			jobCtx.stepOutcome = outcome
-			return 0, err
-		}
 		if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
-			jobCtx.stepOutcome = keepStepOutcome(ver, true, nil)
 			return ver, nil
 		}
 		return ver, err
 	}
 	return finishMultiSchemaJob(job, metaMut)
-}
-
-func collectAffectedTableInfosFromInvolving(jobCtx *jobContext, job *model.Job) []schemaIDAndTableInfo {
-	is := jobCtx.infoCache.GetLatest()
-	ctx := jobCtx.stepCtx
-	if ctx == nil {
-		ctx = jobCtx.ctx
-	}
-	seen := map[int64]struct{}{job.TableID: {}}
-	infos := make([]schemaIDAndTableInfo, 0)
-	for _, involving := range job.GetInvolvingSchemaInfo() {
-		if involving.Database == "" || involving.Table == "" || involving.Table == model.InvolvingAll {
-			continue
-		}
-		schema, ok := is.SchemaByName(ast.NewCIStr(involving.Database))
-		if !ok {
-			continue
-		}
-		tbl, err := is.TableByName(ctx, ast.NewCIStr(involving.Database), ast.NewCIStr(involving.Table))
-		if err != nil {
-			continue
-		}
-		if _, ok := seen[tbl.Meta().ID]; ok {
-			continue
-		}
-		seen[tbl.Meta().ID] = struct{}{}
-		infos = append(infos, schemaIDAndTableInfo{schemaID: schema.ID, tblInfo: tbl.Meta()})
-	}
-	return infos
 }
 
 func promoteProxyKVDiskFullPause(parentJob *model.Job, subJob *model.SubJob, prevSubState model.JobState, proxyJob *model.Job) bool {
@@ -441,46 +291,21 @@ func appendToSubJobs(m *model.MultiSchemaInfo, jobW *JobWrapper) error {
 	if err != nil {
 		return err
 	}
-	m.InvolvingSchemaInfo = appendInvolvingSchemaInfo(m.InvolvingSchemaInfo, jobW.Job.InvolvingSchemaInfo...)
 	var reorgTp model.ReorgType
 	if jobW.ReorgMeta != nil {
 		reorgTp = jobW.ReorgMeta.ReorgTp
 	}
 	m.SubJobs = append(m.SubJobs, &model.SubJob{
-		Type:                jobW.Type,
-		JobArgs:             jobW.JobArgs,
-		RawArgs:             jobW.RawArgs,
-		SchemaState:         jobW.SchemaState,
-		SnapshotVer:         jobW.SnapshotVer,
-		Revertible:          true,
-		NeedReorg:           jobW.NeedReorg,
-		ReorgTp:             reorgTp,
-		InvolvingSchemaInfo: jobW.Job.InvolvingSchemaInfo,
+		Type:        jobW.Type,
+		JobArgs:     jobW.JobArgs,
+		RawArgs:     jobW.RawArgs,
+		SchemaState: jobW.SchemaState,
+		SnapshotVer: jobW.SnapshotVer,
+		Revertible:  true,
+		NeedReorg:   jobW.NeedReorg,
+		ReorgTp:     reorgTp,
 	})
 	return nil
-}
-
-func appendInvolvingSchemaInfo(dst []model.InvolvingSchemaInfo, src ...model.InvolvingSchemaInfo) []model.InvolvingSchemaInfo {
-	for _, info := range src {
-		found := false
-		for i := range dst {
-			if dst[i].Database != info.Database ||
-				dst[i].Table != info.Table ||
-				dst[i].Policy != info.Policy ||
-				dst[i].ResourceGroup != info.ResourceGroup {
-				continue
-			}
-			if dst[i].Mode == model.SharedInvolving && info.Mode == model.ExclusiveInvolving {
-				dst[i].Mode = model.ExclusiveInvolving
-			}
-			found = true
-			break
-		}
-		if !found {
-			dst = append(dst, info)
-		}
-	}
-	return dst
 }
 
 func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
@@ -705,129 +530,7 @@ func checkOperateDropIndexUseByForeignKey(info *model.MultiSchemaInfo, t table.T
 	return nil
 }
 
-func buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo *model.TableInfo, info *model.MultiSchemaInfo) *model.TableInfo {
-	effectiveBaseTableInfo := baseTableInfo.Clone()
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionAddIndex, model.ActionAddPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				idxInfo := &model.IndexInfo{Name: idxArg.IndexName, State: model.StatePublic}
-				if idxArg.IndexOption != nil && idxArg.IndexOption.Visibility == ast.IndexVisibilityInvisible {
-					idxInfo.Invisible = true
-				}
-				for _, spec := range idxArg.IndexPartSpecifications {
-					if spec == nil || spec.Column == nil || spec.Expr != nil {
-						idxInfo = nil
-						break
-					}
-					colInfo := model.FindColumnInfo(effectiveBaseTableInfo.Columns, spec.Column.Name.L)
-					if colInfo == nil {
-						idxInfo = nil
-						break
-					}
-					idxInfo.Columns = append(idxInfo.Columns, &model.IndexColumn{Name: spec.Column.Name, Offset: colInfo.Offset, Length: spec.Length})
-				}
-				if idxInfo != nil {
-					effectiveBaseTableInfo.Indices = append(effectiveBaseTableInfo.Indices, idxInfo)
-				}
-			}
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				filtered := effectiveBaseTableInfo.Indices[:0]
-				for _, idx := range effectiveBaseTableInfo.Indices {
-					if idx.Name.L != idxArg.IndexName.L {
-						filtered = append(filtered, idx)
-					}
-				}
-				effectiveBaseTableInfo.Indices = filtered
-			}
-			if subJob.Type == model.ActionDropPrimaryKey {
-				effectiveBaseTableInfo.PKIsHandle = false
-			}
-		case model.ActionRenameIndex:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			from, to := args.GetRenameIndexes()
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(from.L); idxInfo != nil {
-				idxInfo.Name = to
-			}
-		case model.ActionAlterIndexVisibility:
-			args := subJob.JobArgs.(*model.AlterIndexVisibilityArgs)
-			if idxInfo := effectiveBaseTableInfo.FindIndexByName(args.IndexName.L); idxInfo != nil {
-				idxInfo.Invisible = args.Invisible
-			}
-		}
-	}
-	return effectiveBaseTableInfo
-}
-
-func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
-	is infoschema.InfoSchema,
-	sctx sessionctx.Context,
-	schemaName ast.CIStr,
-	t table.Table,
-	info *model.MultiSchemaInfo,
-) error {
-	baseTableInfo := t.Meta()
-	if baseTableInfo.MaterializedViewBase == nil || len(baseTableInfo.MaterializedViewBase.MViewIDs) == 0 {
-		return nil
-	}
-
-	hasDestructiveIndexChange := false
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			hasDestructiveIndexChange = true
-		case model.ActionAlterIndexVisibility:
-			if subJob.JobArgs.(*model.AlterIndexVisibilityArgs).Invisible {
-				hasDestructiveIndexChange = true
-			}
-		}
-		if hasDestructiveIndexChange {
-			break
-		}
-	}
-	if !hasDestructiveIndexChange {
-		return nil
-	}
-
-	effectiveBaseTableInfo := buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints(baseTableInfo, info)
-	for _, subJob := range info.SubJobs {
-		switch subJob.Type {
-		case model.ActionDropIndex, model.ActionDropPrimaryKey:
-			args := subJob.JobArgs.(*model.ModifyIndexArgs)
-			for _, idxArg := range args.IndexArgs {
-				if err := checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable(
-					context.Background(), is, sctx, schemaName, baseTableInfo, effectiveBaseTableInfo,
-					ast.CIStr{}, idxArg.IndexName, "DROP INDEX",
-				); err != nil {
-					return err
-				}
-			}
-		case model.ActionAlterIndexVisibility:
-			args := subJob.JobArgs.(*model.AlterIndexVisibilityArgs)
-			if !args.Invisible {
-				continue
-			}
-			if err := checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable(
-				context.Background(), is, sctx, schemaName, baseTableInfo, effectiveBaseTableInfo,
-				ast.CIStr{}, args.IndexName, "ALTER INDEX INVISIBLE",
-			); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func checkMultiSchemaInfo(
-	info *model.MultiSchemaInfo,
-	t table.Table,
-	is infoschema.InfoSchema,
-	sctx sessionctx.Context,
-	schemaName ast.CIStr,
-) error {
+func checkMultiSchemaInfo(info *model.MultiSchemaInfo, t table.Table) error {
 	err := checkOperateSameColAndIdx(info)
 	if err != nil {
 		return err
@@ -840,10 +543,6 @@ func checkMultiSchemaInfo(
 
 	err = checkOperateDropIndexUseByForeignKey(info, t)
 	if err != nil {
-		return err
-	}
-
-	if err := checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schemaName, t, info); err != nil {
 		return err
 	}
 

@@ -24,19 +24,26 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/statistics/handle/history"
 	"github.com/pingcap/tidb/pkg/statistics/handle/lockstats"
 	"github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
+	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
 
-type subscriber struct{}
+type subscriber struct {
+	statsCache types.StatsCache
+}
 
 // newSubscriber creates a new subscriber.
-func newSubscriber() *subscriber {
-	return &subscriber{}
+func newSubscriber(
+	statsCache types.StatsCache,
+) *subscriber {
+	h := subscriber{statsCache: statsCache}
+	return &h
 }
 
 func (h subscriber) handle(
@@ -59,14 +66,27 @@ func (h subscriber) handle(
 		}
 	case model.ActionTruncateTable:
 		newTableInfo, droppedTableInfo := change.GetTruncateTableInfo()
-		return errors.Trace(h.handleTruncateLikeEvent(ctx, sctx, newTableInfo, droppedTableInfo))
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		newTableInfo, droppedTableInfo := change.GetMViewRefreshOutOfPlaceCutoverInfo()
-		if err := h.handleTruncateLikeEvent(ctx, sctx, newTableInfo, droppedTableInfo); err != nil {
-			return errors.Trace(err)
+		ids, err := getPhysicalIDs(sctx, newTableInfo)
+		if err != nil {
+			return err
 		}
-		if newMLog, oldMLog := change.GetMViewRefreshOutOfPlaceCutoverMLogInfo(); newMLog != nil {
-			return errors.Trace(h.handleTruncateLikeEvent(ctx, sctx, newMLog, oldMLog))
+		for _, id := range ids {
+			err = h.insertStats4PhysicalID(ctx, sctx, newTableInfo, id)
+			if err != nil {
+				return errors.Trace(err)
+			}
+		}
+
+		// Remove the old table stats.
+		droppedIDs, err2 := getPhysicalIDs(sctx, droppedTableInfo)
+		if err2 != nil {
+			return err2
+		}
+		for _, id := range droppedIDs {
+			err2 = h.delayedDeleteStats4PhysicalID(ctx, sctx, id)
+			if err2 != nil {
+				return errors.Trace(err2)
+			}
 		}
 	case model.ActionDropTable:
 		droppedTableInfo := change.GetDropTableInfo()
@@ -230,12 +250,6 @@ func (h subscriber) handle(
 		return errors.Trace(storage.UpdateStatsVersion(ctx, sctx))
 	case model.ActionAddIndex:
 		// No need to update the stats meta for the adding index event.
-	case model.ActionAlterMaterializedViewRefresh,
-		model.ActionAlterMaterializedViewAttributes,
-		model.ActionAlterMaterializedViewLogPurge,
-		model.ActionCreateMaterializedViewLog,
-		model.ActionCreateMaterializedView:
-		// MV DDL updates metadata only and does not change table data or partition topology.
 	case model.ActionDropSchema:
 		miniDBInfo := change.GetDropSchemaInfo()
 		intest.Assert(miniDBInfo != nil)
@@ -270,62 +284,73 @@ func (h subscriber) handle(
 	return nil
 }
 
-func (h subscriber) handleTruncateLikeEvent(
-	ctx context.Context,
-	sctx sessionctx.Context,
-	newTableInfo *model.TableInfo,
-	droppedTableInfo *model.TableInfo,
-) error {
-	ids, err := getPhysicalIDs(sctx, newTableInfo)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		err = h.insertStats4PhysicalID(ctx, sctx, newTableInfo, id)
-		if err != nil {
-			return errors.Trace(err)
-		}
-	}
-
-	// Remove the old table stats.
-	droppedIDs, err2 := getPhysicalIDs(sctx, droppedTableInfo)
-	if err2 != nil {
-		return err2
-	}
-	for _, id := range droppedIDs {
-		err2 = h.delayedDeleteStats4PhysicalID(ctx, sctx, id)
-		if err2 != nil {
-			return errors.Trace(err2)
-		}
-	}
-	return nil
-}
-
-func (subscriber) insertStats4PhysicalID(
+func (h subscriber) insertStats4PhysicalID(
 	ctx context.Context,
 	sctx sessionctx.Context,
 	info *model.TableInfo,
 	id int64,
 ) error {
-	return errors.Trace(storage.InsertTableStats2KV(ctx, sctx, info, id))
+	startTS, err := storage.InsertTableStats2KV(ctx, sctx, info, id)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(h.recordHistoricalStatsMeta(ctx, sctx, id, startTS))
 }
 
-func (subscriber) delayedDeleteStats4PhysicalID(
+func (h subscriber) recordHistoricalStatsMeta(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	id int64,
+	startTS uint64,
+) error {
+	if startTS == 0 {
+		return nil
+	}
+	enableHistoricalStats, err2 := getEnableHistoricalStats(sctx)
+	if err2 != nil {
+		return err2
+	}
+	if !enableHistoricalStats {
+		return nil
+	}
+
+	tbl, ok := h.statsCache.Get(id)
+	if !ok || !tbl.IsInitialized() {
+		return nil
+	}
+
+	return history.RecordHistoricalStatsMeta(
+		ctx,
+		sctx,
+		startTS,
+		util.StatsMetaHistorySourceSchemaChange,
+		id,
+	)
+}
+
+func (h subscriber) delayedDeleteStats4PhysicalID(
 	ctx context.Context,
 	sctx sessionctx.Context,
 	id int64,
 ) error {
-	_, err := storage.UpdateStatsMetaVerAndLastHistUpdateVer(ctx, sctx, id)
-	return errors.Trace(err)
+	startTS, err2 := storage.UpdateStatsMetaVerAndLastHistUpdateVer(ctx, sctx, id)
+	if err2 != nil {
+		return errors.Trace(err2)
+	}
+	return errors.Trace(h.recordHistoricalStatsMeta(ctx, sctx, id, startTS))
 }
 
-func (subscriber) insertStats4Col(
+func (h subscriber) insertStats4Col(
 	ctx context.Context,
 	sctx sessionctx.Context,
 	physicalID int64,
 	colInfos []*model.ColumnInfo,
 ) error {
-	return errors.Trace(storage.InsertColStats2KV(ctx, sctx, physicalID, colInfos))
+	startTS, err := storage.InsertColStats2KV(ctx, sctx, physicalID, colInfos)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(h.recordHistoricalStatsMeta(ctx, sctx, physicalID, startTS))
 }
 
 func getPhysicalIDs(
@@ -357,6 +382,15 @@ func getCurrentPruneMode(
 		GlobalVarsAccessor.
 		GetGlobalSysVar(vardef.TiDBPartitionPruneMode)
 	return variable.PartitionPruneMode(pruneMode), errors.Trace(err)
+}
+
+func getEnableHistoricalStats(
+	sctx sessionctx.Context,
+) (bool, error) {
+	val, err := sctx.GetSessionVars().
+		GlobalVarsAccessor.
+		GetGlobalSysVar(vardef.TiDBEnableHistoricalStats)
+	return variable.TiDBOptOn(val), errors.Trace(err)
 }
 
 func updateGlobalTableStats4DropPartition(

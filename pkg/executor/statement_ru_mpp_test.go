@@ -25,14 +25,11 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
-	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
@@ -69,13 +66,13 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	record(sender, 200, 0, 100, 50)
 	finalized, operators, ok := calculateStatementRUWithOperators(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{fullReport: true}, true)
 	require.True(t, ok)
-	require.Equal(t, ruv2.StmtUnits{CPUWork: 200 * math.Log2(200), ScanBytes: 300, NetBytes: 180, CrossAZNetBytes: 60, OperatorNum: 3}, finalized.units)
-	require.Zero(t, finalized.engineRU.TiDB)
+	require.Equal(t, ruv2.StmtUnits{CPUWork: 200 * math.Log2(200), ScanBytes: 300, NetBytes: 180, CrossAZNetBytes: 60, OperatorNum: 4}, finalized.units)
+	require.Equal(t, float64(1), finalized.engineRU.TiDB)
 	require.Zero(t, finalized.engineRU.TiKV)
 	require.InDelta(t, finalized.result.TotalRU, finalized.engineRU.TiDB+finalized.engineRU.TiFlash, 1e-9)
 	require.InDelta(t, finalized.result.TotalRU, operators.TotalRU, 1e-9)
 	var reportUnits ruv2.StmtUnits
-	for _, ops := range finalized.report.matrix() {
+	for _, ops := range finalized.report.units {
 		for _, units := range ops {
 			reportUnits = reportUnits.Add(units)
 		}
@@ -93,7 +90,7 @@ func TestStatementRUMPPUnits(t *testing.T) {
 	// Missing stats still produce a best-effort value.
 	partial, ok := calculateStatementRU(flat, nil, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
 	require.True(t, ok)
-	require.Equal(t, float64(30), partial.result.TotalRU) // 3 TiFlash operators * 10
+	require.Equal(t, float64(31), partial.result.TotalRU) // 1 TiDB operator + 3 TiFlash operators * 10
 	require.Equal(t, statementRUCalibrationIncomplete, partial.calibrationState)
 	_, ok = calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, false)
 	require.False(t, ok)
@@ -113,7 +110,7 @@ func TestStatementRUMPPUnits(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, expected.units, actual.units)
 		require.Equal(t, expected.engineRU, actual.engineRU)
-		require.Equal(t, expected.report.matrix(), actual.report.matrix())
+		require.Equal(t, expected.report.units, actual.report.units)
 		require.Equal(t, float64(readBytes), actual.units.ScanBytes)
 		require.Equal(t, statementRUCalibrationIncomplete, actual.calibrationState)
 	}
@@ -189,34 +186,11 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, float64(19), finalized.units.CPUWork)
 	// Residual work uses candidate pairs before filtering, not input or output rows.
-	tp := types.NewFieldType(mysql.TypeVarString)
-	hash, err := expression.NewFunction(ctx.GetExprCtx(), ast.MD5, tp, &expression.Column{RetType: tp})
-	require.NoError(t, err)
-	literal := &expression.Constant{RetType: tp, Value: types.NewStringDatum("abc")}
-	deferredHash, err := expression.NewFunctionBase(ctx.GetExprCtx(), ast.MD5, tp, literal)
-	require.NoError(t, err)
-	deferred := &expression.Constant{RetType: tp, DeferredExpr: deferredHash}
-	converter := expression.NewPBConverter(&mock.Client{}, ctx.GetExprCtx().GetEvalCtx())
-	encoded := converter.ExprToPB(deferred)
-	require.NotNil(t, encoded)
-	require.Equal(t, tipb.ExprType_String, encoded.Tp)
-	require.Equal(t, "900150983cd24fb0d6963f7d28e17f72", string(encoded.Val))
-	// Only the explicit hash runs per candidate pair.
-	join.OtherConditions = expression.CNFExprs{deferred, hash}
+	join.OtherConditions = make(expression.CNFExprs, 2)
 	withResidual, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 	require.True(t, ok)
 	require.Equal(t, float64(19+20*2), withResidual.units.CPUWork)
 	require.Equal(t, float64(20), withResidual.units.JoinOutputRows)
-	require.Equal(t, float64(20), withResidual.units.ExprHash)
-	require.Equal(t, float64(20*2*statementRUTiFlashMultiplier), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
-	requireStatementRUReportConservation(t, withResidual)
-	t.Run("TiFlash expression formula", func(t *testing.T) {
-		useStatementRUFormula(t, "0", "0", "4 * expr_hash")
-		priced, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
-		require.True(t, ok)
-		require.Equal(t, 80.0, priced.engineRU.TiFlash)
-		require.Equal(t, 80.0, priced.result.TotalRU)
-	})
 	join.OtherConditions = nil
 	require.Equal(t, float64(300), finalized.units.ScanBytes)
 	require.Equal(t, float64(50), finalized.units.NetBytes)
@@ -272,7 +246,7 @@ func TestStatementRUMPPJoinRows(t *testing.T) {
 			t.Run(fmt.Sprintf("cross=%v/%s", cross, tc.name), func(t *testing.T) {
 				ctx := mock.NewContext()
 				join := physicalop.PhysicalHashJoin{BasePhysicalJoin: physicalop.BasePhysicalJoin{
-					JoinType: base.InnerJoin, OtherConditions: statementRUTestConditions(2),
+					JoinType: base.InnerJoin, OtherConditions: make(expression.CNFExprs, 2),
 				}}.Init(ctx, &property.StatsInfo{}, 0)
 				var inputWork, hashWork float64
 				if !cross {

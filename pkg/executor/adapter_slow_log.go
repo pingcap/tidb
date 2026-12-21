@@ -244,11 +244,7 @@ func SetSlowLogItems(a *ExecStmt, txnTS uint64, hasMoreResults bool, items *vari
 	items.TxnTS = txnTS
 	items.KeyspaceName = keyspaceName
 	items.KeyspaceID = keyspaceID
-	sqlText := a.GetTextToLog(true)
-	if len(sqlText) == 0 {
-		sqlText = restoreStmtTextForSlowLogWhenEmptySQL(a.StmtNode)
-	}
-	items.SQL = FormatSQL(sqlText).String()
+	items.SQL = FormatSQL(a.GetTextToLog(true)).String()
 	items.IndexNames = indexNames
 	items.Plan = getPlanTree(stmtCtx)
 	items.BinaryPlan = binaryPlan

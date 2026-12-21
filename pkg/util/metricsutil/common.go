@@ -83,9 +83,10 @@ func RegisterMetricsForBR(pdAddrs []string, tls task.TLSConfig, keyspaceName str
 	if tls.IsEnabled() {
 		securityOpt = tls.ToPDSecurityOption()
 	}
+	// Note: for NextGen, pdCli is created to init the metrics' const labels
 	pdClientOptions := []opt.ClientOption{
 		opt.WithCustomTimeoutOption(10 * time.Second),
-		opt.WithInitMetricsOption(false),
+		opt.WithMetricsLabels(metricscommon.GetConstLabels()),
 	}
 	if diagnosticmode.Enabled() {
 		pdClientOptions = append(pdClientOptions, diagclient.PDClientOption())

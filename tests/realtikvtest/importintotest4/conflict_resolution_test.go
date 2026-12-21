@@ -34,8 +34,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/conflictedkv"
-	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
-	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -172,7 +170,7 @@ func (s *mockGCSSuite) getSourceRowCount(sourceContents []string) int {
 
 func (s *mockGCSSuite) getTaskByJob(jobID int64) *proto.Task {
 	s.T().Helper()
-	taskKey := taskkey.ForJob(jobID)
+	taskKey := importinto.TaskKey(jobID)
 	task, err2 := s.taskMgr.GetTaskByKeyWithHistory(s.ctx, taskKey)
 	s.NoError(err2)
 	return task
@@ -227,7 +225,7 @@ func (s *mockGCSSuite) testConflictResolutionWithColumnVarsAndOptions(tblSQL str
 	s.NoError(err)
 
 	task := s.getTaskByJob(int64(jobID))
-	s.checkExternalFields(task.ID, sortStorageURI, false)
+	s.checkExternalFields(task.ID, false)
 
 	// check lines inside the file that records the conflicted rows.
 	subtasks := s.getSubtasksOfStep(task.ID, proto.ImportStepCollectConflicts)
@@ -660,8 +658,6 @@ func (s *mockGCSSuite) TestGlobalSortFunctionalIndexConflictAfterAddingVisibleCo
 		unique key uk_expr ((a + 1))
 	)`)
 	s.tk.MustExec("alter table t add column tail int")
-	// ADD UNIQUE KEY rebuilds the index, which requires global sort on NextGen.
-	realtikvtest.SetupNextGenGlobalSort(s.T(), s.tk)
 	s.tk.MustExec("alter table t add unique key uk_tail (tail)")
 
 	result := s.tk.MustQuery(fmt.Sprintf(`import into t from '%s'
@@ -827,22 +823,21 @@ func (s *mockGCSSuite) TestGlobalSortConflictResolutionMultipleSubtasks() {
 	})
 }
 
-func (s *mockGCSSuite) checkMergeStepConflictInfo(jobID int64, sortStorageURI string) {
+func (s *mockGCSSuite) checkMergeStepConflictInfo(jobID int64) {
 	s.T().Helper()
 
 	task := s.getTaskByJob(jobID)
 	subtasks := s.getSubtasksOfStep(task.ID, proto.ImportStepMergeSort)
 
-	taskMeta := taskinfo.TaskMeta{}
+	taskMeta := importinto.TaskMeta{}
 	s.NoError(json.Unmarshal(task.Meta, &taskMeta))
 	kvGroupCanConflict := make(map[string]bool, len(taskMeta.Plan.TableInfo.Indices)+1)
 	kvGroupCanConflict["data"] = taskMeta.Plan.TableInfo.HasClusteredIndex()
 	for _, idx := range taskMeta.Plan.TableInfo.Indices {
 		kvGroupCanConflict[globalsort.IndexID2KVGroup(idx.ID)] = idx.Unique
 	}
-	store, err := importer.GetSortStore(s.ctx, sortStorageURI)
+	store, err := importer.GetSortStore(s.ctx, taskMeta.Plan.CloudStorageURI)
 	s.NoError(err)
-	defer store.Close()
 	for _, st := range subtasks {
 		m := importinto.MergeSortStepMeta{}
 		s.NoError(json.Unmarshal(st.Meta, &m))
@@ -876,7 +871,7 @@ func (s *mockGCSSuite) TestGlobalSortConflictFoundInMergeSort() {
 				[]string{},
 				"__force_merge_step",
 			)
-			s.checkMergeStepConflictInfo(jobID, fmt.Sprintf("gs://sorted?endpoint=%s", gcsEndpoint))
+			s.checkMergeStepConflictInfo(jobID)
 		}
 	})
 
@@ -894,7 +889,7 @@ func (s *mockGCSSuite) TestGlobalSortConflictFoundInMergeSort() {
 				[]string{},
 				"__force_merge_step",
 			)
-			s.checkMergeStepConflictInfo(jobID, fmt.Sprintf("gs://sorted?endpoint=%s", gcsEndpoint))
+			s.checkMergeStepConflictInfo(jobID)
 		}
 	})
 }

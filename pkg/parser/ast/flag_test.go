@@ -43,14 +43,6 @@ func TestFlag(t *testing.T) {
 		flag uint64
 	}{
 		{
-			"fts_match_word('q', body)",
-			ast.FlagHasFunc | ast.FlagHasReference,
-		},
-		{
-			"fts_match_word('q', body with parser ngram)",
-			ast.FlagHasFunc | ast.FlagHasReference,
-		},
-		{
 			"1 between 0 and 2",
 			ast.FlagConstant,
 		},

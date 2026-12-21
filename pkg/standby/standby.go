@@ -283,9 +283,8 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 		select {
 		case <-r.Context().Done(): // client closed connection.
 			go func() {
-				if c.endStandby(errors.New("client closed connection")) {
-					tidbExit(syscall.SIGTERM)
-				}
+				c.EndStandby(errors.New("client closed connection"))
+				tidbExit(syscall.SIGTERM)
 			}()
 		case <-timeout: // reach hardlimit timeout from config.
 			logutil.BgLogger().Warn("timeout waiting for activation")
@@ -295,9 +294,8 @@ func (c *LoadKeyspaceController) Handler(svr *server.Server) (string, *http.Serv
 				logutil.BgLogger().Error("failed to write response", zap.Error(err))
 			}
 			go func() {
-				if c.endStandby(errors.New("timeout waiting for activation")) {
-					tidbExit(syscall.SIGTERM)
-				}
+				c.EndStandby(errors.New("timeout waiting for activation"))
+				tidbExit(syscall.SIGTERM)
 			}()
 		case <-c.serverStartCh:
 			if c.startServerErr != nil {
@@ -566,15 +564,7 @@ func (c *LoadKeyspaceController) PrepareForActivation(svr server.StandbyReadySer
 
 // EndStandby is used to notify the temp http server that the tidb server is ready or failed to init.
 func (c *LoadKeyspaceController) EndStandby(err error) {
-	c.endStandby(err)
-}
-
-// endStandby reports whether this call completed activation. Only the winning
-// cancellation or timeout may terminate the server; later retries must not.
-func (c *LoadKeyspaceController) endStandby(err error) bool {
-	completed := false
 	c.endOnce.Do(func() {
-		completed = true
 		c.startServerErr = err
 		close(c.serverStartCh)
 		if httpServer != nil {
@@ -586,7 +576,6 @@ func (c *LoadKeyspaceController) endStandby(err error) bool {
 			}
 		}
 	})
-	return completed
 }
 
 // OnServerShutdown is called when the server is going to shut down.

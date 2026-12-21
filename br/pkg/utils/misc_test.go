@@ -43,25 +43,18 @@ func TestIsTypeCompatible(t *testing.T) {
 		require.True(t, collateEq)
 	}
 	{
-		// src NOT NULL -> target nullable is compatible (e.g. bind_info.create_time)
-		src := types.NewFieldType(mysql.TypeTimestamp)
+		// different not null flag
+		src := types.NewFieldType(mysql.TypeInt24)
 		src.AddFlag(mysql.NotNullFlag)
-		target := types.NewFieldType(mysql.TypeTimestamp)
+		target := types.NewFieldType(mysql.TypeInt24)
 		typeEq, collateEq := IsTypeCompatible(*src, *target)
-		require.True(t, typeEq)
+		require.False(t, typeEq)
 		require.True(t, collateEq)
 
-		// src nullable -> target NOT NULL is incompatible
 		src.DelFlag(mysql.NotNullFlag)
 		target.AddFlag(mysql.NotNullFlag)
 		typeEq, collateEq = IsTypeCompatible(*src, *target)
 		require.False(t, typeEq)
-		require.True(t, collateEq)
-
-		// both NOT NULL remains compatible
-		src.AddFlag(mysql.NotNullFlag)
-		typeEq, collateEq = IsTypeCompatible(*src, *target)
-		require.True(t, typeEq)
 		require.True(t, collateEq)
 	}
 	{

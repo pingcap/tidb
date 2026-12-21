@@ -19,89 +19,15 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/set"
 	"go.uber.org/zap"
 )
-
-// CheckMViewUpdatable checks whether a DML operation on a materialized view, materialized view log,
-// or materialized view shadow table should be rejected. It returns an error if the table is an
-// MV-related table and the current session is not in internal maintenance mode.
-func CheckMViewUpdatable(
-	sv *variable.SessionVars, tableInfo *model.TableInfo, aliasName, op string,
-) error {
-	if tableInfo.MaterializedView == nil && tableInfo.MaterializedViewLog == nil && tableInfo.MaterializedViewShadow == nil {
-		return nil
-	}
-
-	allowMaintenance, err := allowMViewMaintenanceBypass(sv)
-	if err != nil {
-		return err
-	}
-	if allowMaintenance {
-		return nil
-	}
-
-	if aliasName == "" {
-		aliasName = tableInfo.Name.O
-	}
-
-	return plannererrors.ErrNonUpdatableTable.GenWithStackByArgs(aliasName, op)
-}
-
-func allowMViewMaintenanceBypass(sv *variable.SessionVars) (bool, error) {
-	if sv == nil || !sv.InMViewMaintenance {
-		return false, nil
-	}
-	// All MV maintenance work should use internal sessions (restricted SQL).
-	if !sv.InRestrictedSQL {
-		return false, plannererrors.ErrInternal.GenWithStack(
-			"materialized view maintenance should only run in restricted SQL mode",
-		)
-	}
-	return true, nil
-}
-
-// CheckMViewReadable checks whether a read on an MV or its shadow table is allowed.
-func CheckMViewReadable(sv *variable.SessionVars, tableInfo *model.TableInfo, aliasName string) error {
-	if tableInfo == nil || (tableInfo.MaterializedView == nil && tableInfo.MaterializedViewShadow == nil) {
-		return nil
-	}
-	if tableInfo.MaterializedViewShadow != nil {
-		allowMaintenance, err := allowMViewMaintenanceBypass(sv)
-		if err != nil {
-			return err
-		}
-		if allowMaintenance || sv == nil || sv.User == nil {
-			return nil
-		}
-		if aliasName == "" {
-			aliasName = tableInfo.Name.O
-		}
-		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", sv.User.AuthUsername, sv.User.AuthHostname, aliasName)
-	}
-	initBuildState := tableInfo.MaterializedView.GetInitBuildState()
-	if initBuildState.IsReady() {
-		return nil
-	}
-	allowMaintenance, err := allowMViewMaintenanceBypass(sv)
-	if err != nil {
-		return err
-	}
-	if allowMaintenance {
-		return nil
-	}
-	if aliasName == "" {
-		aliasName = tableInfo.Name.O
-	}
-	return errors.New(initBuildState.AccessErrorMessage(aliasName))
-}
 
 // IsReadOnly check whether the ast.Node is a read only statement.
 func IsReadOnly(node ast.Node, vars *variable.SessionVars) bool {
@@ -224,6 +150,22 @@ func extractStringFromBoolSlice(slice []bool) string {
 	}
 	slices.Sort(l)
 	return strings.Join(l, ",")
+}
+
+// tableHasDirtyContent checks whether the table or its partitions have dirty content in the current transaction.
+func tableHasDirtyContent(ctx base.PlanContext, tableInfo *model.TableInfo) bool {
+	pi := tableInfo.GetPartitionInfo()
+	if pi == nil {
+		return ctx.HasDirtyContent(tableInfo.ID)
+	}
+	// Currently, we add UnionScan on every partition even though only one partition's data is changed.
+	// This is limited by current implementation of Partition Prune. It'll be updated once we modify that part.
+	for _, partition := range pi.Definitions {
+		if ctx.HasDirtyContent(partition.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 func getLowerDB(dbName ast.CIStr, vars *variable.SessionVars) string {

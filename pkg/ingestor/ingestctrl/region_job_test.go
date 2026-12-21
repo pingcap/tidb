@@ -34,7 +34,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
-	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
@@ -616,7 +615,7 @@ func TestStoreBalancerNoRace(t *testing.T) {
 }
 
 func TestUpdateAndGetLimiterConcurrencySafety(t *testing.T) {
-	backend := &Ingestor{
+	backend := &Backend{
 		writeLimiter: newStoreWriteLimiter(0),
 	}
 
@@ -703,15 +702,14 @@ func TestWorkerPoolWithErrors(t *testing.T) {
 		jobFromWorkerCh := make(chan *regionJob)
 		jobWg := &sync.WaitGroup{}
 
-		local := &Ingestor{
-			bufferPool:   membuf.NewPool(),
+		local := &Backend{
 			writeLimiter: newStoreWriteLimiter(0),
 			BackendConfig: BackendConfig{
 				WorkerConcurrency: toAtomic(4),
 			},
-			tls: &common.TLS{},
+			tls:       &common.TLS{},
+			engineMgr: &engineManager{},
 		}
-		t.Cleanup(local.Close)
 
 		pool := getRegionJobWorkerPool(
 			workerCtx, jobWg,

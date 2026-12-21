@@ -15,20 +15,16 @@
 package infoschema
 
 import (
-	"math"
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	infoschema_metrics "github.com/pingcap/tidb/pkg/infoschema/metrics"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
 
@@ -52,7 +48,6 @@ type InfoCache struct {
 
 	lastCheckVersion int64
 	lastCheckTime    time.Time
-	gcRunning        atomic.Bool
 }
 
 type schemaAndTimestamp struct {
@@ -85,10 +80,6 @@ func NewCache(store tidbkv.Storage, capacity int) *InfoCache {
 // Seveval rounds later, that InfoSchema is used and its TS is reported to block GC safepoint advancing.
 // But that's too late, the GC has been done, "GC life time is shorter than transaction duration" error still happen.
 func (h *InfoCache) GetAndResetRecentInfoSchemaTS(now uint64) uint64 {
-	if now != math.MaxUint64 {
-		lowerLimit := oracle.GoTimeToLowerLimitStartTS(oracle.GetTimeFromTS(now), vardef.GCMaxWaitTime.Load()*1000)
-		h.Data.recentMinTSLowerLimit.Store(lowerLimit)
-	}
 	ret := h.Data.recentMinTS.Load()
 	h.Data.recentMinTS.Store(now)
 	return ret
@@ -178,11 +169,7 @@ func (h *InfoCache) GetEmptySchemaVersions() map[int64]struct{} {
 	return h.emptySchemaVersions
 }
 
-// getSchemaByTimestampNoLock returns the schema for ts. bounded reports whether
-// a newer cached schema took effect after ts, so the schema is known to be valid
-// at ts. The newest cached schema is not bounded: a newer version may have been
-// committed but not loaded yet.
-func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (_ InfoSchema, bounded bool, ok bool) {
+func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (InfoSchema, bool) {
 	logutil.BgLogger().Debug("SCHEMA CACHE get schema", zap.Uint64("timestamp", ts))
 	// search one by one instead of binary search, because the timestamp of a schema could be 0
 	// this is ok because the size of h.cache is small (currently set to 16)
@@ -197,7 +184,7 @@ func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (_ InfoSchema, bounded
 		// ts >= is.timestamp must be true after the above condition.
 		if i == 0 {
 			// the first element is the latest schema, so we can return it directly.
-			return is.infoschema, false, true
+			return is.infoschema, true
 		}
 
 		if uint64(h.cache[i-1].timestamp) > ts {
@@ -207,7 +194,7 @@ func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (_ InfoSchema, bounded
 			if lastVersion == currentVersion+1 {
 				// This condition is to make sure the schema version is continuous. If last(cache[i-1]) schema-version is 10,
 				// but current(cache[i]) schema-version is not 9, then current schema may not suitable for ts.
-				return is.infoschema, true, true
+				return is.infoschema, true
 			}
 			if lastVersion > currentVersion {
 				found := true
@@ -222,7 +209,7 @@ func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (_ InfoSchema, bounded
 					// This condition is to make sure the schema version is continuous. If last(cache[i-1]) schema-version is 10, and
 					// current(cache[i]) schema-version is 8, then there is a gap exist, and if all the gap version can be found in cache.emptySchemaVersions
 					// which means those gap versions don't have schema info, then current schema is also suitable for ts.
-					return is.infoschema, true, true
+					return is.infoschema, true
 				}
 			}
 		}
@@ -231,7 +218,7 @@ func (h *InfoCache) getSchemaByTimestampNoLock(ts uint64) (_ InfoSchema, bounded
 	}
 
 	logutil.BgLogger().Debug("SCHEMA CACHE no schema found")
-	return nil, false, false
+	return nil, false
 }
 
 // GetByVersion gets the information schema based on schemaVersion. Returns nil if it is not loaded.
@@ -299,24 +286,15 @@ func (h *InfoCache) getByVersionNoLock(version int64) InfoSchema {
 // It searches the schema cache and find the schema with max schema ts that equals or smaller than given snapshot ts
 // Where the schema ts is the commitTs of the txn creates the schema diff
 func (h *InfoCache) GetBySnapshotTS(snapshotTS uint64) InfoSchema {
-	schema, _ := h.GetBySnapshotTSWithValidity(snapshotTS)
-	return schema
-}
-
-// GetBySnapshotTSWithValidity is like GetBySnapshotTS. It also reports whether
-// the returned schema is known to be valid at snapshotTS, that is, whether a
-// newer cached schema took effect after snapshotTS. The newest cached schema
-// is returned for any later snapshotTS without that guarantee.
-func (h *InfoCache) GetBySnapshotTSWithValidity(snapshotTS uint64) (InfoSchema, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	infoschema_metrics.GetTSCounter.Inc()
-	if schema, bounded, ok := h.getSchemaByTimestampNoLock(snapshotTS); ok {
+	if schema, ok := h.getSchemaByTimestampNoLock(snapshotTS); ok {
 		infoschema_metrics.HitTSCounter.Inc()
-		return schema, bounded
+		return schema
 	}
-	return nil, false
+	return nil
 }
 
 const gcCheckInterval = 128
@@ -335,11 +313,9 @@ func (h *InfoCache) Insert(is InfoSchema, schemaTS uint64) bool {
 		h.lastCheckVersion = version
 		h.lastCheckTime = time.Now()
 	} else if version > h.lastCheckVersion+gcCheckInterval && time.Since(h.lastCheckTime) > time.Minute {
-		if h.gcRunning.CompareAndSwap(false, true) {
-			h.lastCheckVersion = version
-			h.lastCheckTime = time.Now()
-			go h.gcOldVersion(version)
-		}
+		h.lastCheckVersion = version
+		h.lastCheckTime = time.Now()
+		go h.gcOldVersion()
 	}
 
 	// assume this is the timestamp order as well
@@ -414,8 +390,7 @@ func (h *InfoCache) InsertEmptySchemaVersion(version int64) {
 	}
 }
 
-func (h *InfoCache) gcOldVersion(currentVersion int64) {
-	defer h.gcRunning.Store(false)
+func (h *InfoCache) gcOldVersion() {
 	tikvStore, ok := h.store.(helper.Storage)
 	if !ok {
 		return
@@ -428,9 +403,9 @@ func (h *InfoCache) gcOldVersion(currentVersion int64) {
 		return
 	}
 	start := time.Now()
-	deleted, total := h.Data.gcOldVersionAll(version)
+	deleted, total := h.Data.GCOldVersion(version)
 	logutil.BgLogger().Info("GC compact old schema version",
-		zap.Int64("current version", currentVersion),
+		zap.Int64("current version", h.lastCheckVersion),
 		zap.Int64("oldest version", version),
 		zap.Int("deleted", deleted),
 		zap.Int64("total", total),

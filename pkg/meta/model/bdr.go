@@ -40,11 +40,6 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 	SafeDDL: {
 		ActionCreateSchema,
 		ActionCreateTable,
-		ActionCreateMaterializedViewLog,
-		ActionCreateMaterializedView,
-		ActionAlterMaterializedViewRefresh,
-		ActionAlterMaterializedViewAttributes,
-		ActionAlterMaterializedViewLogPurge,
 		ActionAddColumn, // add a new column to table if it’s nullable or with default value.
 		ActionAddIndex,  //add non-unique index
 		ActionDropIndex,
@@ -65,9 +60,6 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 	UnsafeDDL: {
 		ActionDropSchema,
 		ActionDropTable,
-		ActionDropMaterializedView,
-		ActionDropMaterializedViewLog,
-		ActionDropMaterializedViewShadow,
 		ActionDropColumn,
 		ActionAddForeignKey,
 		ActionDropForeignKey,
@@ -112,8 +104,6 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionAlterTablePartitioning,
 		ActionRemovePartitioning,
 		ActionAddColumnarIndex,
-		ActionMViewRefreshOutOfPlaceCutover,
-		ActionCreateMaterializedViewShadow,
 		ActionModifyEngineAttribute,
 		ActionRecalculateStorageClassInterval,
 		ActionAlterTableMode,

@@ -74,15 +74,9 @@ func getPlanFromNonPreparedPlanCache(ctx context.Context, sctx sessionctx.Contex
 		!isStmtNode ||
 		stmtCtx.InRestrictedSQL || // is internal SQL
 		isExplain || // explain external
-		!sctx.GetSessionVars().DisableTxnAutoRetry { // txn-auto-retry
+		!sctx.GetSessionVars().DisableTxnAutoRetry || // txn-auto-retry
+		sctx.GetSessionVars().InMultiStmts { // in multi-stmt
 		return nil, nil, false, nil
-	}
-	if sctx.GetSessionVars().InMultiStmts {
-		// Prebuilt plans contain literal values and must not be cached under a
-		// parameterized SQL key. A nil plan leaves normal planning available.
-		if fp, ok := sctx.Value(core.PointPlanKey).(core.PointPlanVal); ok && fp.Plan != nil {
-			return nil, nil, false, nil
-		}
 	}
 	if sctx.GetSessionVars().PlanCacheStrategy == vardef.TiDBPlanCacheStrategyHintOnly &&
 		!containUsePlanCacheHintInSQLOrBinding(sctx, stmt) {
@@ -267,7 +261,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 	}
 
 	// XXX: this should be handled after any bindings are setup.
-	if sessVars.SQLMode.HasStrictMode() && !core.IsReadOnly(node.Node, sessVars) && !sessVars.InMViewMaintenance {
+	if sessVars.SQLMode.HasStrictMode() && !core.IsReadOnly(node.Node, sessVars) {
 		sessVars.StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode = true
 		_, hasTiFlashAccess := sessVars.IsolationReadEngines[kv.TiFlash]
 		if hasTiFlashAccess {
@@ -289,7 +283,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 		} else {
 			fp = core.TryFastPlan(pctx, node)
 		}
-		if fp != nil && core.RecordFastPlanMaskingPolicyReads(ctx, pctx, fp) {
+		if fp != nil {
 			return fp, fp.OutputNames(), nil
 		}
 	}
@@ -435,7 +429,7 @@ func allowInReadOnlyMode(sctx planctx.PlanContext, node ast.Node) (bool, error) 
 	roles := sctx.GetSessionVars().ActiveRoles
 	// allow replication thread
 	// NOTE: it is required, whether SEM is enabled or not, only user with explicit RESTRICTED_REPLICA_WRITER_ADMIN granted can ignore the restriction, so we need to surpass the case that if SEM is not enabled, SUPER will has all privileges
-	if pm.HasExplicitlyGrantedDynamicPrivilege(roles, privilege.ReplicaWriterAdminPriv, false) {
+	if pm.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_REPLICA_WRITER_ADMIN", false) {
 		return true, nil
 	}
 
@@ -544,7 +538,7 @@ func buildAndOptimizeLogicalPlanRound(
 			return nil, nil, false, err
 		}
 
-		if err := core.CheckTableMode(node, builder.GetTableModeCheckTables()...); err != nil {
+		if err := core.CheckTableMode(node); err != nil {
 			return nil, nil, false, err
 		}
 		*checked = true
@@ -575,14 +569,6 @@ func buildAndOptimizeLogicalPlanRound(
 	finalPlan, cost, err := core.DoOptimize(ctx, sctx, optFlag, logic)
 	if err != nil {
 		return nil, nil, false, err
-	}
-	if countLogic := builder.GetFoundRowsPlan(); countLogic != nil {
-		countPlan, countCost, err := core.DoOptimize(ctx, sctx, optFlag, countLogic)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		finalPlan = physicalop.NewPhysicalCalcFoundRows(sctx, finalPlan, countPlan)
-		cost += countCost
 	}
 
 	// Record predicate-context MATCH for cost competition. The fts-like-fallback
@@ -641,11 +627,6 @@ func shouldTrySemiJoinRewriteRound(sessVars *variable.SessionVars) bool {
 		!sessVars.EnableSemiJoinRewrite
 }
 
-func shouldTryGreedyOutputRowsRound(sessVars *variable.SessionVars) bool {
-	return sessVars.EnableAlternativeLogicalPlans &&
-		sessVars.StmtCtx.AlternativeLogicalPlanGreedyOutputRows == stmtctx.AlternativeRoundEligible
-}
-
 // shouldTryEngineRestrictedRounds holds the gates shared by the tikv-only and
 // tiflash-only rounds. They fire only when round 1's plan actually mixes TiKV
 // and TiFlash reads (a homogeneous plan was never costed as a whole), never
@@ -693,21 +674,6 @@ var alternativeRounds = [...]alternativeRound{
 		name:       "order-aware-reorder",
 		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagOrderAwareJoinReorder },
 		enabled:    shouldTryOrderAwareReorderRound,
-	},
-	{
-		// greedy-output-rows: rebuild with greedy join reorder costing each join
-		// group input by its estimated output rows. By default an input also
-		// counts the rows below it, so a small aggregation over a large join is
-		// joined last even when it could drive index lookups into the other
-		// inputs. Round 1 arms this round when a greedy group of at least three
-		// inputs has an input costed above its output rows.
-		name:    "greedy-output-rows",
-		enabled: shouldTryGreedyOutputRowsRound,
-		setup: func(sv *variable.SessionVars) func() {
-			sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundActive
-			// This round is enabled only when round 1 made it eligible.
-			return func() { sv.StmtCtx.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundEligible }
-		},
 	},
 	{
 		name:       "correlate",

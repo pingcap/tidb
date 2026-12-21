@@ -15,7 +15,6 @@ go_library(
         "import.go",
         "infoschema.go",
         "log_backup.go",
-        "materialized_view.go",
         "memory.go",
         "meta.go",
         "metrics.go",

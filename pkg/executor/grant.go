@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -54,14 +53,6 @@ import (
  ************************************************************************************/
 var (
 	_ exec.Executor = (*GrantExec)(nil)
-
-	materializedViewTablePrivs = mysql.Privileges{
-		mysql.SelectPriv,
-		mysql.ShowViewPriv,
-		mysql.AlterPriv,
-		mysql.DropPriv,
-		mysql.OperateViewPriv,
-	}
 )
 
 // GrantExec executes GrantStmt.
@@ -77,11 +68,6 @@ type GrantExec struct {
 	is        infoschema.InfoSchema
 	WithGrant bool
 	done      bool
-
-	// Reuse the permanent target validated in Next for persistent table grants.
-	// Session-local temporary tables must not affect the target or its privileges.
-	targetTable  table.Table
-	targetDBName string
 }
 
 // Next implements the Executor Next interface.
@@ -152,13 +138,6 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 				return infoschema.ErrTableNotExists.GenWithStackByArgs(dbName, e.Level.TableName)
 			}
 		}
-		if tbl != nil {
-			if err := validateGrantOnSpecialMViewObject(tbl.Meta(), e.Privs); err != nil {
-				return err
-			}
-		}
-		e.targetTable = tbl
-		e.targetDBName = dbName
 	}
 
 	// Commit the old transaction, like DDL.
@@ -521,7 +500,7 @@ func (e *GrantExec) grantLevelPriv(ctx context.Context, priv *ast.PrivElem, user
 		return e.grantDBLevel(priv, user, internalSession)
 	case ast.GrantLevelTable:
 		if len(priv.Cols) == 0 {
-			return e.grantTableLevel(priv, user, internalSession)
+			return e.grantTableLevel(ctx, priv, user, internalSession)
 		}
 		return e.grantColumnLevel(ctx, priv, user, internalSession)
 	default:
@@ -591,11 +570,21 @@ func (e *GrantExec) grantDBLevel(priv *ast.PrivElem, user *ast.UserSpec, interna
 }
 
 // grantTableLevel manipulates mysql.tables_priv table.
-func (e *GrantExec) grantTableLevel(priv *ast.PrivElem, user *ast.UserSpec, internalSession sessionctx.Context) error {
-	dbName, tblName := e.targetDBName, e.Level.TableName
+func (e *GrantExec) grantTableLevel(ctx context.Context, priv *ast.PrivElem, user *ast.UserSpec, internalSession sessionctx.Context) error {
+	dbName, tbl, err := getTargetSchemaAndTable(ctx, e.Ctx(), e.Level.DBName, e.Level.TableName, e.is)
+	// Earlier validation may allow GRANT on a missing table, for example CREATE/ALL.
+	// Keep that behavior here: ignore ErrTableNotExists and continue with the input table name.
+	if err != nil && !terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
+		return err
+	}
+	tblName := e.Level.TableName
+	if tbl != nil {
+		tblName = tbl.Meta().Name.O
+	}
+
 	sql := new(strings.Builder)
 	sqlescape.MustFormatSQL(sql, "UPDATE %n.%n SET ", mysql.SystemDB, mysql.TablePrivTable)
-	err := composeTablePrivUpdateForGrant(internalSession, sql, priv.Priv, user.User.Username, user.User.Hostname, dbName, tblName, e.targetTable)
+	err = composeTablePrivUpdateForGrant(internalSession, sql, priv.Priv, user.User.Username, user.User.Hostname, dbName, tblName)
 	if err != nil {
 		return err
 	}
@@ -675,7 +664,7 @@ func composeDBPrivUpdate(sql *strings.Builder, priv mysql.PrivilegeType, value s
 }
 
 // composeTablePrivUpdateForGrant composes update stmt assignment list for table scope privilege update.
-func composeTablePrivUpdateForGrant(ctx sessionctx.Context, sql *strings.Builder, priv mysql.PrivilegeType, name string, host string, db string, tbl string, target table.Table) error {
+func composeTablePrivUpdateForGrant(ctx sessionctx.Context, sql *strings.Builder, priv mysql.PrivilegeType, name string, host string, db string, tbl string) error {
 	var newTablePriv, newColumnPriv []string
 	if priv != mysql.AllPriv {
 		currTablePriv, currColumnPriv, err := getTablePriv(ctx, name, host, db, tbl)
@@ -690,12 +679,11 @@ func composeTablePrivUpdateForGrant(ctx sessionctx.Context, sql *strings.Builder
 			newColumnPriv = addToSet(newColumnPriv, priv.SetString())
 		}
 	} else {
-		tablePrivs, columnPrivs := tablePrivsForGrantTarget(target)
-		for _, p := range tablePrivs {
+		for _, p := range mysql.AllTablePrivs {
 			newTablePriv = addToSet(newTablePriv, p.SetString())
 		}
 
-		for _, p := range columnPrivs {
+		for _, p := range mysql.AllColumnPrivs {
 			newColumnPriv = addToSet(newColumnPriv, p.SetString())
 		}
 	}
@@ -873,53 +861,5 @@ func getRowFromRecordSet(ctx context.Context, se sessionctx.Context, rs sqlexec.
 			rows = append(rows, r)
 		}
 		req = chunk.Renew(req, se.GetSessionVars().MaxChunkSize)
-	}
-}
-
-func validateGrantOnSpecialMViewObject(tblInfo *model.TableInfo, privs []*ast.PrivElem) error {
-	if tblInfo.MaterializedView == nil && tblInfo.MaterializedViewLog == nil && tblInfo.MaterializedViewShadow == nil {
-		return nil
-	}
-	if tblInfo.MaterializedViewShadow != nil {
-		return errors.Errorf("cannot grant privileges on materialized view shadow table %s", tblInfo.Name.O)
-	}
-
-	objectType := "materialized view"
-	if tblInfo.MaterializedViewLog != nil {
-		objectType = "materialized view log"
-	}
-	for _, priv := range privs {
-		if len(priv.Cols) > 0 && priv.Priv != mysql.SelectPriv && priv.Priv != mysql.UsagePriv {
-			return errors.Errorf("cannot grant %s column privilege on %s %s", priv.Priv.String(), objectType, tblInfo.Name.O)
-		}
-		if len(priv.Cols) == 0 && !isSafeMViewObjectGrantPriv(priv.Priv) {
-			return errors.Errorf("cannot grant %s privilege on %s %s", priv.Priv.String(), objectType, tblInfo.Name.O)
-		}
-	}
-	return nil
-}
-
-func isSafeMViewObjectGrantPriv(priv mysql.PrivilegeType) bool {
-	switch priv {
-	case mysql.AllPriv, mysql.UsagePriv, mysql.GrantPriv:
-		return true
-	default:
-		return materializedViewTablePrivs.Has(priv)
-	}
-}
-
-func tablePrivsForGrantTarget(target table.Table) (tablePrivs, columnPrivs mysql.Privileges) {
-	if target == nil {
-		return mysql.AllTablePrivs, mysql.AllColumnPrivs
-	}
-
-	meta := target.Meta()
-	switch {
-	case meta.MaterializedView != nil || meta.MaterializedViewLog != nil:
-		return materializedViewTablePrivs, nil
-	case meta.MaterializedViewShadow != nil:
-		return nil, nil
-	default:
-		return mysql.AllTablePrivs, mysql.AllColumnPrivs
 	}
 }

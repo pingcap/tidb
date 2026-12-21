@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/domainutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -76,11 +77,9 @@ const (
 
 // Loader is the main structure for syncing the info schema.
 type Loader struct {
-	schemaLease       time.Duration
-	schemaLoadContext context.Context
-	mode              LoadMode
-	store             kv.Storage
-	infoCache         *infoschema.InfoCache
+	mode      LoadMode
+	store     kv.Storage
+	infoCache *infoschema.InfoCache
 	// deferFn is used to release infoschema object lazily during v1 and v2 switch
 	deferFn *deferFn
 	// if true, it means the loader is used for cross keyspace, we only allow
@@ -210,7 +209,6 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 
 		// try to insert here as well to correct the schemaTs if previous is wrong
 		// the insert method check if schemaTs is zero
-		infoschema.UpdateMaskingPolicySnapshotTS(is, startTS)
 		l.infoCache.Insert(is, schemaTs)
 
 		if !isV1V2Switch {
@@ -231,9 +229,6 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 		if err == nil {
 			infoschema_metrics.LoadSchemaDurationLoadDiff.Observe(time.Since(startTime).Seconds())
 			isV2, _ := infoschema.IsV2(is)
-			if !isSnapshot {
-				l.preloadMaskingPolicies(is, beginTime)
-			}
 			l.infoCache.Insert(is, schemaTs)
 			l.logger.Info("diff load InfoSchema success",
 				zap.Bool("isV2", isV2),
@@ -261,7 +256,6 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 	})
 
 	// full load.
-	failpoint.InjectCall("beforeFullLoadFetchSchemas")
 	schemas, err := l.fetchAllSchemasWithTables(m, schemaCacheSize)
 	if err != nil {
 		return nil, false, currentSchemaVersion, nil, err
@@ -300,9 +294,6 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 		return nil, false, currentSchemaVersion, nil, err
 	}
 	is := builder.Build(startTS)
-	if !isSnapshot {
-		l.preloadMaskingPolicies(is, beginTime)
-	}
 	isV2, _ := infoschema.IsV2(is)
 	l.logger.Info("full load InfoSchema success",
 		zap.Bool("isV2", isV2),
@@ -466,7 +457,19 @@ func (l *Loader) tryLoadSchemaDiffs(useV2 bool, m meta.Reader, usedVersion, newV
 
 // Returns the timestamp of a schema version, which is the commit timestamp of the schema diff
 func (l *Loader) getTimestampForSchemaVersionWithNonEmptyDiff(m meta.Reader, version int64, startTS uint64) (uint64, error) {
-	return meta.GetSchemaDiffCommitTS(m, l.store, version, startTS)
+	tikvStore, ok := l.store.(helper.Storage)
+	if ok {
+		newHelper := helper.NewHelper(tikvStore)
+		mvccResp, err := newHelper.GetMvccByEncodedKeyWithTS(m.EncodeSchemaDiffKey(version), startTS)
+		if err != nil {
+			return 0, err
+		}
+		if mvccResp == nil || mvccResp.Info == nil || len(mvccResp.Info.Writes) == 0 {
+			return 0, errors.Errorf("There is no Write MVCC info for the schema version")
+		}
+		return mvccResp.Info.Writes[0].CommitTs, nil
+	}
+	return 0, errors.Errorf("cannot get store from domain")
 }
 
 // fetchAllSchemasWithTables fetches all schemas with their tables.

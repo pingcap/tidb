@@ -20,15 +20,12 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -40,22 +37,18 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
-	"github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/gcutil"
-	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
-	"github.com/tikv/pd/client/servicediscovery"
 )
 
 // Unit tests for keyrange building
@@ -344,125 +337,37 @@ func (s *affinityDDLTest) groupsOf(t *testing.T, info *model.TableInfo) map[stri
 	return groups
 }
 
-func TestAffinityMViewOutOfPlaceCutoverCleanup(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		oldAffinity    bool
-		shadowAffinity bool
-	}{
-		{name: "without_affinity"},
-		{name: "with_affinity", oldAffinity: true, shadowAffinity: true},
-		{name: "shadow_only", shadowAffinity: true},
-		{name: "old_only", oldAffinity: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newAffinityDDLTest(t)
-			s.tk.MustExec("set tidb_mview_enable = on")
-			s.tk.MustExec("create table source (a int not null)")
-			s.tk.MustExec("create materialized view log on source (a)")
-			s.tk.MustExec("create materialized view mv (a, cnt) as select a, count(*) from source group by a")
-			oldMV := s.tableInfo(t, "mv")
-			if tc.oldAffinity {
-				oldMV.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-				require.NoError(t, kv.RunInNewTxn(context.Background(), s.store, true, func(_ context.Context, txn kv.Transaction) error {
-					return meta.NewMutator(txn).UpdateTable(s.schemaID, oldMV)
-				}))
-				require.NoError(t, affinity.CreateGroupsIfNotExists(context.Background(), s.groupsOf(t, oldMV)))
-				require.NoError(t, s.dom.Reload())
-			}
-			shadowName := ast.NewCIStr("__mv_shadow_affinity_cleanup")
-			shadow, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowName}, oldMV, &ast.CreateTableStmt{})
-			require.NoError(t, err)
-			shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: oldMV.ID}
-			// The cleanup decision must describe the retired table, even when the
-			// internal DDL API is given a shadow with different affinity metadata.
-			shadow.Affinity = nil
-			if tc.shadowAffinity {
-				shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-			}
-			require.NoError(t, s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow))
-			shadow = s.tableInfo(t, shadowName.O)
-			source := s.tableInfo(t, "source")
-			sources := []model.MViewRefreshSource{{TableID: source.ID, MLogID: source.MaterializedViewBase.MLogID}}
-			s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
-			s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE")
-			s.cli.deleteCalls.Store(0)
-			require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
-				s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
-				123456789, sources, nil, 0, true, nil, false,
-			))
-			require.Equal(t, shadow.ID, s.tableInfo(t, "mv").ID, "cutover must promote shadow table")
-			require.Zero(t, s.cli.deleteCalls.Load(), "cutover must defer affinity group deletion to delete-range GC")
-			cutoverJob := latestHistoryJobByType(t, s.tk, model.ActionMViewRefreshOutOfPlaceCutover)
-			cutoverArgs, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(cutoverJob)
-			require.NoError(t, err)
-			require.Equal(t, tc.oldAffinity, cutoverArgs.OldMViewHasAffinity)
-			resolvedGroups, err := ddl.ResolveRetiredAffinityGroupIDs(context.Background(), s.store.GetCodec(), cutoverJob)
-			require.NoError(t, err)
-			if tc.oldAffinity {
-				expectedGroupID := ddl.GetTableAffinityGroupID(s.store.GetCodec(), oldMV.ID)
-				require.Equal(t, []string{expectedGroupID}, resolvedGroups)
-				requireAffinityGroupsWithLabelRules(t, s.cli, s.groupsOf(t, oldMV), true, "retired MV's group must stay until delete-range GC")
-			} else {
-				require.Empty(t, resolvedGroups)
-			}
-			if tc.shadowAffinity {
-				requireAffinityGroupsWithLabelRules(t, s.cli, s.groupsOf(t, shadow), true, "cutover must preserve the replacement MV's group")
-			}
-		})
-	}
-}
-
 func TestAffinityCancelledCreateOnEntryTooLarge(t *testing.T) {
-	for _, action := range []model.ActionType{model.ActionCreateTable, model.ActionCreateMaterializedViewShadow} {
-		t.Run(action.String(), func(t *testing.T) {
-			s := newAffinityDDLTest(t)
-			var created atomic.Pointer[model.TableInfo]
-			var jobID atomic.Int64
-			// Fail the job row update after CREATE has written table metadata and PD groups.
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, err *error) {
-				if job.Type == action && job.IsDone() {
-					created.Store(job.BinlogInfo.TableInfo.Clone())
-					jobID.Store(job.ID)
-					*err = kv.ErrEntryTooLarge
-				}
-			})
+	s := newAffinityDDLTest(t)
+	var created atomic.Pointer[model.TableInfo]
+	var jobID atomic.Int64
+	// Fail the job row update after CREATE has written table metadata and PD groups.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, err *error) {
+		if job.Type == model.ActionCreateTable && job.IsDone() {
+			created.Store(job.BinlogInfo.TableInfo.Clone())
+			jobID.Store(job.ID)
+			*err = kv.ErrEntryTooLarge
+		}
+	})
 
-			var err error
-			if action == model.ActionCreateTable {
-				err = s.tk.ExecToErr("create table oversized_job (a int) affinity='table'")
-			} else {
-				s.tk.MustExec("set tidb_mview_enable = on")
-				s.tk.MustExec("create table source (a int not null)")
-				s.tk.MustExec("create materialized view log on source (a)")
-				s.tk.MustExec("create materialized view mv (a, cnt) as select a, count(*) from source group by a")
-				mv := s.tableInfo(t, "mv")
-				name := ast.NewCIStr("__mv_shadow_oversized_job")
-				shadow, buildErr := ddl.BuildTableInfoWithLike(ast.Ident{Name: name}, mv, &ast.CreateTableStmt{})
-				require.NoError(t, buildErr)
-				shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mv.ID}
-				shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-				err = s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow)
-			}
-			require.True(t, kv.ErrEntryTooLarge.Equal(err), "unexpected CREATE error: %v", err)
-			info := created.Load()
-			require.NotNil(t, info, "CREATE must reach the job row update")
-			require.Nil(t, s.persisted(t, info.ID))
+	err := s.tk.ExecToErr("create table oversized_job (a int) affinity='table'")
+	require.True(t, kv.ErrEntryTooLarge.Equal(err), "unexpected CREATE error: %v", err)
+	info := created.Load()
+	require.NotNil(t, info, "CREATE must reach the job row update")
+	require.Nil(t, s.persisted(t, info.ID))
 
-			rows := s.tk.MustQuery("select job_meta from mysql.tidb_ddl_history where job_id = ?", jobID.Load()).Rows()
-			require.Len(t, rows, 1)
-			var job model.Job
-			require.NoError(t, job.Decode([]byte(rows[0][0].(string))))
-			require.Equal(t, model.JobStateCancelled, job.State)
-			require.NotNil(t, job.BinlogInfo)
-			require.Zero(t, job.LastSchemaVersion)
-			require.Zero(t, job.BinlogInfo.SchemaVersion)
-			require.Nil(t, job.BinlogInfo.TableInfo)
-			groups := s.groupsOf(t, info)
-			s.cli.requireEverCreated(t, groups)
-			requireAffinityGroupsWithLabelRules(t, s.cli, groups, false, "oversized CREATE must clean up its PD groups")
-		})
-	}
+	rows := s.tk.MustQuery("select job_meta from mysql.tidb_ddl_history where job_id = ?", jobID.Load()).Rows()
+	require.Len(t, rows, 1)
+	var job model.Job
+	require.NoError(t, job.Decode([]byte(rows[0][0].(string))))
+	require.Equal(t, model.JobStateCancelled, job.State)
+	require.NotNil(t, job.BinlogInfo)
+	require.Zero(t, job.LastSchemaVersion)
+	require.Zero(t, job.BinlogInfo.SchemaVersion)
+	require.Nil(t, job.BinlogInfo.TableInfo)
+	groups := s.groupsOf(t, info)
+	s.cli.requireEverCreated(t, groups)
+	requireAffinityGroupsWithLabelRules(t, s.cli, groups, false, "oversized CREATE must clean up its PD groups")
 }
 
 func TestAffinityCancelledTruncateOnEntryTooLarge(t *testing.T) {
@@ -950,6 +855,16 @@ func TestAffinityTruncateTableCancelKeepsOriginalGroups(t *testing.T) {
 	}
 }
 
+type truncateSession struct {
+	sessionctx.Context
+	afterTableLookup func()
+}
+
+func (s *truncateSession) GetSessionVars() *variable.SessionVars {
+	s.afterTableLookup()
+	return s.Context.GetSessionVars()
+}
+
 func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 	jobVersion := model.GetJobVerInUse()
 	t.Cleanup(func() { model.SetJobVerInUse(jobVersion) })
@@ -964,13 +879,7 @@ func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 				readTable, resume := make(chan struct{}), make(chan struct{})
 				var resumeOnce sync.Once
 				release := func() { resumeOnce.Do(func() { close(resume) }) }
-				var held, reservationFailed atomic.Bool
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints", func(id int64) {
-					if id == original.ID && held.CompareAndSwap(false, true) {
-						close(readTable)
-						<-resume
-					}
-				})
+				var reservationFailed atomic.Bool
 				var jobID, initialIDs atomic.Int64
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 					if job.Type == model.ActionTruncateTable && job.TableID == original.ID && jobID.CompareAndSwap(0, job.ID) {
@@ -998,10 +907,17 @@ func TestAffinityTruncateTablePartitionGrowth(t *testing.T) {
 				tk := testkit.NewTestKit(t, s.store)
 				tk.MustExec("use test")
 				done := make(chan struct{})
+				tk.Session().SetValue(sessionctx.QueryString, "truncate table p")
+				// The DDL executor reads session variables after capturing table metadata.
+				// Pause that first read while the other session commits partition growth.
+				se := &truncateSession{Context: tk.Session(), afterTableLookup: sync.OnceFunc(func() {
+					close(readTable)
+					<-resume
+				})}
 				var truncateErr error
 				go func() {
 					defer close(done)
-					truncateErr = tk.ExecToErr("truncate table p")
+					truncateErr = s.dom.DDLExecutor().TruncateTable(se, ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("p")})
 				}()
 				defer func() {
 					release()
@@ -1492,7 +1408,7 @@ func TestAffinityTruncatePartitionPreparation(t *testing.T) {
 				if scenario == "legacy finalization" {
 					errorLimit := vardef.GetDDLErrorCountLimit()
 					t.Cleanup(func() { vardef.SetDDLErrorCountLimit(errorLimit) })
-					s.tk.MustExec("set global tidb_ddl_error_count_limit = 3")
+					s.tk.MustExec("set global tidb_ddl_error_count_limit = 1")
 					ddl.SetWaitTimeWhenErrorOccurred(retryWait)
 				}
 				var finalAttemptsMu sync.Mutex
@@ -1566,14 +1482,11 @@ func TestAffinityTruncatePartitionPreparation(t *testing.T) {
 						}
 					}
 					if scenario == "legacy finalization" {
-						s.cli.notFoundCreates.Store(5)
+						s.cli.notFoundCreates.Store(3)
 					} else {
 						s.cli.notFoundCreates.Store(1)
 					}
 				})
-				// The label matches the error injected by notFoundCreates.
-				retryableErrors := metrics.RetryableErrorCount.WithLabelValues("request pd http api failed with status: '404 Not Found', body: 'unsupported affinity POST'")
-				retryableBefore := promtestutil.ToFloat64(retryableErrors)
 				err := s.tk.ExecToErr("alter table p truncate partition p0")
 				require.True(t, injected.Load())
 				after := s.persisted(t, before.ID)
@@ -1598,9 +1511,7 @@ func TestAffinityTruncatePartitionPreparation(t *testing.T) {
 						finalAttemptsMu.Lock()
 						times := slices.Clone(finalAttempts)
 						finalAttemptsMu.Unlock()
-						require.Len(t, times, 6)
-						// Only failures that isRetryableJobError still accepts are counted, which is the first one with this limit.
-						require.EqualValues(t, 1, promtestutil.ToFloat64(retryableErrors)-retryableBefore)
+						require.Len(t, times, 4)
 						for i := 1; i < len(times); i++ {
 							require.GreaterOrEqual(t, times[i].Sub(times[i-1]), retryWait,
 								"legacy finalization keeps backing off beyond the DDL error limit")
@@ -2404,7 +2315,7 @@ func TestAffinityPartitionRetryAfterAsyncNotify(t *testing.T) {
 					}
 				}
 			})
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
 				if job.Type == action {
 					rolledBack.Store(true)
 				}
@@ -2697,40 +2608,6 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.Equal(t, []string{"missing"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
 		"GC after safe point must delete the earlier truncated partition group")
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
-
-	s.tk.MustExec("set tidb_mview_enable = on")
-	s.tk.MustExec("create table mv_mix_src (a int not null)")
-	s.tk.MustExec("create materialized view log on mv_mix_src (a)")
-	s.tk.MustExec("create materialized view mv_mix (a, cnt) as select a, count(*) from mv_mix_src group by a")
-	oldMV := s.tableInfo(t, "mv_mix")
-	oldMV.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {
-		return meta.NewMutator(txn).UpdateTable(s.schemaID, oldMV)
-	}))
-	require.NoError(t, affinity.CreateGroupsIfNotExists(ctx, s.groupsOf(t, oldMV)))
-	require.NoError(t, s.dom.Reload())
-	shadowName := ast.NewCIStr("__mv_shadow_mix")
-	shadow, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowName}, oldMV, &ast.CreateTableStmt{})
-	require.NoError(t, err)
-	shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: oldMV.ID}
-	shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow))
-	shadow = s.tableInfo(t, shadowName.O)
-	mvSrc := s.tableInfo(t, "mv_mix_src")
-	s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
-	s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv_mix COMPLETE OUT OF PLACE")
-	require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
-		s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
-		123456789, []model.MViewRefreshSource{{TableID: mvSrc.ID, MLogID: mvSrc.MaterializedViewBase.MLogID}},
-		nil, 0, true, nil, false,
-	))
-	oldMVGroup := ddl.GetTableAffinityGroupID(codec, oldMV.ID)
-	groups, err = affinity.GetGroups(ctx, []string{oldMVGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
-	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
 
 	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
 	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
@@ -2773,303 +2650,4 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
 	require.Equal(t, partIDs, affinityGroupIDsOf(t, s.dom, "tp_topo_err"))
 	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
-}
-
-func TestAffinityDDLFailsWhenPDDoesNotServeAffinityAPI(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t_plain (a int)")
-	tk.MustExec("create table t_aff_old (a int) affinity = 'table'")
-	tk.MustExec("insert into t_aff_old values (1)")
-	tk.MustExec("create table p_aff_old (a int) affinity = 'partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
-	tk.MustExec("insert into p_aff_old values (1), (11)")
-	tableIDs := tk.MustQuery("select tidb_table_id from information_schema.tables where table_name = 't_aff_old'").Rows()
-	partIDs := tk.MustQuery("select tidb_partition_id from information_schema.partitions where table_name = 'p_aff_old' order by partition_name").Rows()
-
-	usePD := func(handler http.HandlerFunc) {
-		server := httptest.NewServer(handler)
-		t.Cleanup(server.Close)
-		discovery := servicediscovery.NewMockServiceDiscovery([]string{server.URL}, nil)
-		require.NoError(t, discovery.Init())
-		cli := pdhttp.NewClientWithServiceDiscovery("test", discovery)
-		t.Cleanup(cli.Close)
-		affinity.InitManager(cli)
-		t.Cleanup(func() { affinity.InitManager(nil) })
-	}
-	// The error must come from the HTTP status, whatever body PD sends.
-	const notFound = "status: '404 Not Found'"
-
-	// A PD without the affinity API answers 404 to every request.
-	usePD(http.NotFound)
-	tk.MustContainErrMsg("create table t_aff (a int) affinity = 'table'", notFound)
-	tk.MustQuery("show tables like 't_aff'").Check(testkit.Rows())
-	tk.MustContainErrMsg("alter table t_plain affinity = 'table'", notFound)
-	tk.MustQuery("select count(*) from information_schema.tables where table_name = 't_plain' and tidb_affinity is not null").Check(testkit.Rows("0"))
-	tk.MustContainErrMsg("truncate table t_aff_old", notFound)
-	tk.MustQuery("select tidb_table_id from information_schema.tables where table_name = 't_aff_old'").Check(tableIDs)
-	tk.MustQuery("select * from t_aff_old").Check(testkit.Rows("1"))
-	tk.MustContainErrMsg("alter table p_aff_old truncate partition p0", notFound)
-	tk.MustQuery("select tidb_partition_id from information_schema.partitions where table_name = 'p_aff_old' order by partition_name").Check(partIDs)
-	tk.MustQuery("select * from p_aff_old order by a").Check(testkit.Rows("1", "11"))
-}
-
-func affinityGroupIDsForTable(t *testing.T, dom *domain.Domain, dbName, tblName string) []string {
-	t.Helper()
-	tblInfo, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr(dbName), ast.NewCIStr(tblName))
-	require.NoError(t, err)
-	groups, err := ddl.BuildAffinityGroupDefinitionsForTest(dom.Store().GetCodec(), tblInfo, nil)
-	require.NoError(t, err)
-	ids := make([]string, 0, len(groups))
-	for id := range groups {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-func requireAffinityGroupsDeleted(t *testing.T, groupIDs []string) {
-	t.Helper()
-	require.NotEmpty(t, groupIDs)
-	require.NoError(t, affinity.DeleteGroups(context.Background(), groupIDs))
-	groups, err := affinity.GetGroups(context.Background(), groupIDs)
-	require.NoError(t, err)
-	require.Empty(t, groups)
-}
-
-func TestAffinityRecoverRecreatesGroups(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
-	defer resetGC()
-	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-	require.NoError(t, gcutil.EnableGC(tk.Session()))
-
-	tk.MustExec("create database rec")
-	tk.MustExec("use rec")
-	tk.MustExec("create table t1(a int) affinity = 'table'")
-	tk.MustExec("create table tp(a int) affinity = 'partition' partition by hash(a) partitions 2")
-	tk.MustExec("create table t_plain(a int)")
-
-	// RECOVER TABLE.
-	t1Groups := affinityGroupIDsForTable(t, dom, "rec", "t1")
-	tk.MustExec("drop table t1")
-	requireAffinityGroupsDeleted(t, t1Groups)
-	tk.MustExec("recover table t1")
-	checkAffinityGroupsInPD(t, dom, "rec", "t1", true)
-
-	// FLASHBACK TABLE ... TO a new name after TRUNCATE.
-	tpOldGroups := affinityGroupIDsForTable(t, dom, "rec", "tp")
-	tk.MustExec("truncate table tp")
-	requireAffinityGroupsDeleted(t, tpOldGroups)
-	tk.MustExec("flashback table tp to tp_old")
-	checkAffinityGroupsInPD(t, dom, "rec", "tp", true)
-	checkAffinityGroupsInPD(t, dom, "rec", "tp_old", true)
-
-	// FLASHBACK DATABASE.
-	dbGroups := slices.Concat(
-		affinityGroupIDsForTable(t, dom, "rec", "t1"),
-		affinityGroupIDsForTable(t, dom, "rec", "tp"),
-		affinityGroupIDsForTable(t, dom, "rec", "tp_old"),
-	)
-	tk.MustExec("drop database rec")
-	requireAffinityGroupsDeleted(t, dbGroups)
-	tk.MustExec("flashback database rec")
-	for _, tbl := range []string{"t1", "tp", "tp_old"} {
-		checkAffinityGroupsInPD(t, dom, "rec", tbl, true)
-	}
-	checkAffinityGroupsInPD(t, dom, "rec", "t_plain", false)
-}
-
-func TestAffinityRecoverWhenGroupCreationFails(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
-	defer resetGC()
-	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-	require.NoError(t, gcutil.EnableGC(tk.Session()))
-
-	tk.MustExec("create database rec")
-	tk.MustExec("use rec")
-	tk.MustExec("create table a(x int) affinity = 'table'")
-	tk.MustExec("create table b(x int) affinity = 'table'")
-	tk.MustExec("insert into a values (1), (2)")
-	tk.MustExec("insert into b values (3)")
-	dbGroups := slices.Concat(
-		affinityGroupIDsForTable(t, dom, "rec", "a"),
-		affinityGroupIDsForTable(t, dom, "rec", "b"),
-	)
-	tk.MustExec("drop database rec")
-	requireAffinityGroupsDeleted(t, dbGroups)
-
-	const fp = "github.com/pingcap/tidb/pkg/ddl/beforeCreateRecoveredTableAffinityGroups"
-	testfailpoint.EnableCall(t, fp, func(tblInfo *model.TableInfo, err *error) {
-		if tblInfo.Name.L == "b" {
-			*err = errors.New("mock create affinity groups error")
-		}
-	})
-	// The recovery is not cancelled; it warns about the table without groups.
-	tk.MustExec("flashback database rec")
-	tk.MustQuery("show warnings").CheckContain("failed to create affinity groups for 1 recovered table(s)")
-	tk.MustQuery("select * from rec.a order by x").Check(testkit.Rows("1", "2"))
-	tk.MustQuery("select * from rec.b").Check(testkit.Rows("3"))
-	checkAffinityGroupsInPD(t, dom, "rec", "a", true)
-	checkAffinityGroupsInPD(t, dom, "rec", "b", false)
-
-	// The groups can be created again.
-	testfailpoint.Disable(t, fp)
-	tk.MustExec("alter table rec.b affinity = 'table'")
-	checkAffinityGroupsInPD(t, dom, "rec", "b", true)
-}
-
-func TestAffinityRecoverWarningIsBounded(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
-	defer resetGC()
-	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-	require.NoError(t, gcutil.EnableGC(tk.Session()))
-
-	const tableCount = 8
-	tk.MustExec("create database rec")
-	for i := range tableCount {
-		tk.MustExec(fmt.Sprintf("create table rec.t%d(x int) affinity = 'table'", i))
-	}
-	tk.MustExec("drop database rec")
-
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeCreateRecoveredTableAffinityGroups",
-		func(_ *model.TableInfo, err *error) {
-			*err = errors.New(strings.Repeat("x", 64<<10))
-		})
-	// The PD error alone exceeds the entry size limit, so it must not be stored in the job.
-	origLimit := kv.TxnEntrySizeLimit.Load()
-	kv.TxnEntrySizeLimit.Store(64 << 10)
-	t.Cleanup(func() { kv.TxnEntrySizeLimit.Store(origLimit) })
-	tk.MustExec("flashback database rec")
-
-	warnings := tk.MustQuery("show warnings").Rows()
-	require.Len(t, warnings, 1)
-	msg := warnings[0][2].(string)
-	require.Contains(t, msg, fmt.Sprintf("failed to create affinity groups for %d recovered table(s)", tableCount))
-	named := 0
-	for i := range tableCount {
-		require.True(t, dom.InfoSchema().TableExists(ast.NewCIStr("rec"), ast.NewCIStr(fmt.Sprintf("t%d", i))))
-		if strings.Contains(msg, fmt.Sprintf("t%d", i)) {
-			named++
-		}
-	}
-	require.Equal(t, 5, named)
-}
-
-func TestAffinityRecoverRetriesGroupCreation(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	timeBeforeDrop, timeAfterDrop, safePointSQL, resetGC := MockGC(tk)
-	defer resetGC()
-	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-	require.NoError(t, gcutil.EnableGC(tk.Session()))
-	testfailpoint.Enable(t, "tikvclient/mockCommitError", `return(true)`)
-
-	tk.MustExec("create database rec")
-	tk.MustExec("use rec")
-	tk.MustExec("create table a(x int) affinity = 'table'")
-	tk.MustExec("insert into a values (1), (2)")
-	tblInfo, err := dom.InfoSchema().TableInfoByName(ast.NewCIStr("rec"), ast.NewCIStr("a"))
-	require.NoError(t, err)
-	groupOfA := ddl.GetTableAffinityGroupID(dom.Store().GetCodec(), tblInfo.ID)
-
-	// In each case, the first attempt of the recovery step fails to commit, so
-	// the job runs the step again.
-	var (
-		attempts int
-		fpErr    error
-	)
-	failFirstAttempt := func(failCreation bool, onFirst func()) {
-		attempts, fpErr = 0, nil
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeCreateRecoveredTableAffinityGroups",
-			func(_ *model.TableInfo, err *error) {
-				attempts++
-				if attempts == 1 {
-					onFirst()
-					if failCreation {
-						*err = errors.New("mock create affinity groups error")
-					}
-					// The commit error fires once on the next commit, which is
-					// the commit of this step.
-					fpErr = failpoint.Enable("tikvclient/mockCommitErrorOpt", `return(true)`)
-				}
-			})
-	}
-
-	// The first attempt fails to create the groups; the second attempt creates
-	// them and drops the warning of the first.
-	tk.MustExec("drop database rec")
-	requireAffinityGroupsDeleted(t, []string{groupOfA})
-	failFirstAttempt(true, func() {})
-	tk.MustExec("flashback database rec")
-	require.NoError(t, fpErr)
-	require.Equal(t, 2, attempts)
-	tk.MustQuery("show warnings").Check(testkit.Rows())
-	tk.MustQuery("select * from rec.a order by x").Check(testkit.Rows("1", "2"))
-	checkAffinityGroupsInPD(t, dom, "rec", "a", true)
-
-	// The first attempt creates the groups and the second attempt is cancelled.
-	// The groups are kept, because another job may recover the same table ID,
-	// and a later recovery takes them over. Moving the GC safe point past the
-	// drop makes the safe point check of the second attempt cancel the job.
-	cancelSecondAttempt := func() {
-		tk2 := testkit.NewTestKit(t, store)
-		tk2.MustExec(fmt.Sprintf(safePointSQL, timeAfterDrop))
-	}
-	for _, c := range []struct{ drop, recover string }{
-		{"drop table rec.a", "recover table rec.a"},
-		{"drop database rec", "flashback database rec"},
-	} {
-		tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-		tk.MustExec(c.drop)
-		requireAffinityGroupsDeleted(t, []string{groupOfA})
-		failFirstAttempt(false, cancelSecondAttempt)
-		require.Error(t, tk.ExecToErr(c.recover))
-		require.NoError(t, fpErr)
-		require.Equal(t, 1, attempts)
-		require.False(t, dom.InfoSchema().TableExists(ast.NewCIStr("rec"), ast.NewCIStr("a")), c.recover)
-		groups, err := affinity.GetGroups(context.Background(), []string{groupOfA})
-		require.NoError(t, err)
-		require.Contains(t, groups, groupOfA, c.recover)
-
-		tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-		tk.MustExec(c.recover)
-		tk.MustQuery("show warnings").Check(testkit.Rows())
-		checkAffinityGroupsInPD(t, dom, "rec", "a", true)
-	}
-}
-
-func TestAffinityRecoverCancelledByParallelRecoveryKeepsGroups(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := testkit.NewTestKit(t, store)
-	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
-	defer resetGC()
-	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
-	require.NoError(t, gcutil.EnableGC(tk.Session()))
-
-	// Both jobs are queued before the first one runs. The second one is
-	// cancelled because the first one has recovered the table, and must not
-	// delete the groups of the recovered table.
-	tk.MustExec("create database test_db_state")
-	tk.MustExec("create table test_db_state.t (a int) affinity = 'table'")
-	tGroups := affinityGroupIDsForTable(t, dom, "test_db_state", "t")
-	tk.MustExec("drop table test_db_state.t")
-	requireAffinityGroupsDeleted(t, tGroups)
-	sql := "flashback table t to t1"
-	tk1, tk2, ch := prepareTestControlParallelExecSQL(t, store)
-	var err1, err2 error
-	var wg util.WaitGroupWrapper
-	wg.Run(func() { err1 = tk1.ExecToErr(sql) })
-	wg.Run(func() {
-		<-ch
-		err2 = tk2.ExecToErr(sql)
-	})
-	wg.Wait()
-	require.NoError(t, err1)
-	require.ErrorContains(t, err2, "Table 't1' already exists")
-	checkAffinityGroupsInPD(t, dom, "test_db_state", "t1", true)
 }

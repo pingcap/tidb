@@ -1,29 +1,9 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "importdef",
-    srcs = [
-        "format.go",
-        "tidb.go",
-    ],
+    srcs = ["tidb.go"],
     importpath = "github.com/pingcap/tidb/pkg/lightning/importdef",
     visibility = ["//visibility:public"],
-    deps = [
-        "//pkg/meta/model",
-        "//pkg/parser/ast",
-    ],
-)
-
-go_test(
-    name = "importdef_test",
-    timeout = "short",
-    srcs = ["format_test.go"],
-    embed = [":importdef"],
-    flaky = True,
-    deps = [
-        "//pkg/parser",
-        "//pkg/parser/ast",
-        "//pkg/parser/test_driver",
-        "@com_github_stretchr_testify//require",
-    ],
+    deps = ["//pkg/meta/model"],
 )

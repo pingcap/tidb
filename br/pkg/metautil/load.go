@@ -25,6 +25,16 @@ import (
 type Database struct {
 	Info   *model.DBInfo
 	Tables []*Table
+
+	reusedByPITR bool
+}
+
+func (db *Database) SetReusedByPITR() {
+	db.reusedByPITR = true
+}
+
+func (db *Database) IsReusedByPITR() bool {
+	return db.reusedByPITR
 }
 
 // GetTable returns a table of the database by name.
@@ -40,16 +50,15 @@ func (db *Database) GetTable(name string) *Table {
 // LoadBackupTables loads schemas from BackupMeta.
 func LoadBackupTables(ctx context.Context, reader *MetaReader, loadStats bool) (map[string]*Database, error) {
 	ch := make(chan *Table)
-	errCh := make(chan error, 1)
-	done := make(chan struct{})
-	defer func() { <-done }()
+	errCh := make(chan error)
 	go func() {
-		defer close(done)
 		var opts []ReadSchemaOption
 		if !loadStats {
 			opts = []ReadSchemaOption{SkipStats}
 		}
-		errCh <- reader.ReadSchemasFiles(ctx, ch, opts...)
+		if err := reader.ReadSchemasFiles(ctx, ch, opts...); err != nil {
+			errCh <- errors.Trace(err)
+		}
 		close(ch)
 	}()
 
@@ -58,11 +67,11 @@ func LoadBackupTables(ctx context.Context, reader *MetaReader, loadStats bool) (
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case err := <-errCh:
+			return nil, errors.Trace(err)
 		case table, ok := <-ch:
 			if !ok {
-				if err := <-errCh; err != nil {
-					return nil, errors.Trace(err)
-				}
+				close(errCh)
 				return databases, nil
 			}
 			dbName := table.DB.Name.String()

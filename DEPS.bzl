@@ -22,8 +22,8 @@ def go_deps():
         name = "co_honnef_go_tools",
         build_file_proto_mode = "disable_global",
         importpath = "honnef.co/go/tools",
-        sum = "h1:+jPbCzuYxYrcoOvCecYUFDj+XJQRmzIhJmlbpps21Zk=",
-        version = "v0.8.2",
+        sum = "h1:+JKf3xJ1ni4CwrhVg4/pqsfPGP6vNAXcKbMXJodYx3w=",
+        version = "v0.8.1",
     )
     go_repository(
         name = "com_4d63_gocheckcompilerdirectives",
@@ -453,13 +453,6 @@ def go_deps():
         version = "v2.2.1",
     )
     go_repository(
-        name = "com_github_avast_retry_go",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/avast/retry-go",
-        sum = "h1:4SOWQ7Qs+oroOTQOYnAHqelpCO0biHSxpiH9JdtuBj0=",
-        version = "v3.0.0+incompatible",
-    )
-    go_repository(
         name = "com_github_aws_aws_sdk_go",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/aws/aws-sdk-go",
@@ -771,8 +764,8 @@ def go_deps():
         name = "com_github_bazelbuild_rules_go",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/bazelbuild/rules_go",
-        sum = "h1:5vCbuvy8Q11g41lseGJDc5vxhDjJtfxr6nM/IC4VmqM=",
-        version = "v0.49.0",
+        sum = "h1:CPn7VHaV3czTgk4LdEO+Od5DyYb6HXLL5CUIPignRLE=",
+        version = "v0.42.1-0.20231101215950-df20c987afcb",
     )
     go_repository(
         name = "com_github_bboreham_go_loser",
@@ -1552,13 +1545,6 @@ def go_deps():
         version = "v1.3.3",
     )
     go_repository(
-        name = "com_github_etcd_io_gofail",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/etcd-io/gofail",
-        sum = "h1:Y2I0lxOttdUKz+hNaIdG3FtjuQrTmwXun1opRV65IZc=",
-        version = "v0.0.0-20190801230047-ad7f989257ca",
-    )
-    go_repository(
         name = "com_github_ettle_strcase",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/ettle/strcase",
@@ -1772,8 +1758,8 @@ def go_deps():
         name = "com_github_go_jose_go_jose_v4",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/go-jose/go-jose/v4",
-        sum = "h1:moDMcTHmvE6Groj34emNPLs/qtYXRVcd6S7NHbHz3kA=",
-        version = "v4.1.4",
+        sum = "h1:sNRkftxFJxwsILiQukqp5z83QBSmntVwmgRY7AqBDO4=",
+        version = "v4.1.6",
     )
     go_repository(
         name = "com_github_go_kit_log",
@@ -2235,8 +2221,8 @@ def go_deps():
         name = "com_github_golang_mock",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/golang/mock",
-        sum = "h1:YojYx61/OLFsiv6Rw1Z96LpldJIy31o+UHmwAUMJ6/U=",
-        version = "v1.7.0-rc.1",
+        sum = "h1:ErTB+efbowRARo13NNdxyJji2egdxLGQhRaY+DUumQc=",
+        version = "v1.6.0",
     )
     go_repository(
         name = "com_github_golang_protobuf",
@@ -2660,8 +2646,8 @@ def go_deps():
         name = "com_github_grpc_ecosystem_grpc_gateway_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/grpc-ecosystem/grpc-gateway/v2",
-        sum = "h1:5VipnvEpbqr2gA2VbM+nYVbkIF28c5ZQfqCBQ5g2xfk=",
-        version = "v2.29.0",
+        sum = "h1:HWRh5R2+9EifMyIHV7ZV+MIZqgz+PMpZ14Jynv3O2Zs=",
+        version = "v2.28.0",
     )
     go_repository(
         name = "com_github_guptarohit_asciigraph",
@@ -2898,23 +2884,22 @@ def go_deps():
         name = "com_github_jfcg_rng",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/rng",
-        sum = "h1:Ii8j26J7OB257wwkV5Lnv0nPIzlSXHKmW6ON3TESPPM=",
-        version = "v1.2.1",
+        sum = "h1:wCAgNN4UaNAL7pMHNkXjHzPuNkNmvVa0vzk5ntYl9gY=",
+        version = "v1.0.4",
     )
     go_repository(
-        name = "com_github_jfcg_sixb_v3",
+        name = "com_github_jfcg_sixb",
         build_file_proto_mode = "disable_global",
-        importpath = "github.com/jfcg/sixb/v3",
-        sum = "h1:XNrHKvLE8vFEV7XTzchItp1ynOu/NOEorE8kpJ4zFls=",
-        version = "v3.0.0",
+        importpath = "github.com/jfcg/sixb",
+        sum = "h1:BKPp/mIFCkKnnqhbgasI4wO/BYas6NHNcUCowUfTzSI=",
+        version = "v1.3.8",
     )
     go_repository(
         name = "com_github_jfcg_sorty_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/sorty/v2",
-        replace = "github.com/D3Hunter/sorty/v2",
-        sum = "h1:mOTYJgqPmXX2MwWzxikiP2gMiqoDv54WP4txBpdEhbQ=",
-        version = "v2.1.4-0.20261214052534-fd8350814444",
+        sum = "h1:EjrVSL3cDRxBt/ehiYCIv10F7YHYbTzEmdv7WbkkN1k=",
+        version = "v2.1.0",
     )
     go_repository(
         name = "com_github_jgautheron_goconst",
@@ -4107,22 +4092,22 @@ def go_deps():
         name = "com_github_pingcap_kvproto",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/kvproto",
-        sum = "h1:mrBG0Wco8Z0Poucnu2GQelIr0Hi2Or7uick9UsVwEKQ=",
-        version = "v0.0.0-20261029034354-9192d38c8b67",
+        sum = "h1:KS3ekak/ljCj5xvkGqbwVLi2eL7B8GFSYzU9TOUUPPo=",
+        version = "v0.0.0-20260903062353-65b4e27a438d",
     )
     go_repository(
         name = "com_github_pingcap_log",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/log",
-        sum = "h1:roxS/6JKWcGS+hyfe5pioftbUmeTKbPkDBY67d7THIU=",
-        version = "v1.1.1-0.20261007233122-0034994d1a22",
+        sum = "h1:qG9BSvlWFEE5otQGamuWedx9LRm0nrHvsQRQiW8SxEs=",
+        version = "v1.1.1-0.20250917021125-19901e015dc9",
     )
     go_repository(
         name = "com_github_pingcap_metering_sdk",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/metering_sdk",
-        sum = "h1:ZGvCoF2XvB5oxD5pQNl0jIH2E3lswpHtAP1NHNCi4ME=",
-        version = "v0.0.0-20261118092607-18aaee053664",
+        sum = "h1:8gzQg9J2ENtsZKgXpum7Set5Ga/crKGqap5nlGoqAZQ=",
+        version = "v0.0.0-20260814062708-9e3b68cd9adf",
     )
     go_repository(
         name = "com_github_pingcap_sysutil",
@@ -4135,8 +4120,8 @@ def go_deps():
         name = "com_github_pingcap_tipb",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/tipb",
-        sum = "h1:DS5vPCgwzNu3Tp61K2KBicIgy3Ny1qwoLixepAnJsls=",
-        version = "v0.0.0-20261119104349-50c2ce536d1a",
+        sum = "h1:cUXlcHgqq/LfYp/pXVpreJt8994mB9creB/NtPR7xrY=",
+        version = "v0.0.0-20261015020031-7adb3bb014c4",
     )
     go_repository(
         name = "com_github_pkg_browser",
@@ -4892,16 +4877,16 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:6Su5OIUtDHDQHz74G7X0ThfnHV3Qna9Y8wPzoltG1kI=",
-        version = "v2.0.8-0.20261210061849-fd38ce5d11a7",
+        sum = "h1:WsSzOx1wwQLGdc+OAt5uZVnC1jWZidqgKHAVsMH3yes=",
+        version = "v2.0.8-0.20261214142058-02f38d90a8c0",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=",
-        version = "v0.0.0-20261208034717-d5c1ba0823cb",
+        sum = "h1:MMK0ieGo2sjRnr+iQnBeieB8Q1HU8AsHGQwe4j6bWmM=",
+        version = "v0.0.0-20261203155748-209b9643634f",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
@@ -5077,27 +5062,6 @@ def go_deps():
         importpath = "github.com/vmihailenco/tagparser/v2",
         sum = "h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=",
         version = "v2.0.0",
-    )
-    go_repository(
-        name = "com_github_volcengine_ve_tos_golang_sdk_v2",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/volcengine/ve-tos-golang-sdk/v2",
-        sum = "h1:SgeT0P7CWZew0z5iKAZo4zmeyMocZcvYAwNezupwgxE=",
-        version = "v2.9.2",
-    )
-    go_repository(
-        name = "com_github_volcengine_volc_sdk_golang",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/volcengine/volc-sdk-golang",
-        sum = "h1:anOslb2Qp6ywnsbyq9jqR0ljuO63kg9PY+4OehIk5R8=",
-        version = "v1.0.23",
-    )
-    go_repository(
-        name = "com_github_volcengine_volcengine_go_sdk",
-        build_file_proto_mode = "disable_global",
-        importpath = "github.com/volcengine/volcengine-go-sdk",
-        sum = "h1:TK5yfSmLgeWZ0ufO2tBzIS6KdSu1b/A8D/soTXAuRhg=",
-        version = "v1.2.24",
     )
     go_repository(
         name = "com_github_vultr_govultr_v3",
@@ -6345,15 +6309,15 @@ def go_deps():
         name = "io_etcd_go_bbolt",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/bbolt",
-        sum = "h1:+BqfJTcCzTItrop8mq/lbzL8wSGtj94UO/3U31shqG0=",
-        version = "v1.3.10",
+        sum = "h1:UAxZAIuJqzFwByP19gZC3zd5robK3FOangrGS+Fdczg=",
+        version = "v1.3.12",
     )
     go_repository(
         name = "io_etcd_go_etcd_api_v3",
         build_file_proto_mode = "disable",
         importpath = "go.etcd.io/etcd/api/v3",
-        sum = "h1:3KpLJir1ZEBrYuV2v+Twaa/e2MdDCEZ/70H+lzEiwsk=",
-        version = "v3.5.15",
+        sum = "h1:mUYXLPBlddsrnoJClluMOvUiamVfkHZrpjcGn0P/E7A=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_client_pkg_v3",
@@ -6366,57 +6330,57 @@ def go_deps():
         name = "io_etcd_go_etcd_client_v2",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/client/v2",
-        sum = "h1:VG2xbf8Vz1KJh65Ar2V5eDmfkp1bpzkSEHlhJM3usp8=",
-        version = "v2.305.15",
+        sum = "h1:cgnmUT79NRRF6IsjEqwZhGik/uv/+Ixqgk9uHtW/2gw=",
+        version = "v2.305.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_client_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/client/v3",
-        sum = "h1:23M0eY4Fd/inNv1ZfU3AxrbbOdW79r9V9Rl62Nm6ip4=",
-        version = "v3.5.15",
+        sum = "h1:Et6+4ObesJXc/MRMopKJn9/gM+gQiDl+tQvjC+vjoNE=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_etcdutl_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/etcdutl/v3",
-        sum = "h1:R3HLloeRcIOAvNtOTcMV9fshCbz9aZP2Xh4AP2+KnFU=",
-        version = "v3.5.12",
+        sum = "h1:ywS1HRc3lvVbQmwJGiVFfg9hDhDZ3fmXWdIgN9UTHCU=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_pkg_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/pkg/v3",
-        sum = "h1:/Iu6Sr3iYaAjy++8sIDoZW9/EfhcwLZwd4FOZX2mMOU=",
-        version = "v3.5.15",
+        sum = "h1:06Ru+uKLw2faMRb7UmVblEO10WrHa4xnrQCkbRsqhHU=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_raft_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/raft/v3",
-        sum = "h1:jOA2HJF7zb3wy8H/pL13e8geWqkEa/kUs0waUggZC0I=",
-        version = "v3.5.15",
+        sum = "h1:A8kQe4LDeN2ptt3hbZYcYb8xrcjbHdKlRtb9ZBel9N4=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_server_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/server/v3",
-        sum = "h1:x35jrWnZgsRwMsFsUJIUdT1bvzIz1B+29HjMfRYVN/E=",
-        version = "v3.5.15",
+        sum = "h1:8zTUdTDKckuzOfvfsqkyV2ccjLPWirwuY7+d7xXLnD4=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_etcd_tests_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/tests/v3",
-        sum = "h1:k1fG7+F87Z7zKp57EcjXu9XgOsW0sfp5USqfzmMTIwM=",
-        version = "v3.5.12",
+        sum = "h1:jDALgy5rpwrckZi4Ud7XtJUm90aE2iN3MNKMdfmvvAs=",
+        version = "v3.5.33",
     )
     go_repository(
         name = "io_etcd_go_gofail",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/gofail",
-        sum = "h1:XItAMIhOojXFQMgrxjnd2EIIHun/d5qL0Pf7FzVTkFg=",
-        version = "v0.1.0",
+        sum = "h1:p19drv16FKK345a09a1iubchlw/vmRuksmRzgBIGjcA=",
+        version = "v0.2.0",
     )
     go_repository(
         name = "io_filippo_edwards25519",
@@ -6619,8 +6583,8 @@ def go_deps():
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
         replace = "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
-        sum = "h1:rgMkmiGfix9vFJDcDi1PK8WEQP4FLQwLDfhp5ZLpFeE=",
-        version = "v0.59.0",
+        sum = "h1:x7wzEgXfnzJcHDwStJT+mxOz4etr2EcexjqhBvmoakw=",
+        version = "v0.60.0",
     )
     go_repository(
         name = "io_opentelemetry_go_contrib_instrumentation_net_http_httptrace_otelhttptrace",
@@ -6640,22 +6604,22 @@ def go_deps():
         name = "io_opentelemetry_go_otel",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel",
-        sum = "h1:pdrWmLHofpubmArBv1LgFSv1Z0Ie/ppdZzu+kUN5EeU=",
-        version = "v1.45.0",
+        sum = "h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=",
+        version = "v1.47.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_exporters_otlp_otlptrace",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
-        sum = "h1:QRefszxJmfPdjXUUm3j6iDzY03mTPXMjqErFqQ67vUg=",
-        version = "v1.45.0",
+        sum = "h1:THuZiwpQZuHPul65w4WcwEnkX2QIuMT+UFoOrygtoJw=",
+        version = "v1.42.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_exporters_otlp_otlptrace_otlptracegrpc",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
-        sum = "h1:fG5MCxGz8+2VtrN/WgqSpJFctVz24gpxj8CxkKmc8Ww=",
-        version = "v1.45.0",
+        sum = "h1:zWWrB1U6nqhS/k6zYB74CjRpuiitRtLLi68VcgmOEto=",
+        version = "v1.42.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_exporters_otlp_otlptrace_otlptracehttp",
@@ -6672,39 +6636,46 @@ def go_deps():
         version = "v0.57.0",
     )
     go_repository(
+        name = "io_opentelemetry_go_otel_log",
+        build_file_proto_mode = "disable_global",
+        importpath = "go.opentelemetry.io/otel/log",
+        sum = "h1:cOTS1CcLbSQeZKanGJ+0JpF/+t4PELi3O3bbl2lqCcI=",
+        version = "v1.47.0",
+    )
+    go_repository(
         name = "io_opentelemetry_go_otel_metric",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/metric",
-        sum = "h1:7Eg1uH7CJ5cXv9is6tnBe1FI6rj1nwUdbFypRm3br/M=",
-        version = "v1.45.0",
+        sum = "h1:4PptaldXx3Eat1XjMZ68pPJEs5wrhlemctZE9a3UdWY=",
+        version = "v1.47.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_sdk",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/sdk",
-        sum = "h1:4VVSMgQ83dUgW2aoX5f6JgLvHwIvzcuLnF9lUdCSpCw=",
-        version = "v1.45.0",
+        sum = "h1:nHYwb9lK+fJPU/dnT6s7W7Z8itMWyqrnVfbheVYrZ58=",
+        version = "v1.44.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_sdk_metric",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/sdk/metric",
-        sum = "h1:oVFszMfyj1Am6s24Vtc7wBb8BKLcwepJjNEYILuiE3o=",
-        version = "v1.45.0",
+        sum = "h1:3LlKgI+VjbVsjNRFZJZAJ30WjXC5VkNRks6si09iEfI=",
+        version = "v1.44.0",
     )
     go_repository(
         name = "io_opentelemetry_go_otel_trace",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/otel/trace",
-        sum = "h1:l/mP6Uv7oNO7/TblbhpbgMidxhq1uO/rPsikOyVhxag=",
-        version = "v1.45.0",
+        sum = "h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM=",
+        version = "v1.47.0",
     )
     go_repository(
         name = "io_opentelemetry_go_proto_otlp",
         build_file_proto_mode = "disable_global",
         importpath = "go.opentelemetry.io/proto/otlp",
-        sum = "h1:5rrYs0Ykyj50sdU/JU0x8etU+LubXWb+gED6TbEdMIk=",
-        version = "v1.11.0",
+        sum = "h1:l706jCMITVouPOqEnii2fIAuO3IVGBRPV5ICjceRb/A=",
+        version = "v1.9.0",
     )
     go_repository(
         name = "io_rsc_binaryregexp",
@@ -6808,8 +6779,8 @@ def go_deps():
         name = "org_golang_google_genproto_googleapis_api",
         build_file_proto_mode = "disable_global",
         importpath = "google.golang.org/genproto/googleapis/api",
-        sum = "h1:FarXi840EJWSHYTN3ERkADbPWjl307+FGrA22KAVjjc=",
-        version = "v0.0.0-20260803160001-6ac0973c030d",
+        sum = "h1:Kjn0N0tCrDgiAFW+lGO4JZ3ck44CehvJQMAwj9QF0G8=",
+        version = "v0.0.0-20260526163538-3dc84a4a5aaa",
     )
     go_repository(
         name = "org_golang_google_genproto_googleapis_bytestream",
@@ -6822,8 +6793,8 @@ def go_deps():
         name = "org_golang_google_genproto_googleapis_rpc",
         build_file_proto_mode = "disable_global",
         importpath = "google.golang.org/genproto/googleapis/rpc",
-        sum = "h1:IL4hdHzcUv2l/gcg98/Rj3FbtE6axwqslOW8SW0C+S0=",
-        version = "v0.0.0-20260803160001-6ac0973c030d",
+        sum = "h1:mZHHdPZl0dbGHCflZgAq/Q468DWVFcU2whhB2KAo8fk=",
+        version = "v0.0.0-20260526163538-3dc84a4a5aaa",
     )
     go_repository(
         name = "org_golang_google_grpc",
@@ -6836,8 +6807,8 @@ def go_deps():
         name = "org_golang_google_grpc_cmd_protoc_gen_go_grpc",
         build_file_proto_mode = "disable_global",
         importpath = "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
-        sum = "h1:rNBFJjBCOgVr9pWD7rs/knKL4FRTKgpZmsRfV214zcA=",
-        version = "v1.3.0",
+        sum = "h1:M1YKkFIboKNieVO5DLUEVzQfGwJD30Nv2jfUgzb5UcE=",
+        version = "v1.1.0",
     )
     go_repository(
         name = "org_golang_google_grpc_examples",
@@ -6878,15 +6849,8 @@ def go_deps():
         name = "org_golang_x_crypto",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/crypto",
-        sum = "h1:zGDaB+/Mus2mScKvZ23k+W9NAUbP56sNM9SptgvWI5A=",
-        version = "v0.58.1-0.20261009181718-2f1f834330b2",
-    )
-    go_repository(
-        name = "org_golang_x_crypto_openpgp",
-        build_file_proto_mode = "disable_global",
-        importpath = "golang.org/x/crypto/openpgp",
-        sum = "h1:T+duersHJVuH6qLtQk22qtGKH5vZhxGSlL5SMFHclaQ=",
-        version = "v0.1.0-deprecated",
+        sum = "h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=",
+        version = "v0.60.0",
     )
     go_repository(
         name = "org_golang_x_exp",
@@ -6934,8 +6898,8 @@ def go_deps():
         name = "org_golang_x_net",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/net",
-        sum = "h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=",
-        version = "v0.62.0",
+        sum = "h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=",
+        version = "v0.64.0",
     )
     go_repository(
         name = "org_golang_x_oauth2",
@@ -6955,15 +6919,15 @@ def go_deps():
         name = "org_golang_x_sync",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/sync",
-        sum = "h1:iqiDrGoDgyuvAKrhLQthUEzU/R378N78gXbBjxed7oA=",
-        version = "v0.24.0",
+        sum = "h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=",
+        version = "v0.25.0",
     )
     go_repository(
         name = "org_golang_x_sys",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/sys",
-        sum = "h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=",
-        version = "v0.49.0",
+        sum = "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+        version = "v0.50.0",
     )
     go_repository(
         name = "org_golang_x_telemetry",
@@ -6976,15 +6940,15 @@ def go_deps():
         name = "org_golang_x_term",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/term",
-        sum = "h1:cpyOwQkr2Nzxe2p6KnrTG7Ei2wtzjsuSjhpXXepZ/BM=",
-        version = "v0.47.0",
+        sum = "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+        version = "v0.48.0",
     )
     go_repository(
         name = "org_golang_x_text",
         build_file_proto_mode = "disable_global",
         importpath = "golang.org/x/text",
-        sum = "h1:1QivrlhwAsnMOcqgOdl9my7s9OyZl8O5/UGUTJVXoWc=",
-        version = "v0.43.0",
+        sum = "h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=",
+        version = "v0.44.0",
     )
     go_repository(
         name = "org_golang_x_time",

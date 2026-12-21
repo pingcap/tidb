@@ -78,10 +78,6 @@ const (
 	TpWriteRuntimeStats
 	// TpJoinedRowsRuntimeStats is the type for join pairs before residual filtering.
 	TpJoinedRowsRuntimeStats
-	// TpMViewDeltaMergeAggRuntimeStats is the type for MV delta merge aggregation.
-	TpMViewDeltaMergeAggRuntimeStats
-	// TpMViewCompleteDeltaApplyRuntimeStats is the type for MV complete delta apply.
-	TpMViewCompleteDeltaApplyRuntimeStats
 )
 
 // RuntimeStats is used to express the executor runtime information.
@@ -614,7 +610,6 @@ type RuntimeStatsColl struct {
 	rootStats                  map[int]*RootRuntimeStats
 	copStats                   map[int]*CopRuntimeStats
 	analyzeScanBytes           map[int]float64
-	indexJoinRangeRows         map[int]int64
 	tiFlashExecutionUnits      map[int]TiFlashExecutionUnits
 	copResponseSummaryExpected map[int]copResponseSummaryExpectation
 	stmtCopStats               StmtCopRuntimeStats
@@ -641,7 +636,6 @@ func NewRuntimeStatsColl(reuse *RuntimeStatsColl) *RuntimeStatsColl {
 			delete(reuse.copStats, k)
 		}
 		clear(reuse.tiFlashExecutionUnits)
-		clear(reuse.indexJoinRangeRows)
 		for k := range reuse.analyzeScanBytes {
 			delete(reuse.analyzeScanBytes, k)
 		}
@@ -914,35 +908,6 @@ func (e *RuntimeStatsColl) GetRootWriteCPUWork(planID int) (float64, bool) {
 		}
 	}
 	return 0, false
-}
-
-// RecordIndexJoinRangeRows counts a batch of outer keys entering BuildRangesByRow.
-// The same keys may be evaluated separately for multiple partitions.
-func (e *RuntimeStatsColl) RecordIndexJoinRangeRows(planID, rows int) {
-	if e == nil || rows == 0 {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.indexJoinRangeRows == nil {
-		e.indexJoinRangeRows = make(map[int]int64)
-	}
-	n := e.indexJoinRangeRows[planID]
-	if n < 0 || rows < 0 || int64(rows) > math.MaxInt64-n {
-		e.indexJoinRangeRows[planID] = -1
-		return
-	}
-	e.indexJoinRangeRows[planID] = n + int64(rows)
-}
-
-// GetIndexJoinRangeRows returns zero without evidence and a negative value on overflow.
-func (e *RuntimeStatsColl) GetIndexJoinRangeRows(planID int) int64 {
-	if e == nil {
-		return 0
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.indexJoinRangeRows[planID]
 }
 
 // GetRootJoinedRows returns candidate pairs, distinguishing missing evidence from zero.

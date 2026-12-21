@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/session/syssession"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/ttl/cache"
@@ -185,7 +184,6 @@ func (t *ttlDeleteTask) doDelete(ctx context.Context, rawSe session.Session) (re
 				zap.String("SQL", sql),
 				zap.Bool("needRetry", needRetry),
 			)
-			failpoint.InjectCall("getTTLDeleteError", err)
 
 			if needRetry {
 				if retryRows == nil {

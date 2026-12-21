@@ -42,7 +42,6 @@ const (
 	flagUser                     = "user"
 	flagPort                     = "port"
 	flagPassword                 = "password"
-	flagAskPassword              = "ask-password"
 	flagAllowCleartextPasswords  = "allow-cleartext-passwords"
 	flagThreads                  = "threads"
 	flagFilesize                 = "filesize"
@@ -107,7 +106,6 @@ var dumpServiceIncompatibleFlags = []string{
 	flagUser,
 	flagPort,
 	flagPassword,
-	flagAskPassword,
 	flagAllowCleartextPasswords,
 	flagConsistency,
 	flagNoViews,
@@ -251,8 +249,7 @@ type Config struct {
 	// PDAddr is a comma-separated list of PD endpoints in host:port form.
 	// http:// or https:// prefixes are also accepted and normalized by the PD client.
 	// It's used for controlling GC in keyspace-level clusters where PD addresses
-	// may not be discoverable from TiDB. It's optional: when it isn't specified
-	// for such a cluster, dumpling disables the automatic GC pause and only warns.
+	// may not be discoverable from TiDB.
 	PDAddr string
 	// DumpService is the Unix URL of an externally managed dump service.
 	DumpService string
@@ -385,23 +382,6 @@ func (conf *Config) GetDriverConfig(db string) *mysql.Config {
 			NextProtos:         []string{"h2", "http/1.1"}, // specify `h2` to let Go use HTTP/2.
 		}
 	}
-	if driverCfg.TLS.CipherSuites == nil {
-		// Some legacy MySQL servers only support RSA key exchange. Go 1.27 removed
-		// the tlsrsakex switch, so enable the required suites on MySQL connections
-		// while retaining modern suites and respecting an explicit cipher policy.
-		driverCfg.TLS = driverCfg.TLS.Clone()
-		for _, suite := range tls.CipherSuites() {
-			if slices.Contains(suite.SupportedVersions, tls.VersionTLS12) {
-				driverCfg.TLS.CipherSuites = append(driverCfg.TLS.CipherSuites, suite.ID)
-			}
-		}
-		driverCfg.TLS.CipherSuites = append(driverCfg.TLS.CipherSuites,
-			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
-		)
-	}
 	if conf.AllowCleartextPasswords {
 		driverCfg.AllowCleartextPasswords = true
 	}
@@ -426,7 +406,6 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 	flags.StringP(flagUser, "u", "root", "Username with privileges to run the dump")
 	flags.IntP(flagPort, "P", 4000, "TCP/IP port to connect to")
 	flags.StringP(flagPassword, "p", "", "User password")
-	flags.BoolP(flagAskPassword, "a", false, "Prompt for the user password without echoing it (requires a terminal)")
 	flags.Bool(flagAllowCleartextPasswords, false, "Allow passwords to be sent in cleartext (warning: don't use without TLS)")
 	flags.IntP(flagThreads, "t", 4, "Number of goroutines to use, default 4")
 	flags.StringP(flagFilesize, "F", "", "The approximate size of output file")
@@ -481,7 +460,7 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 	flags.String(flagCsvOutputDialect, "", "The dialect of output CSV file, support 'snowflake', 'redshift', 'bigquery' now")
 	flags.StringSlice(flagPartitions, nil, "The table partitions to dump. Every listed partition must exist on all selected base tables; incompatible with --sql. TiDB >= v5.0.0 only")
 
-	flags.String(flagPDAddr, "", "Optional PD endpoints for controlling GC in premium keyspace clusters (comma-separated host:port list; http(s):// is also accepted and normalized). If unset, automatic GC pause is disabled and a warning is printed")
+	flags.String(flagPDAddr, "", "PD endpoints for controlling GC in premium keyspace clusters (comma-separated host:port list; http(s):// is also accepted and normalized)")
 	flags.String(flagClusterSSLCA, "", "CA certificate path for TLS connections to PD endpoints used by GC control; if empty, reuse --ca")
 	flags.String(flagClusterSSLCert, "", "Client certificate path for TLS connections to PD endpoints used by GC control; if empty, reuse --cert")
 	flags.String(flagClusterSSLKey, "", "Client private key path for TLS connections to PD endpoints used by GC control; if empty, reuse --key")
@@ -495,22 +474,14 @@ func (*Config) DefineFlags(flags *pflag.FlagSet) {
 	flags.String(flagDumpService, "", "Export using an external dump service at unix:///absolute/path.sock. Renders schema SQL using TiDB default session settings with time_zone='+00:00', character_set_connection='utf8mb4', character_set_results='utf8mb4'")
 }
 
-// ParseFromFlags parses dumpling's export.Config from flags.
-// It never prompts for a password. When --ask-password is set, callers must
-// populate Password before constructing a dumper.
+// ParseFromFlags parses dumpling's export.Config from flags
 // nolint: gocyclo
 func (conf *Config) ParseFromFlags(flags *pflag.FlagSet) error {
 	if err := validateDumpServiceFlags(flags); err != nil {
 		return err
 	}
 
-	askPassword, err := flags.GetBool(flagAskPassword)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if askPassword && flags.Changed(flagPassword) {
-		return errors.New("--ask-password cannot be combined with --password")
-	}
+	var err error
 	conf.Databases, err = flags.GetStringSlice(flagDatabase)
 	if err != nil {
 		return errors.Trace(err)

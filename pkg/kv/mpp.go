@@ -232,12 +232,11 @@ type MppCoordinator interface {
 	GetNodeCnt() int
 }
 
-// MPPBuildTasksRequest describes the ranges and worker requirements of an MPP scan.
+// MPPBuildTasksRequest request the stores allocation for a mpp plan fragment.
+// However, the request doesn't contain the particular plan, because only key ranges take effect on the location assignment.
 type MPPBuildTasksRequest struct {
-	// RequiresFTS selects TiFlash workers that can execute full-text index scans.
-	RequiresFTS bool
-	KeyRanges   []KeyRange
-	StartTS     uint64
+	KeyRanges []KeyRange
+	StartTS   uint64
 
 	PartitionIDAndRanges []PartitionIDAndRanges
 }
@@ -245,9 +244,6 @@ type MPPBuildTasksRequest struct {
 // ToString returns a string representation of MPPBuildTasksRequest. Used for CacheKey.
 func (req *MPPBuildTasksRequest) ToString() string {
 	sb := strings.Builder{}
-	if req.RequiresFTS {
-		sb.WriteString("fts:")
-	}
 	if req.KeyRanges != nil { // Non-partition
 		for i, keyRange := range req.KeyRanges {
 			sb.WriteString("range_id" + strconv.Itoa(i))

@@ -22,22 +22,13 @@ import (
 	"github.com/tiancaiamao/gp"
 )
 
-// SessionPool gives the sessions that run the SQL statements of the stats handle.
-type SessionPool interface {
-	// SPool returns the session pool.
-	SPool() syssession.Pool
-}
-
-// GoroutinePool gives the goroutines that ANALYZE and the concurrent load of JSON stats reuse.
-type GoroutinePool interface {
-	// GPool returns the goroutine pool.
-	GPool() *gp.Pool
-}
-
 // Pool is used to reuse goroutine and session.
 type Pool interface {
-	SessionPool
-	GoroutinePool
+	// GPool returns the goroutine pool.
+	GPool() *gp.Pool
+
+	// SPool returns the session pool.
+	SPool() syssession.Pool
 
 	// Close closes the goroutine pool.
 	Close()
@@ -46,7 +37,7 @@ type Pool interface {
 var _ Pool = (*pool)(nil)
 
 type pool struct {
-	// This gpool reuses the goroutines of ANALYZE and the concurrent load of JSON stats.
+	// This gpool is used to reuse goroutines in the global stats merge.
 	gpool *gp.Pool
 	pool  syssession.Pool
 }

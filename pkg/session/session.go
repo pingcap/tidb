@@ -53,7 +53,6 @@ import (
 	distsqlctx "github.com/pingcap/tidb/pkg/distsql/context"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
-	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -124,7 +123,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -134,7 +132,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
 	"github.com/pingcap/tidb/pkg/util/memory"
-	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	parserutil "github.com/pingcap/tidb/pkg/util/parser"
 	rangerctx "github.com/pingcap/tidb/pkg/util/ranger/context"
 	"github.com/pingcap/tidb/pkg/util/redact"
@@ -153,6 +150,7 @@ import (
 	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -174,10 +172,6 @@ type stmtRecord struct {
 	st      sqlexec.Statement
 	stmtCtx *stmtctx.StatementContext
 }
-
-const internalAdvisoryLockOwnerIDBase = uint64(1) << 32
-
-var internalAdvisoryLockOwnerIDAlloc atomic.Uint64
 
 // StmtHistory holds all histories of statements in a txn.
 type StmtHistory struct {
@@ -260,8 +254,6 @@ type session struct {
 
 	// Contains a list of sessions used to collect advisory locks.
 	advisoryLocks map[string]*advisoryLock
-	// advisoryLockOwnerID caches a stable non-zero owner ID for advisory locking.
-	advisoryLockOwnerID atomic.Uint64
 
 	extensions *extension.SessionExtensions
 
@@ -509,9 +501,7 @@ func (s *session) FieldList(tableName string) ([]*resolve.ResultField, error) {
 }
 
 // TxnInfo returns a pointer to a *copy* of the internal TxnInfo, thus is *read only*
-// It returns nil without an active transaction. Otherwise ProcessInfo includes
-// related tables even for internal sessions without a process-list entry; their
-// connection identity fields may be zero-valued.
+// Process field may not initialize if this is a session used internally.
 func (s *session) TxnInfo() *txninfo.TxnInfo {
 	s.txn.mu.RLock()
 	// Copy on read to get a snapshot, this API shouldn't be frequently called.
@@ -524,9 +514,7 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 
 	processInfo := s.ShowProcess()
 	if processInfo == nil {
-		// Internal sessions can write user tables without a process-list entry.
-		// Their access set is still needed by database read-only draining.
-		processInfo = &sessmgr.ProcessInfo{}
+		return &txnInfo
 	}
 	txnInfo.ProcessInfo = &txninfo.ProcessInfo{
 		ConnectionID:    processInfo.ID,
@@ -535,10 +523,6 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 		RelatedTableIDs: make(map[int64]struct{}),
 	}
 	s.GetSessionVars().GetRelatedTableForMDL().Range(func(key, _ any) bool {
-		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
-		return true
-	})
-	s.GetSessionVars().GetRelatedTableForReadOnly().Range(func(key, _ any) bool {
 		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
 		return true
 	})
@@ -566,7 +550,7 @@ func (s *session) doCommit(ctx context.Context) error {
 		// to prevent the case that a long running auto-commit statement is now trying to commit.
 		pm := privilege.GetPrivilegeManager(s)
 		roles := s.sessionVars.ActiveRoles
-		if pm != nil && !pm.HasExplicitlyGrantedDynamicPrivilege(roles, privilege.ReplicaWriterAdminPriv, false) {
+		if pm != nil && !pm.HasExplicitlyGrantedDynamicPrivilege(roles, "RESTRICTED_REPLICA_WRITER_ADMIN", false) {
 			s.RollbackTxn(ctx)
 			return plannererrors.ErrSQLInReadOnlyMode
 		}
@@ -1820,7 +1804,6 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		Command:               command,
 		Plan:                  p,
 		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
-		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
 		State:                 s.Status(),
@@ -1843,19 +1826,14 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
 	}
-	if pi.RedactPlanValues {
-		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
-	}
 	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+		if oldPi != nil && oldPi.Plan != nil && len(oldPi.BriefBinaryPlan) > 0 {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
 			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
-			pi.PlanExplainRows = oldPi.PlanExplainRows
-			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
 	}
 	// Preserve the statement start time across process-info updates and retries.
@@ -1991,8 +1969,6 @@ func (s sqlRegexp) sqlRegexpDumpTriggerCheck(cfg *traceevent.DumpTriggerConfig) 
 
 // Parse parses a query string to raw ast.StmtNode.
 func (s *session) Parse(ctx context.Context, sql string) ([]ast.StmtNode, error) {
-	// A failed parse must not retain timing from a previous statement.
-	s.sessionVars.DurationParse = 0
 	logutil.Logger(ctx).Debug("parse", zap.String("sql", sql))
 	parseStartTime := time.Now()
 
@@ -2093,9 +2069,6 @@ func (s *session) ParseWithParams(ctx context.Context, sql string, args ...any) 
 // we need to be able to ROLLBACK in any arbitrary order
 // in order to release the locks.
 func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
-	if s.advisoryLocks == nil {
-		s.advisoryLocks = make(map[string]*advisoryLock)
-	}
 	if lock, ok := s.advisoryLocks[lockName]; ok {
 		lock.IncrReferences()
 		return nil
@@ -2104,8 +2077,7 @@ func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
 	if err != nil {
 		return err
 	}
-	failpoint.InjectCall("afterGetAdvisoryLockSession", s, se)
-	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.getAdvisoryLockOwner(), clean: clean}
+	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.ShowProcess().ID, clean: clean}
 	err = lock.GetLock(lockName, timeout)
 	if err != nil {
 		return err
@@ -2126,7 +2098,7 @@ func (s *session) IsUsedAdvisoryLock(lockName string) uint64 {
 	if err != nil {
 		return 0
 	}
-	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: 0, clean: clean}
+	lock := &advisoryLock{session: se, ctx: context.TODO(), owner: s.ShowProcess().ID, clean: clean}
 	err = lock.IsUsedLock(lockName)
 	if err != nil {
 		// TODO: Return actual owner pid
@@ -2134,27 +2106,6 @@ func (s *session) IsUsedAdvisoryLock(lockName string) uint64 {
 		return 1
 	}
 	return 0
-}
-
-func (s *session) getAdvisoryLockOwner() uint64 {
-	if ownerID := s.advisoryLockOwnerID.Load(); ownerID != 0 {
-		return ownerID
-	}
-	ownerID := uint64(0)
-	if processInfo := s.ShowProcess(); processInfo != nil {
-		ownerID = processInfo.ID
-	}
-	if ownerID == 0 {
-		// Keep fallback IDs even and above uint32, outside both GCID formats.
-		// The counter is process-local, so these IDs are not globally unique.
-		// Lock exclusion, reentrancy and release do not require globally unique
-		// owner IDs. Only the holding session reports this ID; other sessions report 1.
-		ownerID = internalAdvisoryLockOwnerIDBase + (internalAdvisoryLockOwnerIDAlloc.Add(1) << 1)
-	}
-	if s.advisoryLockOwnerID.CompareAndSwap(0, ownerID) {
-		return ownerID
-	}
-	return s.advisoryLockOwnerID.Load()
 }
 
 // ReleaseAdvisoryLock releases an advisory locks held by the session.
@@ -2263,10 +2214,8 @@ func (s *session) ExecRestrictedStmt(ctx context.Context, stmtNode ast.StmtNode,
 	}
 
 	vars := se.GetSessionVars()
-	cost := time.Since(startTime).Seconds()
-	for _, dbName := range metricsutil.GetDBNames(vars) {
-		metrics.QueryDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost)
-		metrics.CommandDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost)
+	for _, dbName := range GetDBNames(vars) {
+		metrics.QueryDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(time.Since(startTime).Seconds())
 	}
 	return rows, rs.Fields(), err
 }
@@ -2308,9 +2257,6 @@ func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, fu
 	prevSQL := s.sessionVars.StmtCtx.OriginalSQL
 	prevStmtType := s.sessionVars.StmtCtx.StmtType
 	prevTables := s.sessionVars.StmtCtx.Tables
-	prevInRestrictedSQL := s.sessionVars.StmtCtx.InRestrictedSQL
-	prevStartTime := s.sessionVars.StartTime
-	prevDurationParse := s.sessionVars.DurationParse
 	prevRUV2Metrics := s.sessionVars.RUV2Metrics
 	return s, func() {
 		s.sessionVars.AnalyzeVersion = prevStatsVer
@@ -2324,9 +2270,6 @@ func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, fu
 		s.sessionVars.StmtCtx.OriginalSQL = prevSQL
 		s.sessionVars.StmtCtx.StmtType = prevStmtType
 		s.sessionVars.StmtCtx.Tables = prevTables
-		s.sessionVars.StmtCtx.InRestrictedSQL = prevInRestrictedSQL
-		s.sessionVars.StartTime = prevStartTime
-		s.sessionVars.DurationParse = prevDurationParse
 		s.sessionVars.RUV2Metrics = prevRUV2Metrics
 		s.sessionVars.MemTracker.Detach()
 	}, nil
@@ -2458,10 +2401,8 @@ func (s *session) ExecRestrictedSQL(ctx context.Context, opts []sqlexec.OptionFu
 		}
 
 		vars := se.GetSessionVars()
-		cost := time.Since(startTime).Seconds()
-		for _, dbName := range metricsutil.GetDBNames(vars) {
-			metrics.QueryDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost)
-			metrics.CommandDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost)
+		for _, dbName := range GetDBNames(vars) {
+			metrics.QueryDurationHistogram.WithLabelValues(metrics.LblInternal, dbName, vars.StmtCtx.ResourceGroupName).Observe(time.Since(startTime).Seconds())
 		}
 		return rows, rs.Fields(), err
 	})
@@ -2569,14 +2510,10 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	if err := executor.ResetContextOfStmt(s, stmtNode); err != nil {
 		return nil, err
 	}
-	if sessVars.TxnCtx.RedactDiagnostics {
-		sessVars.StmtCtx.SetRedactTxnDiagnostics()
-	}
 	// ResetContextOfStmt clears SQLKiller, so honor a canceled caller before executing the next statement.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.rebindDroppedResourceGroup(ctx)
 	ruv2Metrics := execdetails.RUV2MetricsFromContext(ctx)
 	sessVars.RUV2Metrics = ruv2Metrics
 	bypass := shouldBypass(ctx, stmtNode, sessVars)
@@ -2693,18 +2630,12 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		}
 	})
 
-	if sessVars.StmtCtx.RedactDiagnostics {
-		// Mark the transaction before the statement may end it.
-		sessVars.TxnCtx.RedactDiagnostics = true
-	}
 	// check if resource group hint is valid, can't do this in planner.Optimize because we can access
 	// infoschema there.
 	if sessVars.StmtCtx.ResourceGroupName != sessVars.ResourceGroupName {
 		// if target resource group doesn't exist, fallback to the origin resource group.
 		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); !ok {
-			coldpath.Run(func() {
-				logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
-			})
+			logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
 			sessVars.StmtCtx.ResourceGroupName = sessVars.ResourceGroupName
 			if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
 				kv.SetTxnResourceGroup(txn, sessVars.ResourceGroupName)
@@ -2719,21 +2650,18 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		// Mute the warning for internal SQLs.
 		if !s.sessionVars.InRestrictedSQL {
 			if !variable.ErrUnknownSystemVar.Equal(err) {
-				coldpath.Run(func() {
-					sql := stmtNode.Text()
-					sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
-					if sql == `select $$` {
-						logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
-							zap.String("SQL", sql))
-					} else {
-						logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
-							zap.String("SQL", sql))
-					}
-				})
+				sql := stmtNode.Text()
+				sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
+				if sql == `select $$` {
+					logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
+						zap.String("SQL", sql))
+				} else {
+					logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
+						zap.String("SQL", sql))
+				}
 			}
 		}
-		// Compiling evaluates the subqueries and constants of the statement.
-		return nil, sessVars.StmtCtx.RedactExecError(err)
+		return nil, err
 	}
 	durCompile := time.Since(s.sessionVars.StartTime)
 	s.GetSessionVars().DurationCompile = durCompile
@@ -2763,8 +2691,7 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		memPriority := memory.ArbitrationPriorityMedium
 
-		// A cross keyspace session has no domain, use its own info schema.
-		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		if sg, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -2807,30 +2734,26 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		// Emit stmt.start trace event (simplified for point-get fast path)
 		if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-			coldpath.Run(func() {
-				fields := []zap.Field{
-					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-				}
-				// Include previous trace ID to create statement chain
-				if len(prevTraceID) > 0 {
-					fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
-				}
-				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
-			})
+			fields := []zap.Field{
+				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+			}
+			// Include previous trace ID to create statement chain
+			if len(prevTraceID) > 0 {
+				fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
+			}
+			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
 		}
 
 		// Defer stmt.finish trace event (simplified for point-get fast path)
 		defer func() {
 			if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-				coldpath.Run(func() {
-					fields := []zap.Field{
-						zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-					}
-					if err != nil {
-						fields = append(fields, zap.Error(err))
-					}
-					traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
-				})
+				fields := []zap.Field{
+					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+				}
+				if err != nil {
+					fields = append(fields, zap.Error(err))
+				}
+				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
 			}
 		}()
 
@@ -2863,14 +2786,12 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			coldpath.Run(func() {
-				logutil.Logger(ctx).Warn("run statement failed",
-					zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
-					zap.Error(err),
-					zap.String("session", s.String()))
-			})
+			logutil.Logger(ctx).Warn("run statement failed",
+				zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
+				zap.Error(err),
+				zap.String("session", s.String()))
 		}
-		return nil, sessVars.StmtCtx.RedactExecError(err)
+		return nil, err
 	}
 	if !s.isInternal() && config.GetGlobalConfig().EnableTelemetry {
 		telemetry.CurrentExecuteCount.Inc()
@@ -2967,25 +2888,8 @@ func (s *session) onTxnManagerStmtStartOrRetry(ctx context.Context, node ast.Stm
 
 func (s *session) validateStatementInTxn(stmtNode ast.StmtNode) error {
 	vars := s.GetSessionVars()
-	if !vars.InTxn() {
-		return nil
-	}
-
-	stmtToValidate := stmtNode
-	if execStmt, ok := stmtNode.(*ast.ExecuteStmt); ok {
-		preparedStmt, err := plannercore.GetPreparedStmt(execStmt, vars)
-		if err == nil && preparedStmt != nil && preparedStmt.PreparedAst != nil {
-			stmtToValidate = preparedStmt.PreparedAst.Stmt
-		}
-	}
-	if _, ok := stmtToValidate.(*ast.ImportIntoStmt); ok {
+	if _, ok := stmtNode.(*ast.ImportIntoStmt); ok && vars.InTxn() {
 		return errors.New("cannot run IMPORT INTO in explicit transaction")
-	}
-	if _, ok := stmtToValidate.(*ast.PurgeMaterializedViewLogStmt); ok {
-		return errors.New("cannot run PURGE MATERIALIZED VIEW LOG in explicit transaction")
-	}
-	if _, ok := stmtToValidate.(*ast.RefreshMaterializedViewStmt); ok {
-		return errors.New("cannot run REFRESH MATERIALIZED VIEW in explicit transaction")
 	}
 	return nil
 }
@@ -2999,11 +2903,6 @@ func (s *session) validateStatementReadOnlyInStaleness(stmtNode ast.StmtNode) er
 	node := stmtNode.(ast.Node)
 	switch v := node.(type) {
 	case *ast.SplitRegionStmt:
-		return nil
-	case *ast.CompareMaterializedViewStmt:
-		if v.OutputTable != nil {
-			return errors.New(errMsg)
-		}
 		return nil
 	case *ast.SelectStmt:
 		// select lock statement needs start a transaction which will be conflict to stale read,
@@ -3318,10 +3217,6 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 	if !plannercore.IsAutoCommitTxn(rs.se.GetSessionVars()) {
 		return nil, false, nil
 	}
-	// A detached record set leaves the statement that redacts its diagnostics.
-	if rs.se.GetSessionVars().StmtCtx.RedactDiagnostics {
-		return nil, false, nil
-	}
 
 	drs, ok := rs.RecordSet.(sqlexec.DetachableRecordSet)
 	if !ok {
@@ -3406,20 +3301,15 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 	var dedupKey string
 	if s.sessionVars.EnableCachePrepareStmt {
 		// Session-level prepare dedup cache: if the same SQL text has been prepared
-		// before in this session with the same parsing context, reuse the
-		// already-built PlanCacheStmt and skip the expensive Build step.
+		// before in this session (with the same charset/collation/currentDB), reuse
+		// the already-built PlanCacheStmt and skip the expensive Preprocess+Build.
 		charset, collation := s.sessionVars.GetCharsetInfo()
-		clientCharset, charsetErr := s.sessionVars.GetSessionOrGlobalSystemVar(ctx, vardef.CharacterSetClient)
-		if charsetErr != nil {
-			// Match the fallback used by GetParseParams.
-			clientCharset = ""
-		}
-		dedupKey = variable.PrepareDedupCacheKey(sql, charset, collation, s.sessionVars.CurrentDB, clientCharset, s.sessionVars.SQLMode)
+		dedupKey = variable.PrepareDedupCacheKey(sql, charset, collation, s.sessionVars.CurrentDB, s.sessionVars.SQLMode)
 		if v := s.sessionVars.GetPrepareStmtDedupCache(dedupKey); v != nil {
 			cached := v.(*plannercore.PrepareStmtCacheEntry)
 			is := sessiontxn.GetTxnManager(s).GetTxnInfoSchema()
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
-				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
+				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql, charset, collation)
 				if rebuildErr == nil {
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
@@ -3470,9 +3360,12 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 func (s *session) rebuildFromPrepareCache(
 	ctx context.Context,
 	cached *plannercore.PrepareStmtCacheEntry,
-	sql string,
+	sql, charset, collation string,
 ) (*plannercore.PlanCacheStmt, error) {
-	stmts, _, err := s.ParseSQL(ctx, sql, s.sessionVars.GetParseParams()...)
+	stmts, _, err := s.ParseSQL(ctx, sql,
+		parser.CharsetConnection(charset),
+		parser.CollationConnection(collation),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -3536,18 +3429,16 @@ func (s *session) rebuildFromPrepareCache(
 	// newly-parsed tree rather than the cached one.
 	plannercore.CollectPlanCacheStmtInfo(ctx, is, newStmt, stmtNode)
 
-	// The table names and tbls are only read during Execute (not written to by
+	// dbName and tbls are only read during Execute (not written to by
 	// CollectPlanCacheStmtInfo since that populates tables, not tbls).
 	// Clone them so that planCachePreprocess can safely replace tbls[i].
-	newStmt.SetDBNameAndTbls(cached.Stmt.DBName(), cached.Stmt.TableNames(), cached.Stmt.Tbls())
+	newStmt.SetDBNameAndTbls(cached.Stmt.DBName(), cached.Stmt.Tbls())
 
 	return newStmt, nil
 }
 
 // ExecutePreparedStmt executes a prepared statement.
 func (s *session) ExecutePreparedStmt(ctx context.Context, stmtID uint32, params []expression.Expression) (sqlexec.RecordSet, error) {
-	// Binary execution does not parse SQL, even if the previous statement failed before clearing its timing.
-	s.sessionVars.DurationParse = 0
 	prepStmt, err := s.sessionVars.GetPreparedStmtByID(stmtID)
 	if err != nil {
 		err = plannererrors.ErrStmtNotFound
@@ -3621,7 +3512,6 @@ func (s *session) Close() {
 		}
 	}
 	s.ReleaseAllAdvisoryLocks()
-	s.advisoryLockOwnerID.Store(0)
 	if s.statsCollector != nil {
 		s.statsCollector.Delete()
 	}
@@ -3755,8 +3645,10 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ConnectionID:                vars.ConnectionID,
 			SessionAlias:                vars.SessionAlias,
 
-			ExecDetails:        &sc.SyncExecDetails,
-			MaxKeysReadCounter: &sc.KeysRead,
+			ExecDetails: &sc.SyncExecDetails,
+		}
+		if ret.MaxKeysRead > 0 {
+			ret.MaxKeysReadCounter = new(gouberatomic.Uint64)
 		}
 		return ret
 	})
@@ -3772,47 +3664,6 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 	return dctx
 }
 
-// rebindDroppedResourceGroup moves the session off a resource group that no longer exists.
-// DROP RESOURCE GROUP only checks the users bound in mysql.user, so a session may still use a
-// dropped group: it logged in before ALTER USER moved the user, or it ran SET RESOURCE GROUP.
-// Once the PD resource controller forgets the group, every request of the session would fail
-// with ErrResourceGroupNotExists. The session takes the group a new session of its account
-// gets: the account's current group if resource control is enabled, otherwise default.
-func (s *session) rebindDroppedResourceGroup(ctx context.Context) {
-	sessVars := s.sessionVars
-	dropped := sessVars.ResourceGroupName
-	if dropped == "" || dropped == resourcegroup.DefaultResourceGroupName {
-		return
-	}
-	is := s.infoCache.GetLatest()
-	if _, ok := is.ResourceGroupByName(ast.NewCIStr(dropped)); ok {
-		return
-	}
-	target := resourcegroup.DefaultResourceGroupName
-	if user := sessVars.User; user != nil && vardef.EnableResourceControl.Load() {
-		if checker := privilege.GetPrivilegeManager(s); checker != nil {
-			if bound := checker.GetUserResourceGroup(user.AuthUsername, user.AuthHostname); bound != "" {
-				if _, ok := is.ResourceGroupByName(ast.NewCIStr(bound)); ok {
-					target = bound
-				}
-			}
-		}
-	}
-	logutil.Logger(ctx).Info("resource group of the session no longer exists, rebind the session",
-		zap.String("dropped", dropped), zap.String("target", target))
-	sessVars.SetResourceGroupName(target)
-	sessVars.StmtCtx.ResourceGroupName = target
-	sessVars.StmtCtx.AppendWarning(errors.NewNoStackErrorf(
-		"resource group %s no longer exists, the session now uses resource group %s", dropped, target))
-	// An open transaction keeps the group it started with. Update it so that its commit and the
-	// requests it sends from now on use the new group. client-go keeps the group of pessimistic
-	// lock requests from the transaction's first lock, so a transaction that already locked keys
-	// still sends its later locks with the dropped group.
-	if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
-		kv.SetTxnResourceGroup(txn, target)
-	}
-}
-
 func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName string) bool {
 	if dom == nil || resourceGroupName == "" {
 		return false
@@ -3822,13 +3673,7 @@ func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName st
 			return state.HasLimitedBurst
 		}
 	}
-	// The info schema is not loaded yet while the domain is initializing, for example when the
-	// masking policy loader runs internal SQL. Do not enable paging by bytes in that case.
-	is := dom.InfoSchema()
-	if is == nil {
-		return false
-	}
-	rg, ok := is.ResourceGroupByName(ast.NewCIStr(resourceGroupName))
+	rg, ok := dom.InfoSchema().ResourceGroupByName(ast.NewCIStr(resourceGroupName))
 	return ok && rg.GetBurstLimitAdjusted() >= 0
 }
 
@@ -4329,9 +4174,9 @@ func CreateSessionWithOpt(store kv.Storage, opt *Opt) (sessionapi.Session, error
 	// Add stats collector, and it will be freed by background stats worker
 	// which periodically updates stats using the collected data.
 	if do.StatsHandle() != nil && do.StatsUpdating() {
-		s.statsCollector = do.StatsHandle().Usage().NewSessionStatsItem()
+		s.statsCollector = do.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
 		if config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = do.StatsHandle().Usage().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = do.StatsHandle().NewSessionIndexUsageCollector()
 		}
 	}
 
@@ -4470,9 +4315,6 @@ func initBootstrapDependentTables(store kv.Storage, ver int64) error {
 	if ver <= notBootstrapped || ver >= version280 || currentBootstrapVersion < version280 {
 		return nil
 	}
-	failpoint.Inject("mockInitBootstrapDependentTablesError", func() {
-		failpoint.Return(errors.New("mock init bootstrap dependent tables error"))
-	})
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	return kv.RunInNewTxn(ctx, store, true, func(ctx context.Context, txn kv.Transaction) error {
@@ -4575,6 +4417,19 @@ func createAndSplitTables(store kv.Storage, t *meta.Mutator, dbID int64, tables 
 	return nil
 }
 
+// InitMDLVariableForBootstrap initializes the metadata lock variable.
+func InitMDLVariableForBootstrap(store kv.Storage) error {
+	err := kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
+		t := meta.NewMutator(txn)
+		return t.SetMetadataLock(true)
+	})
+	if err != nil {
+		return err
+	}
+	vardef.SetEnableMDL(true)
+	return nil
+}
+
 // InitTiDBSchemaCacheSize initializes the tidb schema cache size.
 func InitTiDBSchemaCacheSize(store kv.Storage) error {
 	var (
@@ -4599,6 +4454,32 @@ func InitTiDBSchemaCacheSize(store kv.Storage) error {
 	}
 	vardef.SchemaCacheSize.Store(size)
 	return nil
+}
+
+// InitMDLVariable initializes the metadata lock variable.
+func InitMDLVariable(store kv.Storage) error {
+	isNull := false
+	enable := false
+	var err error
+	err = kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true, func(_ context.Context, txn kv.Transaction) error {
+		t := meta.NewMutator(txn)
+		enable, isNull, err = t.GetMetadataLock()
+		if err != nil {
+			return err
+		}
+		if isNull {
+			// Workaround for version: nightly-2022-11-07 to nightly-2022-11-17.
+			enable = true
+			logutil.BgLogger().Warn("metadata lock is null")
+			err = t.SetMetadataLock(true)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	vardef.SetEnableMDL(enable)
+	return err
 }
 
 // initLegacyECDSASessionToken loads the one-way compatibility gate. Only the
@@ -4657,13 +4538,15 @@ func BootstrapSession4DistExecution(store kv.Storage) (*domain.Domain, error) {
 // such as system time zone
 // - start domain and other routines.
 func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsImpl func(store kv.Storage, cnt int) ([]*session, error), extWorkloadMgr extworkload.Manager) (*domain.Domain, error) {
-	// Load before any bootstrap, upgrade, normal, or diagnostic domain can start.
+	// Load before any bootstrap, upgrade, or normal domain can start.
 	if err := initLegacyECDSASessionToken(store, false); err != nil {
 		return nil, err
 	}
+
 	if diagnosticmode.Enabled() {
 		return bootstrapSessionImplDiagnostic(ctx, store)
 	}
+
 	ver := getStoreBootstrapVersionWithCache(store)
 	failpoint.InjectCall("afterGetStoreBootstrapVersion", ver)
 	if kv.IsUserKS(store) {
@@ -4705,7 +4588,6 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if ver < currentBootstrapVersion {
 		err = runInBootstrapSession(store, ver, domainCreateOptions{extWorkloadMgr: extWorkloadMgr})
 		if err != nil {
-			store.SetOption(StoreBootstrappedKey, nil)
 			return nil, err
 		}
 		// Another node may have completed fresh bootstrap while this node waited.
@@ -4714,12 +4596,10 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}
 	} else {
 		logutil.BgLogger().Info("cluster already bootstrapped", zap.Int64("version", ver))
-	}
-	// The temporary upgrade domain can enable persisted MDL during the legacy
-	// migration. Reload it after that domain closes and before the final domain
-	// starts; the later sysvar-cache loop cannot safely repair this with queued jobs.
-	if _, err = initMDLVariable(store, mdlInitEnableOnNull); err != nil {
-		return nil, err
+		err = InitMDLVariable(store)
+		if err != nil {
+			return nil, err
+		}
 	}
 	skipInitGlobalVarFromSystemDB := false
 	failpoint.Inject("skipInitGlobalVarFromSystemDB", func(val failpoint.Value) {
@@ -4766,7 +4646,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return nil, err
 		}
 	}
-	ses, err := createSessionsImpl(store, 9)
+	ses, err := createSessionsImpl(store, 10)
 	if err != nil {
 		return nil, err
 	}
@@ -4778,7 +4658,8 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// ses[5]: telemetry, expression pushdown
 	// ses[6]: plan replayer collector
 	// ses[7]: dump file GC
-	// ses[8]: bootstrap SQL file
+	// ses[8]: historical stats
+	// ses[9]: bootstrap SQL file
 	for i := range ses {
 		ses[i].GetSessionVars().InRestrictedSQL = true
 	}
@@ -4865,13 +4746,16 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// setup dumpFileGcChecker
 	dom.SetupDumpFileGCChecker(ses[7])
 	dom.DumpFileGcCheckerLoop()
+	// setup historical stats worker
+	dom.SetupHistoricalStatsWorker(ses[8])
+	dom.StartHistoricalStatsWorker()
 	failToLoadOrParseSQLFile := false // only used for unit test
 	if runBootstrapSQLFile {
 		pm := &privileges.UserPrivileges{
 			Handle: dom.PrivilegeHandle(),
 		}
-		privilege.BindPrivilegeManager(ses[8], pm)
-		if err := doBootstrapSQLFile(ses[8]); err != nil && intest.EnableInternalCheck {
+		privilege.BindPrivilegeManager(ses[9], pm)
+		if err := doBootstrapSQLFile(ses[9]); err != nil && intest.EnableInternalCheck {
 			failToLoadOrParseSQLFile = true
 		}
 	}
@@ -4924,12 +4808,6 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}
 	}
 
-	if !intest.InTest {
-		if err = dom.StartMVService(); err != nil {
-			return nil, err
-		}
-	}
-
 	// This only happens in testing, since the failure of loading or parsing sql file
 	// would panic the bootstrapping.
 	if intest.EnableInternalCheck && failToLoadOrParseSQLFile {
@@ -4953,17 +4831,6 @@ func GetOrCreateDomainWithFilter(store kv.Storage, filter issyncer.Filter) (*dom
 	return domap.GetOrCreateWithFilter(store, filter)
 }
 
-// GetOrCreateBRDomain gets or creates the domain used by standalone BR.
-// WithDisableRPC is set before Init so the published server info is not an RPC target.
-func GetOrCreateBRDomain(store kv.Storage, filter issyncer.Filter) (*domain.Domain, error) {
-	return domap.getWithEtcdClient(store, nil, filter, domainCreateOptions{
-		serverInfoSyncerOptions: []serverinfo.SyncerOption{
-			serverinfo.WithoutStatusEndpointClaim(),
-			serverinfo.WithDisableRPC(),
-		},
-	})
-}
-
 // getStartMode gets the start mode according to the bootstrap version.
 func getStartMode(ver int64) ddl.StartMode {
 	if ver == notBootstrapped {
@@ -4972,36 +4839,6 @@ func getStartMode(ver int64) ddl.StartMode {
 		return ddl.Upgrade
 	}
 	return ddl.Normal
-}
-
-type legacyMDLMigration int
-
-const (
-	skipLegacyMDLMigration legacyMDLMigration = iota
-	requireLegacyMDLMigration
-)
-
-func initMDLForBootstrap(store kv.Storage, startMode ddl.StartMode) (legacyMDLMigration, error) {
-	var (
-		isNull bool
-		err    error
-	)
-	switch startMode {
-	case ddl.Bootstrap:
-		_, err = initMDLVariable(store, mdlInitForceEnable)
-	case ddl.Upgrade:
-		isNull, err = initMDLVariable(store, mdlInitKeepDisabledOnNull)
-	case ddl.Normal:
-		// Another TiDB can complete the upgrade before this instance acquires
-		// the upgrade lock. See https://github.com/pingcap/tidb/issues/64539.
-		_, err = initMDLVariable(store, mdlInitEnableOnNull)
-	default:
-		err = errors.Errorf("unknown start mode %q when initializing metadata lock", startMode)
-	}
-	if isNull {
-		return requireLegacyMDLMigration, err
-	}
-	return skipLegacyMDLMigration, err
 }
 
 // runInBootstrapSession create a special session for bootstrap to run.
@@ -5055,13 +4892,6 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 			}
 		}
 	}
-	// The scheduler can run as soon as the domain starts. Initialize runtime
-	// MDL first and remember whether the upgrade needs the legacy migration.
-	mdlMigration, err := initMDLForBootstrap(store, startMode)
-	if err != nil {
-		logutil.BgLogger().Fatal("init metadata lock before starting domain failed",
-			zap.String("startMode", string(startMode)), zap.Error(err))
-	}
 	s, err := createSessionWithDomainOptions(store, opts)
 	if err != nil {
 		// Bootstrap fail will cause program exit.
@@ -5087,7 +4917,13 @@ func runInBootstrapSession(store kv.Storage, ver int64, opts domainCreateOptions
 		// below sleep is used to mitigate https://github.com/pingcap/tidb/issues/57003,
 		// to let the older owner have time to notice that it's already retired.
 		time.Sleep(owner.WaitTimeOnForceOwner)
-		upgradeWithMDLMigration(s, mdlMigration)
+		upgrade(s)
+	case ddl.Normal:
+		// We need to init MDL variable before start the domain to prevent potential stuck issue
+		// when upgrade is skipped. See https://github.com/pingcap/tidb/issues/64539.
+		if err := InitMDLVariable(store); err != nil {
+			logutil.BgLogger().Fatal("init metadata lock failed during normal startup", zap.Error(err))
+		}
 	}
 	finishBootstrap(store)
 	s.ClearValue(sessionctx.Initing)
@@ -5157,18 +4993,9 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 	if err != nil {
 		return nil, err
 	}
-	globalVars, err := dom.GetKSGlobalVarAccessor(targetKS)
-	if err != nil {
-		return nil, err
-	}
 	// TODO: use the schema validator of the target keyspace when we implement
 	// the info schema syncer for cross keyspace access.
-	s, err := createSessionWithOpt(store, nil, validator, infoCache, nil)
-	if err != nil {
-		return nil, err
-	}
-	s.sessionVars.GlobalVarsAccessor = globalVars
-	return s, nil
+	return createSessionWithOpt(store, nil, validator, infoCache, nil)
 }
 
 func createSessionWithOpt(
@@ -5223,40 +5050,14 @@ func createSessionWithOpt(
 func attachStatsCollector(s *session, dom *domain.Domain) *session {
 	if dom.StatsHandle() != nil && dom.StatsUpdating() {
 		if s.statsCollector == nil {
-			s.statsCollector = dom.StatsHandle().Usage().NewSessionStatsItem()
+			s.statsCollector = dom.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
 		}
 		if s.idxUsageCollector == nil && config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = dom.StatsHandle().Usage().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = dom.StatsHandle().NewSessionIndexUsageCollector()
 		}
 	}
 
 	return s
-}
-
-// AttachStatsCollectorForInternalSession lazily attaches the same collectors used by
-// regular sessions for a specific internal session when the caller knows it will touch
-// user tables. This intentionally keeps index usage collection enabled as well when
-// tidb_enable_collect_execution_info is on, because internal maintenance SQL should be
-// reflected in usage accounting just like foreground SQL.
-// It returns a restore function that detaches only the collectors attached by this call.
-func (s *session) AttachStatsCollectorForInternalSession() func() {
-	dom, ok := s.dom.(*domain.Domain)
-	if !ok || dom == nil {
-		return func() {}
-	}
-	hadStatsCollector := s.statsCollector != nil
-	hadIdxUsageCollector := s.idxUsageCollector != nil
-	attachStatsCollector(s, dom)
-	return func() {
-		if !hadStatsCollector && s.statsCollector != nil {
-			s.statsCollector.Delete()
-			s.statsCollector = nil
-		}
-		if !hadIdxUsageCollector && s.idxUsageCollector != nil {
-			s.idxUsageCollector.Flush()
-			s.idxUsageCollector = nil
-		}
-	}
 }
 
 // detachStatsCollector removes the stats collector in the session
@@ -5807,9 +5608,6 @@ func (s *session) GetInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 
 func (s *session) GetLatestInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 	is := s.infoCache.GetLatest()
-	if is == nil {
-		is, _ = s.sessionVars.SnapshotInfoschema.(infoschema.InfoSchema)
-	}
 	extIs := &infoschema.SessionExtendedInfoSchema{InfoSchema: is}
 	return temptable.AttachLocalTemporaryTableInfoSchema(s, extIs)
 }
@@ -5969,20 +5767,41 @@ func (s *session) SetMemoryFootprintChangeHook() {
 			tracker.AttachTo(s.sessionVars.MemTracker)
 			s.sessionVars.MemDBFootprint = tracker
 		}
-		if s.txn.inStmtBufCleanup {
-			// ART can report previously unaccounted node allocations during cleanup.
-			// Keep the footprint accurate without interrupting this cleanup; later
-			// statements must still use the live hook and normal memory enforcement.
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
-		} else {
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
-		}
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
 	}
 	s.txn.SetMemoryFootprintChangeHook(hook)
 }
 
 func (s *session) EncodeStates(ctx context.Context,
 	sessionStates *sessionstates.SessionStates) error {
+	// Transaction status is hard to encode, so we do not support it.
+	s.txn.mu.Lock()
+	valid := s.txn.Valid()
+	s.txn.mu.Unlock()
+	if valid {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has an active transaction")
+	}
+	// Data in local temporary tables is hard to encode, so we do not support it.
+	// Check temporary tables here to avoid circle dependency.
+	if s.sessionVars.LocalTemporaryTables != nil {
+		localTempTables := s.sessionVars.LocalTemporaryTables.(*infoschema.SessionTables)
+		if localTempTables.Count() > 0 {
+			return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has local temporary tables")
+		}
+	}
+	// The advisory locks will be released when the session is closed.
+	if len(s.advisoryLocks) > 0 {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has advisory locks")
+	}
+	// The TableInfo stores session ID and server ID, so the session cannot be migrated.
+	if len(s.lockedTables) > 0 {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has locked tables")
+	}
+	// It's insecure to migrate sandBoxMode because users can fake it.
+	if s.InSandBoxMode() {
+		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session is in sandbox mode")
+	}
+
 	if err := s.sessionVars.EncodeSessionStates(ctx, sessionStates); err != nil {
 		return err
 	}
@@ -6043,38 +5862,6 @@ func (s *session) EncodeStates(ctx context.Context,
 	return nil
 }
 
-// CheckCanMigrateStates implements sessionctx.Context.
-func (s *session) CheckCanMigrateStates() error {
-	// Transaction status is hard to encode, so we do not support it.
-	s.txn.mu.Lock()
-	valid := s.txn.Valid()
-	s.txn.mu.Unlock()
-	if valid {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has an active transaction")
-	}
-	// Data in local temporary tables is hard to encode, so we do not support it.
-	// Check temporary tables here to avoid circle dependency.
-	if s.sessionVars.LocalTemporaryTables != nil {
-		localTempTables := s.sessionVars.LocalTemporaryTables.(*infoschema.SessionTables)
-		if localTempTables.Count() > 0 {
-			return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has local temporary tables")
-		}
-	}
-	// The advisory locks will be released when the session is closed.
-	if len(s.advisoryLocks) > 0 {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has advisory locks")
-	}
-	// The TableInfo stores session ID and server ID, so the session cannot be migrated.
-	if len(s.lockedTables) > 0 {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session has locked tables")
-	}
-	// It's insecure to migrate sandBoxMode because users can fake it.
-	if s.InSandBoxMode() {
-		return sessionstates.ErrCannotMigrateSession.GenWithStackByArgs("session is in sandbox mode")
-	}
-	return nil
-}
-
 func (s *session) DecodeStates(ctx context.Context,
 	sessionStates *sessionstates.SessionStates) error {
 	// Decode prepared statements and sql bindings.
@@ -6094,13 +5881,6 @@ func (s *session) DecodeStates(ctx context.Context,
 		if err := s.sessionVars.SetSystemVar(name, val); err != nil {
 			logutil.Logger(ctx).Warn("set session variable during decoding session states error",
 				zap.String("name", name), zap.String("value", val), zap.Error(err))
-		}
-	}
-
-	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
-	if _, ok := sessionStates.SystemVars[vardef.TiDBSnapshot]; ok {
-		if err := executor.LoadSnapshotInfoSchemaIfNeeded(s, s.sessionVars.SnapshotTS); err != nil {
-			return err
 		}
 	}
 
@@ -6129,11 +5909,6 @@ func (s *session) DecodeStates(ctx context.Context,
 }
 
 func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNode ast.StmtNode) {
-	updateTxnCtxSource := func(isInternal bool, sourceType string) {
-		if s.sessionVars.TxnCtx != nil {
-			s.sessionVars.TxnCtx.SetRequestSource(isInternal, sourceType)
-		}
-	}
 	if !s.isInternal() {
 		if txn, _ := s.Txn(false); txn != nil && txn.Valid() {
 			if txn.IsPipelined() {
@@ -6142,14 +5917,12 @@ func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNo
 			txn.SetOption(kv.RequestSourceType, stmtLabel)
 		}
 		s.sessionVars.RequestSourceType = stmtLabel
-		updateTxnCtxSource(false, stmtLabel)
 		return
 	}
 	if source := ctx.Value(kv.RequestSourceKey); source != nil {
 		requestSource := source.(kv.RequestSource)
 		if requestSource.RequestSourceType != "" {
 			s.sessionVars.RequestSourceType = requestSource.RequestSourceType
-			updateTxnCtxSource(true, requestSource.RequestSourceType)
 			return
 		}
 	}
@@ -6293,6 +6066,27 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 		)
 	}
 	return true
+}
+
+// GetDBNames gets the sql layer database names from the session.
+func GetDBNames(seVar *variable.SessionVars) []string {
+	dbNames := make(map[string]struct{})
+	if seVar == nil || !config.GetGlobalConfig().Status.RecordDBLabel {
+		return []string{""}
+	}
+	if seVar.StmtCtx != nil {
+		for _, t := range seVar.StmtCtx.Tables {
+			dbNames[t.DB] = struct{}{}
+		}
+	}
+	if len(dbNames) == 0 {
+		dbNames[strings.ToLower(seVar.CurrentDB)] = struct{}{}
+	}
+	ns := make([]string, 0, len(dbNames))
+	for n := range dbNames {
+		ns = append(ns, n)
+	}
+	return ns
 }
 
 // GetCursorTracker returns the internal `cursor.Tracker`

@@ -69,7 +69,6 @@ func serverInfoKeyPath(id string) string {
 
 type syncerOptions struct {
 	skipStatusEndpointClaim bool
-	disableRPC              bool
 }
 
 // SyncerOption configures a Syncer during construction.
@@ -81,14 +80,6 @@ type SyncerOption func(*syncerOptions)
 func WithoutStatusEndpointClaim() SyncerOption {
 	return func(options *syncerOptions) {
 		options.skipStatusEndpointClaim = true
-	}
-}
-
-// WithDisableRPC marks the published server info as ineligible for TiDB RPC.
-// Domain passes it when the domain is started as standalone BR.
-func WithDisableRPC() SyncerOption {
-	return func(options *syncerOptions) {
-		options.disableRPC = true
 	}
 }
 
@@ -129,7 +120,7 @@ func newSyncer(
 	for _, option := range options {
 		option(args)
 	}
-	info := getServerInfo(uuid, serverIDGetter, assumedKS, args.disableRPC)
+	info := getServerInfo(uuid, serverIDGetter, assumedKS)
 	claimEnabled := config.GetGlobalConfig().Status.ReportStatus && !args.skipStatusEndpointClaim
 	is := &Syncer{
 		etcdCli:        etcdCli,
@@ -146,7 +137,9 @@ func (s *Syncer) NewSessionAndStoreServerInfo(ctx context.Context) error {
 	if s.etcdCli == nil {
 		return nil
 	}
-	s.cleanupStaleServerAndOwnerInfo(ctx)
+	if !diagnosticmode.Enabled() {
+		s.cleanupStaleServerAndOwnerInfo(ctx)
+	}
 	logPrefix := fmt.Sprintf("[Info-syncer] %s", s.serverInfoPath)
 	session, err := tidbutil.NewSessionWithMetricLabel(ctx, logPrefix, "server-info-syncer", s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
 	if err != nil {
@@ -287,7 +280,7 @@ func (s *Syncer) GetAllServerInfo(ctx context.Context) (map[string]*ServerInfo, 
 	allInfo := make(map[string]*ServerInfo)
 	if s.etcdCli == nil {
 		info := s.info.Load()
-		allInfo[info.ID] = getServerInfo(info.ID, info.ServerIDGetter, "", info.DisableRPC)
+		allInfo[info.ID] = getServerInfo(info.ID, info.ServerIDGetter, "")
 		return allInfo, nil
 	}
 	allInfo, err := getInfo(ctx, s.etcdCli, ServerInformationPath, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout, clientv3.WithPrefix())
@@ -313,14 +306,9 @@ func (s *Syncer) Restart(ctx context.Context) error {
 // cleanupStaleServerAndOwnerInfo removes stale server info and corresponding
 // DDL owner election key left behind by a previous instance of this server
 // that shared the same IP+Port but exited without proper cleanup (e.g. OOM,
-// kill -9). Assumed participants do not represent process incarnations, so
-// matching their addresses does not establish that another member is stale.
-// This is best-effort: any error is logged and startup continues.
+// kill -9). This is best-effort: any error is logged and startup continues.
 func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 	info := s.info.Load()
-	if info.IsAssumed() {
-		return
-	}
 	allInfo, err := getInfo(ctx, s.etcdCli, ServerInformationPath, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout, clientv3.WithPrefix())
 	if err != nil {
 		logutil.BgLogger().Warn("failed to get all server info for stale cleanup", zap.Error(err))
@@ -328,7 +316,7 @@ func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 	}
 
 	for id, si := range allInfo {
-		if id == info.ID || si.IsAssumed() {
+		if id == info.ID {
 			continue
 		}
 		if si.IP != info.IP || si.Port != info.Port {
@@ -612,7 +600,7 @@ func getInfo(ctx context.Context, etcdCli *clientv3.Client, key string, retryCnt
 }
 
 // getServerInfo gets self tidb server information.
-func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, disableRPC bool) *ServerInfo {
+func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string) *ServerInfo {
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
@@ -625,10 +613,8 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 			Keyspace:             config.GetGlobalKeyspaceName(),
 			AssumedKeyspace:      assumedKS,
 			ServerIDGetter:       serverIDGetter,
-			DisableRPC:           disableRPC,
-			SchemaReadOnly:       true,
-			GCAffinityGroups:     true,
 			StorageClassInterval: true,
+			GCAffinityGroups:     true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),

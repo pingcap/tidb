@@ -15,8 +15,9 @@
 package ddl_test
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,13 +35,19 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/helper"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testenv"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
+	pd "github.com/tikv/pd/client"
 )
 
 func TestMultiSchemaChangeRetryMissingReorgHandle(t *testing.T) {
@@ -118,8 +125,61 @@ func TestMultiSchemaChangeRollbackDoesNotLeakBinlogInfo(t *testing.T) {
 	require.Nil(t, job.BinlogInfo.TableInfo, "history must not contain a rolled-back TableInfo")
 }
 
+type schemaDiffFailureStore struct {
+	helper.Storage
+	pdClient pd.Client
+	injected *atomic.Bool
+}
+
+func (s *schemaDiffFailureStore) GetPDClient() pd.Client { return s.pdClient }
+
+func (s *schemaDiffFailureStore) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
+	txn, err := s.Storage.Begin(opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &schemaDiffFailureTxn{Transaction: txn, store: s}, nil
+}
+
+type schemaDiffFailureTxn struct {
+	kv.Transaction
+	store *schemaDiffFailureStore
+}
+
+func (txn *schemaDiffFailureTxn) Set(key kv.Key, value []byte) error {
+	if !txn.store.injected.Load() && bytes.Contains(value, []byte(`"sub_action_types"`)) {
+		var diff model.SchemaDiff
+		if json.Unmarshal(value, &diff) == nil && diff.Type == model.ActionMultiSchemaChange && len(diff.SubActionTypes) > 1 {
+			reader := meta.NewReader(txn.GetSnapshot())
+			if bytes.Equal(key, reader.EncodeSchemaDiffKey(diff.Version)) && txn.store.injected.CompareAndSwap(false, true) {
+				return kv.ErrTxnTooLarge.GenWithStackByArgs(txn.Size() + len(key) + len(value))
+			}
+		}
+	}
+	return txn.Transaction.Set(key, value)
+}
+
+func newSchemaDiffFailureStore(t *testing.T, injected *atomic.Bool) kv.Storage {
+	t.Helper()
+	if kerneltype.IsNextGen() {
+		testenv.UpdateConfigForNextgen(t)
+	}
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	wrapped := &schemaDiffFailureStore{
+		Storage: store.(helper.Storage), pdClient: store.(kv.StorageWithPD).GetPDClient(), injected: injected,
+	}
+	session.DisableStats4Test()
+	dom, err := session.BootstrapSession(wrapped)
+	require.NoError(t, err)
+	t.Cleanup(dom.Close)
+	return wrapped
+}
+
 func TestMultiSchemaChangeSetSchemaDiffRetry(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	var injected, rolledBack atomic.Bool
+	store := newSchemaDiffFailureStore(t, &injected)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (id int primary key, d1 int)")
@@ -127,13 +187,8 @@ func TestMultiSchemaChangeSetSchemaDiffRetry(t *testing.T) {
 	originalWait := ddl.GetWaitTimeWhenErrorOccurred()
 	ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
 	t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
-	originalLimit := kv.TxnTotalSizeLimit.Load()
-	t.Cleanup(func() { kv.TxnTotalSizeLimit.Store(originalLimit) })
 
 	const sql = "alter table t add column c2 int default 42, drop column d1"
-	var limit atomic.Uint64
-	limit.Store(750)
-	var batchFinished, injected, rolledBack atomic.Bool
 	var notifications atomic.Int32
 	var mu sync.Mutex
 	var before, after []*model.SubJob
@@ -150,36 +205,13 @@ func TestMultiSchemaChangeSetSchemaDiffRetry(t *testing.T) {
 		mu.Lock()
 		before = []*model.SubJob{subs[0].Clone(), subs[1].Clone()}
 		mu.Unlock()
-		batchFinished.Store(false)
-		kv.TxnTotalSizeLimit.Store(limit.Load())
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAsyncNotifyEvent", func(job *model.Job, err *error) {
 		if job.Query == sql && job.Type == model.ActionAddColumn && *err == nil {
 			notifications.Add(1)
 		}
 	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate", func(job, proxyJob *model.Job) {
-		if job.Query == sql && proxyJob.MultiSchemaInfo.Seq == 1 && proxyJob.Error == nil {
-			batchFinished.Store(true)
-		}
-	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-		// Restore the default before job persistence or the rollback transaction.
-		kv.TxnTotalSizeLimit.Store(originalLimit)
-		if job.Query != sql || injected.Load() || job.Error == nil {
-			return
-		}
-		if batchFinished.Load() {
-			// Both sub-jobs succeeded, so the next write is the batch schema diff.
-			injected.Store(true)
-		} else if _, size, ok := strings.Cut(job.Error.Error(), "size: "); ok {
-			// Allow each earlier write, stopping at the first post-loop write.
-			if n, err := strconv.ParseUint(strings.TrimSpace(size), 10, 64); err == nil {
-				limit.Store(n + 1)
-			}
-		}
-	})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError", func(job *model.Job) {
 		if job.Query == sql && injected.Load() {
 			mu.Lock()
 			after = []*model.SubJob{job.MultiSchemaInfo.SubJobs[0].Clone(), job.MultiSchemaInfo.SubJobs[1].Clone()}
@@ -216,11 +248,12 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		// Neither MODIFY TABLE COMMENT nor DROP COLUMN calls asyncNotifyEvent.
 		// Seq 0 (COMMENT) is retryable on UpdateTable error and calls FinishTableJob
 		// with non-zero SchemaVersion and TableInfo; Seq 1 (DROP COLUMN, SkipVersion=true)
-		// keeps TableInfo byte length unchanged. Inject an error at the post-loop
-		// SetSchemaDiff so the failed step must restore both sub-jobs.
+		// keeps TableInfo byte length unchanged while post-loop SetSchemaDiff adds
+		// sub_action_types and deterministically exceeds limit.
 		const sql = "alter table t comment = 'v2', drop column d1"
 
-		store := testkit.CreateMockStore(t)
+		var injected, rolledBack, capturedPersisted atomic.Bool
+		store := newSchemaDiffFailureStore(t, &injected)
 		tk := testkit.NewTestKit(t, store)
 		checkTK := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
@@ -229,7 +262,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 		originalWait := ddl.GetWaitTimeWhenErrorOccurred()
 		ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
 		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
-		var batchFinished, injected, rolledBack, capturedPersisted atomic.Bool
 		var dirtyBinlogVer atomic.Int64
 		var dirtyHasTbl atomic.Bool
 		var mu sync.Mutex
@@ -266,7 +298,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 			beforeSchemaState = job.SchemaState
 			beforeSubJobs = []*model.SubJob{subs[0].Clone(), subs[1].Clone()}
 			mu.Unlock()
-			batchFinished.Store(false)
 		})
 		testfailpoint.EnableCall(
 			t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate",
@@ -276,17 +307,11 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 						dirtyBinlogVer.Store(job.BinlogInfo.SchemaVersion)
 						dirtyHasTbl.Store(job.BinlogInfo.TableInfo != nil)
 					}
-					batchFinished.Store(true)
 				}
 			},
 		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSetMultiSchemaDiff", func(job *model.Job, err *error) {
-			if job.Query == sql && batchFinished.Load() && injected.CompareAndSwap(false, true) {
-				*err = errors.New("injected post-loop SetSchemaDiff error")
-			}
-		})
 		testfailpoint.EnableCall(
-			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
+			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
 			func(job *model.Job) {
 				if job.Query == sql && injected.Load() {
 					rolledBack.Store(true)
@@ -382,7 +407,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 			}
 		})
 		testfailpoint.EnableCall(
-			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
+			t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackTxnForMustRollbackTxnOnError",
 			func(job *model.Job) {
 				if job.Query == sql && injected.Load() {
 					rolledBack.Store(true)
@@ -392,7 +417,7 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 
 		tk.MustExec(sql)
 		require.True(t, injected.Load(), "must fail on DROP COLUMN revertible step")
-		require.True(t, rolledBack.Load(), "step failure must roll back via stepSavepoint")
+		require.False(t, rolledBack.Load(), "non-mustRollbackTxnOnError step must use sess.Reset() path")
 		require.True(t, capturedDirty.Load())
 		require.True(t, capturedPersisted.Load(), "must inspect persisted mysql.tidb_ddl_job before retry")
 
@@ -417,112 +442,6 @@ func TestMultiSchemaChangeWithoutAsyncNotifySetSchemaDiffAndResetRetry(t *testin
 
 		tk.MustExec("insert into t (id) values (2)")
 		tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 7", "2 42"))
-	})
-
-	t.Run("analyze_timeout_preserved_across_metadata_update_error", func(t *testing.T) {
-		store := testkit.CreateMockStore(t)
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("create table t_analyze_timeout (a int, b int)")
-		tk.MustExec("insert into t_analyze_timeout values (1, 1)")
-		tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
-		t.Cleanup(func() {
-			tk.MustExec("set @@tidb_stats_update_during_ddl = 0")
-		})
-		originalWait := ddl.GetWaitTimeWhenErrorOccurred()
-		ddl.SetWaitTimeWhenErrorOccurred(time.Millisecond)
-		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(originalWait) })
-
-		oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
-		oldCumulativeTimeout := ddl.DefaultCumulativeTimeout
-		ddl.DefaultAnalyzeCheckInterval = 25 * time.Millisecond
-		ddl.DefaultCumulativeTimeout = 10 * time.Millisecond
-		releaseAnalyze := make(chan struct{})
-		analyzeExited := make(chan struct{})
-		var (
-			releaseOnce    sync.Once
-			exitedOnce     sync.Once
-			analyzeStarted atomic.Bool
-		)
-
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", func() {
-			analyzeStarted.Store(true)
-			<-releaseAnalyze
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", func(_ *error) {
-			exitedOnce.Do(func() { close(analyzeExited) })
-		})
-		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockAnalyzeTimeout", "1*return(1)")
-		// Register after EnableCall so LIFO cleanup releases and drains the
-		// background ANALYZE goroutine while afterAnalyzeTable is still active.
-		t.Cleanup(func() {
-			releaseOnce.Do(func() { close(releaseAnalyze) })
-			if analyzeStarted.Load() {
-				select {
-				case <-analyzeExited:
-				case <-time.After(5 * time.Second):
-				}
-			}
-			ddl.DefaultAnalyzeCheckInterval = oldCheckInterval
-			ddl.DefaultCumulativeTimeout = oldCumulativeTimeout
-			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr")
-		})
-
-		var (
-			jobID                atomic.Int64
-			analyzeDoneCalls     atomic.Int64
-			injectedMetaErr      atomic.Bool
-			rolledBack           atomic.Bool
-			restoredAnalyzeState atomic.Int32
-			fpErr                error
-			mu                   sync.Mutex
-		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
-			if job.Type != model.ActionMultiSchemaChange {
-				return
-			}
-			jobID.Store(job.ID)
-			analyzeDoneCalls.Add(1)
-			if !injectedMetaErr.Swap(true) {
-				// Raise timeout before injecting the transient metadata write error so
-				// a retry that wrongly resets AnalyzeState back to Running would stall
-				// and re-enter startAnalyzeAndWait instead of advancing immediately.
-				ddl.DefaultCumulativeTimeout = 10 * time.Second
-				err := failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "1*return(1)")
-				mu.Lock()
-				fpErr = err
-				mu.Unlock()
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", func(job *model.Job) {
-			if job.Type == model.ActionMultiSchemaChange && injectedMetaErr.Load() && job.ID == jobID.Load() {
-				rolledBack.Store(true)
-				if job.ReorgMeta != nil {
-					restoredAnalyzeState.Store(int32(job.ReorgMeta.AnalyzeState))
-				}
-			}
-		})
-
-		tk.MustExec("alter table t_analyze_timeout add index idx_a(a), add column c int")
-
-		mu.Lock()
-		gotFPErr := fpErr
-		mu.Unlock()
-		require.NoError(t, gotFPErr)
-		require.True(t, injectedMetaErr.Load())
-		require.True(t, rolledBack.Load(), "transient updateVersionAndTableInfo error must discard step via stepSavepoint")
-		require.Equal(t, int32(model.AnalyzeStateTimeout), restoredAnalyzeState.Load())
-		require.Equal(t, int64(1), analyzeDoneCalls.Load(), "retry must not re-enter startAnalyzeAndWait after timeout")
-
-		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
-		require.NoError(t, err)
-		require.NotNil(t, historyJob)
-		require.NotNil(t, historyJob.ReorgMeta)
-		require.Equal(t, int8(model.AnalyzeStateTimeout), historyJob.ReorgMeta.AnalyzeState)
-
-		tk.MustExec("admin check table t_analyze_timeout")
-		tk.MustExec("insert into t_analyze_timeout (a, b, c) values (2, 2, 3)")
-		tk.MustQuery("select a, b, c from t_analyze_timeout use index(idx_a) order by a").Check(testkit.Rows("1 1 <nil>", "2 2 3"))
 	})
 }
 

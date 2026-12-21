@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/restore"
-	"github.com/pingcap/tidb/br/pkg/restore/internal/rawkv"
 	"github.com/pingcap/tidb/br/pkg/stream"
 	"github.com/pingcap/tidb/br/pkg/utils/iter"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -72,13 +71,8 @@ func (rc *LogClient) TEST_saveIDMap(
 	ctx context.Context,
 	m *stream.TableMappingManager,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
-	routeFingerprint ...string,
 ) error {
-	fingerprint := ""
-	if len(routeFingerprint) > 0 {
-		fingerprint = routeFingerprint[0]
-	}
-	return rc.SaveIdMapWithFailPoints(ctx, m, logCheckpointMetaManager, fingerprint)
+	return rc.SaveIdMapWithFailPoints(ctx, m, logCheckpointMetaManager)
 }
 
 func (rc *LogClient) TEST_initSchemasMap(
@@ -86,11 +80,7 @@ func (rc *LogClient) TEST_initSchemasMap(
 	restoreTS uint64,
 	logCheckpointMetaManager checkpoint.LogMetaManagerT,
 ) ([]*backuppb.PitrDBMap, error) {
-	backupMeta, err := rc.loadSchemasMap(ctx, restoreTS, logCheckpointMetaManager, false)
-	if err != nil {
-		return nil, err
-	}
-	return backupMeta.GetDbMaps(), nil
+	return rc.loadSchemasMap(ctx, restoreTS, logCheckpointMetaManager)
 }
 
 // readStreamMetaByTS is used for streaming task. collect all meta file by TS, it is for test usage.
@@ -127,10 +117,6 @@ func TEST_NewLogClient(clusterID, startTS, restoreTS, upstreamClusterID uint64, 
 // not need the full domain / session / checkpoint wiring.
 func TEST_NewLogClientWithStorage(s storeapi.Storage) *LogClient {
 	return &LogClient{storage: s}
-}
-
-func (rc *LogClient) TEST_SetRawKVBatchClient(writer *rawkv.RawKVBatchClient) {
-	rc.rawKVClient = writer
 }
 
 func (rc *LogClient) SetUseCheckpoint() {

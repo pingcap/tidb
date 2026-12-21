@@ -238,9 +238,6 @@ func TestResolveDropTableAffinityGroupIDs(t *testing.T) {
 	partitionLevel := &model.TableAffinityInfo{Level: ast.TableAffinityLevelPartition}
 	for _, tp := range []model.ActionType{
 		model.ActionDropTable,
-		model.ActionDropMaterializedView,
-		model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow,
 	} {
 		for _, tc := range []struct {
 			name         string
@@ -332,33 +329,54 @@ func TestAffinityApplyInFlightJobRow(t *testing.T) {
 		require.False(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 10, tableID: 302}))
 	})
 
-	t.Run("zero or empty table_ids skip deletion and mark schema mutating", func(t *testing.T) {
+	t.Run("multi-table actions without table_ids skip deletion and mark schema mutating", func(t *testing.T) {
 		for _, tc := range []struct {
-			name      string
-			tp        model.ActionType
-			schemaIDs string
-			tableIDs  string
+			name            string
+			tp              model.ActionType
+			schemaIDs       string
+			tableIDs        string
+			expectMutSchema bool
 		}{
-			{name: "drop_schema_zero", tp: model.ActionDropSchema, schemaIDs: "60", tableIDs: "0"},
-			{name: "create_tables_empty", tp: model.ActionCreateTables, schemaIDs: "60,61", tableIDs: ""},
+			{name: "drop_schema_zero", tp: model.ActionDropSchema, schemaIDs: "60", tableIDs: "0", expectMutSchema: true},
+			{name: "create_tables_empty", tp: model.ActionCreateTables, schemaIDs: "60,61", tableIDs: "", expectMutSchema: true},
+			{name: "recover_schema_zero", tp: model.ActionRecoverSchema, schemaIDs: "0", tableIDs: "0", expectMutSchema: false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				prot := newInFlightAffinityProtection()
 				require.NoError(t, applyInFlightJobRow(tc.tp, tc.schemaIDs, tc.tableIDs, prot))
 				require.True(t, prot.skipDeletion)
-				require.Contains(t, prot.mutatingSchemaIDs, int64(60))
-				require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 60, tableID: 999}))
+				if tc.expectMutSchema {
+					require.Contains(t, prot.mutatingSchemaIDs, int64(60))
+					require.True(t, prot.isOwnerMutating(expectedGroupOwner{schemaID: 60, tableID: 999}))
+				}
 			})
 		}
 	})
 
-	t.Run("partitioning reorg actions skip deletion even with positive table_ids", func(t *testing.T) {
-		for _, tp := range []model.ActionType{model.ActionAlterTablePartitioning, model.ActionRemovePartitioning} {
-			prot := newInFlightAffinityProtection()
-			require.NoError(t, applyInFlightJobRow(tp, "70", "700", prot))
-			require.True(t, prot.skipDeletion)
-			require.Contains(t, prot.activeTableIDs, int64(700))
-			require.Contains(t, prot.mutatingSchemaIDs, int64(70))
+	t.Run("unrelated zero-table-id and partitioning reorg actions do not skip global deletion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tp        model.ActionType
+			schemaIDs string
+			tableIDs  string
+			wantTID   int64
+		}{
+			{name: "create_schema", tp: model.ActionCreateSchema, schemaIDs: "70", tableIDs: "0"},
+			{name: "create_resource_group", tp: model.ActionCreateResourceGroup, schemaIDs: "0", tableIDs: "0"},
+			{name: "create_placement_policy", tp: model.ActionCreatePlacementPolicy, schemaIDs: "0", tableIDs: "0"},
+			{name: "modify_schema_charset", tp: model.ActionModifySchemaCharsetAndCollate, schemaIDs: "70", tableIDs: "0"},
+			{name: "alter_table_partitioning", tp: model.ActionAlterTablePartitioning, schemaIDs: "70", tableIDs: "700", wantTID: 700},
+			{name: "remove_partitioning", tp: model.ActionRemovePartitioning, schemaIDs: "70", tableIDs: "700", wantTID: 700},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prot := newInFlightAffinityProtection()
+				require.NoError(t, applyInFlightJobRow(tc.tp, tc.schemaIDs, tc.tableIDs, prot))
+				require.False(t, prot.skipDeletion)
+				require.Empty(t, prot.mutatingSchemaIDs)
+				if tc.wantTID > 0 {
+					require.Contains(t, prot.activeTableIDs, tc.wantTID)
+				}
+			})
 		}
 	})
 
@@ -438,6 +456,21 @@ func ReconcileAffinityOnceForTest(ctx context.Context, d DDL, sctx sessionctx.Co
 	return d.(*ddl).affinityReconciler.reconcileOnce(ctx, sctx)
 }
 
+// WaitAffinityReconcileIdleForTest waits for any in-flight reconciliation round
+// on d to finish or until ctx is cancelled.
+func WaitAffinityReconcileIdleForTest(ctx context.Context, d DDL) error {
+	return d.(*ddl).affinityReconciler.waitIdle(ctx)
+}
+
+// RepairMissingAffinityGroupsForTest exercises repairMissingGroups directly on a
+// synthetic missing map in tests without creating hundreds of tables.
+func RepairMissingAffinityGroupsForTest(ctx context.Context, missing map[string][]pdhttp.AffinityGroupKeyRange) error {
+	r := &affinityReconciler{
+		isOwner: func() bool { return true },
+	}
+	return r.repairMissingGroups(ctx, missing, 0)
+}
+
 type panicOncePrefixPDClient struct {
 	pdhttp.Client
 	calls atomic.Int32
@@ -452,8 +485,9 @@ func (c *panicOncePrefixPDClient) GetAffinityGroupsByPrefix(context.Context, str
 
 func TestAffinityReconcileTickRecoversPanicAndClosedPool(t *testing.T) {
 	r := &affinityReconciler{
-		store:   &mockStoreWithCodec{},
-		isOwner: func() bool { return true },
+		store:     &mockStoreWithCodec{},
+		isOwner:   func() bool { return true },
+		roundGate: make(chan struct{}, 1),
 	}
 
 	// Nil and closed session pools must return cleanly without panicking.

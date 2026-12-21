@@ -15,7 +15,6 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//lightning/pkg/precheck",
-        "//pkg/importinto/jobstats",
         "//pkg/importsdk",
         "//pkg/lightning/common",
         "//pkg/lightning/config",
@@ -48,11 +47,10 @@ go_test(
     ],
     embed = [":importinto"],
     flaky = True,
-    shard_count = 24,
+    shard_count = 23,
     deps = [
         "//lightning/pkg/importinto/mock",
         "//lightning/pkg/precheck",
-        "//pkg/importinto/jobstats",
         "//pkg/importsdk",
         "//pkg/importsdk/mock",
         "//pkg/lightning/common",

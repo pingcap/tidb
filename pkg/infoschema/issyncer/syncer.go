@@ -95,7 +95,6 @@ func New(
 ) *Syncer {
 	s := newSyncer(store, logutil.BgLogger(), schemaLease, sysSessionPool, isValidator)
 	s.loader = newLoader(store, infoCache, &s.deferFn, filter)
-	s.loader.schemaLease = schemaLease
 	return s
 }
 
@@ -111,7 +110,6 @@ func NewCrossKSSyncer(
 	logger := logutil.BgLogger().With(zap.String("targetKS", targetKS))
 	s := newSyncer(store, logger, schemaLease, sysSessionPool, isValidator)
 	s.loader = NewLoaderForCrossKS(store, infoCache)
-	s.loader.schemaLease = schemaLease
 	s.crossKS = true
 	return s
 }
@@ -412,15 +410,15 @@ func (s *Syncer) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (s *Syncer) Reload() error {
-	// Serialize test failures too, so a failed reload waits for earlier loads.
-	s.m.Lock()
-	defer s.m.Unlock()
-
 	failpoint.Inject("ErrorMockReloadFailed", func(val failpoint.Value) {
 		if val.(bool) {
 			failpoint.Return(errors.New("mock reload failed"))
 		}
 	})
+
+	// Lock here for only once at the same time.
+	s.m.Lock()
+	defer s.m.Unlock()
 
 	startTime := time.Now()
 	ver, err := s.store.CurrentVersion(kv.GlobalTxnScope)
@@ -443,9 +441,6 @@ func (s *Syncer) Reload() error {
 	}
 	metrics.LoadSchemaCounter.WithLabelValues("succ").Inc()
 
-	if hitCache {
-		s.loader.preloadMaskingPolicies(is, startTime)
-	}
 	// only update if it is not from cache
 	if !hitCache {
 		// loaded newer schema
@@ -554,11 +549,3 @@ func getFlashbackStartTSFromErrorMsg(err error) uint64 {
 	}
 	return version
 }
-
-// LoadHistoricalWithTS builds an isolated historical schema without publishing it.
-func (s *Syncer) LoadHistoricalWithTS(ts uint64) (infoschema.InfoSchema, error) {
-	return s.loader.LoadHistoricalWithTS(ts)
-}
-
-// SetSchemaLoadContext binds policy preloading to the schema owner lifecycle.
-func (s *Syncer) SetSchemaLoadContext(ctx context.Context) { s.loader.schemaLoadContext = ctx }

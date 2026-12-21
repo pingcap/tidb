@@ -21,6 +21,7 @@ import (
 
 	"github.com/dgraph-io/ristretto"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/cache/internal"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache/metrics"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -131,18 +132,18 @@ func (s *LFU) Put(tblID int64, tbl *statistics.Table) bool {
 	return s.cache.Set(tblID, tbl, cost)
 }
 
-// Del removes the table from both cache layers.
+// Del implements statsCacheInner
 func (s *LFU) Del(tblID int64) {
 	s.cache.Del(tblID)
 	s.resultKeySet.Remove(tblID)
 }
 
-// Cost returns the tracked memory usage of the cached tables.
+// Cost implements statsCacheInner
 func (s *LFU) Cost() int64 {
 	return s.cost.Load()
 }
 
-// Values returns all tables, including evicted tables whose column and index data was dropped.
+// Values implements statsCacheInner
 func (s *LFU) Values() []*statistics.Table {
 	result := make([]*statistics.Table, 0, 512)
 	for _, k := range s.resultKeySet.Keys() {
@@ -225,12 +226,17 @@ func (s *LFU) onExit(val any) {
 	s.addCost(-val.(*statistics.Table).MemoryUsage().TotalTrackingMemUsage())
 }
 
-// Len returns the number of tables, including evicted tables.
+// Len implements statsCacheInner
 func (s *LFU) Len() int {
 	return s.resultKeySet.Len()
 }
 
-// SetCapacity sets the memory quota. A value of 0 means 20% of the total memory.
+// Copy implements statsCacheInner
+func (s *LFU) Copy() internal.StatsCacheInner {
+	return s
+}
+
+// SetCapacity implements statsCacheInner
 func (s *LFU) SetCapacity(maxCost int64) {
 	cost, err := adjustMemCost(maxCost)
 	if err != nil {
@@ -253,15 +259,20 @@ func (s *LFU) metrics() *ristretto.Metrics {
 	return s.cache.Metrics
 }
 
-// Close clears the cache and stops the Ristretto goroutines. Calls after the first do nothing.
+// Close implements statsCacheInner
 func (s *LFU) Close() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.cache.Clear()
-		s.resultKeySet.Clear()
+		s.Clear()
 		s.cache.Close()
 		s.cache.Wait()
 	})
+}
+
+// Clear implements statsCacheInner
+func (s *LFU) Clear() {
+	s.cache.Clear()
+	s.resultKeySet.Clear()
 }
 
 func (s *LFU) addCost(v int64) {
@@ -269,7 +280,7 @@ func (s *LFU) addCost(v int64) {
 	metrics.CostGauge.Set(float64(newv))
 }
 
-// TriggerEvict makes Ristretto evict tables when the cost is above the memory quota.
+// TriggerEvict implements statsCacheInner
 func (s *LFU) TriggerEvict() {
 	s.triggerEvict()
 }

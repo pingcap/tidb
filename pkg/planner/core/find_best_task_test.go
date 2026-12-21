@@ -15,24 +15,17 @@
 package core
 
 import (
-	"math"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
-	"github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/statistics"
-	"github.com/pingcap/tidb/pkg/table/tables"
-	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/stretchr/testify/require"
 )
@@ -41,207 +34,7 @@ func TestFindBestTaskSuite(t *testing.T) {
 	t.Run("TestCostOverflow", testCostOverflow)
 	t.Run("TestEnforcedProperty", testEnforcedProperty)
 	t.Run("TestHintCannotFitProperty", testHintCannotFitProperty)
-	t.Run("SkipScanHintDoesNotEnforceOrder", testSkipScanHintDoesNotEnforceOrder)
-	t.Run("RangeCountComparison", testRangeCountComparison)
-	t.Run("RangeCountSkyline", testRangeCountSkyline)
 	t.Run("MissingStatsIndexVsFullScan", testMissingStatsIndexVsFullScan)
-	t.Run("MergeJoinLazyFD", testMergeJoinLazyFD)
-	t.Run("PhysPlanPartInfoColumnNames", testPhysPlanPartInfoColumnNames)
-}
-
-// testPhysPlanPartInfoColumnNames checks that buildPhysPlanPartInfo only
-// reconstructs the column names, which only partition pruning reads, for
-// partitioned tables.
-func testPhysPlanPartInfoColumnNames(t *testing.T) {
-	ctx := coretestsdk.MockContext()
-	defer domain.GetDomain(ctx).StatsHandle().Close()
-	for _, tc := range []struct {
-		name      string
-		tblInfo   *model.TableInfo
-		wantNames bool
-	}{
-		{"non-partitioned", coretestsdk.MockSignedTable(), false},
-		{"range partitioned", coretestsdk.MockRangePartitionTable(), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ds := logicalop.DataSource{
-				TableInfo: tc.tblInfo,
-				Table:     tables.MockTableFromMeta(tc.tblInfo),
-				DBName:    ast.NewCIStr("test"),
-			}.Init(ctx.GetPlanCtx(), 0)
-			for _, col := range tc.tblInfo.Columns {
-				ds.TblCols = append(ds.TblCols, &expression.Column{
-					ID:       col.ID,
-					UniqueID: ctx.GetSessionVars().AllocPlanColumnID(),
-					RetType:  &col.FieldType,
-				})
-			}
-			ds.AllConds = []expression.Expression{expression.NewOne()}
-			ds.PartitionNames = []ast.CIStr{ast.NewCIStr("p1")}
-
-			info := buildPhysPlanPartInfo(ds)
-			require.Equal(t, ds.AllConds, info.PruningConds)
-			require.Equal(t, ds.PartitionNames, info.PartitionNames)
-			require.Equal(t, ds.TblCols, info.Columns)
-			if !tc.wantNames {
-				require.Nil(t, info.ColumnNames)
-				return
-			}
-			require.Len(t, info.ColumnNames, len(ds.TblCols))
-			for i, col := range tc.tblInfo.Columns {
-				require.Equal(t, col.Name, info.ColumnNames[i].ColName)
-				require.Equal(t, tc.tblInfo.Name, info.ColumnNames[i].TblName)
-			}
-		})
-	}
-}
-
-// fdCountingChild is a join child that counts how often its FDs are extracted.
-type fdCountingChild struct {
-	*logicalop.LogicalTableDual
-	extractFDCalls int
-}
-
-func (ds *fdCountingChild) ExtractFD() *funcdep.FDSet {
-	ds.extractFDCalls++
-	return &funcdep.FDSet{HashCodeToUniqueID: make(map[string]int)}
-}
-
-// testMergeJoinLazyFD checks that GetMergeJoin only extracts the join's FDs
-// (which, for a wide DataSource, walks every column and unique index) when a
-// merge join candidate needs the constant columns to match a required order.
-func testMergeJoinLazyFD(t *testing.T) {
-	ctx := coretestsdk.MockContext()
-	defer domain.GetDomain(ctx).StatsHandle().Close()
-	newCol := func() *expression.Column {
-		return &expression.Column{UniqueID: ctx.GetSessionVars().AllocPlanColumnID(), RetType: types.NewFieldType(mysql.TypeLonglong)}
-	}
-	newChild := func(col *expression.Column) *fdCountingChild {
-		dual := logicalop.LogicalTableDual{RowCount: 1}.Init(ctx.GetPlanCtx(), 0)
-		dual.SetSchema(expression.NewSchema(col))
-		return &fdCountingChild{LogicalTableDual: dual}
-	}
-	stats := &property.StatsInfo{RowCount: 100}
-	for _, tc := range []struct {
-		name           string
-		hasProperties  bool
-		sortByJoinKey  bool
-		wantMergeJoins int
-		wantExtractFD  int
-	}{
-		{"no merge join candidate", false, true, 0, 0},
-		{"candidate without required order", true, false, 1, 0},
-		{"candidate with required order", true, true, 1, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, b := newCol(), newCol()
-			left, right := newChild(a), newChild(b)
-			join := logicalop.LogicalJoin{JoinType: base.InnerJoin}.Init(ctx.GetPlanCtx(), 0)
-			join.SetChildren(left, right)
-			join.SetSchema(expression.MergeSchema(left.Schema(), right.Schema()))
-			eq, err := expression.NewFunction(ctx.GetExprCtx(), ast.EQ, types.NewFieldType(mysql.TypeTiny), a, b)
-			require.NoError(t, err)
-			join.EqualConditions = []*expression.ScalarFunction{eq.(*expression.ScalarFunction)}
-			if tc.hasProperties {
-				join.LeftProperties = [][]*expression.Column{{a}}
-				join.RightProperties = [][]*expression.Column{{b}}
-			}
-			prop := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64}
-			if tc.sortByJoinKey {
-				prop = property.NewPhysicalProperty(property.RootTaskType, []*expression.Column{a}, false, math.MaxFloat64, false)
-			}
-			joins := physicalop.GetMergeJoin(join, prop, join.Schema(), stats, stats, stats)
-			require.Len(t, joins, tc.wantMergeJoins)
-			require.Equal(t, tc.wantExtractFD, left.extractFDCalls)
-			require.Equal(t, tc.wantExtractFD, right.extractFDCalls)
-		})
-	}
-}
-
-func testRangeCountComparison(t *testing.T) {
-	for _, tc := range []struct {
-		name                 string
-		threshold            int64
-		lhsRanges, rhsRanges int
-		lhsCount, rhsCount   int
-		want                 int
-	}{
-		{"disabled", 0, 1001, 1, 3, 2, 1},
-		{"below threshold", 1000, 999, 1, 3, 2, 1},
-		{"at threshold", 1000, 1000, 1, 3, 2, 1},
-		{"above threshold", 1000, 1001, 1, 3, 2, 0},
-		{"both above threshold", 1000, 1001, 1002, 3, 2, 0},
-		{"only weaker candidate above threshold", 1000, 1, 1001, 3, 2, 1},
-		{"equal predicate counts", 1000, 1001, 1, 2, 2, 0},
-		{"single range", 1, 1, 1, 3, 2, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			lhs := &candidatePath{path: &util.AccessPath{Ranges: make(ranger.Ranges, tc.lhsRanges)}, eqOrInCount: tc.lhsCount}
-			rhs := &candidatePath{path: &util.AccessPath{Ranges: make(ranger.Ranges, tc.rhsRanges)}, eqOrInCount: tc.rhsCount}
-			require.Equal(t, tc.want, compareEqOrIn(lhs, rhs, tc.threshold))
-			require.Equal(t, -tc.want, compareEqOrIn(rhs, lhs, tc.threshold))
-			// IndexMerge's predicate counts remain incomparable, even with the threshold disabled.
-			lhs.path.PartialIndexPaths = []*util.AccessPath{{}}
-			require.Zero(t, compareEqOrIn(lhs, rhs, tc.threshold))
-			require.Zero(t, compareEqOrIn(rhs, lhs, tc.threshold))
-		})
-	}
-}
-
-func testRangeCountSkyline(t *testing.T) {
-	ctx := coretestsdk.MockContext()
-	defer domain.GetDomain(ctx).StatsHandle().Close()
-	prop := property.NewPhysicalProperty(property.RootTaskType, nil, false, 0, false)
-	newCandidate := func(id int64, eqCount, rangeCount int, maxCount float64) *candidatePath {
-		return &candidatePath{
-			path: &util.AccessPath{
-				Index:               &model.IndexInfo{ID: id},
-				Ranges:              make(ranger.Ranges, rangeCount),
-				IsSingleScan:        true,
-				CountAfterAccess:    10,
-				MaxCountAfterAccess: maxCount,
-			},
-			accessCondsColMap: map[int64]int{id: -1},
-			eqOrInCount:       eqCount,
-		}
-	}
-	for _, pseudo := range []bool{false, true} {
-		stats := &statistics.Table{
-			HistColl:              statistics.HistColl{Pseudo: pseudo},
-			ColAndIdxExistenceMap: statistics.NewColAndIndexExistenceMapWithoutSize(),
-		}
-		if !pseudo {
-			stats.ColAndIdxExistenceMap.InsertIndex(1, true)
-			stats.ColAndIdxExistenceMap.InsertIndex(2, true)
-		}
-		lhs, rhs := newCandidate(1, 3, 1001, 10), newCandidate(2, 2, 1, 20)
-		for _, tc := range []struct {
-			threshold int64
-			want      int
-		}{{0, 1}, {1001, 1}, {1000, 0}} {
-			ctx.GetSessionVars().RangeMaxCount = tc.threshold
-			result, _ := compareCandidates(ctx.GetPlanCtx(), stats, prop, lhs, rhs)
-			require.Equal(t, tc.want, result, "pseudo=%v threshold=%d", pseudo, tc.threshold)
-			result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, rhs, lhs)
-			require.Equal(t, -tc.want, result, "reversed: pseudo=%v threshold=%d", pseudo, tc.threshold)
-		}
-	}
-
-	// Missing statistics and equality/IN counts cannot break the tie between
-	// incomparable access conditions, regardless of the range-count threshold.
-	stats := &statistics.Table{ColAndIdxExistenceMap: statistics.NewColAndIndexExistenceMapWithoutSize()}
-	stats.ColAndIdxExistenceMap.InsertIndex(2, true)
-	lhs, rhs := newCandidate(1, 3, 1001, 10), newCandidate(2, 2, 1, 10)
-	for _, tc := range []struct {
-		threshold int64
-		want      int
-	}{{0, 0}, {1001, 0}, {1000, 0}} {
-		ctx.GetSessionVars().RangeMaxCount = tc.threshold
-		result, _ := compareCandidates(ctx.GetPlanCtx(), stats, prop, lhs, rhs)
-		require.Equal(t, tc.want, result)
-		result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, rhs, lhs)
-		require.Equal(t, -tc.want, result)
-	}
 }
 
 func testCostOverflow(t *testing.T) {
@@ -296,49 +89,6 @@ func testEnforcedProperty(t *testing.T) {
 	task, err = physicalop.FindBestTask(mockPlan, prop1)
 	require.NoError(t, err)
 	require.False(t, task.Invalid())
-}
-
-func testSkipScanHintDoesNotEnforceOrder(t *testing.T) {
-	ctx := coretestsdk.MockContext()
-	defer domain.GetDomain(ctx).StatsHandle().Close()
-	vars := ctx.GetSessionVars()
-	vars.SQLMode = mysql.ModeOnlyFullGroupBy
-	vars.SetEnableSkipScan(true)
-
-	a := &expression.Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
-	b := &expression.Column{UniqueID: 2, RetType: a.RetType}
-	schema := expression.NewSchema(a, b)
-	stats := &property.StatsInfo{RowCount: 1}
-	ds := (logicalop.DataSource{TableInfo: &model.TableInfo{}, TblCols: schema.Columns}).Init(ctx.GetPlanCtx(), 0)
-	ds.SetSchema(schema)
-	agg := (logicalop.LogicalAggregation{GroupByItems: []expression.Expression{a, b}, InputCount: 1}).Init(ctx.GetPlanCtx(), 0)
-	agg.SetSchema(schema)
-	agg.SetStats(stats)
-	agg.SetChildren(ds)
-	agg.PossibleProperties.Orders = [][]*expression.Column{{a, b}}
-
-	// The hinted scan can satisfy GROUP BY a, b but cannot deliver ORDER BY b, a.
-	skipProp := property.NewPhysicalProperty(property.RootTaskType, schema.Columns, false, math.MaxFloat64, false)
-	skipProp.SkipScanInfo = &property.SkipScanInfo{}
-	skipProp.NoCopPushDown = true
-	scan := (&physicalop.PhysicalIndexScan{SkipScan: true, SkipScanHinted: true}).Init(ctx.GetPlanCtx(), 0)
-	scan.SetSchema(schema)
-	scan.SetStats(stats)
-	scanTask := &physicalop.RootTask{}
-	scanTask.SetPlan(scan)
-	ds.StoreTask(skipProp, scanTask)
-	ds.StoreTask(skipProp.CloneEssentialFields(), base.InvalidTask)
-	unordered := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64, NoCopPushDown: true}
-	ds.StoreTask(unordered, base.InvalidTask)
-	task, err := physicalop.FindBestTask(agg, unordered)
-	require.NoError(t, err)
-	require.True(t, applySkipScanHint(task))
-
-	prop := property.NewPhysicalProperty(property.RootTaskType, []*expression.Column{b, a}, false, math.MaxFloat64, false)
-	prop.NoCopPushDown = true
-	task, err = physicalop.FindBestTask(agg, prop)
-	require.NoError(t, err)
-	require.True(t, task.Invalid(), "SKIP_SCAN should not add a Sort to satisfy the required order")
 }
 
 func testHintCannotFitProperty(t *testing.T) {
@@ -450,47 +200,4 @@ func testMissingStatsIndexVsFullScan(t *testing.T) {
 		result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, tbl, idx)
 		require.Equal(t, -1, result, "reversed: preferRange=%v", preferRange)
 	}
-
-	// A non-covering missing-statistics index estimated to read most of the table must not prune
-	// the full table scan, see https://github.com/pingcap/tidb/issues/72561.
-	broad := &candidatePath{
-		path:              &util.AccessPath{Index: &model.IndexInfo{ID: 1}, Ranges: make(ranger.Ranges, 900), CountAfterAccess: 900},
-		accessCondsColMap: map[int64]int{1: -1, 2: -1},
-		eqOrInCount:       2,
-	}
-	result, missingStats := compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
-	require.Equal(t, 0, result)
-	require.False(t, missingStats)
-	result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, tbl, broad)
-	require.Equal(t, 0, result)
-	// The threshold is the default selectivity (0.8) of the table.
-	broad.path.CountAfterAccess = 800
-	result, _ = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
-	require.Equal(t, 0, result)
-	broad.path.CountAfterAccess = 799
-	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
-	require.Equal(t, 1, result)
-	require.True(t, missingStats)
-	// A covering index has no table lookups, so it may still prune the full table scan.
-	broad.path.CountAfterAccess = 900
-	broad.path.IsSingleScan = true
-	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
-	require.Equal(t, 1, result)
-	require.True(t, missingStats)
-
-	// A non-covering index with more ranges than tidb_opt_range_max_count is a broad lookup, even
-	// if its estimate is small. Zero disables the range count check.
-	broad.path.IsSingleScan = false
-	broad.path.CountAfterAccess = 10
-	require.False(t, isBroadIndexLookup(broad, 1000, 1000))
-	require.True(t, isBroadIndexLookup(broad, 1000, 899))
-	require.False(t, isBroadIndexLookup(broad, 1000, 0))
-	require.True(t, canPseudoWinnerPrune(broad, tbl, 1000))
-	require.False(t, canPseudoWinnerPrune(broad, tbl, 899))
-	// Against another index, the winner may always prune.
-	require.True(t, canPseudoWinnerPrune(broad, idx, 899))
-	ctx.GetSessionVars().RangeMaxCount = 899
-	result, missingStats = compareCandidates(ctx.GetPlanCtx(), stats, prop, broad, tbl)
-	require.Equal(t, 0, result)
-	require.False(t, missingStats)
 }

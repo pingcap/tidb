@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/logutil"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
@@ -33,7 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -374,8 +372,7 @@ func inspectRetiredAffinityTargets(codec tikv.Codec, job *model.Job) (groupIDs [
 		return nil, nil, nil
 	}
 	switch job.Type {
-	case model.ActionDropTable, model.ActionDropMaterializedView,
-		model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
+	case model.ActionDropTable:
 		aff := jobHistoryTableAffinity(job)
 		if aff == nil {
 			return nil, nil, nil
@@ -405,15 +402,6 @@ func inspectRetiredAffinityTargets(codec tikv.Codec, job *model.Job) (groupIDs [
 			return nil, nil, errors.Trace(err)
 		}
 		return buildRetiredTableAffinityGroupIDs(codec, aff, job.TableID, args.OldPartitionIDs), nil, nil
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-		if err != nil {
-			return nil, nil, errors.Trace(err)
-		}
-		if !args.OldMViewHasAffinity || args.OldMViewID == 0 {
-			return nil, nil, nil
-		}
-		return []string{GetTableAffinityGroupID(codec, args.OldMViewID)}, nil, nil
 	case model.ActionDropSchema:
 		args, err := model.GetFinishedDropSchemaArgs(job)
 		if err != nil {
@@ -516,7 +504,7 @@ func checkGCAffinityTopology(ctx context.Context) (gcAffinityTopology, error) {
 			hasNilServer = true
 			continue
 		}
-		if server.IsAssumed() || server.IsDisableRPC() {
+		if server.IsAssumed() {
 			continue
 		}
 		hasEligibleServer = true
@@ -1126,73 +1114,4 @@ func checkFlashbackAffinityGroups(
 		}
 	}
 	return nil
-}
-
-// createRecoveredTablesAffinityGroups ensures the affinity groups of the tables
-// being recovered exist in PD, since dropped or truncated tables may lack their
-// groups (for example after deletion on drop/truncate or PD-side group loss).
-// Recovery rescues data that GC deletes soon, so a failure here does not cancel
-// it. The tables are recovered without some of their groups, and the job returns
-// a warning that names some of them, so the groups can be created again with
-// ALTER TABLE ... AFFINITY. It runs after the checks that can cancel the recovery step, and
-// creating groups is idempotent, so retrying the step is safe. If a retry is
-// cancelled after an earlier attempt created groups, the groups are kept: the
-// same table ID may be recovered by another job, whose groups they then are.
-// A later recovery or ALTER TABLE ... AFFINITY of the table takes them over.
-func createRecoveredTablesAffinityGroups(jobCtx *jobContext, job *model.Job, recoverInfos []*model.RecoverTableInfo) {
-	// The warning is stored in the job, whose size is limited, so it only counts
-	// the failed tables and names some of them. The log has all tables and errors.
-	const maxTablesInWarning = 5
-	var (
-		failedCount int
-		tableSample []string
-	)
-	for _, recoverInfo := range recoverInfos {
-		if jobCtx.stepCtx != nil && jobCtx.stepCtx.Err() != nil {
-			return
-		}
-		if recoverInfo.TableInfo.Affinity == nil {
-			continue
-		}
-		var err error
-		failpoint.InjectCall("beforeCreateRecoveredTableAffinityGroups", recoverInfo.TableInfo, &err)
-		if err == nil {
-			err = createTableAffinityGroupsInPD(jobCtx, recoverInfo.TableInfo)
-		}
-		if err == nil {
-			// If the job is cancelled later, the groups are kept; the log tells
-			// which job requested them.
-			logutil.DDLLogger().Info("create affinity groups request of a recovered table succeeded",
-				zap.Int64("jobID", job.ID), zap.Int64("tableID", recoverInfo.TableInfo.ID))
-			continue
-		}
-		logutil.DDLLogger().Error("failed to create affinity groups of a recovered table",
-			zap.Int64("jobID", job.ID), zap.Int64("tableID", recoverInfo.TableInfo.ID),
-			zap.String("tableName", recoverInfo.TableInfo.Name.O), zap.Error(err))
-		failedCount++
-		if len(tableSample) < maxTablesInWarning {
-			tableSample = append(tableSample, recoverInfo.TableInfo.Name.O)
-		}
-	}
-	if failedCount == 0 {
-		// Drop the warning of an earlier attempt of this step.
-		id := dbterror.ClassDDL.Synthesize(terror.CodeUnknown, "").ID()
-		job.Mu.Lock()
-		if job.ReorgMeta != nil {
-			delete(job.ReorgMeta.Warnings, id)
-			delete(job.ReorgMeta.WarningsCount, id)
-		}
-		job.Mu.Unlock()
-		return
-	}
-	warn := dbterror.ClassDDL.Synthesize(terror.CodeUnknown, fmt.Sprintf(
-		"failed to create affinity groups for %d recovered table(s) in job %d, including %s; run ALTER TABLE ... AFFINITY to create them again, and see the TiDB log for all tables and errors",
-		failedCount, job.ID, strings.Join(tableSample, ", ")))
-	job.Mu.Lock()
-	if job.ReorgMeta == nil {
-		job.ReorgMeta = &model.DDLReorgMeta{}
-	}
-	job.ReorgMeta.Warnings = map[errors.ErrorID]*terror.Error{warn.ID(): warn}
-	job.ReorgMeta.WarningsCount = map[errors.ErrorID]int64{warn.ID(): 1}
-	job.Mu.Unlock()
 }

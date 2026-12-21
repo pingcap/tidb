@@ -292,94 +292,6 @@ func TestDisableFold(t *testing.T) {
 	}
 }
 
-func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
-	if !kerneltype.IsNextGen() {
-		t.Skip("starter deploy mode is nextgen-only")
-	}
-	originalMode := deploymode.Get()
-	require.NoError(t, deploymode.Set(deploymode.Starter))
-	t.Cleanup(func() {
-		require.NoError(t, deploymode.Set(originalMode))
-	})
-
-	column := &expression.Column{
-		ID:       11,
-		UniqueID: 21,
-		RetType:  types.NewFieldType(mysql.TypeVarchar),
-	}
-	tests := []struct {
-		name           string
-		sql            string
-		expectedFields []expression.QueryField
-		errMsg         string
-	}{
-		{
-			name: "dedicated syntax with parser selectors",
-			sql:  "select fts_match_word('hello', col1 WITH PARSER STANDARD, col1 WITH PARSER NGRAM)",
-			expectedFields: []expression.QueryField{
-				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeStandardV1)},
-				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeNgramV1)},
-			},
-		},
-		{
-			name: "quoted legacy function name",
-			sql:  "select `fts_match_word`('hello', col1)",
-			expectedFields: []expression.QueryField{
-				{ColID: column.ID},
-			},
-		},
-		{
-			name:   "quoted function cannot supply the internal parser argument",
-			sql:    "select `fts_match_word`('hello', col1, 'STANDARD_V1')",
-			errMsg: "FTS_MATCH_WORD fields must be columns",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			ctx := mock.NewContext()
-			stmt, err := parser.New().ParseOneStmt(test.sql, "", "")
-			require.NoError(t, err)
-			call := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
-
-			builder, _ := NewPlanBuilder().Init(ctx, nil, hint.NewQBHintHandler(nil))
-			builder.rewriterCounter++
-			rewriter := builder.getExpressionRewriter(context.TODO(), nil)
-			rewriter.preserveMaskingDependencies = true
-			rewriter.schema = expression.NewSchema(column)
-			rewriter.names = types.NameSlice{&types.FieldName{ColName: ast.NewCIStr("col1")}}
-			rewritten, _, err := rewriteExprNode(rewriter, call, true)
-			builder.rewriterCounter--
-			if test.errMsg != "" {
-				require.ErrorContains(t, err, test.errMsg)
-				return
-			}
-			require.NoError(t, err)
-
-			info := expression.InterpretFullTextSearchExpr(rewritten)
-			require.NotNil(t, info)
-			require.Equal(t, test.expectedFields, info.Clause.Fields)
-			require.Len(t, info.Columns, len(test.expectedFields))
-			for _, rewrittenColumn := range info.Columns {
-				require.Same(t, column, rewrittenColumn)
-			}
-
-			// Masking rebuilds from the arguments recorded before type inference.
-			require.NotNil(t, builder.maskingSources)
-			replacement := column.Clone().(*expression.Column)
-			replacement.UniqueID++
-			failed, rebuilt, err := expression.ColumnSubstituteAllFromSource(ctx.GetExprCtx(), rewritten, rewriter.schema, []expression.Expression{replacement})
-			require.NoError(t, err)
-			require.False(t, failed)
-			rebuiltInfo := expression.InterpretFullTextSearchExpr(rebuilt)
-			require.NotNil(t, rebuiltInfo)
-			require.Equal(t, test.expectedFields, rebuiltInfo.Clause.Fields)
-			for _, field := range rebuiltInfo.Columns {
-				require.Same(t, replacement, field)
-			}
-		})
-	}
-}
-
 func TestDeepClone(t *testing.T) {
 	tp := types.NewFieldType(mysql.TypeLonglong)
 	expr := &expression.Column{RetType: tp}
@@ -1393,7 +1305,6 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
 		"oss://bucket?External-id=abc&role-arn=arn",
-		"tos://bucket?External-id=abc&role-arn=arn",
 		"oSS://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
@@ -1409,28 +1320,13 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external-id=aaa&external_id=aaa&access-key=ak&secret-access-key=sk",
 		"s3://bucket?access-key=ak&secret-access-key=sk",
 		"s3://bucket?access_key=ak&secret_access_key=sk",
-		"s3://bucket?provider=tos-sdk&role-arn=arn",
 		"oss://bucket?role-arn=arn",
 		"oss://bucket?role_arn=arn",
-		"tos://bucket?access-key=ak&secret-access-key=sk",
-		"tos://bucket?external-id=aaa&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
 		err = checkNextGenS3PathWithSem(u)
 		require.NoError(t, err)
-	}
-
-	for _, str := range []string{
-		"tos://bucket?role-arn=arn",
-		"tos://bucket?role_arn=arn",
-		"TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
-	} {
-		u, err := url.Parse(str)
-		require.NoError(t, err)
-		err = checkNextGenS3PathWithSem(u)
-		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
-		require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
 	}
 
 	for _, str := range []string{
@@ -1440,9 +1336,7 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?secret-access-key=sk",
 		"s3://bucket?profile=dev",
 		"oss://bucket",
-		"tos://bucket",
 		"oss://bucket?role-arn=",
-		"tos://bucket?role-arn=",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1460,7 +1354,6 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
 		"oss://bucket?External-id=abc&role-arn=arn",
-		"tos://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1468,19 +1361,11 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		require.NoError(t, checkNextGenS3PathWithSem(u))
 	}
 
-	u, err := url.Parse("tos://bucket?External-id=abc&role-arn=arn")
-	require.NoError(t, err)
-	require.NoError(t, checkStarterS3Path(u))
-	err = checkNextGenS3PathWithSem(u)
-	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
-	require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
-
 	for _, str := range []string{
 		"s3://bucket?access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=abc&external_id=&access-key=ak&secret-access-key=sk",
 		"oss://bucket?role-arn=arn",
-		"tos://bucket?role-arn=arn",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1488,7 +1373,7 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		require.ErrorContains(t, err, "external ID is required for Starter deployments")
 	}
 
-	u, err = url.Parse("s3://bucket?external-id=allowed")
+	u, err := url.Parse("s3://bucket?external-id=allowed")
 	require.NoError(t, err)
 	require.NoError(t, checkStarterS3Path(u))
 	err = checkNextGenS3PathWithSem(u)
@@ -1648,41 +1533,4 @@ func TestIndexLookUpReaderTryLookUpPushDown(t *testing.T) {
 	clonedForCache, ok = reader.CloneForPlanCache(ctx)
 	require.True(t, ok)
 	check(clonedForCache)
-}
-
-func TestStmtMayHaveSchemaReadOnlyTarget(t *testing.T) {
-	// A prepared statement skips the per-execution database read-only check
-	// only when this returns false, so it must hold for every statement that
-	// writes or locks, wherever the write or the lock is nested.
-	cases := []struct {
-		sql  string
-		want bool
-	}{
-		{"select a from t where a = ?", false},
-		{"select a from t where a in (select b from s) union select 1", false},
-		{"with c as (select a from t) select * from c join s on c.a = s.b", false},
-		{"select a from t for update", true},
-		{"select a from t lock in share mode", true},
-		{"select a from t where a in (select b from s for update)", true},
-		{"with c as (select a from t for update) select * from c", true},
-		{"insert into t values (?)", true},
-		{"insert into t select b from s", true},
-		{"replace into t values (?)", true},
-		{"update t set a = ? where a = ?", true},
-		{"delete from t where a = ?", true},
-		{"delete t from t join s on t.a = s.b", true},
-		{"explain analyze insert into t values (1)", true},
-		{"create table t1 (a int)", true},
-		{"alter table t add column b int", true},
-		{"truncate table t", true},
-		{"drop table t", true},
-		{"alter database d read only = 0", true},
-		{"load data infile 'x' into table t", true},
-	}
-	p := parser.New()
-	for _, tc := range cases {
-		stmt, err := p.ParseOneStmt(tc.sql, "", "")
-		require.NoError(t, err, tc.sql)
-		require.Equal(t, tc.want, stmtMayHaveSchemaReadOnlyTarget(stmt), tc.sql)
-	}
 }

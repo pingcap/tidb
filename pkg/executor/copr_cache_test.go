@@ -35,7 +35,7 @@ import (
 func TestIntegrationCopCache(t *testing.T) {
 	originConfig := config.GetGlobalConfig()
 	config.StoreGlobalConfig(config.NewConfig())
-	t.Cleanup(func() { config.StoreGlobalConfig(originConfig) })
+	defer config.StoreGlobalConfig(originConfig)
 
 	cli := &testkit.RegionProperityClient{}
 	hijackClient := func(c tikv.Client) tikv.Client {

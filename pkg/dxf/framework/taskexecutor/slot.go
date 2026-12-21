@@ -93,40 +93,26 @@ func (sm *slotManager) canAlloc(task *proto.TaskBase) (canAlloc bool, tasksNeedF
 
 // canAlloc is used to check whether the instance can run the task, it returns 2
 // values:
-//   - canAlloc: whether the instance can run the task.
-//   - tasksNeedFree: the lower-ranking tasks that must free their slots before
-//     running this task.
+// - canAlloc: whether the instance can run the task.
+// - tasksNeedFree: the tasks that need to be preempted before running this task.
 func (sm *slotManager) canAlloc0(task *proto.TaskBase) (canAlloc bool, tasksNeedFree []*proto.TaskBase) {
-	avail := int(sm.available.Load())
-	if avail >= task.RequiredSlots {
+	if int(sm.available.Load()) >= task.RequiredSlots {
 		return true, nil
 	}
 
-	collect := func(skipNonPreemptible bool) (bool, []*proto.TaskBase) {
-		usedSlots := 0
-		tasksNeedFree = tasksNeedFree[:0]
-		for _, slotInfo := range sm.executorTasks {
-			if slotInfo.Compare(task) < 0 {
-				break
-			}
-			if skipNonPreemptible && slotInfo.ExtraParams.NonPreemptible {
-				continue
-			}
-			tasksNeedFree = append(tasksNeedFree, slotInfo)
-			usedSlots += slotInfo.RequiredSlots
-			if avail+usedSlots >= task.RequiredSlots {
-				return true, tasksNeedFree
-			}
+	usedSlots := 0
+	for _, slotInfo := range sm.executorTasks {
+		if slotInfo.Compare(task) < 0 {
+			break
 		}
-		return false, nil
+		tasksNeedFree = append(tasksNeedFree, slotInfo)
+		usedSlots += slotInfo.RequiredSlots
+		if int(sm.available.Load())+usedSlots >= task.RequiredSlots {
+			return true, tasksNeedFree
+		}
 	}
 
-	// Prefer freeing only preemptible lower-ranking tasks so task does not wait
-	// unnecessarily when preemptible slots alone are sufficient.
-	if ok, tasks := collect(true); ok {
-		return true, tasks
-	}
-	return collect(false)
+	return false, nil
 }
 
 // exchange is used to exchange the slots of old task with the new one.

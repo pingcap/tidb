@@ -19,26 +19,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
 )
 
-func setupExplainAnalyzeRUCalculator(t *testing.T) {
-	t.Helper()
-	const engineFormula = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
-	calculator, err := executor.CompileFormula(engineFormula, engineFormula,
-		"("+engineFormula+") * 10", "tidbRU + tikvRU + tiflashRU")
-	require.NoError(t, err)
-	previous := executor.StatementRUFormulaCalculator
-	executor.StatementRUFormulaCalculator = calculator
-	t.Cleanup(func() { executor.StatementRUFormulaCalculator = previous })
-}
-
 func TestExplainAnalyzeRUFormat(t *testing.T) {
-	setupExplainAnalyzeRUCalculator(t)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -80,7 +67,6 @@ func TestExplainAnalyzeRUFormat(t *testing.T) {
 // TestExplainAnalyzeRUIncreasesWithScannedData verifies that, for the same SQL
 // shape, RU increases when the query scans more rows.
 func TestExplainAnalyzeRUIncreasesWithScannedData(t *testing.T) {
-	setupExplainAnalyzeRUCalculator(t)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -294,7 +280,6 @@ func TestExplainAnalyzeRUIncreasesWithScannedData(t *testing.T) {
 // the same amount of data, RU increases as the SQL become more complex and
 // performs more computation.
 func TestExplainAnalyzeRUIncreasesWithComputedData(t *testing.T) {
-	setupExplainAnalyzeRUCalculator(t)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -521,7 +506,6 @@ func TestExplainAnalyzeRUIncreasesWithComputedData(t *testing.T) {
 }
 
 func TestExplainAnalyzeRUFormatEndToEndMonotonicity(t *testing.T) {
-	setupExplainAnalyzeRUCalculator(t)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

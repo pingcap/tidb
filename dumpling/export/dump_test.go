@@ -73,48 +73,6 @@ func TestDumpExit(t *testing.T) {
 	require.ErrorIs(t, d.dumpDatabases(writerCtx, baseConn, taskChan), sqlmock.ErrCancelled)
 }
 
-func TestResolveAutoConsistencyFallback(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		_ = db.Close()
-	}()
-
-	tctx, cancel := tcontext.Background().WithLogger(appLogger).WithCancel()
-	defer cancel()
-
-	conf := DefaultConfig()
-	conf.ServerInfo.ServerType = version.ServerTypeMySQL
-	conf.Consistency = ConsistencyTypeAuto
-
-	d := &Dumper{
-		tctx:      tctx,
-		conf:      conf,
-		cancelCtx: cancel,
-		dbHandle:  db,
-	}
-
-	// resolveAutoConsistency will:
-	// 1. Get a connection from the pool.
-	// 2. Attempt FLUSH TABLES WITH READ LOCK (which we delay to trigger timeout).
-	// 3. Attempt UNLOCK TABLES (due to defer).
-	// 4. Close the connection (due to defer).
-
-	// We don't need to mock Conn() explicitly as sqlmock handles pool connections,
-	// but we must mock the SQL executed on it.
-	mock.ExpectExec("FLUSH TABLES WITH READ LOCK").
-		WillDelayFor(6 * time.Second).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("UNLOCK TABLES").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	err = resolveAutoConsistency(d)
-	require.NoError(t, err)
-
-	// Verify fallback happened to 'lock'
-	require.Equal(t, ConsistencyTypeLock, d.conf.Consistency)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
 func TestSQLWriterReadinessOrdering(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -179,7 +137,6 @@ func TestTiDBResolveKeyspaceMetaForGC(t *testing.T) {
 		keyspaceMeta  []string // [name,id]
 		queryErr      error
 		confPD        string
-		nextGen       bool
 		expectErr     string
 		expectKSPName string
 		expectKSPID   uint32
@@ -192,11 +149,10 @@ func TestTiDBResolveKeyspaceMetaForGC(t *testing.T) {
 			expectKSPID:   123,
 		},
 		{
-			name:          "premium_missing_pd_is_ok",
-			keyspaceMeta:  []string{"ks1", "123"},
-			confPD:        "",
-			expectKSPName: "ks1",
-			expectKSPID:   123,
+			name:         "premium_missing_pd",
+			keyspaceMeta: []string{"ks1", "123"},
+			confPD:       "",
+			expectErr:    "requires --pd",
 		},
 		{
 			name:         "classical_ok",
@@ -218,22 +174,6 @@ func TestTiDBResolveKeyspaceMetaForGC(t *testing.T) {
 			name:      "premium_no_keyspace_meta_table_is_error",
 			queryErr:  &mysql.MySQLError{Number: ErrNoSuchTable, Message: "Table 'information_schema.KEYSPACE_META' doesn't exist"},
 			confPD:    "pd1:2379",
-			expectErr: "KEYSPACE_META",
-		},
-		{
-			// A next-gen cluster always exposes KEYSPACE_META, so a lookup error
-			// must not silently fall back to the classical global-safepoint path.
-			name:      "nextgen_keyspace_meta_error_is_fatal",
-			queryErr:  &mysql.MySQLError{Number: 1142, Message: "SELECT command denied to user 'cloud' for table 'KEYSPACE_META'"},
-			confPD:    "",
-			nextGen:   true,
-			expectErr: "denied",
-		},
-		{
-			name:      "nextgen_no_keyspace_meta_table_is_error",
-			queryErr:  &mysql.MySQLError{Number: ErrNoSuchTable, Message: "Table 'information_schema.KEYSPACE_META' doesn't exist"},
-			confPD:    "",
-			nextGen:   true,
 			expectErr: "KEYSPACE_META",
 		},
 	}
@@ -263,7 +203,6 @@ func TestTiDBResolveKeyspaceMetaForGC(t *testing.T) {
 			d.conf.ServerInfo = version.ServerInfo{
 				ServerType:    version.ServerTypeTiDB,
 				ServerVersion: gcSafePointVersion,
-				NextGen:       tc.nextGen,
 			}
 			d.conf.PDAddr = tc.confPD
 			err = tidbResolveKeyspaceMetaForGC(d)
@@ -297,12 +236,6 @@ func TestResolveKeyspaceMetaGCAPIChoice(t *testing.T) {
 		expectID         uint32
 		useKeyspaceGC    bool
 		expectBarrierAPI bool
-		// expectNoPDClient means the cluster is premium but --pd is absent, so
-		// tidbSetPDClientForGC must disable GC pause instead of failing.
-		expectNoPDClient bool
-		// expectSetPDErr means tidbSetPDClientForGC must fail with an actionable
-		// error instead of silently disabling GC pause.
-		expectSetPDErr string
 	}{
 		{
 			name:             "premium_uses_keyspace_barrier_api",
@@ -330,24 +263,6 @@ func TestResolveKeyspaceMetaGCAPIChoice(t *testing.T) {
 			expectID:         0,
 			useKeyspaceGC:    false,
 			expectBarrierAPI: false,
-		},
-		{
-			name:             "premium_without_pd_disables_gc_pause",
-			keyspaceMeta:     []string{"ks1", "42"},
-			confPD:           "",
-			expectKeyspace:   "ks1",
-			expectID:         42,
-			expectNoPDClient: true,
-		},
-		{
-			// A non-empty but unusable --pd (a typo such as ",") must surface as
-			// an error, not be treated as "flag not provided".
-			name:           "premium_malformed_pd_is_error",
-			keyspaceMeta:   []string{"ks1", "42"},
-			confPD:         " , ",
-			expectKeyspace: "ks1",
-			expectID:       42,
-			expectSetPDErr: "invalid --pd",
 		},
 	}
 
@@ -384,26 +299,6 @@ func TestResolveKeyspaceMetaGCAPIChoice(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.expectKeyspace, d.tidbKeyspaceName)
 			require.Equal(t, tc.expectID, d.tidbKeyspaceID)
-
-			if tc.expectNoPDClient {
-				// Premium cluster without --pd: no error, and GC pause is
-				// disabled because no PD client is created.
-				require.NoError(t, tidbSetPDClientForGC(d))
-				require.Nil(t, d.tidbPDClientForGC)
-				require.False(t, d.tidbUseKeyspaceGC)
-				return
-			}
-
-			if tc.expectSetPDErr != "" {
-				// Premium cluster with a malformed --pd: fail with an actionable
-				// error and do not install a PD client.
-				err = tidbSetPDClientForGC(d)
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.expectSetPDErr)
-				require.Nil(t, d.tidbPDClientForGC)
-				require.False(t, d.tidbUseKeyspaceGC)
-				return
-			}
 
 			// Simulate the PD client being set already (we don't test actual
 			// PD connections here, just the dispatch decision).

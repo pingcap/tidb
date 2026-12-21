@@ -41,7 +41,7 @@ const coarseGrainedSplitKeysThreshold = 64
 
 // splitAndScatterRegionInBatches splits&scatter regions in batches.
 // Too many split&scatter requests may put a lot of pressure on TiKV and PD.
-func (local *Ingestor) splitAndScatterRegionInBatches(
+func (local *Backend) splitAndScatterRegionInBatches(
 	ctx context.Context,
 	splitKeys [][]byte,
 	batchCnt int,
@@ -78,7 +78,7 @@ func getCoarseGrainedSplitKeys(splitKeys [][]byte) [][]byte {
 	return coarseGrainedSplitKeys
 }
 
-func (local *Ingestor) splitAndScatterRegionInBatchesWithLimiter(
+func (local *Backend) splitAndScatterRegionInBatchesWithLimiter(
 	ctx context.Context,
 	splitKeys [][]byte,
 	batchCnt int,
@@ -102,7 +102,7 @@ func (local *Ingestor) splitAndScatterRegionInBatchesWithLimiter(
 	return nil
 }
 
-func (local *Ingestor) splitAndScatterRegionByRanges(
+func (local *Backend) splitAndScatterRegionByRanges(
 	ctx context.Context,
 	splitKeys [][]byte,
 ) (err error) {

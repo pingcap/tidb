@@ -25,7 +25,7 @@ SQL → DDL module:
 
 Job execution (owner worker):
 
-- Worker dispatch: `pkg/ddl/action_spec.go` (`model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`, invoked by `pkg/ddl/job_worker.go:runOneJobStep`)
+- Worker dispatch: `pkg/ddl/job_worker.go` (`case model.ActionAddTablePartition`, `...Drop...`, `...Truncate...`, `...Reorganize...`, `...Exchange...`)
 - Handlers live in: `pkg/ddl/partition.go`
 
 Schema diff helpers (used by schema sync/apply diff):
@@ -181,18 +181,13 @@ High-level flow:
 
 Partition DDL often needs PD side effects:
 
-- Placement bundle updates: `pkg/ddl/partition.go:alterTablePartitionBundles`, `pkg/ddl/partition.go:partitionBundlesForDroppedDefinitions`
+- Placement bundle updates: `pkg/ddl/partition.go:alterTablePartitionBundles`, `pkg/ddl/partition.go:droppedPartitionBundles`
 - Label rule updates: `pkg/ddl/partition.go:alterTableLabelRule` / `dropLabelRules`
 - TiFlash partition placement + replica status:
   - `infosync.ConfigureTiFlashPDForPartitions`
   - Replica check loop: `checkPartitionReplica`
 
-These should generally happen **before** the state that starts writing to the new
-partitions. Reorganize-family rollback records the new physical IDs for
-delete-range cleanup, which removes placement bundles and attempts to remove
-TiFlash rules. ADD PARTITION rollback does not currently enqueue those IDs, so
-its placement and TiFlash rules may remain even after its partition metadata and
-label rules are removed.
+These should generally happen **before** the state that starts writing to the new partitions, so a retry/rollback doesn’t leave partial placement state.
 
 ## Practical debugging anchors
 

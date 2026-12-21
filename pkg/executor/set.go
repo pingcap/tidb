@@ -419,12 +419,10 @@ func (e *SetExecutor) loadSnapshotInfoSchemaIfNeeded(name string, snapshotTS uin
 	if name != vardef.TiDBSnapshot && name != vardef.TiDBTxnReadTS {
 		return nil
 	}
-	return LoadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
+	return loadSnapshotInfoSchemaIfNeeded(e.Ctx(), snapshotTS)
 }
 
-// LoadSnapshotInfoSchemaIfNeeded loads the historical schema for snapshotTS.
-// A zero timestamp clears the session's snapshot schema.
-func LoadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
+func loadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) error {
 	vars := sctx.GetSessionVars()
 	if snapshotTS == 0 {
 		vars.SnapshotInfoschema = nil
@@ -434,7 +432,7 @@ func LoadSnapshotInfoSchemaIfNeeded(sctx sessionctx.Context, snapshotTS uint64) 
 		zap.Uint64("conn", vars.ConnectionID),
 		zap.Uint64("SnapshotTS", snapshotTS))
 	dom := domain.GetDomain(sctx)
-	snapInfo, err := dom.GetHistoricalInfoSchema(snapshotTS)
+	snapInfo, err := dom.GetSnapshotInfoSchema(snapshotTS)
 	if err != nil {
 		return err
 	}

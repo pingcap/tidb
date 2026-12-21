@@ -2,10 +2,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "metricsutil",
-    srcs = [
-        "common.go",
-        "db_labels.go",
-    ],
+    srcs = ["common.go"],
     importpath = "github.com/pingcap/tidb/pkg/util/metricsutil",
     visibility = ["//visibility:public"],
     deps = [
@@ -24,7 +21,6 @@ go_library(
         "//pkg/server/metrics",
         "//pkg/session/metrics",
         "//pkg/session/txninfo",
-        "//pkg/sessionctx/variable",
         "//pkg/sessiontxn/isolation/metrics",
         "//pkg/statistics/handle/cache/metrics",
         "//pkg/statistics/handle/metrics",
@@ -47,10 +43,7 @@ go_library(
 go_test(
     name = "metricsutil_test",
     timeout = "short",
-    srcs = [
-        "common_test.go",
-        "db_labels_test.go",
-    ],
+    srcs = ["common_test.go"],
     embed = [":metricsutil"],
     flaky = True,
     deps = [
@@ -59,10 +52,6 @@ go_test(
         "//pkg/config/deploymode",
         "//pkg/config/kerneltype",
         "//pkg/metrics/common",
-        "//pkg/sessionctx/stmtctx",
-        "//pkg/sessionctx/variable",
-        "//pkg/testkit",
-        "//pkg/util/dbterror/plannererrors",
         "@com_github_pingcap_kvproto//pkg/keyspacepb",
         "@com_github_pingcap_kvproto//pkg/pdpb",
         "@com_github_prometheus_client_golang//prometheus",

@@ -17,7 +17,6 @@ package snapclient
 import (
 	"cmp"
 	"context"
-	"testing"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/import_sstpb"
@@ -33,9 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
-	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/slices"
 )
 
@@ -43,29 +40,15 @@ var (
 	RestoreLabelKey   = restoreLabelKey
 	RestoreLabelValue = restoreLabelValue
 
-	GetSSTMetaFromFile             = getSSTMetaFromFile
-	GetKeyRangeByMode              = getKeyRangeByMode
-	GetFileRangeKey                = getFileRangeKey
-	GetSortedPhysicalTables        = getSortedPhysicalTables
-	GetMinUserTableID              = getMinUserTableID
-	NotifyUpdateAllUsersPrivilege  = notifyUpdateAllUsersPrivilege
-	GetSchemaVersionFromStatsMeta  = getSchemaVersionFromStatsMeta
-	UpdateStatsMetaSchema          = updateStatsMetaSchema
-	BuildSystemTableReplaceColumns = buildSystemTableReplaceColumns
+	GetSSTMetaFromFile            = getSSTMetaFromFile
+	GetKeyRangeByMode             = getKeyRangeByMode
+	GetFileRangeKey               = getFileRangeKey
+	GetSortedPhysicalTables       = getSortedPhysicalTables
+	GetMinUserTableID             = getMinUserTableID
+	NotifyUpdateAllUsersPrivilege = notifyUpdateAllUsersPrivilege
+	GetSchemaVersionFromStatsMeta = getSchemaVersionFromStatsMeta
+	UpdateStatsMetaSchema         = updateStatsMetaSchema
 )
-
-func TestMVSystemTablesAreUnrecoverable(t *testing.T) {
-	for _, tableName := range []string{
-		"tidb_mview_refresh_info",
-		"tidb_mview_fast_refresh_source_info",
-		"tidb_mlog_purge_info",
-		"tidb_mview_refresh_hist",
-		"tidb_mview_refresh_alert",
-		"tidb_mlog_purge_hist",
-	} {
-		require.True(t, isUnrecoverableTable(mysql.SystemDB, tableName), tableName)
-	}
-}
 
 // MockClient create a fake Client used to test.
 func MockClient(dbs map[string]*metautil.Database) *SnapClient {
@@ -74,10 +57,6 @@ func MockClient(dbs map[string]*metautil.Database) *SnapClient {
 
 func (rc *SnapClient) SetDomain(dom *domain.Domain) {
 	rc.dom = dom
-}
-
-func (rc *SnapClient) SetDatabases(dbs map[string]*metautil.Database) {
-	rc.databases = dbs
 }
 
 // Mock the call of setSpeedLimit function
@@ -141,9 +120,8 @@ func (rc *SnapClient) RegisterUpdateMetaAndLoadStats(
 	s storeapi.Storage,
 	updateCh glue.Progress,
 	statsConcurrency uint,
-	writer statsWriter,
 ) {
-	rc.registerUpdateMetaAndLoadStats(builder, s, updateCh, statsConcurrency, writer)
+	rc.registerUpdateMetaAndLoadStats(builder, s, updateCh, statsConcurrency)
 }
 
 func (rc *SnapClient) ReplaceTables(

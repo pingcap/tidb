@@ -43,7 +43,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/mock"
-	"github.com/pingcap/tidb/pkg/util/set"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,17 +150,14 @@ func TestMaskingPolicy(t *testing.T) {
 	err = m.CreateMaskingPolicy(policy)
 	require.Error(t, err)
 	require.True(t, meta.ErrMaskingPolicyExists.Equal(err))
-	require.EqualError(t, err, "[meta:8268]masking policy id : 1 already exists")
+	require.ErrorContains(t, err, "masking policy already exists")
+	require.ErrorContains(t, err, "masking policy id : 1 already exists")
 
 	_, err = m.GetMaskingPolicy(2)
 	require.Error(t, err)
 	require.True(t, meta.ErrMaskingPolicyNotExists.Equal(err))
-	require.EqualError(t, err, "[meta:8269]masking policy id : 2 doesn't exist")
-
-	err = m.UpdateMaskingPolicy(&model.MaskingPolicyInfo{ID: 2})
-	require.Error(t, err)
-	require.True(t, meta.ErrMaskingPolicyNotExists.Equal(err))
-	require.EqualError(t, err, "[meta:8269]masking policy id : 2 doesn't exist")
+	require.ErrorContains(t, err, "masking policy doesn't exist")
+	require.ErrorContains(t, err, "masking policy id : 2 doesn't exist")
 
 	val, err := m.GetMaskingPolicy(1)
 	require.NoError(t, err)
@@ -240,46 +236,6 @@ func TestResourceGroup(t *testing.T) {
 	m.DropResourceGroup(groupID)
 	_, err = m.GetResourceGroup(groupID)
 	require.Error(t, err)
-}
-
-type cancelingMetaSnapshot struct {
-	kv.Snapshot
-	cancel        context.CancelFunc
-	cancelOnBatch bool
-}
-
-func (*cancelingMetaSnapshot) SetOption(int, any) {}
-
-func (s *cancelingMetaSnapshot) cancelRead(ctx context.Context) error {
-	// Cancel only after the storage read starts, past GetTables' entry check.
-	s.cancel()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return errors.New("metadata read did not observe cancellation")
-}
-
-func (s *cancelingMetaSnapshot) Get(ctx context.Context, _ kv.Key, _ ...kv.GetOption) (kv.ValueEntry, error) {
-	if s.cancelOnBatch {
-		return kv.ValueEntry{Value: []byte("{}")}, nil
-	}
-	return kv.ValueEntry{}, s.cancelRead(ctx)
-}
-
-func (s *cancelingMetaSnapshot) BatchGet(ctx context.Context, _ []kv.Key, _ ...kv.BatchGetOption) (map[string]kv.ValueEntry, error) {
-	return nil, s.cancelRead(ctx)
-}
-
-func TestGetTablesCancellation(t *testing.T) {
-	for _, phase := range []string{"database", "tables"} {
-		t.Run(phase, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			m := meta.NewReader(&cancelingMetaSnapshot{cancel: cancel, cancelOnBatch: phase == "tables"})
-			_, err := m.GetTables(ctx, 1, []int64{2})
-			require.ErrorIs(t, err, context.Canceled)
-		})
-	}
 }
 
 func TestMeta(t *testing.T) {
@@ -411,19 +367,6 @@ func TestMeta(t *testing.T) {
 	}
 	err = m.CreateTableOrView(1, tbInfo2)
 	require.NoError(t, err)
-
-	batchTables, err := m.GetTables(context.Background(), dbInfo.ID, []int64{2, 999, 1, 2})
-	require.NoError(t, err)
-	require.Equal(t, []*model.TableInfo{tbInfo2, nil, tbInfo, tbInfo2}, batchTables)
-	batchTables, err = m.GetTables(context.Background(), dbInfo.ID, nil)
-	require.NoError(t, err)
-	require.Empty(t, batchTables)
-	_, err = m.GetTables(context.Background(), 999, []int64{1})
-	require.True(t, meta.ErrDBNotExists.Equal(err))
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = m.GetTables(canceled, dbInfo.ID, []int64{1})
-	require.ErrorIs(t, err, context.Canceled)
 
 	tblName := &model.TableNameInfo{ID: tbInfo.ID, Name: tbInfo.Name}
 	tblName2 := &model.TableNameInfo{ID: tbInfo2.ID, Name: tbInfo2.Name}
@@ -1137,140 +1080,6 @@ func TestTableNameExtract(t *testing.T) {
 	nameLMatch = nameLRegex.FindStringSubmatch(string(b))
 	require.Len(t, nameLMatch, 2)
 	require.Equal(t, `"\"啊"`, meta.Unescape(nameLMatch[1]))
-}
-
-type historyScanTxn struct {
-	kv.Transaction
-	lowerBound kv.Key
-	readKeys   []kv.Key
-}
-
-func (t *historyScanTxn) IterReverse(start, lowerBound kv.Key) (kv.Iterator, error) {
-	t.lowerBound = append(kv.Key(nil), lowerBound...)
-	iter, err := t.Transaction.IterReverse(start, lowerBound)
-	if err != nil {
-		return nil, err
-	}
-	scan := &historyScanIterator{Iterator: iter, txn: t}
-	scan.recordKey()
-	return scan, nil
-}
-
-type historyScanIterator struct {
-	kv.Iterator
-	txn *historyScanTxn
-}
-
-func (i *historyScanIterator) Next() error {
-	if err := i.Iterator.Next(); err != nil {
-		return err
-	}
-	i.recordKey()
-	return nil
-}
-
-func (i *historyScanIterator) recordKey() {
-	if i.Iterator.Valid() {
-		i.txn.readKeys = append(i.txn.readKeys, append(kv.Key(nil), i.Iterator.Key()...))
-	}
-}
-
-func TestHistoryDDLJobIteratorLowerBound(t *testing.T) {
-	store, err := mockstore.NewMockStore()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	txn, err := store.Begin()
-	require.NoError(t, err)
-	m := meta.NewMutator(txn)
-	for id := int64(10); id <= 40; id += 10 {
-		tableName := "target"
-		if id == 30 {
-			tableName = "other"
-		}
-		require.NoError(t, m.AddHistoryDDLJob(&model.Job{ID: id, SchemaName: "db", TableName: tableName}, true))
-	}
-	require.NoError(t, txn.Commit(context.Background()))
-	for _, ca := range []struct {
-		name      string
-		minJobID  int64
-		tableName string
-		jobIDs    []int64
-		readIDs   []int64
-	}{
-		{"inclusive", 20, "target", []int64{40, 20}, []int64{40, 30, 20}},
-		{"missing boundary ID", 21, "target", []int64{40}, []int64{40, 30}},
-		{"zero matches", 20, "missing", nil, []int64{40, 30, 20}},
-		{"above newest", 41, "target", nil, nil},
-		{"below oldest", 1, "target", []int64{40, 20, 10}, []int64{40, 30, 20, 10}},
-		{"unbounded", 0, "target", []int64{40, 20, 10}, nil},
-	} {
-		t.Run(ca.name, func(t *testing.T) {
-			txn, err := store.Begin()
-			require.NoError(t, err)
-			defer func() { require.NoError(t, txn.Rollback()) }()
-			scanTxn := &historyScanTxn{Transaction: txn}
-			m := meta.NewMutator(scanTxn)
-			iter, err := m.GetLastHistoryDDLJobsIteratorWithFilter(
-				set.NewStringSet("db"), set.NewStringSet(ca.tableName), ca.minJobID)
-			require.NoError(t, err)
-			var jobIDs []int64
-			for {
-				jobs, err := iter.GetLastJobs(1, nil)
-				require.NoError(t, err)
-				if len(jobs) == 0 {
-					break
-				}
-				jobIDs = append(jobIDs, jobs[0].ID)
-			}
-			require.Equal(t, ca.jobIDs, jobIDs)
-			jobs, err := iter.GetLastJobs(1, nil)
-			require.NoError(t, err)
-			require.Empty(t, jobs)
-			var lowerBound kv.Key
-			if ca.minJobID > 0 {
-				lowerBound = meta.DDLJobHistoryKey(m, ca.minJobID)
-				var readKeys []kv.Key
-				for _, id := range ca.readIDs {
-					readKeys = append(readKeys, meta.DDLJobHistoryKey(m, id))
-				}
-				// Record raw KV positions before name filtering or job decoding,
-				// including the initial position and repeated EOF reads.
-				require.Equal(t, readKeys, scanTxn.readKeys)
-			}
-			require.Equal(t, lowerBound, scanTxn.lowerBound)
-		})
-	}
-}
-
-func TestIsJobMatch(t *testing.T) {
-	job := &model.Job{SchemaName: "db1", TableName: "t1"}
-	data, err := job.Encode(true)
-	require.NoError(t, err)
-
-	testCases := []struct {
-		name        string
-		schemaNames []string
-		tableNames  []string
-		wantMatch   bool
-	}{
-		{"no filters", nil, nil, true},
-		{"schema matches", []string{"db1"}, nil, true},
-		{"schema differs", []string{"db2"}, nil, false},
-		{"table matches", nil, []string{"t1"}, true},
-		{"table differs", nil, []string{"t2"}, false},
-		{"both match", []string{"db1"}, []string{"t1"}, true},
-		{"same table in another schema", []string{"db2"}, []string{"t1"}, false},
-		{"same schema with another table", []string{"db1"}, []string{"t2"}, false},
-		{"both differ", []string{"db2"}, []string{"t2"}, false},
-		{"multiple schemas and tables", []string{"db2", "db1"}, []string{"t2", "t1"}, true},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			match, err := meta.IsJobMatch(data, set.NewStringSet(tc.schemaNames...), set.NewStringSet(tc.tableNames...))
-			require.NoError(t, err)
-			require.Equal(t, tc.wantMatch, match)
-		})
-	}
 }
 
 func TestNameExtractFromJob(t *testing.T) {

@@ -117,7 +117,7 @@ const (
 	ActionModifyEngineAttribute                 ActionType = 74
 	ActionAlterTableMode                        ActionType = 75
 	ActionRefreshMeta                           ActionType = 76
-	ActionModifySchemaReadOnly                  ActionType = 77
+	ActionModifySchemaReadOnly                  ActionType = 77 // reserve for database read-only feature
 	ActionAlterTableAffinity                    ActionType = 78
 	ActionAlterTableSoftDeleteInfo              ActionType = 79 // reserve for soft-delete feature
 	ActionModifySchemaSoftDeleteAndActiveActive ActionType = 80 // reserve for soft-delete and active-active feature
@@ -125,16 +125,6 @@ const (
 	ActionAlterMaskingPolicy                    ActionType = 82
 	ActionDropMaskingPolicy                     ActionType = 83
 	ActionAlterTableSetRegionSplitPolicy        ActionType = 84
-	ActionCreateMaterializedViewLog             ActionType = 85
-	ActionCreateMaterializedView                ActionType = 86
-	ActionDropMaterializedViewLog               ActionType = 87
-	ActionDropMaterializedView                  ActionType = 88
-	ActionAlterMaterializedViewRefresh          ActionType = 89
-	ActionAlterMaterializedViewLogPurge         ActionType = 90
-	ActionAlterMaterializedViewAttributes       ActionType = 91
-	ActionMViewRefreshOutOfPlaceCutover         ActionType = 92
-	ActionCreateMaterializedViewShadow          ActionType = 93
-	ActionDropMaterializedViewShadow            ActionType = 94
 	// ActionAlterTableAffinityPolicy sets the balance policy of the affinity
 	// groups of a table in PD. It does not change the table metadata.
 	ActionAlterTableAffinityPolicy ActionType = 95
@@ -225,16 +215,6 @@ var ActionMap = map[ActionType]string{
 	ActionAlterMaskingPolicy:                    "alter masking policy",
 	ActionDropMaskingPolicy:                     "drop masking policy",
 	ActionAlterTableSetRegionSplitPolicy:        "alter table set region split policy",
-	ActionCreateMaterializedViewLog:             "create materialized view log",
-	ActionCreateMaterializedView:                "create materialized view",
-	ActionDropMaterializedViewLog:               "drop materialized view log",
-	ActionDropMaterializedView:                  "drop materialized view",
-	ActionAlterMaterializedViewRefresh:          "alter materialized view refresh",
-	ActionAlterMaterializedViewLogPurge:         "alter materialized view log purge",
-	ActionAlterMaterializedViewAttributes:       "alter materialized view attributes",
-	ActionMViewRefreshOutOfPlaceCutover:         "refresh materialized view complete out-of-place cutover",
-	ActionCreateMaterializedViewShadow:          "create materialized view shadow table",
-	ActionDropMaterializedViewShadow:            "drop materialized view shadow table",
 	ActionAlterTableAffinityPolicy:              "alter table affinity policy",
 	ActionRecalculateStorageClassInterval:       "recalculate storage class interval",
 
@@ -252,12 +232,10 @@ func (action ActionType) String() string {
 }
 
 // ModifyColumnType is used to indicate what type of modify column job it is.
-type ModifyColumnType byte
-
 // Note: to maintain compatibility, value 6(mysql.TypeNull) should not be used here which may be used by older version of TiDB.
 // https://github.com/pingcap/tidb/blob/cf587d3793d7d147132d90eb1850981d3ec41780/pkg/ddl/modify_column.go#L998-L1004
 const (
-	ModifyTypeNone ModifyColumnType = iota
+	ModifyTypeNone byte = iota
 	// modify column that guarantees no reorganization or check is needed.
 	ModifyTypeNoReorg
 
@@ -275,7 +253,7 @@ const (
 )
 
 // ModifyTypeToString converts ModifyColumnType to string.
-func ModifyTypeToString(tp ModifyColumnType) string {
+func ModifyTypeToString(tp byte) string {
 	switch tp {
 	case ModifyTypeNone:
 		return "none"
@@ -315,8 +293,6 @@ const (
 	StateReplicaOnly
 	// StateGlobalTxnOnly means we can only use global txn for operator on this schema element
 	StateGlobalTxnOnly
-	// StatePendingReadOnly means this database is pending to be read-only.
-	StatePendingReadOnly
 	/*
 	 *  Please add the new state at the end to keep the values consistent across versions.
 	 */
@@ -339,8 +315,6 @@ func (s SchemaState) String() string {
 		return "replica only"
 	case StateGlobalTxnOnly:
 		return "global txn only"
-	case StatePendingReadOnly:
-		return "pending read only"
 	default:
 		return "none"
 	}
@@ -485,10 +459,6 @@ type Job struct {
 	// Only happens when tidb_enable_fast_create_table = on
 	// this field is useless since 8.3
 	LocalMode bool `json:"local_mode"`
-	// CheckSchemaReadOnly requires the owner to recheck writable schemas before
-	// the first step. The submitter's explicit replica-writer bypass clears it.
-	// A multi-schema parent consumes it before creating any sub-job proxies.
-	CheckSchemaReadOnly bool `json:"check_schema_read_only,omitempty"`
 
 	// SQLMode for executing DDL query.
 	SQLMode mysql.SQLMode `json:"sql_mode"`
@@ -886,19 +856,14 @@ func (job *Job) GetSystemVars(name string) (string, bool) {
 
 // MayNeedReorg indicates that this job may need to reorganize the data.
 func (job *Job) MayNeedReorg() bool {
-	switch actionTraits[job.Type].reorg {
-	case reorgAlways:
+	switch job.Type {
+	case ActionAddIndex, ActionAddPrimaryKey, ActionReorganizePartition,
+		ActionRemovePartitioning, ActionAlterTablePartitioning:
 		return true
-	case reorgByJobFlag:
+	case ActionModifyColumn:
 		return job.NeedReorg
-	case reorgSubJobs:
-		if job.MultiSchemaInfo == nil {
-			return false
-		}
+	case ActionMultiSchemaChange:
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
-			if sub == nil {
-				continue
-			}
 			proxyJob := Job{Type: sub.Type, NeedReorg: sub.NeedReorg}
 			if proxyJob.MayNeedReorg() {
 				return true
@@ -913,8 +878,48 @@ func (job *Job) MayNeedReorg() bool {
 // IsRollbackable checks whether the job can be rollback.
 // TODO(lance6716): should make sure it's the same as convertJob2RollbackJob
 func (job *Job) IsRollbackable() bool {
-	if fn := actionTraits[job.Type].isRollbackable; fn != nil {
-		return fn(job)
+	switch job.Type {
+	case ActionDropIndex, ActionDropPrimaryKey:
+		// We can't cancel if index current state is in StateDeleteOnly or StateDeleteReorganization or StateWriteOnly, otherwise there will be an inconsistent issue between record and index.
+		// In WriteOnly state, we can rollback for normal index but can't rollback for expression index(need to drop hidden column). Since we can't
+		// know the type of index here, we consider all indices except primary index as non-rollbackable.
+		// TODO: distinguish normal index and expression index so that we can rollback `DropIndex` for normal index in WriteOnly state.
+		// TODO: make DropPrimaryKey rollbackable in WriteOnly, it need to deal with some tests.
+		if job.SchemaState == StateDeleteOnly ||
+			job.SchemaState == StateDeleteReorganization ||
+			job.SchemaState == StateWriteOnly {
+			return false
+		}
+	case ActionModifyColumn:
+		if job.SchemaState == StatePublic {
+			return false
+		}
+	case ActionAddTablePartition:
+		return job.SchemaState == StateNone || job.SchemaState == StateReplicaOnly
+	case ActionDropColumn, ActionDropSchema, ActionDropTable, ActionDropSequence,
+		ActionDropForeignKey, ActionDropTablePartition:
+		return job.SchemaState == StatePublic
+	case ActionTruncateTablePartition:
+		return job.SchemaState == StatePublic || job.SchemaState == StateWriteOnly
+	case ActionRebaseAutoID, ActionShardRowID,
+		ActionTruncateTable, ActionAddForeignKey, ActionRenameTable, ActionRenameTables,
+		ActionModifyTableCharsetAndCollate,
+		ActionModifySchemaCharsetAndCollate, ActionRepairTable,
+		ActionModifyTableAutoIDCache, ActionModifySchemaDefaultPlacement, ActionDropCheckConstraint:
+		return job.SchemaState == StateNone
+	case ActionMultiSchemaChange:
+		return job.MultiSchemaInfo.Revertible
+	case ActionFlashbackCluster:
+		if job.SchemaState == StateWriteReorganization ||
+			job.SchemaState == StateWriteOnly {
+			return false
+		}
+	case ActionReorganizePartition, ActionRemovePartitioning, ActionAlterTablePartitioning:
+		if job.SchemaState == StatePublic {
+			// We will double write until this state, here we will do DeleteOnly on indexes,
+			// so no-longer rollbackable.
+			return false
+		}
 	}
 	return true
 }
@@ -999,23 +1004,22 @@ func (job *Job) ClearDecodedArgs() {
 // SubJob is a representation of one DDL schema change. A Job may contain zero
 // (when multi-schema change is not applicable) or more SubJobs.
 type SubJob struct {
-	Type                ActionType `json:"type"`
-	JobArgs             JobArgs    `json:"-"`
-	args                []any
-	RawArgs             json.RawMessage       `json:"raw_args"`
-	SchemaState         SchemaState           `json:"schema_state"`
-	SnapshotVer         uint64                `json:"snapshot_ver"`
-	RealStartTS         uint64                `json:"real_start_ts"`
-	Revertible          bool                  `json:"revertible"`
-	State               JobState              `json:"state"`
-	RowCount            int64                 `json:"row_count"`
-	Warning             *terror.Error         `json:"warning"`
-	NeedReorg           bool                  `json:"-"`
-	SchemaVer           int64                 `json:"schema_version"`
-	ReorgTp             ReorgType             `json:"reorg_tp"`
-	ReorgStage          ReorgStage            `json:"reorg_stage"`
-	AnalyzeState        int8                  `json:"analyze_state"`
-	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"involving_schema_info,omitempty"`
+	Type         ActionType `json:"type"`
+	JobArgs      JobArgs    `json:"-"`
+	args         []any
+	RawArgs      json.RawMessage `json:"raw_args"`
+	SchemaState  SchemaState     `json:"schema_state"`
+	SnapshotVer  uint64          `json:"snapshot_ver"`
+	RealStartTS  uint64          `json:"real_start_ts"`
+	Revertible   bool            `json:"revertible"`
+	State        JobState        `json:"state"`
+	RowCount     int64           `json:"row_count"`
+	Warning      *terror.Error   `json:"warning"`
+	NeedReorg    bool            `json:"-"`
+	SchemaVer    int64           `json:"schema_version"`
+	ReorgTp      ReorgType       `json:"reorg_tp"`
+	ReorgStage   ReorgStage      `json:"reorg_stage"`
+	AnalyzeState int8            `json:"analyze_state"`
 }
 
 // IsNormal returns true if the sub-job is normally running.
@@ -1046,41 +1050,40 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 		reorgMeta.AnalyzeState = sub.AnalyzeState
 	}
 	return Job{
-		Version:             parentJob.Version,
-		ID:                  parentJob.ID,
-		Type:                sub.Type,
-		SchemaID:            parentJob.SchemaID,
-		TableID:             parentJob.TableID,
-		SchemaName:          parentJob.SchemaName,
-		State:               sub.State,
-		Warning:             sub.Warning,
-		Error:               nil,
-		ErrorCount:          0,
-		RowCount:            sub.RowCount,
-		Mu:                  sync.Mutex{},
-		NeedReorg:           sub.NeedReorg,
-		args:                sub.args,
-		RawArgs:             sub.RawArgs,
-		SchemaState:         sub.SchemaState,
-		SnapshotVer:         sub.SnapshotVer,
-		RealStartTS:         sub.RealStartTS,
-		StartTS:             parentJob.StartTS,
-		DependencyID:        parentJob.DependencyID,
-		Query:               parentJob.Query,
-		BinlogInfo:          parentJob.BinlogInfo,
-		ReorgMeta:           reorgMeta,
-		MultiSchemaInfo:     &MultiSchemaInfo{Revertible: sub.Revertible, Seq: int32(seq)},
-		Priority:            parentJob.Priority,
-		SeqNum:              parentJob.SeqNum,
-		Charset:             parentJob.Charset,
-		Collate:             parentJob.Collate,
-		AdminOperator:       parentJob.AdminOperator,
-		ResumeReason:        parentJob.ResumeReason,
-		RU:                  parentJob.RU,
-		TraceInfo:           parentJob.TraceInfo,
-		SQLMode:             parentJob.SQLMode,
-		SessionVars:         parentJob.SessionVars,
-		InvolvingSchemaInfo: sub.InvolvingSchemaInfo,
+		Version:         parentJob.Version,
+		ID:              parentJob.ID,
+		Type:            sub.Type,
+		SchemaID:        parentJob.SchemaID,
+		TableID:         parentJob.TableID,
+		SchemaName:      parentJob.SchemaName,
+		State:           sub.State,
+		Warning:         sub.Warning,
+		Error:           nil,
+		ErrorCount:      0,
+		RowCount:        sub.RowCount,
+		Mu:              sync.Mutex{},
+		NeedReorg:       sub.NeedReorg,
+		args:            sub.args,
+		RawArgs:         sub.RawArgs,
+		SchemaState:     sub.SchemaState,
+		SnapshotVer:     sub.SnapshotVer,
+		RealStartTS:     sub.RealStartTS,
+		StartTS:         parentJob.StartTS,
+		DependencyID:    parentJob.DependencyID,
+		Query:           parentJob.Query,
+		BinlogInfo:      parentJob.BinlogInfo,
+		ReorgMeta:       reorgMeta,
+		MultiSchemaInfo: &MultiSchemaInfo{Revertible: sub.Revertible, Seq: int32(seq)},
+		Priority:        parentJob.Priority,
+		SeqNum:          parentJob.SeqNum,
+		Charset:         parentJob.Charset,
+		Collate:         parentJob.Collate,
+		AdminOperator:   parentJob.AdminOperator,
+		ResumeReason:    parentJob.ResumeReason,
+		RU:              parentJob.RU,
+		TraceInfo:       parentJob.TraceInfo,
+		SQLMode:         parentJob.SQLMode,
+		SessionVars:     parentJob.SessionVars,
 	}
 }
 
@@ -1095,7 +1098,6 @@ func (sub *SubJob) FromProxyJob(proxyJob *Job, ver int64) {
 	sub.Warning = proxyJob.Warning
 	sub.RowCount = proxyJob.RowCount
 	sub.SchemaVer = ver
-	sub.InvolvingSchemaInfo = proxyJob.InvolvingSchemaInfo
 	if proxyJob.ReorgMeta != nil {
 		sub.ReorgTp = proxyJob.ReorgMeta.ReorgTp
 		sub.ReorgStage = proxyJob.ReorgMeta.Stage
@@ -1141,8 +1143,6 @@ type MultiSchemaInfo struct {
 
 	RelativeColumns []ast.CIStr `json:"-"`
 	PositionColumns []ast.CIStr `json:"-"`
-
-	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"-"`
 }
 
 // AddForeignKeyInfo contains foreign key information.
@@ -1426,20 +1426,6 @@ type TimeZoneLocation struct {
 	// indexIngestBaseWorker might access the location concurrently
 	location *time.Location
 	mu       sync.RWMutex
-}
-
-// Clone returns a copy of the time zone location without copying its mutex.
-func (tz *TimeZoneLocation) Clone() TimeZoneLocation {
-	if tz == nil {
-		return TimeZoneLocation{}
-	}
-	tz.mu.RLock()
-	defer tz.mu.RUnlock()
-	return TimeZoneLocation{
-		Name:     tz.Name,
-		Offset:   tz.Offset,
-		location: tz.location,
-	}
 }
 
 // GetLocation gets the timezone location.

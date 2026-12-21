@@ -16,7 +16,6 @@ package core
 
 import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
-	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 )
 
 // preparePossibleProperties traverses the plan tree by a post-order method,
@@ -24,15 +23,6 @@ import (
 func preparePossibleProperties(lp base.LogicalPlan) *base.PossiblePropertiesInfo {
 	childrenProperties := make([]*base.PossiblePropertiesInfo, 0, len(lp.Children()))
 	for _, child := range lp.Children() {
-		if ds, ok := child.(*logicalop.DataSource); ok {
-			// Only these consumers can use a narrower ordinary index reader.
-			// Pass-through and positional consumers keep the full child schema.
-			switch lp.(type) {
-			case *logicalop.LogicalProjection, *logicalop.LogicalAggregation, *logicalop.LogicalJoin,
-				*logicalop.LogicalTopN, *logicalop.LogicalLimit:
-				ds.PartialIndexParentSchema = lp.Schema()
-			}
-		}
 		childProps := preparePossibleProperties(child)
 		if childProps == nil {
 			childProps = &base.PossiblePropertiesInfo{}

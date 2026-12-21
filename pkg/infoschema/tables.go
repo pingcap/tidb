@@ -219,12 +219,6 @@ const (
 	TableTiDBCheckConstraints = "TIDB_CHECK_CONSTRAINTS"
 	// TableKeywords is the list of keywords.
 	TableKeywords = "KEYWORDS"
-	// TableTiDBMViews is a table to show the metadata of materialized views in the current instance.
-	TableTiDBMViews = "TIDB_MVIEWS"
-	// TableTiDBMLogs is a table to show the metadata of materialized view logs in the current instance.
-	TableTiDBMLogs = "TIDB_MLOGS"
-	// TableTiDBTableMViewDependencies is a table to show dependencies between base tables, mlog and materialized views.
-	TableTiDBTableMViewDependencies = "TIDB_TABLE_MVIEW_DEPENDENCIES"
 	// TableTiDBIndexUsage is a table to show the usage stats of indexes in the current instance.
 	TableTiDBIndexUsage = "TIDB_INDEX_USAGE"
 	// TableTiDBPlanCache is the plan cache table.
@@ -364,9 +358,6 @@ var tableIDMap = map[string]int64{
 	TableKeyspaceMeta:                    autoid.InformationSchemaDBID + 100,
 	TableSchemataExtensions:              autoid.InformationSchemaDBID + 101,
 	TableStorageClassTransitions:         autoid.InformationSchemaDBID + 102,
-	TableTiDBMViews:                      autoid.InformationSchemaDBID + 103,
-	TableTiDBMLogs:                       autoid.InformationSchemaDBID + 104,
-	TableTiDBTableMViewDependencies:      autoid.InformationSchemaDBID + 105,
 }
 
 // columnInfo represents the basic column information of all kinds of INFORMATION_SCHEMA tables
@@ -760,47 +751,6 @@ var tableViewsCols = []columnInfo{
 	{name: "SECURITY_TYPE", tp: mysql.TypeVarchar, size: 7, flag: mysql.NotNullFlag},
 	{name: "CHARACTER_SET_CLIENT", tp: mysql.TypeVarchar, size: 32, flag: mysql.NotNullFlag},
 	{name: "COLLATION_CONNECTION", tp: mysql.TypeVarchar, size: 32, flag: mysql.NotNullFlag},
-}
-
-var tableTiDBMViewsCols = []columnInfo{
-	{name: "TABLE_CATALOG", tp: mysql.TypeVarchar, size: 512, flag: mysql.NotNullFlag},
-	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MVIEW_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "MVIEW_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MVIEW_SQL_CONTENT", tp: mysql.TypeLongBlob, size: types.UnspecifiedLength, flag: mysql.NotNullFlag},
-	{name: "MVIEW_COMMENT", tp: mysql.TypeVarchar, size: 2048},
-	{name: "MVIEW_MODIFY_TIME", tp: mysql.TypeDatetime, flag: mysql.NotNullFlag},
-	{name: "REFRESH_METHOD", tp: mysql.TypeVarchar, size: 32},
-	{name: "REFRESH_START", tp: mysql.TypeVarchar, size: 128},
-	{name: "REFRESH_NEXT", tp: mysql.TypeVarchar, size: 128},
-}
-
-var tableTiDBMLogsCols = []columnInfo{
-	{name: "TABLE_CATALOG", tp: mysql.TypeVarchar, size: 512, flag: mysql.NotNullFlag},
-	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MLOG_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "MLOG_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MLOG_COLUMNS", tp: mysql.TypeLongBlob, size: types.UnspecifiedLength, flag: mysql.NotNullFlag},
-	{name: "BASE_TABLE_CATALOG", tp: mysql.TypeVarchar, size: 512, flag: mysql.NotNullFlag},
-	{name: "BASE_TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "BASE_TABLE_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "BASE_TABLE_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "PURGE_METHOD", tp: mysql.TypeVarchar, size: 32},
-	{name: "PURGE_START", tp: mysql.TypeVarchar, size: 128},
-	{name: "PURGE_NEXT", tp: mysql.TypeVarchar, size: 128},
-}
-
-var tableTiDBTableMViewDependenciesCols = []columnInfo{
-	{name: "TABLE_CATALOG", tp: mysql.TypeVarchar, size: 512, flag: mysql.NotNullFlag},
-	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "TABLE_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MLOG_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "MLOG_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MVIEW_CATALOG", tp: mysql.TypeVarchar, size: 512, flag: mysql.NotNullFlag},
-	{name: "MVIEW_SCHEMA", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
-	{name: "MVIEW_ID", tp: mysql.TypeLonglong, size: 21, flag: mysql.NotNullFlag},
-	{name: "MVIEW_NAME", tp: mysql.TypeVarchar, size: 64, flag: mysql.NotNullFlag},
 }
 
 var tableRoutinesCols = []columnInfo{
@@ -1973,12 +1923,6 @@ var tableKeyspaceMetaCols = []columnInfo{
 	{name: "CONFIG", tp: mysql.TypeJSON, size: types.UnspecifiedLength},
 }
 
-var tableSchemataExtensions = []columnInfo{
-	{name: "CATALOG_NAME", tp: mysql.TypeVarchar, size: 64},
-	{name: "SCHEMA_NAME", tp: mysql.TypeVarchar, size: 64},
-	{name: "OPTIONS", tp: mysql.TypeVarchar, size: 256},
-}
-
 // GetShardingInfo returns a nil or description string for the sharding information of given TableInfo.
 // The returned description string may be:
 //   - "NOT_SHARDED": for tables that SHARD_ROW_ID_BITS is not specified.
@@ -2016,8 +1960,6 @@ const (
 	UniqueKeyType = "UNIQUE"
 	// ForeignKeyType is the string constant of Foreign Key.
 	ForeignKeyType = "FOREIGN KEY"
-	// CheckType is the string constant of CHECK.
-	CheckType = "CHECK"
 )
 
 const (
@@ -2137,11 +2079,6 @@ func GetTiDBServerInfo(ctx sessionctx.Context) ([]ServerInfo, error) {
 	}
 	var servers = make([]ServerInfo, 0, len(tidbNodes))
 	for _, node := range tidbNodes {
-		// Skip processes that register server info but cannot receive TiDB RPC,
-		// such as standalone BR. Their address is not a cluster endpoint.
-		if node.IsDisableRPC() {
-			continue
-		}
 		servers = append(servers, ServerInfo{
 			ServerType:     "tidb",
 			Address:        net.JoinHostPort(node.IP, strconv.Itoa(int(node.Port))),
@@ -2637,14 +2574,10 @@ var tableNameToColumns = map[string][]columnInfo{
 	TableRunawayWatches:                     tableRunawayWatchListCols,
 	TableCheckConstraints:                   tableCheckConstraintsCols,
 	TableTiDBCheckConstraints:               tableTiDBCheckConstraintsCols,
-	TableTiDBMViews:                         tableTiDBMViewsCols,
-	TableTiDBMLogs:                          tableTiDBMLogsCols,
-	TableTiDBTableMViewDependencies:         tableTiDBTableMViewDependenciesCols,
 	TableKeywords:                           tableKeywords,
 	TableTiDBIndexUsage:                     tableTiDBIndexUsage,
 	TableTiDBPlanCache:                      tablePlanCache,
 	TableKeyspaceMeta:                       tableKeyspaceMetaCols,
-	TableSchemataExtensions:                 tableSchemataExtensions,
 }
 
 func createInfoSchemaTable(_ autoid.Allocators, _ func() (pools.Resource, error), meta *model.TableInfo) (table.Table, error) {

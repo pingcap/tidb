@@ -62,7 +62,9 @@ var HealthyBucketConfigs = []HealthyBucketConfig{
 
 // statistics metrics vars
 var (
-	StatsHealthyGauges []prometheus.Gauge
+	StatsHealthyGauges                []prometheus.Gauge
+	DumpHistoricalStatsSuccessCounter prometheus.Counter
+	DumpHistoricalStatsFailedCounter  prometheus.Counter
 )
 
 func init() {
@@ -78,4 +80,7 @@ func InitMetricsVars() {
 	for idx, cfg := range HealthyBucketConfigs {
 		StatsHealthyGauges[idx] = metrics.StatsHealthyGauge.WithLabelValues(cfg.Label)
 	}
+
+	DumpHistoricalStatsSuccessCounter = metrics.HistoricalStatsCounter.WithLabelValues("dump", "success")
+	DumpHistoricalStatsFailedCounter = metrics.HistoricalStatsCounter.WithLabelValues("dump", "fail")
 }

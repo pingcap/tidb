@@ -723,7 +723,7 @@ func mdbkvEntry(logicalKeyPrefix string, ts uint64) *logclient.KvEntryWithTS {
 // encodeAutoIDMetaKV constructs an encoded KV entry for an auto-increment ID
 // meta key (field "IID:<tableID>") inside a DB hash (key "DB:<dbID>"). The
 // resulting key is a properly encoded txn meta key that IsMetaAutoIDKey
-// recognises as an auto-ID field.
+// recognises as an auto-ID field, exercising the dedup path.
 func encodeAutoIDMetaKV(dbID, tableID int64, ts uint64, emptyV bool) []byte {
 	key := utils.EncodeTxnMetaKey(meta.DBkey(dbID), meta.AutoIncrementIDKey(tableID), ts)
 	v := "mdb value"
@@ -733,7 +733,7 @@ func encodeAutoIDMetaKV(dbID, tableID int64, ts uint64, emptyV bool) []byte {
 	return stream.EncodeKVEntry(key, []byte(v))
 }
 
-// autoIDkvEntry returns an expected default CF entry for an auto-ID key.
+// autoIDkvEntry returns the expected KvEntryWithTS for a deduped auto-ID entry.
 func autoIDkvEntry(dbID, tableID int64, ts uint64) *logclient.KvEntryWithTS {
 	key := utils.EncodeTxnMetaKey(meta.DBkey(dbID), meta.AutoIncrementIDKey(tableID), ts)
 	return &logclient.KvEntryWithTS{
@@ -769,8 +769,9 @@ func buildTestBuffer(cf string, entries ...[]byte) ([]byte, *backuppb.DataFileIn
 	}
 }
 
-// Even a counter value stored outside write CF must be available by its start TS.
-func TestReadFilteredEntries_DefaultCounterVersions(t *testing.T) {
+// TestReadFilteredEntries_DedupMDBKeys verifies that multiple MVCC versions of the same
+// auto-ID meta key are deduplicated, keeping only the highest-TS version.
+func TestReadFilteredEntries_DedupMDBKeys(t *testing.T) {
 	ctx := context.Background()
 	data, file := buildTestBuffer(consts.DefaultCF,
 		// Three MVCC versions of the same auto-ID meta key DB:1/IID:5.
@@ -780,10 +781,10 @@ func TestReadFilteredEntries_DefaultCounterVersions(t *testing.T) {
 	)
 	fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
 
-	// filterTS=55 splits the versions between this batch and the next.
+	// filterTS=55: winner ts=60 lands in filteredOutKvEntries.
 	kvEntries, filteredOutKvEntries, err := fm.ReadFilteredEntriesFromFiles(ctx, file, 55)
 	require.NoError(t, err)
-	require.Equal(t, []*logclient.KvEntryWithTS{autoIDkvEntry(1, 5, 40), autoIDkvEntry(1, 5, 50)}, kvEntries)
+	require.Empty(t, kvEntries)
 	require.Equal(t, []*logclient.KvEntryWithTS{
 		autoIDkvEntry(1, 5, 60),
 	}, filteredOutKvEntries)
@@ -826,17 +827,19 @@ func TestReadFilteredEntries_MixedDDLJobHistoryAndMDBKeys(t *testing.T) {
 		encodeddljobkv(200, 40),
 		encodeAutoIDMetaKV(2, 1, 42, false),
 		encodeddljobkv(201, 60),
-		encodeAutoIDMetaKV(2, 1, 55, false),
+		encodeAutoIDMetaKV(2, 1, 55, false), // higher TS wins dedup
 	)
 	fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
 
 	// filterTS=50: ts<50 → kvEntries, ts>=50 → filteredOutKvEntries.
 	kvEntries, filteredOutKvEntries, err := fm.ReadFilteredEntriesFromFiles(ctx, file, 50)
 	require.NoError(t, err)
+	// DDL job 200 (ts=40 < 50) lands in kvEntries during iteration.
 	require.Equal(t, []*logclient.KvEntryWithTS{
 		ddljobkvEntry(200, 40),
-		autoIDkvEntry(2, 1, 42),
 	}, kvEntries)
+	// DDL job 201 (ts=60 >= 50) is appended to filteredOutKvEntries during iteration;
+	// auto-ID winner (ts=55 >= 50) is appended after iteration ends.
 	require.Equal(t, []*logclient.KvEntryWithTS{
 		ddljobkvEntry(201, 60),
 		autoIDkvEntry(2, 1, 55),
@@ -848,13 +851,9 @@ func TestReadFilteredEntries_MixedDDLJobHistoryAndMDBKeys(t *testing.T) {
 // would have gone to the other slice.
 func TestReadFilteredEntries_DedupFilterTSSplit(t *testing.T) {
 	ctx := context.Background()
-	value := mvcc.EncodeWriteCFValue(stream.WriteTypePut, 400036290571534337, []byte("42"))
-	key := func(ts uint64) []byte {
-		return utils.EncodeTxnMetaKey(meta.DBkey(3), meta.AutoIncrementIDKey(7), ts)
-	}
-	data, file := buildTestBuffer(consts.WriteCF,
-		stream.EncodeKVEntry(key(40), value),
-		stream.EncodeKVEntry(key(60), value),
+	data, file := buildTestBuffer(consts.DefaultCF,
+		encodeAutoIDMetaKV(3, 7, 40, false), // loses dedup; would land in kvEntries
+		encodeAutoIDMetaKV(3, 7, 60, false), // wins dedup; lands in filteredOutKvEntries
 	)
 	fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
 
@@ -863,7 +862,7 @@ func TestReadFilteredEntries_DedupFilterTSSplit(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, kvEntries)
 	require.Equal(t, []*logclient.KvEntryWithTS{
-		{E: kv.Entry{Key: key(60), Value: value}, Ts: 60},
+		autoIDkvEntry(3, 7, 60),
 	}, filteredOutKvEntries)
 }
 
@@ -895,12 +894,13 @@ func TestReadFilteredEntries_CopySemantics(t *testing.T) {
 }
 
 // TestReadFilteredEntries_DedupEmptyValueSkipped verifies that an entry whose value is
-// empty is discarded without losing a lower-TS non-empty value.
+// empty is discarded before reaching the dedup map, allowing a lower-TS version
+// with a non-empty value to survive as the dedup winner.
 func TestReadFilteredEntries_DedupEmptyValueSkipped(t *testing.T) {
 	ctx := context.Background()
 	data, file := buildTestBuffer(consts.DefaultCF,
 		encodeAutoIDMetaKV(4, 9, 60, true),  // highest TS but empty value → discarded
-		encodeAutoIDMetaKV(4, 9, 40, false), // lower TS, non-empty
+		encodeAutoIDMetaKV(4, 9, 40, false), // lower TS, non-empty → dedup winner
 	)
 	fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
 
@@ -961,18 +961,6 @@ func TestReadFilteredEntries_WriteCFSkipsLockAndRollback(t *testing.T) {
 		require.Equal(t, putValue, kvEntries[0].E.Value)
 	})
 
-	t.Run("PreservePutBeforeRoutedDelete", func(t *testing.T) {
-		data, file := buildTestBuffer(consts.WriteCF,
-			encodeAutoIDWithValue(1, 5, 40, putValue),
-			encodeAutoIDWithValue(1, 5, 60, deleteValue),
-		)
-		fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
-		entries, _, err := fm.ReadFilteredEntriesFromFiles(ctx, file, 100)
-		require.NoError(t, err)
-		require.Len(t, entries, 2) // routing can skip the Delete during replay
-		require.ElementsMatch(t, [][]byte{putValue, deleteValue}, [][]byte{entries[0].E.Value, entries[1].E.Value})
-	})
-
 	t.Run("LockDoesNotEvictPut", func(t *testing.T) {
 		data, file := buildTestBuffer(consts.WriteCF,
 			encodeAutoIDWithValue(1, 5, 40, putValue),
@@ -1029,6 +1017,7 @@ func TestReadFilteredEntries_WriteCFSkipsLockAndRollback(t *testing.T) {
 
 	t.Run("DefaultCFIgnoresWriteTypeFiltering", func(t *testing.T) {
 		// In DefaultCF, values are not WriteCF-encoded — all entries pass through.
+		// Use a real auto-ID key so dedup applies and highest TS wins.
 		data, file := buildTestBuffer(consts.DefaultCF,
 			encodeAutoIDMetaKV(1, 5, 40, false),
 			encodeAutoIDMetaKV(1, 5, 60, false),
@@ -1036,7 +1025,9 @@ func TestReadFilteredEntries_WriteCFSkipsLockAndRollback(t *testing.T) {
 		fm := logclient.TEST_NewLogFileManager(35, 75, 25, &logclient.FakeStreamMetadataHelper{Data: data})
 		kvEntries, _, err := fm.ReadFilteredEntriesFromFiles(ctx, file, 100)
 		require.NoError(t, err)
-		require.Equal(t, []*logclient.KvEntryWithTS{autoIDkvEntry(1, 5, 40), autoIDkvEntry(1, 5, 60)}, kvEntries)
+		// Dedup: highest TS wins regardless of value content.
+		require.Len(t, kvEntries, 1)
+		require.Equal(t, uint64(60), kvEntries[0].Ts)
 	})
 }
 

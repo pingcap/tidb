@@ -93,14 +93,6 @@ const (
 	// TiDBAutoAnalyzeRatio will run if (table modify count)/(table row count) is greater than this value.
 	TiDBAutoAnalyzeRatio = "tidb_auto_analyze_ratio"
 
-	// TiDBMLogAutoAnalyzeRatio controls automatic analysis of materialized view logs.
-	TiDBMLogAutoAnalyzeRatio = "tidb_mlog_auto_analyze_ratio"
-
-	// TiDBAnalyzeSampledNDVThreshold is the row count above which ANALYZE
-	// estimates the NDV of a table or partition from sampled rows. Zero turns
-	// sampled NDV off.
-	TiDBAnalyzeSampledNDVThreshold = "tidb_analyze_sampled_ndv_threshold"
-
 	// TiDBAutoAnalyzeStartTime will run if current time is within start time and end time.
 	TiDBAutoAnalyzeStartTime = "tidb_auto_analyze_start_time"
 	TiDBAutoAnalyzeEndTime   = "tidb_auto_analyze_end_time"
@@ -150,42 +142,10 @@ const (
 	// TiDBDMLMaxExecutionTime is the maximum execution time for transactional DML statements and COMMIT, in milliseconds.
 	TiDBDMLMaxExecutionTime = "tidb_dml_max_execution_time"
 
-	// TiDBMLogPurgeBatchSize is used to split PURGE MATERIALIZED VIEW LOG into multiple delete batches.
-	TiDBMLogPurgeBatchSize = "tidb_mlog_purge_batch_size"
-	// TiDBMLogPurgeMinRate controls the minimum target delete rate for adaptive MLog purge throttling.
-	TiDBMLogPurgeMinRate = "tidb_mlog_purge_min_rate"
-	// TiDBMLogPurgeRateBudgetRatio controls the fraction of the scheduling window that purge may spend deleting.
-	TiDBMLogPurgeRateBudgetRatio = "tidb_mlog_purge_rate_budget_ratio"
-	// TiDBMLogPurgeDeleteTiFlashThreads controls TiFlash threads used by MLog purge DELETE statements.
-	TiDBMLogPurgeDeleteTiFlashThreads = "tidb_mlog_purge_delete_tiflash_threads"
-	// TiDBMLogLogSlowPurge controls whether MLog purge statements are recorded in the slow query log.
-	TiDBMLogLogSlowPurge = "tidb_mlog_log_slow_purge"
-
 	// The following session variables controls the memory quota during query execution.
 
 	// TiDBMemQuotaQuery controls the memory quota of a query.
 	TiDBMemQuotaQuery = "tidb_mem_quota_query" // Bytes.
-	// TiDBMViewTaskMax controls MV background task concurrency; 0 uses GOMAXPROCS.
-	TiDBMViewTaskMax = "tidb_mview_task_max"
-	// TiDBMViewTaskRefreshRatio controls the refresh share of MV task concurrency.
-	TiDBMViewTaskRefreshRatio = "tidb_mview_task_refresh_ratio"
-	// TiDBMViewTaskThresholdCPU controls the CPU usage threshold for task backpressure.
-	TiDBMViewTaskThresholdCPU = "tidb_mview_task_threshold_cpu"
-	// TiDBMViewTaskThresholdMemory controls the memory usage threshold for task backpressure.
-	TiDBMViewTaskThresholdMemory = "tidb_mview_task_threshold_memory"
-	// TiDBMViewRefreshHistTime controls refresh history retention in hours.
-	TiDBMViewRefreshHistTime = "tidb_mview_refresh_hist_time"
-	// TiDBMLogPurgeHistTime controls purge history retention in hours.
-	TiDBMLogPurgeHistTime = "tidb_mlog_purge_hist_time"
-
-	// TiDBMViewMaintainMemQuota controls the memory quota used by MV maintenance sessions.
-	TiDBMViewMaintainMemQuota = "tidb_mview_maintain_mem_quota"
-	// TiDBMViewMaintainIsolationReadEngines controls the isolation read engines used by MV maintenance sessions.
-	TiDBMViewMaintainIsolationReadEngines = "tidb_mview_maintain_isolation_read_engines"
-	// TiDBMViewMaintainImportThreads controls the thread count for MV initial build IMPORT INTO.
-	TiDBMViewMaintainImportThreads = "tidb_mview_maintain_import_threads"
-	// TiDBMViewMaintainImportDiskQuota controls the disk quota for MV initial build IMPORT INTO.
-	TiDBMViewMaintainImportDiskQuota = "tidb_mview_maintain_import_disk_quota"
 	// TiDBMemQuotaApplyCache controls the memory quota of a query.
 	TiDBMemQuotaApplyCache = "tidb_mem_quota_apply_cache"
 
@@ -382,9 +342,6 @@ const (
 	// TiDBOptPreferRangeScan is used to enable/disable the optimizer to always prefer range scan over table scan, ignoring their costs.
 	TiDBOptPreferRangeScan = "tidb_opt_prefer_range_scan"
 
-	// TiDBOptEnableSkipScan controls whether the optimizer can use skip index scan.
-	TiDBOptEnableSkipScan = "tidb_opt_enable_skip_scan"
-
 	// TiDBOptEnableNoDecorrelateInSelect is used to control whether to enable the NO_DECORRELATE hint for subqueries in the select list.
 	TiDBOptEnableNoDecorrelateInSelect = "tidb_opt_enable_no_decorrelate_in_select"
 
@@ -512,9 +469,6 @@ const (
 	// to fetch inner rows and join the matched (outer, inner) row pairs.
 	// tidb_index_lookup_join_concurrency is deprecated, use tidb_executor_concurrency instead.
 	TiDBIndexLookupJoinConcurrency = "tidb_index_lookup_join_concurrency"
-
-	// TiDBEnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
-	TiDBEnableAdaptiveLimitScan = "tidb_enable_adaptive_limit_scan"
 
 	// TiDBIndexSerialScanConcurrency is used for controlling the concurrency of index scan operation
 	// when we need to keep the data output order the same as the order of index data.
@@ -728,9 +682,6 @@ const (
 
 	// TiDBEnableVectorizedExpression is used to control whether to enable the vectorized expression evaluation.
 	TiDBEnableVectorizedExpression = "tidb_enable_vectorized_expression"
-
-	// TiDBEnableTiKVShortCircuitExpression controls whether to enable short-circuit expression evaluation in TiKV.
-	TiDBEnableTiKVShortCircuitExpression = "tidb_enable_tikv_short_circuit_expression"
 
 	// TiDBOptJoinReorderThreshold defines the threshold less than which
 	// we'll choose a rather time-consuming algorithm to calculate the join order.
@@ -1092,10 +1043,6 @@ const (
 	// ranges would exceed the limit, it chooses less accurate ranges such as full range. 0 indicates that there is no memory
 	// limit for ranges.
 	TiDBOptRangeMaxSize = "tidb_opt_range_max_size"
-	// TiDBOptRangeMaxCount is the range-count threshold above which skyline pruning stops preferring an access path
-	// solely for having more equality/IN predicates, and full-key unique index lookups may consider shorter prefix-scan
-	// alternatives. It does not limit range construction. 0 disables the threshold.
-	TiDBOptRangeMaxCount = "tidb_opt_range_max_count"
 
 	// TiDBOptAdvancedJoinHint indicates whether the join method hint is compatible with join order hint.
 	TiDBOptAdvancedJoinHint = "tidb_opt_advanced_join_hint"
@@ -1106,8 +1053,7 @@ const (
 	// TiDBMergePartitionStatsConcurrency is deprecated. It is kept for backward compatibility
 	// but no longer affects behavior. Global stats always use the combined merge algorithm.
 	TiDBMergePartitionStatsConcurrency = "tidb_merge_partition_stats_concurrency"
-	// TiDBEnableAsyncMergeGlobalStats is deprecated. It is kept for backward compatibility
-	// but no longer affects behavior. Global stats are always merged asynchronously.
+	// TiDBEnableAsyncMergeGlobalStats indicates whether to enable async merge global stats
 	TiDBEnableAsyncMergeGlobalStats = "tidb_enable_async_merge_global_stats"
 	// TiDBOptPrefixIndexSingleScan indicates whether to do some optimizations to avoid double scan for prefix index.
 	// When set to true, `col is (not) null`(`col` is index prefix column) is regarded as index filter rather than table filter.
@@ -1196,9 +1142,6 @@ const (
 	// TiDBEnableFullOuterJoin indicates whether to enable FULL OUTER JOIN.
 	TiDBEnableFullOuterJoin = "tidb_enable_full_outer_join"
 
-	// TiDBMViewEnable indicates whether to enable materialized view DDL.
-	TiDBMViewEnable = "tidb_mview_enable"
-
 	// TiDBHashJoinVersion indicates whether to use hash join implementation v2.
 	TiDBHashJoinVersion = "tidb_hash_join_version"
 
@@ -1258,7 +1201,7 @@ const (
 	TiDBGCMaxWaitTime = "tidb_gc_max_wait_time"
 	// TiDBEnableEnhancedSecurity restricts SUPER users from certain operations.
 	TiDBEnableEnhancedSecurity = "tidb_enable_enhanced_security"
-	// TiDBEnableHistoricalStats keeps compatibility for the removed historical statistics feature.
+	// TiDBEnableHistoricalStats enables the historical statistics feature (default off)
 	TiDBEnableHistoricalStats = "tidb_enable_historical_stats"
 	// TiDBPersistAnalyzeOptions persists analyze options for later analyze and auto-analyze
 	TiDBPersistAnalyzeOptions = "tidb_persist_analyze_options"
@@ -1400,9 +1343,9 @@ const (
 	PasswordReuseHistory = "password_history"
 	// PasswordReuseTime limit how long passwords can be reused.
 	PasswordReuseTime = "password_reuse_interval"
-	// TiDBHistoricalStatsDuration keeps compatibility for the removed historical statistics feature.
+	// TiDBHistoricalStatsDuration indicates the duration to remain tidb historical stats
 	TiDBHistoricalStatsDuration = "tidb_historical_stats_duration"
-	// TiDBEnableHistoricalStatsForCapture keeps compatibility for the removed historical statistics feature.
+	// TiDBEnableHistoricalStatsForCapture indicates whether use historical stats in plan replayer capture
 	TiDBEnableHistoricalStatsForCapture = "tidb_enable_historical_stats_for_capture"
 	// TiDBEnableResourceControl indicates whether resource control feature is enabled
 	TiDBEnableResourceControl = "tidb_enable_resource_control"
@@ -1561,8 +1504,6 @@ const (
 	DefHostname                         = "localhost"
 	DefIndexLookupConcurrency           = ConcurrencyUnset
 	DefIndexLookupJoinConcurrency       = ConcurrencyUnset
-	DefTiDBEnableAdaptiveLimitScan      = false
-	DefTiDBAnalyzeSampledNDVThreshold   = 0
 	DefIndexSerialScanConcurrency       = 1
 	DefIndexJoinBatchSize               = 25000
 	DefIndexLookupSize                  = 20000
@@ -1572,7 +1513,6 @@ const (
 	DefTiDBAnalyzeStoreBatchSize        = 4
 	DefBuildStatsConcurrency            = 2
 	DefBuildSamplingStatsConcurrency    = 2
-	DefMLogAutoAnalyzeRatio             = 10.0
 	DefAutoAnalyzeRatio                 = 0.5
 	DefAutoAnalyzeStartTime             = "00:00 +0000"
 	DefAutoAnalyzeEndTime               = "23:59 +0000"
@@ -1628,7 +1568,6 @@ const (
 	DefOptForceInlineCTE                = false
 	DefOptInSubqToJoinAndAgg            = true
 	DefOptPreferRangeScan               = true
-	DefOptEnableSkipScan                = false
 	DefOptEnableNoDecorrelateInSelect   = false
 	DefOptEnableAlternativeLogicalPlans = false
 	DefOptEnableSemiJoinRewrite         = false
@@ -1711,7 +1650,6 @@ const (
 	DefTiDBEnableStrictNotNullCheck         = true
 	DefEnableStrictDoubleTypeCheck          = true
 	DefEnableVectorizedExpression           = true
-	DefTiDBEnableTiKVShortCircuitExpression = false
 	DefTiDBOptJoinReorderThreshold          = 0
 	DefTiDBOptEnableAdvancedJoinReorder     = true
 	DefTiDBOptJoinReorderThroughProj        = false
@@ -1741,7 +1679,7 @@ const (
 	DefTiDBEnableCollectExecutionInfo       = true
 	DefTiDBAllowAutoRandExplicitInsert      = false
 	DefTiDBEnableClusteredIndex             = ClusteredIndexDefModeOn
-	DefTiDBRedactLog                        = On
+	DefTiDBRedactLog                        = Off
 	DefTiDBRestrictedReadOnly               = false
 	DefTiDBSuperReadOnly                    = false
 	DefTiDBColumnarStorageEnabled           = true // missing rows keep historical SET TIFLASH REPLICA behavior
@@ -1808,20 +1746,6 @@ const (
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
 	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
-	DefTiDBMViewTaskMax                               = 0
-	DefTiDBMViewTaskRefreshRatio                      = 0.6
-	DefTiDBMViewTaskThresholdCPU                      = 0.8
-	DefTiDBMViewTaskThresholdMemory                   = 0.8
-	DefTiDBMViewRefreshHistTime                       = 168
-	DefTiDBMLogPurgeHistTime                          = 168
-	DefTiDBMViewMaintainMemQuota                      = int64(2 * size.GB)
-	DefTiDBMLogPurgeBatchSize                         = 10000
-	DefTiDBMLogPurgeMinRate                           = 2000
-	DefTiDBMLogPurgeRateBudgetRatio                   = 0.5
-	DefTiDBMLogPurgeDeleteTiFlashThreads              = 0
-	DefTiDBMLogLogSlowPurge                           = false
-	DefTiDBMViewMaintainImportThreads                 = 0
-	DefTiDBMViewMaintainImportDiskQuota               = ""
 	DefTiDBStatsCacheMemQuota                         = 0
 	MaxTiDBStatsCacheMemQuota                         = 1024 * 1024 * 1024 * 1024 // 1TB
 	DefTiDBQueryLogMaxLen                             = 4096
@@ -1876,30 +1800,29 @@ const (
 	MinTiDBInstancePlanCacheMemSize                   = 100 * size.MB
 	DefTiDBInstancePlanCacheReservedPercentage        = 0.1
 	// MaxDDLReorgBatchSize is exported for testing.
-	MaxDDLReorgBatchSize               int32  = 10240
-	MinDDLReorgBatchSize               int32  = 32
-	MinExpensiveQueryTimeThreshold     uint64 = 10 // 10s
-	MinExpensiveTxnTimeThreshold       uint64 = 60 // 60s
-	DefTiDBAutoBuildStatsConcurrency          = DefBuildStatsConcurrency
-	DefTiDBSysProcScanConcurrency             = DefAnalyzeDistSQLScanConcurrency
-	DefTiDBRcWriteCheckTs                     = false
-	DefTiDBForeignKeyChecks                   = true
-	DefTiDBForeignKeyCheckInSharedLock        = false
-	DefTiDBOptAdvancedJoinHint                = true
-	DefTiDBAnalyzePartitionConcurrency        = 2
-	DefTiDBOptRangeMaxSize                    = 64 * int64(size.MB) // 64 MB
-	// DefTiDBOptRangeMaxCount is the default range-count threshold for equality/IN access path selection.
-	DefTiDBOptRangeMaxCount             int64 = 1000
-	DefTiDBCostModelVer                       = 2
-	DefTiDBServerMemoryLimitSessMinSize       = 128 << 20
-	DefTiDBServerMemoryLimitGCTrigger         = 0.7
-	DefTiDBEnableGOGCTuner                    = true
+	MaxDDLReorgBatchSize                int32  = 10240
+	MinDDLReorgBatchSize                int32  = 32
+	MinExpensiveQueryTimeThreshold      uint64 = 10 // 10s
+	MinExpensiveTxnTimeThreshold        uint64 = 60 // 60s
+	DefTiDBAutoBuildStatsConcurrency           = DefBuildStatsConcurrency
+	DefTiDBSysProcScanConcurrency              = DefAnalyzeDistSQLScanConcurrency
+	DefTiDBRcWriteCheckTs                      = false
+	DefTiDBForeignKeyChecks                    = true
+	DefTiDBForeignKeyCheckInSharedLock         = false
+	DefTiDBOptAdvancedJoinHint                 = true
+	DefTiDBAnalyzePartitionConcurrency         = 2
+	DefTiDBOptRangeMaxSize                     = 64 * int64(size.MB) // 64 MB
+	DefTiDBCostModelVer                        = 2
+	DefTiDBServerMemoryLimitSessMinSize        = 128 << 20
+	DefTiDBServerMemoryLimitGCTrigger          = 0.7
+	DefTiDBEnableGOGCTuner                     = true
 	// DefTiDBGOGCTunerThreshold is to limit TiDBGOGCTunerThreshold.
 	DefTiDBGOGCTunerThreshold                 float64 = 0.6
 	DefTiDBGOGCMaxValue                               = 500
 	DefTiDBGOGCMinValue                               = 100
 	DefTiDBOptPrefixIndexSingleScan                   = true
 	DefTiDBOptPartialOrderedIndexForTopN              = "DISABLE"
+	DefTiDBEnableAsyncMergeGlobalStats                = true
 	DefTiDBExternalTS                                 = 0
 	DefTiDBEnableExternalTSRead                       = false
 	DefTiDBEnableReusechunk                           = true
@@ -1914,8 +1837,6 @@ const (
 	DefTiDBTTLDeleteBatchSize                         = 100
 	DefTiDBTTLDeleteBatchMaxSize                      = 10240
 	DefTiDBTTLDeleteBatchMinSize                      = 1
-	DefTiDBMLogPurgeBatchMaxSize                      = 1000000
-	DefTiDBMLogPurgeBatchMinSize                      = 1
 	DefTiDBTTLDeleteRateLimit                         = 0
 	DefTiDBTTLRunningTasks                            = -1
 	DefPasswordReuseHistory                           = 0
@@ -1923,6 +1844,7 @@ const (
 	DefMaxUserConnections                             = 0
 	DefTiDBStoreBatchSize                             = 4
 	DefTiDBHistoricalStatsDuration                    = 7 * 24 * time.Hour
+	DefTiDBEnableHistoricalStatsForCapture            = false
 	DefTiDBTTLJobScheduleWindowStartTime              = "00:00 +0000"
 	DefTiDBTTLJobScheduleWindowEndTime                = "23:59 +0000"
 	DefTiDBTTLScanWorkerCount                         = 4
@@ -1965,7 +1887,6 @@ const (
 	DefTiDBSkipMissingPartitionStats                  = true
 	DefTiDBOptEnableHashJoin                          = true
 	DefTiDBEnableFullOuterJoin                        = false
-	DefTiDBMViewEnable                                = false
 	DefTiDBHashJoinVersion                            = joinversion.HashJoinVersionOptimized
 	DefTiDBOptIndexJoinBuild                          = true
 	DefTiDBOptObjective                               = OptObjectiveModerate
@@ -1991,7 +1912,7 @@ const (
 	DefTiDBEnableBindingUsage                         = true
 	DefTiDBAdvancerCheckPointLagLimit                 = 48 * time.Hour
 	DefTiDBMemArbitratorSoftLimitText                 = memory.ArbitratorSoftLimitModDisableName
-	DefTiDBMemArbitratorModeText                      = memory.DefaultGlobalMemArbitratorModeName
+	DefTiDBMemArbitratorModeText                      = memory.ArbitratorModeDisableName
 	DefTiDBMemArbitratorQueryReservedText             = "0"
 	DefTiDBMemArbitratorWaitAverse                    = "0"
 	DefTiDBIndexLookUpPushDownPolicy                  = IndexLookUpPushDownPolicyHintOnly
@@ -2027,8 +1948,9 @@ const (
 
 // Process global variables.
 var (
-	ProcessGeneralLog = atomic.NewBool(false)
-	RunAutoAnalyze    = atomic.NewBool(DefTiDBEnableAutoAnalyze)
+	ProcessGeneralLog              = atomic.NewBool(false)
+	RunAutoAnalyze                 = atomic.NewBool(DefTiDBEnableAutoAnalyze)
+	EnableAutoAnalyzePriorityQueue = atomic.NewBool(DefTiDBEnableAutoAnalyzePriorityQueue)
 	// AnalyzeColumnOptions is a global variable that indicates the default column choice for ANALYZE.
 	// The value of this variable is a string that can be one of the following values:
 	// "PREDICATE", "ALL".
@@ -2074,7 +1996,6 @@ var (
 	RestrictedReadOnly                   = atomic.NewBool(DefTiDBRestrictedReadOnly)
 	VarTiDBSuperReadOnly                 = atomic.NewBool(DefTiDBSuperReadOnly)
 	PersistAnalyzeOptions                = atomic.NewBool(DefTiDBPersistAnalyzeOptions)
-	AnalyzeSampledNDVThreshold           = atomic.NewInt64(DefTiDBAnalyzeSampledNDVThreshold)
 	TableCacheLease                      = atomic.NewInt64(DefTiDBTableCacheLease)
 	StatsLoadSyncWait                    = atomic.NewInt64(DefTiDBStatsLoadSyncWait)
 	StatsLoadPseudoTimeout               = atomic.NewBool(DefTiDBStatsLoadPseudoTimeout)
@@ -2133,14 +2054,16 @@ var (
 			DefTiDBTTLJobScheduleWindowEndTime,
 		),
 	)
-	TTLScanWorkerCount        = atomic.NewInt32(DefTiDBTTLScanWorkerCount)
-	TTLDeleteWorkerCount      = atomic.NewInt32(DefTiDBTTLDeleteWorkerCount)
-	PasswordHistory           = atomic.NewInt64(DefPasswordReuseHistory)
-	PasswordReuseInterval     = atomic.NewInt64(DefPasswordReuseTime)
-	IsSandBoxModeEnabled      = atomic.NewBool(false)
-	MaxUserConnectionsValue   = atomic.NewUint32(DefMaxUserConnections)
-	MaxPreparedStmtCountValue = atomic.NewInt64(DefMaxPreparedStmtCount)
-	TTLRunningTasks           = atomic.NewInt32(DefTiDBTTLRunningTasks)
+	TTLScanWorkerCount              = atomic.NewInt32(DefTiDBTTLScanWorkerCount)
+	TTLDeleteWorkerCount            = atomic.NewInt32(DefTiDBTTLDeleteWorkerCount)
+	PasswordHistory                 = atomic.NewInt64(DefPasswordReuseHistory)
+	PasswordReuseInterval           = atomic.NewInt64(DefPasswordReuseTime)
+	IsSandBoxModeEnabled            = atomic.NewBool(false)
+	MaxUserConnectionsValue         = atomic.NewUint32(DefMaxUserConnections)
+	MaxPreparedStmtCountValue       = atomic.NewInt64(DefMaxPreparedStmtCount)
+	HistoricalStatsDuration         = atomic.NewDuration(DefTiDBHistoricalStatsDuration)
+	EnableHistoricalStatsForCapture = atomic.NewBool(DefTiDBEnableHistoricalStatsForCapture)
+	TTLRunningTasks                 = atomic.NewInt32(DefTiDBTTLRunningTasks)
 	// always set the default value to false because the resource control in kv-client is not inited
 	// It will be initialized to the right value after the first call of `rebuildSysVarCache`
 	EnableResourceControl           = atomic.NewBool(false)
@@ -2149,7 +2072,6 @@ var (
 	EnableCheckConstraint           = atomic.NewBool(DefTiDBEnableCheckConstraint)
 	SkipMissingPartitionStats       = atomic.NewBool(DefTiDBSkipMissingPartitionStats)
 	TiFlashEnablePipelineMode       = atomic.NewBool(DefTiDBEnableTiFlashPipelineMode)
-	MLogLogSlowPurge                = atomic.NewBool(DefTiDBMLogLogSlowPurge)
 	ServiceScope                    = atomic.NewString("")
 	SchemaVersionCacheLimit         = atomic.NewInt64(DefTiDBSchemaVersionCacheLimit)
 	CloudStorageURI                 = atomic.NewString("")
@@ -2388,21 +2310,6 @@ const (
 	// IndexLookUpPushDownPolicyForce indicates to force push down the index lookup for all tables.
 	IndexLookUpPushDownPolicyForce = "force"
 )
-
-// TSOClientRPCModeToConcurrency returns the PD client concurrency for a TSO RPC mode.
-// It returns zero for an unsupported mode.
-func TSOClientRPCModeToConcurrency(mode string) int {
-	switch mode {
-	case TSOClientRPCModeDefault:
-		return 1
-	case TSOClientRPCModeParallel:
-		return 2
-	case TSOClientRPCModeParallelFast:
-		return 4
-	default:
-		return 0
-	}
-}
 
 // Global config name list.
 const (

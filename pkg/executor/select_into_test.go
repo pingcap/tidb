@@ -77,7 +77,7 @@ func TestSelectIntoOutfileTypes(t *testing.T) {
 	tk.MustExec("CREATE TABLE `t` ( `a` bit(10) DEFAULT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;")
 	tk.MustExec("INSERT INTO `t` VALUES (_binary '\\0'), (_binary '\\1'), (_binary '\\2'), (_binary '\\3');")
 	tk.MustExec(fmt.Sprintf("SELECT * FROM t INTO OUTFILE %q", outfile))
-	cmpAndRm("\\0\\0\n\\01\n\\02\n\\03\n", outfile, t)
+	cmpAndRm("\x00\x00\n\x001\n\x002\n\x003\n", outfile, t)
 
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("CREATE TABLE `t` (col ENUM ('value1','value2','value3'));")
@@ -110,38 +110,6 @@ func TestSelectIntoOutfileTypes(t *testing.T) {
 3.40
 10.10
 `, outfile, t)
-}
-
-func TestSelectIntoOutfileVector(t *testing.T) {
-	enclosedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEnclosed")
-	escapedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEscaped")
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table v (id int, emb vector(3))")
-	tk.MustExec("insert into v values (1, '[1,2,3]'), (2, '[0.5,-1,2]')")
-
-	tk.MustExec(fmt.Sprintf(`SELECT * FROM v ORDER BY id INTO OUTFILE %q FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'`, enclosedFile))
-	cmpAndRm("1,\"[1,2,3]\"\n2,\"[0.5,-1,2]\"\n", enclosedFile, t)
-
-	tk.MustExec(fmt.Sprintf(`SELECT * FROM v ORDER BY id INTO OUTFILE %q FIELDS TERMINATED BY ',' ESCAPED BY '#'`, escapedFile))
-	cmpAndRm("1,[1#,2#,3]\n2,[0.5#,-1#,2]\n", escapedFile, t)
-}
-
-func TestSelectIntoOutfileBitEscaping(t *testing.T) {
-	outfile := randomSelectFilePath("TestSelectIntoOutfileBitEscaping")
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table b (id int primary key, flags bit(8))")
-	tk.MustExec("insert into b values (1, b'00001010'), (2, b'01011100'), (3, b'00001001'), (4, b'00000001')")
-	expected := "1\t\\\n\n2\t\\\\\n3\t\\\t\n4\t\x01\n"
-	tk.MustExec(fmt.Sprintf("SELECT * FROM b ORDER BY id INTO OUTFILE %q", outfile))
-	cmpAndRm(expected, outfile, t)
-
-	optionallyEnclosedFile := randomSelectFilePath("TestSelectIntoOutfileBitEscapingOptionallyEnclosed")
-	tk.MustExec(fmt.Sprintf(`SELECT * FROM b ORDER BY id INTO OUTFILE %q FIELDS OPTIONALLY ENCLOSED BY '"'`, optionallyEnclosedFile))
-	cmpAndRm(expected, optionallyEnclosedFile, t)
 }
 
 func TestSelectIntoOutfileFromTable(t *testing.T) {
@@ -188,34 +156,6 @@ func TestSelectIntoOutfileFromTable(t *testing.T) {
 4,4.4,0.40000,"d",#N,#N,#N,#N<<<
 `, outfile, t)
 	require.Equal(t, uint64(4), tk.Session().GetSessionVars().StmtCtx.AffectedRows())
-}
-
-func TestSelectIntoOutfileLinesStartingBy(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t (id int primary key, v varchar(20))")
-	tk.MustExec("insert into t values (1, 'x'), (2, 'y'), (3, null)")
-	tk.MustExec("set tidb_init_chunk_size = 1")
-	for _, tt := range []struct {
-		name     string
-		query    string
-		options  string
-		expected string
-	}{
-		{"default", "select * from t order by id", `fields terminated by ','`, "1,x\n2,y\n3,\\N\n"},
-		{"empty prefix", "select * from t order by id", `fields terminated by ',' lines starting by ''`, "1,x\n2,y\n3,\\N\n"},
-		{"multiple rows", "select * from t order by id", `fields terminated by ',' lines starting by 'PREFIX'`, "PREFIX1,x\nPREFIX2,y\nPREFIX3,\\N\n"},
-		{"literal prefix", "select * from t order by id", `fields terminated by ',' enclosed by '"' escaped by '#' lines starting by '#,"' terminated by 'END'`, "#,\"\"1\",\"x\"END#,\"\"2\",\"y\"END#,\"\"3\",#NEND"},
-		{"null first field", "select v, id from t where id = 3", `fields terminated by ',' lines starting by 'PREFIX'`, "PREFIX\\N,3\n"},
-		{"empty result", "select * from t where id < 0", `lines starting by 'PREFIX'`, ""},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			outfile := filepath.Join(t.TempDir(), "out.txt")
-			tk.MustExec(fmt.Sprintf("%s into outfile %q %s", tt.query, outfile, tt.options))
-			cmpAndRm(tt.expected, outfile, t)
-		})
-	}
 }
 
 func TestSelectIntoOutfileConstant(t *testing.T) {
@@ -283,8 +223,8 @@ func TestDeliminators(t *testing.T) {
 	tk.MustExec("create table tb (s char(10), b bit(48), bb blob(6))")
 	tk.MustExec("insert into tb values ('\\0\\b\\n\\r\\t\\Z', _binary '\\0\\b\\n\\r\\t\\Z', unhex('00080A0D091A'))")
 	tk.MustExec(fmt.Sprintf("select * from tb into outfile %q", outfile))
-	// BIT values use the same escaping as other byte fields.
-	cmpAndRm("\\0\b\\\n\r\\\t\032\t"+"\\0\b\\\n\r\\\t\032\t"+"\\0\b\\\n\r\\\t\032\n", outfile, t)
+	// bit type won't be escaped (verified on MySQL)
+	cmpAndRm("\\0\b\\\n\r\\\t\032\t"+"\000\b\n\r\t\032\t"+"\\0\b\\\n\r\\\t\032\n", outfile, t)
 
 	tk.MustExec("create table zero (a varchar(10), b varchar(10), c varchar(10))")
 	tk.MustExec("insert into zero values (unhex('00'), _binary '\\0', '\\0')")

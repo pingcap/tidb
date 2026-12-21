@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/importinto/jobstats"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/log"
@@ -185,7 +184,7 @@ func (m *DefaultJobMonitor) processJobStatuses(
 			stats.failedCnt++
 		case status.IsCancelled():
 			stats.cancelledCnt++
-		case status.Status == jobstats.StatusRunning:
+		case status.Status == "running":
 			stats.runningCnt++
 		default:
 			stats.pendingCnt++
@@ -200,13 +199,10 @@ func (m *DefaultJobMonitor) processJobStatuses(
 
 			// Set error if not success
 			if !status.IsFinished() && firstErr == nil {
-				switch {
-				case status.IsFailed():
+				if status.IsFailed() {
 					firstErr = errors.Errorf("job %d failed: %s", status.JobID, status.ResultMessage)
-				case status.IsCancelled():
+				} else if status.IsCancelled() {
 					firstErr = errors.Errorf("job %d was cancelled", status.JobID)
-				default:
-					firstErr = errors.Errorf("job %d reached terminal state with unknown status %q", status.JobID, status.Status)
 				}
 			}
 

@@ -386,10 +386,6 @@ func loadExternalWorkloadGCLifeTime(ctx context.Context, storage kv.Storage) (ti
 }
 
 func initializeExternalWorkloadGCV2(ctx context.Context, storage kv.Storage, mgr extworkload.Manager) {
-	if diagnosticmode.Enabled() {
-		logutil.BgLogger().Info("don't initialize external workload GCV2", zap.String("reason", "diagnostic mode"))
-		return
-	}
 	if !extworkload.IsMaster(mgr) || !pd.IsKeyspaceUsingKeyspaceLevelGC(mgr.Meta()) {
 		return
 	}
@@ -403,14 +399,6 @@ func initializeExternalWorkloadGCV2(ctx context.Context, storage kv.Storage, mgr
 		logutil.BgLogger().Warn("failed to initialize external workload GCV2 task; TiDB will continue without external workload coordination", zap.Error(err))
 		closeExternalWorkloadManager(storage, mgr)
 	}
-}
-
-func compileStatementRUFormula(cfg config.RUFormula) (executor.FormulaCalculator, error) {
-	calculator, err := executor.CompileFormula(cfg.TiDBRU, cfg.TiKVRU, cfg.TiFlashRU, cfg.TotalRU)
-	if err != nil {
-		return nil, fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
-	}
-	return calculator, nil
 }
 
 func main() {
@@ -472,9 +460,6 @@ func main() {
 		}
 	}
 
-	ruCalculator, err := compileStatementRUFormula(config.GetGlobalConfig().RUV2.RUFormula)
-	terror.MustNil(err)
-	executor.StatementRUFormulaCalculator = ruCalculator
 	signal.SetupUSR1Handler()
 	err = registerStores()
 	terror.MustNil(err)
@@ -1120,9 +1105,6 @@ func setGlobalVars() {
 	vardef.SetSchemaLease(schemaLeaseDuration)
 	statsLeaseDuration := parseDuration(cfg.Performance.StatsLease)
 	vardef.SetStatsLease(statsLeaseDuration)
-	if !cfg.Performance.EnableStatsCacheMemQuota {
-		log.Warn("performance.enable-stats-cache-mem-quota is deprecated and has no effect; the stats cache always uses its memory quota")
-	}
 	planReplayerGCLease := parseDuration(cfg.Performance.PlanReplayerGCLease)
 	vardef.SetPlanReplayerGCLease(planReplayerGCLease)
 	bindinfo.Lease = parseDuration(cfg.Performance.BindInfoLease)
@@ -1338,11 +1320,14 @@ func closeDDLOwnerMgrDomainAndStorage(storage kv.Storage, dom *domain.Domain) {
 	}
 }
 
+// The amount of time we wait for the ongoing txt to finished.
+// We should better provider a dynamic way to set this value.
+var gracefulCloseConnectionsTimeout = 15 * time.Second
+
 func cleanup(svr *server.Server, storage kv.Storage, dom *domain.Domain) {
 	dom.StopAutoAnalyze()
 
-	// The amount of time we wait for the ongoing statements and transactions to finish.
-	drainClientWait := time.Duration(config.GetGlobalConfig().GracefulCloseConnectionsTimeout) * time.Second
+	drainClientWait := gracefulCloseConnectionsTimeout
 	if deploymode.IsStarter() && svr.GetForceShutdown() {
 		drainClientWait = 0
 	}

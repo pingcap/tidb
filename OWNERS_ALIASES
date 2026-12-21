@@ -7,7 +7,6 @@ aliases:
     - time-and-fate
     - terry1purcell
     - henrybw
-    - winoros
   sig-critical-approvers-tidb-server:
     - yudongusa
     - terry1purcell
@@ -25,6 +24,7 @@ aliases:
     - cfzjywxk
   sig-approvers-autoid-service:
     - bb7133
+    - tiancaiamao
   sig-approvers-br:
     - BornChanger
     - 3pointer
@@ -56,22 +56,27 @@ aliases:
     - bb7133
     - D3Hunter
     - gmhdbjd
+    - OliverS929
     - joechenrh
   sig-approvers-domain:
     - D3Hunter
     - gmhdbjd
     - wjhuang2016
-    - joechenrh
+    - fzzf678
     - bb7133
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-ddl:
     - bb7133
     - wjhuang2016
     - D3Hunter
     - gmhdbjd
-    - joechenrh
+    - fzzf678
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-dxf:
     - bb7133
@@ -89,23 +94,29 @@ aliases:
     - D3Hunter
     - bb7133
     - gmhdbjd
-    - joechenrh
+    - fzzf678
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-meta:
     - bb7133
     - gmhdbjd
     - wjhuang2016
     - D3Hunter
-    - joechenrh
+    - fzzf678
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-owner:
     - bb7133
     - wjhuang2016
     - D3Hunter
-    - joechenrh
+    - fzzf678
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-parser:
     - bb7133
@@ -125,8 +136,10 @@ aliases:
     - cfzjywxk
     - gmhdbjd
     - wjhuang2016
-    - joechenrh
+    - fzzf678
     - djshow832
+    - xhebox
+    - tiancaiamao
     - YangKeao
   sig-approvers-lock:
     - bb7133
@@ -187,7 +200,6 @@ aliases:
     - tangwz
     - tsthght
     - wddevries
-    - wfxr
     - xzhangxian1008
     - yibin87
     - zhangjinpeng1987

@@ -11,10 +11,7 @@ go_test(
 
 go_library(
     name = "ruv2",
-    srcs = [
-        "formula.go",
-        "model.go",
-    ],
+    srcs = ["model.go"],
     importpath = "github.com/pingcap/tidb/pkg/resourcegroup/ruv2",
     visibility = ["//visibility:public"],
 )

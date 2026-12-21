@@ -87,10 +87,10 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	servererr "github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/handler/tikvhandler"
+	"github.com/pingcap/tidb/pkg/server/internal"
 	"github.com/pingcap/tidb/pkg/server/internal/column"
 	"github.com/pingcap/tidb/pkg/server/internal/dump"
 	"github.com/pingcap/tidb/pkg/server/internal/handshake"
-	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/parse"
 	"github.com/pingcap/tidb/pkg/server/internal/resultset"
 	util2 "github.com/pingcap/tidb/pkg/server/internal/util"
@@ -100,6 +100,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util"
@@ -112,7 +113,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	tlsutil "github.com/pingcap/tidb/pkg/util/tls"
 	"github.com/pingcap/tidb/pkg/util/topsql"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
@@ -169,7 +169,7 @@ func newClientConn(s *Server) *clientConn {
 // clientConn represents a connection between server and client, it maintains connection specific state,
 // handles client query.
 type clientConn struct {
-	pkt          *packetio.PacketIO      // a helper to read and write data in packet format.
+	pkt          *internal.PacketIO      // a helper to read and write data in packet format.
 	bufReadConn  *util2.BufferedReadConn // a buffered-read net.Conn or buffered-read tls.Conn.
 	tlsConn      *tls.Conn               // TLS connection, nil if not TLS.
 	tlsConnState *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
@@ -181,7 +181,7 @@ type clientConn struct {
 	salt         []byte                  // random bytes used for authentication.
 	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
 	chunkAlloc   chunk.Allocator
-	lastCommand  packetio.Command // latest command, currently used for logging errors.
+	lastPacket   []byte // latest sql query string, currently used for logging error.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -540,18 +540,6 @@ func (cc *clientConn) readPacket() ([]byte, error) {
 		cc.ctx.GetSessionVars().InPacketBytes.Add(uint64(len(data)))
 	}
 	return data, err
-}
-
-func (cc *clientConn) readCommand() (packetio.Command, error) {
-	ctx := cc.getCtx()
-	if ctx != nil {
-		cc.pkt.SetMaxAllowedPacket(ctx.GetSessionVars().MaxAllowedPacket)
-	}
-	command, err := cc.pkt.ReadCommand()
-	if err == nil && ctx != nil {
-		ctx.GetSessionVars().InPacketBytes.Add(uint64(len(command.Data) + 1))
-	}
-	return command, err
 }
 
 func (cc *clientConn) writePacket(data []byte) error {
@@ -1170,7 +1158,14 @@ func (cc *clientConn) Run(ctx context.Context) {
 	defer func() {
 		r := recover()
 		if r != nil {
-			cc.handleRunPanic(ctx, r)
+			logutil.Logger(ctx).Error("connection running loop panic",
+				zap.Stringer("lastSQL", getLastStmtInConn{cc}),
+				zap.String("err", fmt.Sprintf("%v", r)),
+				zap.Stack("stack"),
+			)
+			err := cc.writeError(ctx, fmt.Errorf("%v", r))
+			terror.Log(err)
+			metrics.PanicCounter.WithLabelValues(metrics.LabelSession).Inc()
 		}
 		util.WithRecovery(
 			func() {
@@ -1208,7 +1203,7 @@ func (cc *clientConn) Run(ctx context.Context) {
 		}
 
 		// Close connection between txn when we are going to shutdown server.
-		// Note the current implementation when shutting down, for an idle connection, the connection may block at readCommand()
+		// Note the current implementation when shutting down, for an idle connection, the connection may block at readPacket()
 		// consider provider a way to close the connection directly after sometime if we can not read any data.
 		if cc.server.inShutdownMode.Load() {
 			if !sessVars.InTxn() {
@@ -1229,9 +1224,36 @@ func (cc *clientConn) Run(ctx context.Context) {
 		waitTimeout := cc.getWaitTimeout(ctx)
 		cc.pkt.SetReadTimeout(time.Duration(waitTimeout) * time.Second)
 		start := time.Now()
-		command, err := cc.readCommand()
+		data, err := cc.readPacket()
 		if err != nil {
-			cc.handleReadCommandError(ctx, err, start, waitTimeout)
+			if terror.ErrorNotEqual(err, io.EOF) {
+				if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
+					if cc.getStatus() == connStatusWaitShutdown {
+						logutil.Logger(ctx).Info("read packet timeout because of killed connection")
+					} else {
+						idleTime := time.Since(start)
+						tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
+						cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
+						logutil.Logger(ctx).Info("read packet timeout, close this connection",
+							zap.Duration("idle", idleTime),
+							zap.Uint64("waitTimeout", waitTimeout),
+							zap.Error(err),
+						)
+					}
+				} else if errors.ErrorEqual(err, servererr.ErrNetPacketTooLarge) {
+					err := cc.writeError(ctx, err)
+					if err != nil {
+						terror.Log(err)
+					}
+				} else {
+					errStack := errors.ErrorStack(err)
+					if !strings.Contains(errStack, "use of closed network connection") {
+						logutil.Logger(ctx).Warn("read packet failed, close this connection",
+							zap.Error(errors.SuspendStack(err)))
+					}
+				}
+			}
+			server_metrics.DisconnectByClientWithError.Inc()
 			return
 		}
 
@@ -1252,132 +1274,74 @@ func (cc *clientConn) Run(ctx context.Context) {
 		}
 
 		startTime := time.Now()
-		err = cc.dispatch(ctx, command)
+		err = cc.dispatch(ctx, data)
 		cc.ctx.GetSessionVars().ClearAlloc(&cc.chunkAlloc, err != nil)
 		cc.chunkAlloc.Reset()
 		trace.DiscardOrFlush(ctx)
 
 		if err != nil {
-			if cc.handleDispatchError(ctx, command.Type, startTime, err) {
+			cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
+			if terror.ErrorEqual(err, io.EOF) {
+				cc.addQueryMetrics(data[0], startTime, nil)
+				server_metrics.DisconnectNormal.Inc()
 				return
+			} else if terror.ErrResultUndetermined.Equal(err) {
+				logutil.Logger(ctx).Warn("result undetermined, close this connection", zap.Error(err))
+				server_metrics.DisconnectErrorUndetermined.Inc()
+				return
+			} else if terror.ErrCritical.Equal(err) {
+				metrics.CriticalErrorCounter.Add(1)
+				logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
 			}
+			var txnMode string
+			if ctx := cc.getCtx(); ctx != nil {
+				txnMode = ctx.GetSessionVars().GetReadableTxnMode()
+			}
+			vars := cc.getCtx().GetSessionVars()
+			for _, dbName := range session.GetDBNames(vars) {
+				metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
+			}
+
+			if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
+				logutil.Logger(ctx).Debug("Expected error for FOR UPDATE NOWAIT", zap.Error(err))
+			} else {
+				var timestamp uint64
+				if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars() != nil && ctx.GetSessionVars().TxnCtx != nil {
+					timestamp = ctx.GetSessionVars().TxnCtx.StartTS
+					if timestamp == 0 && ctx.GetSessionVars().TxnCtx.StaleReadTs > 0 {
+						// for state-read query.
+						timestamp = ctx.GetSessionVars().TxnCtx.StaleReadTs
+					}
+				}
+				sqlStmt := getLastStmtInConn{cc}.String()
+				if sqlStmt == `select $$` {
+					// MySQL Client sends `select $$` on connection. This is used to detect support for
+					// dollar quoted function or procedure body
+					// We suppress this here to reduce the log volume and noise.
+					//
+					// As the statement is hardcoded in MySQL, we don't need to `strings.EqualFold()` this.
+					//
+					// https://github.com/mysql/mysql-server/blob/447eb26e094b444a88c532028647e48228c3c04f/client/mysql.cc#L1288-L1292
+					logutil.Logger(ctx).Debug("command dispatched failed for `select $$`, this is expected")
+				} else {
+					logutil.Logger(ctx).Warn("command dispatched failed",
+						zap.String("connInfo", cc.String()),
+						zap.String("command", mysql.Command2Str[data[0]]),
+						zap.String("status", cc.SessionStatusToString()),
+						zap.String("sql", sqlStmt),
+						zap.String("txn_mode", txnMode),
+						zap.Uint64("timestamp", timestamp),
+						zap.String("err", errStrForLog(err, cc.ctx.GetSessionVars().EnableRedactLog)),
+					)
+				}
+			}
+			err1 := cc.writeError(ctx, err)
+			terror.Log(err1)
 		}
-		cc.addQueryMetrics(command.Type, startTime, err)
+		cc.addQueryMetrics(data[0], startTime, err)
 		cc.pkt.SetSequence(0)
 		cc.pkt.SetCompressedSequence(0)
 	}
-}
-
-// Keep cold panic logging and error response formatting out of clientConn.Run's defer closure frame.
-//
-//go:noinline
-func (cc *clientConn) handleRunPanic(ctx context.Context, r any) {
-	logutil.Logger(ctx).Error("connection running loop panic",
-		zap.Stringer("lastSQL", getLastStmtInConn{cc}),
-		zap.String("err", fmt.Sprintf("%v", r)),
-		zap.Stack("stack"),
-	)
-	err := cc.writeError(ctx, fmt.Errorf("%v", r))
-	terror.Log(err)
-	metrics.PanicCounter.WithLabelValues(metrics.LabelSession).Inc()
-}
-
-// Keep cold read-command error classification and logging out of clientConn.Run's stack frame.
-//
-//go:noinline
-func (cc *clientConn) handleReadCommandError(ctx context.Context, err error, start time.Time, waitTimeout uint64) {
-	if terror.ErrorNotEqual(err, io.EOF) {
-		if netErr, isNetErr := errors.Cause(err).(net.Error); isNetErr && netErr.Timeout() {
-			if cc.getStatus() == connStatusWaitShutdown {
-				logutil.Logger(ctx).Info("read packet timeout because of killed connection")
-			} else {
-				idleTime := time.Since(start)
-				tidbGatewayConnID := cc.attrs[tidbGatewayAttrsConnKey]
-				cc.server.SetNormalClosedConn(keyspace.GetKeyspaceNameBySettings(), tidbGatewayConnID, "read packet timeout")
-				logutil.Logger(ctx).Info("read packet timeout, close this connection",
-					zap.Duration("idle", idleTime),
-					zap.Uint64("waitTimeout", waitTimeout),
-					zap.Error(err),
-				)
-			}
-		} else if errors.ErrorEqual(err, servererr.ErrNetPacketTooLarge) {
-			err := cc.writeError(ctx, err)
-			if err != nil {
-				terror.Log(err)
-			}
-		} else {
-			errStack := errors.ErrorStack(err)
-			if !strings.Contains(errStack, "use of closed network connection") {
-				logutil.Logger(ctx).Warn("read packet failed, close this connection",
-					zap.Error(errors.SuspendStack(err)))
-			}
-		}
-	}
-	server_metrics.DisconnectByClientWithError.Inc()
-}
-
-// Keep cold dispatch-error audit, metrics, logging, and reply handling out of clientConn.Run's stack frame.
-//
-//go:noinline
-func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, startTime time.Time, err error) (closeConn bool) {
-	cc.audit(context.Background(), plugin.Error) // tell the plugin API there was a dispatch error
-	if terror.ErrorEqual(err, io.EOF) {
-		cc.addQueryMetrics(cmdType, startTime, nil)
-		server_metrics.DisconnectNormal.Inc()
-		return true
-	} else if terror.ErrResultUndetermined.Equal(err) {
-		logutil.Logger(ctx).Warn("result undetermined, close this connection", zap.Error(err))
-		server_metrics.DisconnectErrorUndetermined.Inc()
-		return true
-	} else if terror.ErrCritical.Equal(err) {
-		metrics.CriticalErrorCounter.Add(1)
-		logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
-	}
-	var txnMode string
-	if ctx := cc.getCtx(); ctx != nil {
-		txnMode = ctx.GetSessionVars().GetReadableTxnMode()
-	}
-	vars := cc.getCtx().GetSessionVars()
-	for _, dbName := range metricsutil.GetDBNames(vars) {
-		metrics.ExecuteErrorCounter.WithLabelValues(metrics.ExecuteErrorToLabel(err), dbName, vars.ResourceGroupName).Inc()
-	}
-
-	if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
-		logutil.Logger(ctx).Debug("Expected error for FOR UPDATE NOWAIT", zap.Error(err))
-	} else {
-		var timestamp uint64
-		if ctx := cc.getCtx(); ctx != nil && ctx.GetSessionVars() != nil && ctx.GetSessionVars().TxnCtx != nil {
-			timestamp = ctx.GetSessionVars().TxnCtx.StartTS
-			if timestamp == 0 && ctx.GetSessionVars().TxnCtx.StaleReadTs > 0 {
-				// for state-read query.
-				timestamp = ctx.GetSessionVars().TxnCtx.StaleReadTs
-			}
-		}
-		sqlStmt := getLastStmtInConn{cc}.String()
-		if sqlStmt == `select $$` {
-			// MySQL Client sends `select $$` on connection. This is used to detect support for
-			// dollar quoted function or procedure body
-			// We suppress this here to reduce the log volume and noise.
-			//
-			// As the statement is hardcoded in MySQL, we don't need to `strings.EqualFold()` this.
-			//
-			// https://github.com/mysql/mysql-server/blob/447eb26e094b444a88c532028647e48228c3c04f/client/mysql.cc#L1288-L1292
-			logutil.Logger(ctx).Debug("command dispatched failed for `select $$`, this is expected")
-		} else {
-			logutil.Logger(ctx).Warn("command dispatched failed",
-				zap.String("connInfo", cc.String()),
-				zap.String("command", mysql.Command2Str[cmdType]),
-				zap.String("status", cc.SessionStatusToString()),
-				zap.String("sql", sqlStmt),
-				zap.String("txn_mode", txnMode),
-				zap.Uint64("timestamp", timestamp),
-				zap.String("err", errStrForLog(err, cc.ctx.GetSessionVars().EnableRedactLog)),
-			)
-		}
-	}
-	err1 := cc.writeError(ctx, err)
-	terror.Log(err1)
-	return false
 }
 
 func errStrForLog(err error, redactMode string) string {
@@ -1450,16 +1414,10 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	if stmtType != "" {
 		sqlType = stmtType
 	}
-	commandSQLType := sqlType
-	if cmd == mysql.ComQuery && vars.InMultiStmts {
-		// The duration covers the whole command, not just its last statement.
-		// Other commands must not inherit the previous COM_QUERY's multi-statement flag.
-		commandSQLType = "MultiStmt"
-	}
 	execDetails := vars.StmtCtx.GetExecDetails()
 
-	for _, dbName := range metricsutil.GetDBNames(vars) {
-		metrics.CommandDurationHistogram.WithLabelValues(commandSQLType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
+	for _, dbName := range session.GetDBNames(vars) {
+		metrics.QueryDurationHistogram.WithLabelValues(sqlType, dbName, vars.StmtCtx.ResourceGroupName).Observe(cost.Seconds())
 		metrics.QueryRPCHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.RequestCount))
 		if execDetails.ScanDetail != nil {
 			metrics.QueryProcessedKeyHistogram.WithLabelValues(sqlType, dbName).Observe(float64(execDetails.ScanDetail.ProcessedKeys))
@@ -1474,10 +1432,10 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 	}
 }
 
-// dispatch handles a client command parsed by the protocol reader.
+// dispatch handles client request based on command which is the first byte of the data.
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
-func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) error {
+func (cc *clientConn) dispatch(ctx context.Context, data []byte) error {
 	defer func() {
 		// reset killed for each request
 		cc.ctx.GetSessionVars().SQLKiller.Reset()
@@ -1504,8 +1462,9 @@ func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) er
 	cc.mu.cancelFunc = cancelFunc
 	cc.mu.Unlock()
 
-	cc.lastCommand = command
-	cmd, data := command.Type, command.Data
+	cc.lastPacket = data
+	cmd := data[0]
+	data = data[1:]
 	if topsqlstate.TopProfilingEnabled() {
 		rawCtx := ctx
 		defer pprof.SetGoroutineLabels(rawCtx)
@@ -1899,8 +1858,6 @@ func (cc *clientConn) audit(ctx context.Context, eventType plugin.GeneralEvent) 
 func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	defer trace.StartRegion(ctx, "handleQuery").End()
 	sessVars := cc.ctx.GetSessionVars()
-	// Reset before parsing so empty queries and parse errors cannot reuse the last request's flag.
-	sessVars.InMultiStmts = false
 	sc := sessVars.StmtCtx
 	prevWarns := sc.GetWarnings()
 	var stmts []ast.StmtNode
@@ -1921,12 +1878,11 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	}
 
 	warns := sc.GetWarnings()
-	// Execution retries can reset and reuse this statement context's warning buffer.
-	parserWarns := append([]contextutil.SQLWarn(nil), warns[len(prevWarns):]...)
+	parserWarns := warns[len(prevWarns):]
 
 	var pointPlans []base.Plan
-	sessVars.InMultiStmts = len(stmts) > 1
-	if sessVars.InMultiStmts {
+	cc.ctx.GetSessionVars().InMultiStmts = false
+	if len(stmts) > 1 {
 		// The client gets to choose if it allows multi-statements, and
 		// probably defaults OFF. This helps prevent against SQL injection attacks
 		// by early terminating the first statement, and then running an entirely
@@ -1947,6 +1903,7 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 				parserWarns = append(parserWarns, warn)
 			}
 		}
+		cc.ctx.GetSessionVars().InMultiStmts = true
 
 		// Only pre-build point plans for multi-statement query
 		pointPlans, err = cc.prefetchPointPlanKeys(ctx, stmts, sql)
@@ -1961,6 +1918,7 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	if len(pointPlans) > 0 {
 		defer cc.ctx.ClearValue(plannercore.PointPlanKey)
 	}
+	var retryable bool
 	var lastStmt ast.StmtNode
 	var expiredStmtTaskID uint64
 	for i, stmt := range stmts {
@@ -1978,16 +1936,39 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 			// Save the point plan in Session, so we don't need to build the point plan again.
 			cc.ctx.SetValue(plannercore.PointPlanKey, plannercore.PointPlanVal{Plan: pointPlans[i]})
 		}
-		err = cc.runStmtWithRetry(ctx, func(tiFlashErr error) (stmtRetrySafety, error) {
-			warns := parserWarns
-			if tiFlashErr != nil {
-				// Text execution attaches fallback and parser warnings before writing results.
-				warns = append(warns, contextutil.SQLWarn{Level: contextutil.WarnLevelError, Err: tiFlashErr})
-			}
-			return cc.handleStmt(ctx, stmt, warns, i == len(stmts)-1)
-		})
+		retryable, err = cc.handleStmt(ctx, stmt, parserWarns, i == len(stmts)-1)
 		if err != nil {
-			break
+			action, txnErr := sessiontxn.GetTxnManager(&cc.ctx).OnStmtErrorForNextAction(ctx, sessiontxn.StmtErrAfterQuery, err)
+			if txnErr != nil {
+				err = txnErr
+				break
+			}
+
+			if retryable && action == sessiontxn.StmtActionRetryReady {
+				cc.ctx.GetSessionVars().RetryInfo.Retrying = true
+				_, err = cc.handleStmt(ctx, stmt, parserWarns, i == len(stmts)-1)
+				cc.ctx.GetSessionVars().RetryInfo.Retrying = false
+				if err != nil {
+					break
+				}
+				continue
+			}
+			if !retryable || !errors.ErrorEqual(err, storeerr.ErrTiFlashServerTimeout) {
+				break
+			}
+			_, allowTiFlashFallback := cc.ctx.GetSessionVars().AllowFallbackToTiKV[kv.TiFlash]
+			if !allowTiFlashFallback {
+				break
+			}
+			// When the TiFlash server seems down, we append a warning to remind the user to check the status of the TiFlash
+			// server and fallback to TiKV.
+			warns := append(parserWarns, contextutil.SQLWarn{Level: contextutil.WarnLevelError, Err: err})
+			delete(cc.ctx.GetSessionVars().IsolationReadEngines, kv.TiFlash)
+			_, err = cc.handleStmt(ctx, stmt, warns, i == len(stmts)-1)
+			cc.ctx.GetSessionVars().IsolationReadEngines[kv.TiFlash] = struct{}{}
+			if err != nil {
+				break
+			}
 		}
 	}
 
@@ -2185,8 +2166,8 @@ func setResourceGroupTaggerForMultiStmtPrefetch(snapshot kv.Snapshot, sqls strin
 
 // setSQLKillerConnectionAlive installs a connection-liveness probe on the
 // session SQLKiller for execution checkpoints such as HandleSignal and the
-// slow pre-commit backstop. The probe reads the connection reader's atomic
-// liveness state; it does not start a separate monitor for each statement.
+// slow pre-commit backstop. It intentionally does not start a background
+// monitor, so short statements do not pay goroutine, ticker, or channel costs.
 func (cc *clientConn) setSQLKillerConnectionAlive() func() {
 	sessVars := cc.ctx.GetSessionVars()
 	isAlive := cc.isConnectionAlive
@@ -2261,16 +2242,15 @@ unwrapStmt:
 	return true
 }
 
-// The first return value indicates whether handleStmt can be repeated without
-// replaying client-visible output or other protocol side effects.
+// The first return value indicates whether the call of handleStmt has no side effect and can be retried.
+// Currently, the first return value is used to fall back to TiKV when TiFlash is down.
 func (cc *clientConn) handleStmt(
 	ctx context.Context, stmt ast.StmtNode,
 	warns []contextutil.SQLWarn, lastStmt bool,
-) (stmtRetrySafety, error) {
+) (bool, error) {
 	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 	reg := trace.StartRegion(ctx, "ExecuteStmt")
 	cc.audit(context.Background(), plugin.Starting)
-	retrySafety := stmtRetrySafe
 
 	// if stmt is load data stmt, store the channel that reads from the conn
 	// into the ctx for executor to use
@@ -2279,10 +2259,8 @@ func (cc *clientConn) handleStmt(
 			err := cc.preprocessLoadDataLocal(ctx)
 			defer cc.postprocessLoadDataLocal()
 			if err != nil {
-				return stmtRetryUnsafe, err
+				return false, err
 			}
-			// ExecuteStmt can request a one-shot client file stream, even if it fails.
-			retrySafety = stmtRetryUnsafe
 		}
 	}
 
@@ -2311,7 +2289,7 @@ func (cc *clientConn) handleStmt(
 		if sv := cc.ctx.GetSessionVars(); sv != nil && sv.StmtCtx != nil {
 			sv.StmtCtx.DetachMemDiskTracker()
 		}
-		return retrySafety, err
+		return true, err
 	}
 
 	status := cc.ctx.Status()
@@ -2323,7 +2301,7 @@ func (cc *clientConn) handleStmt(
 
 	if rs != nil {
 		if cc.getStatus() == connStatusShutdown {
-			return stmtRetryUnsafe, exeerrors.ErrQueryInterrupted
+			return false, exeerrors.ErrQueryInterrupted
 		}
 		cc.ctx.GetSessionVars().SQLKiller.SetFinishFunc(
 			func() {
@@ -2334,9 +2312,9 @@ func (cc *clientConn) handleStmt(
 		defer cc.ctx.GetSessionVars().SQLKiller.InWriteResultSet.Store(false)
 		defer cc.ctx.GetSessionVars().SQLKiller.ClearFinishFunc()
 		if retryable, err := cc.writeResultSet(ctx, rs, false, status, 0); err != nil {
-			return stmtRetrySafety(retryable), err
+			return retryable, err
 		}
-		return stmtRetryUnsafe, nil
+		return false, nil
 	}
 
 	handled, err := cc.handleFileTransInConn(ctx, status)
@@ -2346,7 +2324,7 @@ func (cc *clientConn) handleStmt(
 			execStmt.(*executor.ExecStmt).FinishExecuteStmt(0, err, false)
 		}
 	}
-	return stmtRetryUnsafe, err
+	return false, err
 }
 
 // Preprocess LOAD DATA. Load data from a local file requires reading from the connection.
@@ -2724,7 +2702,7 @@ func (cc *clientConn) writeChunksWithFetchSize(ctx context.Context, rs resultset
 func (cc *clientConn) setConn(conn net.Conn) {
 	cc.bufReadConn = util2.NewBufferedReadConn(conn)
 	if cc.pkt == nil {
-		cc.pkt = packetio.New(cc.bufReadConn)
+		cc.pkt = internal.NewPacketIO(cc.bufReadConn)
 	} else {
 		// Preserve current sequence number.
 		cc.pkt.SetBufferedReadConn(cc.bufReadConn)
@@ -2902,10 +2880,10 @@ type getLastStmtInConn struct {
 }
 
 func (cc getLastStmtInConn) String() string {
-	if cc.lastCommand.Data == nil {
+	if len(cc.lastPacket) == 0 {
 		return ""
 	}
-	cmd, data := cc.lastCommand.Type, cc.lastCommand.Data
+	cmd, data := cc.lastPacket[0], cc.lastPacket[1:]
 	switch cmd {
 	case mysql.ComInitDB:
 		return "Use " + string(data)
@@ -2931,10 +2909,10 @@ func (cc getLastStmtInConn) String() string {
 
 // PProfLabel return sql label used to tag pprof.
 func (cc getLastStmtInConn) PProfLabel() string {
-	if cc.lastCommand.Data == nil {
+	if len(cc.lastPacket) == 0 {
 		return ""
 	}
-	cmd, data := cc.lastCommand.Type, cc.lastCommand.Data
+	cmd, data := cc.lastPacket[0], cc.lastPacket[1:]
 	switch cmd {
 	case mysql.ComInitDB:
 		return "UseDB"

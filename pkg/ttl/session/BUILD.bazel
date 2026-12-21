@@ -38,8 +38,6 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/executor",
         "//pkg/metrics",
-        "//pkg/resourcegroup/ruv2",
-        "//pkg/session",
         "//pkg/sessionctx/vardef",
         "//pkg/testkit",
         "//pkg/testkit/testfailpoint",

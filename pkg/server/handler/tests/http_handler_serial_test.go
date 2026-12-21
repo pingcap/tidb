@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -45,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
+	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
@@ -253,6 +255,10 @@ func TestRegionsFromMeta(t *testing.T) {
 	for _, m := range metas {
 		require.True(t, m.ID != 0)
 	}
+
+	tool := handler.NewTikvHandlerTool(ts.store.(helper.Storage))
+	_, err = tool.GetRegionsMeta([]uint64{999999999})
+	require.EqualError(t, err, "region not found for regionID 999999999")
 
 	// test no panic
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/server/errGetRegionByIDEmpty", `return(true)`))
@@ -865,6 +871,34 @@ func TestIngestParam(t *testing.T) {
 			require.NotNil(t, resp)
 			defer func() { require.NoError(t, resp.Body.Close()) }()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			resp, err = ts.FetchStatus(tc.url)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, resp.Body.Close()) }()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			decoder = json.NewDecoder(resp.Body)
+			err = decoder.Decode(&payload)
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedVal, payload.Value)
+
+			invalidCases := []struct {
+				body   string
+				errMsg string
+			}{
+				{`{"value": -1}`, "value must be >= 0"},
+				{`{"value": 1e20}`, "value must fit in int"},
+				{fmt.Sprintf(`{"value": %.0f}`, float64(math.MaxInt)), "value must fit in int"},
+			}
+			for _, invalid := range invalidCases {
+				resp, err = ts.PostStatus(tc.url, "", bytes.NewBufferString(invalid.body))
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				body, readErr := io.ReadAll(resp.Body)
+				require.NoError(t, resp.Body.Close())
+				require.NoError(t, readErr)
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+				require.Contains(t, string(body), invalid.errMsg)
+			}
 
 			resp, err = ts.FetchStatus(tc.url)
 			require.NoError(t, err)

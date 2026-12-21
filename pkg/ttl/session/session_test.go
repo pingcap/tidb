@@ -24,8 +24,6 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/metrics"
-	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
-	tidbsession "github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/ttl/session"
@@ -38,13 +36,6 @@ func TestSessionTTLJobRU(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("statement RU collection requires NextGen")
 	}
-	calculator, compileErr := executor.CompileFormula(
-		"operatornum + writestatement", "operatornum + writekey + writebyte",
-		"operatornum", "tidbRU + tikvRU + tiflashRU")
-	require.NoError(t, compileErr)
-	previous := executor.StatementRUFormulaCalculator
-	executor.StatementRUFormulaCalculator = calculator
-	t.Cleanup(func() { executor.StatementRUFormulaCalculator = previous })
 	t.Cleanup(config.RestoreFunc())
 	config.UpdateGlobal(func(cfg *config.Config) { cfg.RUV2.ReportMode = config.RUReportModeFull })
 	original := config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load()
@@ -88,12 +79,13 @@ func TestSessionTTLJobRU(t *testing.T) {
 	var committedKeys, committedBytes float64
 	var publications int
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeStatementRUCalibrationUnitsForTest", func(
-		connectionID uint64, _ string, units ruv2.StmtUnits,
+		connectionID uint64, _ string, _, _, _, _, _, _ float64,
+		_ float64, _ float64, keys, bytes float64, _ float64,
 	) {
 		if connectionID == vars.ConnectionID {
 			publications++
-			committedKeys += units.WriteKeys
-			committedBytes += units.WriteBytes
+			committedKeys += keys
+			committedBytes += bytes
 		}
 	})
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/observeStatementRUOwnerInstallForTest", func(stmt *executor.ExecStmt) {
@@ -183,18 +175,7 @@ func TestSessionKill(t *testing.T) {
 		}
 		require.FailNow(t, "wait sleep stmt timeout")
 	})
-	queryStart := time.Now()
-	rs, err := tk.Exec(sleepStmt)
-	require.NoError(t, err)
-	require.NotNil(t, rs)
-	rows, err := tidbsession.ResultSetToStringSlice(context.Background(), tk.Session(), rs)
-	require.Less(t, time.Since(queryStart), 30*time.Second)
-	// The kill may be observed either before SLEEP starts or inside SLEEP.
-	if err != nil {
-		require.NoError(t, rs.Close())
-		require.ErrorContains(t, err, "Query execution was interrupted")
-	} else {
-		require.Equal(t, [][]string{{"1"}}, rows)
-	}
+	// the killed sleep stmt will return "1"
+	tk.MustQuery(sleepStmt).Check(testkit.Rows("1"))
 	wg.Wait()
 }

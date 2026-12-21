@@ -286,9 +286,6 @@ type TiKVChecksumManager struct {
 	backoffWeight          int
 	resourceGroupName      string
 	requestSource          tikvutil.RequestSource
-	// tikvClientReadTimeoutMs is an optional per-request coprocessor read
-	// deadline (ms) for affinity tables; 0 keeps the global default.
-	tikvClientReadTimeoutMs uint64
 }
 
 var _ ChecksumManager = &TiKVChecksumManager{}
@@ -323,21 +320,12 @@ func NewTiKVChecksumManagerForImportInto(store kv.Storage, taskID int64, distSQL
 	}
 }
 
-// SetTiKVClientReadTimeout sets an optional per-request coprocessor read
-// deadline (ms) for checksumming tables whose affinity regions may exceed
-// the global copr-req-timeout; 0 keeps the default. Must be called before
-// Checksum.
-func (e *TiKVChecksumManager) SetTiKVClientReadTimeout(ms uint64) {
-	e.tikvClientReadTimeoutMs = ms
-}
-
 func (e *TiKVChecksumManager) checksumDB(ctx context.Context, tableInfo *importdef.TableInfo, ts uint64) (*RemoteChecksum, error) {
 	executor, err := checksum.NewExecutorBuilder(tableInfo.Core, ts).
 		SetConcurrency(e.distSQLScanConcurrency).
 		SetBackoffWeight(e.backoffWeight).
 		SetResourceGroupName(e.resourceGroupName).
 		SetRequestSource(e.requestSource).
-		SetTiKVClientReadTimeout(e.tikvClientReadTimeoutMs).
 		Build()
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -450,18 +438,17 @@ func (m *gcTTLManager) Push(x any) {
 }
 
 func (m *gcTTLManager) Pop() any {
-	last := len(m.tableGCSafeTS) - 1
-	job := m.tableGCSafeTS[last]
-	m.tableGCSafeTS[last] = nil
-	m.tableGCSafeTS = m.tableGCSafeTS[:last]
-	return job
+	i := m.tableGCSafeTS[len(m.tableGCSafeTS)-1]
+	m.tableGCSafeTS = m.tableGCSafeTS[:len(m.tableGCSafeTS)-1]
+	return i
 }
 
 type gcTTLManager struct {
 	lock     sync.Mutex
 	pdClient pd.Client
-	// tableGCSafeTS is a min-heap of active checksum jobs' GC safe points, protected by lock.
+	// tableGCSafeTS is a binary heap that stored active checksum jobs GC safe point ts
 	tableGCSafeTS []*tableChecksumTS
+	currentTS     uint64
 	serviceID     string
 	// 0 for not start, otherwise started
 	started atomic.Bool
@@ -478,15 +465,6 @@ func newGCTTLManager(pdClient pd.Client, prefix string) *gcTTLManager {
 	}
 }
 
-// currentTS returns the oldest active checksum timestamp, or zero when idle.
-// The caller must hold m.lock if jobs can be added or removed concurrently.
-func (m *gcTTLManager) currentTS() uint64 {
-	if len(m.tableGCSafeTS) == 0 {
-		return 0
-	}
-	return m.tableGCSafeTS[0].gcSafeTS
-}
-
 func (m *gcTTLManager) addOneJob(ctx context.Context, table string, ts uint64) error {
 	// start gc ttl loop if not started yet.
 	if m.started.CompareAndSwap(false, true) {
@@ -494,11 +472,15 @@ func (m *gcTTLManager) addOneJob(ctx context.Context, table string, ts uint64) e
 	}
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	previousTS := m.currentTS()
-	heap.Push(m, &tableChecksumTS{table: table, gcSafeTS: ts})
-	currentTS := m.currentTS()
-	if previousTS == 0 || currentTS < previousTS {
-		return m.doUpdateGCTTL(ctx, serviceSafePointTTL, currentTS)
+	var curTS uint64
+	if len(m.tableGCSafeTS) > 0 {
+		curTS = m.tableGCSafeTS[0].gcSafeTS
+	}
+	m.Push(&tableChecksumTS{table: table, gcSafeTS: ts})
+	heap.Fix(m, len(m.tableGCSafeTS)-1)
+	m.currentTS = m.tableGCSafeTS[0].gcSafeTS
+	if curTS == 0 || m.currentTS < curTS {
+		return m.doUpdateGCTTL(ctx, serviceSafePointTTL, m.currentTS)
 	}
 	return nil
 }
@@ -506,12 +488,28 @@ func (m *gcTTLManager) addOneJob(ctx context.Context, table string, ts uint64) e
 func (m *gcTTLManager) removeOneJob(table string) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	for i, job := range m.tableGCSafeTS {
-		if job.table == table {
-			heap.Remove(m, i)
-			return
+	idx := -1
+	for i := range m.tableGCSafeTS {
+		if m.tableGCSafeTS[i].table == table {
+			idx = i
+			break
 		}
 	}
+
+	if idx >= 0 {
+		l := len(m.tableGCSafeTS)
+		m.tableGCSafeTS[idx] = m.tableGCSafeTS[l-1]
+		m.tableGCSafeTS = m.tableGCSafeTS[:l-1]
+		if l > 1 && idx < l-1 {
+			heap.Fix(m, idx)
+		}
+	}
+
+	var newTS uint64
+	if len(m.tableGCSafeTS) > 0 {
+		newTS = m.tableGCSafeTS[0].gcSafeTS
+	}
+	m.currentTS = newTS
 }
 
 func (m *gcTTLManager) doUpdateGCTTL(ctx context.Context, ttl int64, ts uint64) error {
@@ -533,7 +531,7 @@ func (m *gcTTLManager) start(ctx context.Context) {
 
 	updateGCTTL := func() {
 		m.lock.Lock()
-		currentTS := m.currentTS()
+		currentTS := m.currentTS
 		m.lock.Unlock()
 		if err := m.doUpdateGCTTL(ctx, serviceSafePointTTL, currentTS); err != nil {
 			logutil.Logger(ctx).Warn("failed to update service safe point, checksum may fail if gc triggered", zap.Error(err))
@@ -553,8 +551,8 @@ func (m *gcTTLManager) start(ctx context.Context) {
 				updateGCTTL()
 			case <-m.closeCh:
 				// when ttl=0, PD will remove the service safe point.
-				// Use the last safe point because currentTS returns zero once
-				// all jobs have been removed.
+				// we will use the last safe point, as after all job removed, we
+				// will set currentTS to 0.
 				if err := m.doUpdateGCTTL(ctx, 0, m.lastSP.Load()); err != nil {
 					logutil.Logger(ctx).Warn("failed to remove service safe point", zap.Error(err))
 				}

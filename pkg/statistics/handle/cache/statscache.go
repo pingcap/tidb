@@ -23,47 +23,51 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/cache/metrics"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	handle_metrics "github.com/pingcap/tidb/pkg/statistics/handle/metrics"
-	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
-	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
 
-// Cache keeps the stats of tables in memory, and loads their new versions from the storage.
-type Cache struct {
-	inner atomic.Pointer[statsCache]
+// LeaseOffset represents the time offset for the stats cache to load statistics from the store.
+// This value is crucial to ensure that the stats are retrieved at the correct interval.
+// See more at where it is used.
+const LeaseOffset = 5
 
-	pool   util.SessionPool
-	lease  util.LeaseGetter
-	tables util.TableInfoGetter
+// StatsCacheImpl implements util.StatsCache.
+type StatsCacheImpl struct {
+	atomic.Pointer[StatsCache]
+
+	statsHandle types.StatsHandle
 }
 
-// New creates a Cache that loads the stats in the sessions of pool.
-func New(pool util.SessionPool, lease util.LeaseGetter, tables util.TableInfoGetter) (*Cache, error) {
-	newCache, err := newStatsCache()
+// NewStatsCacheImpl creates a new StatsCache.
+func NewStatsCacheImpl(statsHandle types.StatsHandle) (types.StatsCache, error) {
+	newCache, err := NewStatsCache()
 	if err != nil {
 		return nil, err
 	}
 
-	result := &Cache{
-		pool:   pool,
-		lease:  lease,
-		tables: tables,
+	result := &StatsCacheImpl{
+		statsHandle: statsHandle,
 	}
-	result.inner.Store(newCache)
+	result.Store(newCache)
 
 	return result, nil
+}
+
+// NewStatsCacheImplForTest creates a new StatsCache for test.
+func NewStatsCacheImplForTest() (types.StatsCache, error) {
+	return NewStatsCacheImpl(nil)
 }
 
 // cacheOfBatchUpdate is a cache for batch update the stats cache.
@@ -114,13 +118,8 @@ func newCacheOfBatchUpdate(batchSize int, op func(toUpdate []*statistics.Table, 
 	}
 }
 
-// Update reads stats meta from store and updates the stats cache.
-func (s *Cache) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPartitionIDs ...int64) (err error) {
-	// loadStatsWorker does not restart after a panic, so return the panic as an error.
-	// The worker then logs the error and tries again at the next tick.
-	defer tidbutil.Recover(tidbmetrics.LabelStats, "StatsCacheImpl.Update", func() {
-		err = errors.New("panic in StatsCacheImpl.Update")
-	}, false)
+// Update reads stats meta from store and updates the stats map.
+func (s *StatsCacheImpl) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPartitionIDs ...int64) error {
 	onlyForAnalyzedTables := len(tableAndPartitionIDs) > 0
 	start := time.Now()
 	defer func() {
@@ -131,8 +130,9 @@ func (s *Cache) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPa
 	var (
 		skipMoveForwardStatsCache bool
 		rows                      []chunk.Row
+		err                       error
 	)
-	if err := util.CallWithSCtx(s.pool.SPool(), func(sctx sessionctx.Context) error {
+	if err := util.CallWithSCtx(s.statsHandle.SPool(), func(sctx sessionctx.Context) error {
 		query := "SELECT"
 		if onlyForAnalyzedTables {
 			query += " /*+ use_index(mysql.stats_meta, tbl) */"
@@ -191,7 +191,7 @@ func (s *Cache) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPa
 			return ctx.Err()
 		}
 
-		table, ok := s.tables.TableInfoByID(is, physicalID)
+		table, ok := s.statsHandle.TableInfoByID(is, physicalID)
 		if !ok {
 			statslogutil.StatsLogger().Debug(
 				"unknown physical ID in stats meta table, maybe it has been dropped",
@@ -218,7 +218,7 @@ func (s *Cache) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPa
 			needLoadColAndIdxStats = false
 		}
 		if needLoadColAndIdxStats {
-			tbl, err = s.TableStatsFromStorage(
+			tbl, err = s.statsHandle.TableStatsFromStorage(
 				tableInfo,
 				physicalID,
 				false,
@@ -260,7 +260,7 @@ func (s *Cache) Update(ctx context.Context, is infoschema.InfoSchema, tableAndPa
 }
 
 // GetNextCheckVersionWithOffset gets the last version with offset.
-func (s *Cache) GetNextCheckVersionWithOffset() uint64 {
+func (s *StatsCacheImpl) GetNextCheckVersionWithOffset() uint64 {
 	// Get the greatest version of the stats meta table.
 	lastVersion := s.MaxTableStatsVersion()
 	// We need this because for two tables, the smaller version may write later than the one with larger version.
@@ -268,7 +268,7 @@ func (s *Cache) GetNextCheckVersionWithOffset() uint64 {
 	// and A0 < B0 < B1 < A1. We will first read the stats of B, and update the lastVersion to B0, but we cannot read
 	// the table stats of A0 if we read stats that greater than lastVersion which is B0.
 	// We can read the stats if the diff between commit time and version is less than five lease.
-	offset := util.DurationToTS(util.LeaseOffset * s.lease.Lease())
+	offset := util.DurationToTS(LeaseOffset * s.statsHandle.Lease())
 	if lastVersion >= offset {
 		lastVersion = lastVersion - offset
 	} else {
@@ -279,33 +279,40 @@ func (s *Cache) GetNextCheckVersionWithOffset() uint64 {
 }
 
 // Replace replaces this cache.
-func (s *Cache) Replace(cache *Cache) {
-	s.replace(cache.inner.Load())
+func (s *StatsCacheImpl) Replace(cache types.StatsCache) {
+	x := cache.(*StatsCacheImpl)
+	s.replace(x.Load())
 }
 
 // replace replaces the cache with the new cache.
-func (s *Cache) replace(newCache *statsCache) {
-	old := s.inner.Swap(newCache)
+func (s *StatsCacheImpl) replace(newCache *StatsCache) {
+	old := s.Swap(newCache)
 	if old != nil {
 		old.Close()
 	}
 	metrics.CostGauge.Set(float64(newCache.Cost()))
 }
 
-// UpdateStatsCache applies the updates and deletions to the current cache in place.
-func (s *Cache) UpdateStatsCache(cacheUpdate types.CacheUpdate) {
-	s.inner.Load().Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
+// UpdateStatsCache updates the cache with the new cache.
+func (s *StatsCacheImpl) UpdateStatsCache(cacheUpdate types.CacheUpdate) {
+	if enableQuota := config.GetGlobalConfig().Performance.EnableStatsCacheMemQuota; enableQuota {
+		s.Load().Update(cacheUpdate.Updated, cacheUpdate.Deleted, cacheUpdate.Options.SkipMoveForward)
+	} else {
+		// TODO: remove this branch because we will always enable quota.
+		newCache := s.Load().CopyAndUpdate(cacheUpdate.Updated, cacheUpdate.Deleted)
+		s.replace(newCache)
+	}
 }
 
 // Close closes this cache.
-func (s *Cache) Close() {
-	s.inner.Load().Close()
+func (s *StatsCacheImpl) Close() {
+	s.Load().Close()
 }
 
 // Clear clears this cache.
 // Create a empty cache and replace the old one.
-func (s *Cache) Clear() {
-	cache, err := newStatsCache()
+func (s *StatsCacheImpl) Clear() {
+	cache, err := NewStatsCache()
 	if err != nil {
 		statslogutil.StatsLogger().Warn("create stats cache failed", zap.Error(err))
 		return
@@ -314,69 +321,61 @@ func (s *Cache) Clear() {
 }
 
 // MemConsumed returns its memory usage.
-func (s *Cache) MemConsumed() (size int64) {
-	return s.inner.Load().Cost()
-}
-
-// TableStatsFromStorage loads table stats info from storage. It starts from the cached stats of
-// the table.
-func (s *Cache) TableStatsFromStorage(tableInfo *model.TableInfo, physicalID int64, loadAll bool, snapshot uint64) (statsTbl *statistics.Table, err error) {
-	return storage.TableStatsFromStorageWithCache(s.pool, s, s.lease, tableInfo, physicalID, loadAll, snapshot)
+func (s *StatsCacheImpl) MemConsumed() (size int64) {
+	return s.Load().Cost()
 }
 
 // Get returns the specified table's stats.
-func (s *Cache) Get(tableID int64) (*statistics.Table, bool) {
+func (s *StatsCacheImpl) Get(tableID int64) (*statistics.Table, bool) {
 	failpoint.Inject("StatsCacheGetNil", func() {
 		failpoint.Return(nil, false)
 	})
-	return s.inner.Load().Get(tableID)
+	return s.Load().Get(tableID)
 }
 
 // Put puts this table stats into the cache.
-func (s *Cache) Put(id int64, t *statistics.Table) {
-	s.inner.Load().put(id, t)
+func (s *StatsCacheImpl) Put(id int64, t *statistics.Table) {
+	s.Load().put(id, t)
 }
 
 // TriggerEvict triggers the cache to evict some items.
-func (s *Cache) TriggerEvict() {
-	s.inner.Load().TriggerEvict()
+func (s *StatsCacheImpl) TriggerEvict() {
+	s.Load().TriggerEvict()
 }
 
 // WaitForAsyncUpdates blocks until buffered asynchronous cache writes are visible to later Get calls.
-// Use it after adding new items when following reads depend on them. LFU/Ristretto admits
-// non-resident items asynchronously; init stats calls this between load phases/chunks.
-func (s *Cache) WaitForAsyncUpdates() {
-	s.inner.Load().WaitForAsyncUpdates()
+func (s *StatsCacheImpl) WaitForAsyncUpdates() {
+	s.Load().WaitForAsyncUpdates()
 }
 
 // MaxTableStatsVersion returns the version of the current cache, which is defined as
 // the max table stats version the cache has in its lifecycle.
-func (s *Cache) MaxTableStatsVersion() uint64 {
-	return s.inner.Load().Version()
+func (s *StatsCacheImpl) MaxTableStatsVersion() uint64 {
+	return s.Load().Version()
 }
 
 // Values returns all values in this cache.
-func (s *Cache) Values() []*statistics.Table {
-	return s.inner.Load().Values()
+func (s *StatsCacheImpl) Values() []*statistics.Table {
+	return s.Load().Values()
 }
 
 // Len returns the length of this cache.
-func (s *Cache) Len() int {
-	return s.inner.Load().Len()
+func (s *StatsCacheImpl) Len() int {
+	return s.Load().Len()
 }
 
 // SetStatsCacheCapacity sets the cache's capacity.
-func (s *Cache) SetStatsCacheCapacity(c int64) {
-	s.inner.Load().SetCapacity(c)
+func (s *StatsCacheImpl) SetStatsCacheCapacity(c int64) {
+	s.Load().SetCapacity(c)
 }
 
 // UpdateStatsHealthyMetrics refreshes handle_metrics.StatsHealthyGauges. We
 // treat never-analyzed tables as healthy=0, count unanalyzed tables that fall below the
 // auto-analyze minimal count threshold as "unneeded analyze", and keep pseudo tables as a separate category.
 // The gauges satisfy: total tables = pseudo tables + unneeded analyze tables + tables in healthy buckets.
-func (s *Cache) UpdateStatsHealthyMetrics() {
+func (s *StatsCacheImpl) UpdateStatsHealthyMetrics() {
 	var buckets [handle_metrics.StatsHealthyBucketCount]int64
-	for _, tbl := range s.inner.Load().Values() {
+	for _, tbl := range s.Load().Values() {
 		buckets[handle_metrics.StatsHealthyBucketTotal]++
 
 		// Pseudo entries usually disappear after DDL processing or table updates load

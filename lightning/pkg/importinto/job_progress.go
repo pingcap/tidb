@@ -18,7 +18,6 @@ import (
 	"strconv"
 
 	"github.com/docker/go-units"
-	"github.com/pingcap/tidb/pkg/importinto/jobstats"
 	"github.com/pingcap/tidb/pkg/importsdk"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/util/mathutil"
@@ -57,14 +56,6 @@ func (e *jobProgressEstimator) updateJobTotalSize(
 		total = max(total, job.TableMeta.TotalSize)
 	}
 	if total <= 0 {
-		total = max(total, status.SourceFileSizeBytes)
-	}
-	if total <= 0 {
-		if status.CurrentStep != nil {
-			total = max(total, status.CurrentStep.TotalBytes)
-		}
-	}
-	if total <= 0 {
 		if size, ok := e.parseHumanSize(jobID, status.SourceFileSize, "failed to parse source file size"); ok {
 			total = max(total, size)
 		}
@@ -90,9 +81,11 @@ func (*jobProgressEstimator) isGlobalSortStatus(status *importsdk.JobStatus) boo
 	case "global-sorting", "resolving-conflicts":
 		return true
 	}
-	step := effectiveStep(status)
-	return stepInPhases(jobProgressPhases(true), step) &&
-		!stepInPhases(jobProgressPhases(false), step)
+	switch status.Step {
+	case "encode", "merge-sort", "ingest", "collect-conflicts", "conflict-resolution":
+		return true
+	}
+	return false
 }
 
 func jobProgressPhases(isGlobalSort bool) []jobProgressPhase {
@@ -100,27 +93,17 @@ func jobProgressPhases(isGlobalSort bool) []jobProgressPhase {
 		return []jobProgressPhase{
 			{phase: "global-sorting", steps: []string{"encode", "merge-sort"}},
 			{phase: "importing", steps: []string{"ingest"}},
-			{phase: "resolving-conflicts", steps: []string{jobstats.StepCollectConflicts, jobstats.StepConflictResolution}},
-			{phase: "validating", steps: []string{jobstats.StepPostProcess}},
+			{phase: "resolving-conflicts", steps: []string{"collect-conflicts", "conflict-resolution"}},
+			{phase: "validating", steps: []string{"post-process"}},
 		}
 	}
 	return []jobProgressPhase{
 		{phase: "importing", steps: []string{"import"}},
-		{phase: "validating", steps: []string{jobstats.StepPostProcess}},
+		{phase: "validating", steps: []string{"post-process"}},
 	}
 }
 
 func (e *jobProgressEstimator) stepRatio(status *importsdk.JobStatus) float64 {
-	if status.CurrentStep != nil {
-		processed, total := status.CurrentStep.ProcessedBytes, status.CurrentStep.TotalBytes
-		if total <= 0 {
-			processed, total = status.CurrentStep.ProcessedConflicts, status.CurrentStep.TotalConflicts
-		}
-		if total > 0 {
-			return mathutil.Clamp(float64(processed)/float64(total), 0, 1)
-		}
-		return 0
-	}
 	if status.Percent == "" || status.Percent == "N/A" {
 		return 0
 	}
@@ -151,22 +134,6 @@ func findStep(steps []string, step string) (int, bool) {
 	return 0, false
 }
 
-func effectiveStep(status *importsdk.JobStatus) string {
-	if status.CurrentStep != nil {
-		return status.CurrentStep.Name
-	}
-	return status.Step
-}
-
-func stepInPhases(phases []jobProgressPhase, step string) bool {
-	for _, phase := range phases {
-		if _, ok := findStep(phase.steps, step); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (e *jobProgressEstimator) jobProgress(status *importsdk.JobStatus) float64 {
 	isGlobalSort := e.isGlobalSort
 	phases := jobProgressPhases(isGlobalSort)
@@ -184,8 +151,7 @@ func (e *jobProgressEstimator) jobProgress(status *importsdk.JobStatus) float64 
 	}
 
 	ratio := e.stepRatio(status)
-	step := effectiveStep(status)
-	stepIdx, ok := findStep(phases[phaseIdx].steps, step)
+	stepIdx, ok := findStep(phases[phaseIdx].steps, status.Step)
 	if !ok {
 		stepIdx = 0
 		ratio = 0

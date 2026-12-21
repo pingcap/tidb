@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
@@ -79,14 +78,13 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/mviewutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
 	"github.com/pingcap/tidb/pkg/util/ranger"
-	"github.com/pingcap/tidb/pkg/util/regionsplit"
 	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
 
@@ -209,14 +207,6 @@ const (
 // PlanBuilder builds Plan from an ast.Node.
 // It just builds the ast node straightforwardly.
 type PlanBuilder struct {
-	// buildDepth is the depth of the running Build calls.
-	buildDepth int
-	// hasUnboundParams is set on the builder validating a parameterized PREPARE.
-	hasUnboundParams bool
-	// maskingSources owns the sources recorded for the result expressions of
-	// the statement being built, see expressionRewriter.maskingSource.
-	maskingSources *expression.SubstituteSources
-
 	ctx          base.PlanContext
 	is           infoschema.InfoSchema
 	outerSchemas []*expression.Schema
@@ -232,12 +222,6 @@ type PlanBuilder struct {
 	tableHintInfo []*hint.PlanHints
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
-	// foundRowsPlan counts the unlimited output of the top-level SELECT.
-	foundRowsPlan base.LogicalPlan
-	// buildingFoundRows is true while building the data and count plans for SQL_CALC_FOUND_ROWS.
-	// View definitions are unavailable during preprocessing, so check their expressions
-	// when expanding them to prevent the two plans from reading different rows.
-	buildingFoundRows bool
 	// capFlag indicates the capability flags.
 	capFlag capFlagType
 
@@ -247,11 +231,6 @@ type PlanBuilder struct {
 	// rewriterCounter counts how many rewriter is being used.
 	rewriterPool    []*expressionRewriter
 	rewriterCounter int
-	// projNameIndex indexes the input names of the projection being built by
-	// buildProjection, so that resolving many select fields (e.g. SELECT * on a
-	// wide table) does not scan all input names once per field. It is used only
-	// when the rewriter's names are exactly the indexed slice.
-	projNameIndex *expression.FieldNameIndex
 
 	windowSpecs  map[string]*ast.WindowSpec
 	inUpdateStmt bool
@@ -307,42 +286,6 @@ type PlanBuilder struct {
 	allocIDForCTEStorage        int
 	buildingRecursivePartForCTE bool
 	buildingCTE                 bool
-	// buildingSetOprOperands is the nesting depth while building set-operator operands.
-	// When > 0, final masking projection should be skipped for inner SELECT/SET plans and
-	// applied only once on the completed set-operator result.
-	buildingSetOprOperands int
-	// buildingResultSetNode is true while building a subquery inside a FROM clause
-	// (i.e., inside buildResultSetNode). This prevents AT RESULT masking from being
-	// applied inside derived tables, where outer queries need to see original values.
-	buildingResultSetNode bool
-	// maskScalarSubqueryValue is positive while building expressions whose
-	// value is stored or returned by a statement other than SELECT, such as
-	// SET, DO, UPDATE assignments and INSERT values. Scalar subqueries in these
-	// expressions apply masking to their own results.
-	maskScalarSubqueryValue int
-	// rewritingWindowKey is set while the PARTITION BY and ORDER BY items of
-	// a window are rewritten. They have no clause of their own in curClause.
-	rewritingWindowKey bool
-	// scalarSubqueryClause is set while an expression is rewritten outside the
-	// clause that uses its value, such as the arguments of aggregate and window
-	// functions. curClause is left over from an earlier clause then, and scalar
-	// subqueries are classified by this clause instead.
-	scalarSubqueryClause clauseCode
-	// comparedSubquery is set while building a subquery that an UPDATE or
-	// DELETE statement uses outside its assignments, in a predicate or a sort
-	// key. Its fields are not results of the statement.
-	comparedSubquery  bool
-	maskingOuterPlans []base.LogicalPlan
-	// maskingPolicyTables caches whether a table read by the statement has a
-	// masking policy, by table ID.
-	maskingPolicyTables map[int64]bool
-	// Retain raw result dependencies for RESTRICT ON checks after masking has
-	// replaced an output expression with a constant.
-	maskingSourcePlans map[int]base.LogicalPlan
-	// tableModeCheckTables records tables resolved outside ResolveContext (such as
-	// expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE targets)
-	// that still need a table-mode check.
-	tableModeCheckTables []*model.TableInfo
 	// Check whether the current building query is a CTE
 	isCTE bool
 	// CTE table name in lower case, it can be nil
@@ -384,10 +327,6 @@ type PlanBuilder struct {
 	allowBuildCastArray bool
 	// resolveCtx is set when calling Build, it's only effective in the current Build call.
 	resolveCtx *resolve.Context
-
-	// useInfoSchemaAsIs keeps table metadata on the infoschema chosen by the
-	// caller, instead of upgrading tables to the latest domain schema through MDL.
-	useInfoSchemaAsIs bool
 
 	// nonViableFTSMatch is set during build when the expression rewriter
 	// encounters a predicate-context MATCH...AGAINST whose native form
@@ -483,13 +422,6 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
-// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
-// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
-// targets) that still need a table-mode check.
-func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
-	return b.tableModeCheckTables
-}
-
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead
@@ -567,15 +499,6 @@ func (PlanBuilderOptAllowCastArray) Apply(builder *PlanBuilder) {
 	builder.allowBuildCastArray = true
 }
 
-// planBuilderOptUseProvidedInfoSchemaAsIs keeps the provided infoschema when
-// building a plan against a historical snapshot.
-type planBuilderOptUseProvidedInfoSchemaAsIs struct{}
-
-// Apply implements the interface PlanBuilderOpt.
-func (planBuilderOptUseProvidedInfoSchemaAsIs) Apply(builder *PlanBuilder) {
-	builder.useInfoSchemaAsIs = true
-}
-
 // NewPlanBuilder creates a new PlanBuilder.
 func NewPlanBuilder(opts ...PlanBuilderOpt) *PlanBuilder {
 	builder := &PlanBuilder{
@@ -606,8 +529,6 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
-	b.maskingPolicyTables = nil
-	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()
@@ -662,24 +583,8 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 }
 
 // Build builds the ast node to a Plan.
-func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Plan, err error) {
-	// Every masking projection of the statement is built when the outermost
-	// call returns: an outer query block substitutes into the expressions of
-	// its derived tables. Their sources must not stay in the plan after that.
-	b.buildDepth++
-	defer func() {
-		if b.buildDepth--; b.buildDepth <= 0 {
-			b.buildDepth = 0
-			// An expression that is invalid for its original column, and
-			// was not built for the value of a masking policy instead.
-			if pending := b.maskingSources.PendingError(); err == nil && pending != nil {
-				p, err = nil, pending
-			}
-			b.maskingSources.Release()
-			b.maskingSources = nil
-		}
-	}()
-	err = b.checkSEMStmt(node.Node)
+func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (base.Plan, error) {
+	err := b.checkSEMStmt(node.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +623,7 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 	case *ast.UnlockStatsStmt:
 		return b.buildUnlockStats(x), nil
 	case *ast.PlanReplayerStmt:
-		return b.buildPlanReplayer(x)
+		return b.buildPlanReplayer(x), nil
 	case *ast.TrafficStmt:
 		return b.buildTraffic(x), nil
 	case *ast.PrepareStmt:
@@ -726,11 +631,6 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 	case *ast.SelectStmt:
 		if x.SelectIntoOpt != nil {
 			return b.buildSelectInto(ctx, x)
-		}
-		// SQL_CALC_FOUND_ROWS in views created before native support was ignored.
-		// Keep ignoring it here; otherwise a view's count can replace the outer query's total.
-		if shouldCalcFoundRows(b.ctx, x.SelectStmtOpts) && len(b.buildingViewStack) == 0 {
-			return b.buildSelectWithFoundRows(ctx, x)
 		}
 		return b.buildSelect(ctx, x)
 	case *ast.SetOprStmt:
@@ -747,16 +647,6 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 		return b.buildSetConfig(ctx, x)
 	case *ast.AnalyzeTableStmt:
 		return b.buildAnalyze(x)
-	case *ast.CompareMaterializedViewStmt:
-		return b.buildCompareMaterializedView(ctx, x)
-	case *ast.RefreshMaterializedViewStmt:
-		return b.buildRefreshMaterializedView(ctx, x)
-	case *ast.RefreshMaterializedViewImplementStmt:
-		return b.buildRefreshMaterializedViewImplement(ctx, x)
-	case *ast.PurgeMaterializedViewLogStmt:
-		return b.buildPurgeMaterializedViewLog(ctx, x)
-	case *ast.CancelMaterializedViewJobStmt:
-		return b.buildSimple(ctx, x)
 	case *ast.BinlogStmt, *ast.FlushStmt, *ast.UseStmt, *ast.BRIEStmt,
 		*ast.BeginStmt, *ast.CommitStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt, *ast.RollbackStmt, *ast.CreateUserStmt, *ast.SetPwdStmt, *ast.AlterInstanceStmt,
 		*ast.GrantStmt, *ast.DropUserStmt, *ast.AlterUserStmt, *ast.AlterRangeStmt, *ast.RevokeStmt, *ast.KillStmt, *ast.DropStatsStmt,
@@ -819,23 +709,7 @@ func (b *PlanBuilder) buildExecute(ctx context.Context, v *ast.ExecuteStmt) (bas
 	return exe, nil
 }
 
-// enterMaskedValueContext marks scalar subqueries built until the returned
-// function is called as producing stored or returned values.
-func (b *PlanBuilder) enterMaskedValueContext() func() {
-	b.maskScalarSubqueryValue++
-	return func() { b.maskScalarSubqueryValue-- }
-}
-
-// enterScalarSubqueryClause makes scalar subqueries built until the returned
-// function is called use clause instead of curClause to classify their result.
-func (b *PlanBuilder) enterScalarSubqueryClause(clause clauseCode) func() {
-	saved := b.scalarSubqueryClause
-	b.scalarSubqueryClause = clause
-	return func() { b.scalarSubqueryClause = saved }
-}
-
 func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, error) {
-	defer b.enterMaskedValueContext()()
 	var p base.LogicalPlan
 	dual := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
 	dual.SetSchema(expression.NewSchema())
@@ -865,7 +739,7 @@ func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, er
 	}
 	if needBuildAgg {
 		var aggIndexMap map[int]int
-		p, aggIndexMap, err = b.buildAggregation(ctx, p, aggFuncs, nil, nil, nil, nil)
+		p, aggIndexMap, err = b.buildAggregation(ctx, p, aggFuncs, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -894,7 +768,6 @@ func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, er
 }
 
 func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, error) {
-	defer b.enterMaskedValueContext()()
 	p := &Set{}
 	for _, vars := range v.Variables {
 		if vars.IsGlobal || vars.IsInstance {
@@ -1058,10 +931,10 @@ func fetchRecordFromClusterStmtSummary(sctx base.PlanContext, planDigest string)
 		prefix = ""
 	}
 	fields := "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest"
-	sql := fmt.Sprintf("select %s from information_schema.%stidb_statements_stats where plan_digest = %%? union distinct ", fields, prefix) +
-		fmt.Sprintf("select %s from information_schema.%sstatements_summary_history where plan_digest = %%? ", fields, prefix) +
+	sql := fmt.Sprintf("select %s from information_schema.%stidb_statements_stats where plan_digest = '%s' union distinct ", fields, prefix, planDigest) +
+		fmt.Sprintf("select %s from information_schema.%sstatements_summary_history where plan_digest = '%s' ", fields, prefix, planDigest) +
 		"order by length(plan_digest) desc"
-	rs, err := exec.ExecuteInternal(ctx, sql, planDigest, planDigest)
+	rs, err := exec.ExecuteInternal(ctx, sql)
 	if err != nil {
 		return "", "", "", "", "", err
 	}
@@ -1454,7 +1327,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		} else {
 			ctx.GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because there aren't tiflash replicas of table `" + tblInfo.Name.O + "`.")
 		}
-	} else if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
+	} else if !tblInfo.TiFlashReplica.Available {
 		if isHypoTiFlashReplica {
 			publicPaths = append(publicPaths, genTiFlashPath(tblInfo))
 		} else {
@@ -1517,7 +1390,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 			if index.IsColumnarIndex() {
 				// Because the value of `TiFlashReplica.Available` changes as the user modify replica, it is not ideal if the state of index changes accordingly.
 				// So the current way to use the columnar indexes is to require the TiFlash Replica to be available.
-				if tblInfo.TiFlashReplica == nil || !tblInfo.TiFlashReplica.Available {
+				if !tblInfo.TiFlashReplica.Available {
 					continue
 				}
 				path := genTiFlashPath(tblInfo)
@@ -1534,10 +1407,13 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	}
 
 	// consider hypo-indexes
-	if ctx.GetSessionVars().StmtCtx.InExplainStmt {
-		_, hypoIndexes := ctx.GetSessionVars().GetHypoIndexTableInfo(dbName.L, tblInfo)
-		for _, index := range hypoIndexes {
-			publicPaths = append(publicPaths, &util.AccessPath{Index: index})
+	hypoIndexes := ctx.GetSessionVars().HypoIndexes // session level hypo-indexes
+	if ctx.GetSessionVars().StmtCtx.InExplainStmt && hypoIndexes != nil {
+		originalTableName := tblInfo.Name.L
+		if hypoIndexes[dbName.L] != nil && hypoIndexes[dbName.L][originalTableName] != nil {
+			for _, index := range hypoIndexes[dbName.L][originalTableName] {
+				publicPaths = append(publicPaths, &util.AccessPath{Index: index})
+			}
 		}
 	}
 	if len(ctx.GetSessionVars().StmtCtx.HintedHypoIndexes) > 0 { // statement-level hypo-indexes from hints
@@ -2424,8 +2300,9 @@ func (b *PlanBuilder) getPredicateColumns(tbl *resolve.TableNameW, cols *calcOnc
 	}
 	tblInfo := tbl.TableInfo
 	cols.data = make(map[int64]struct{}, len(tblInfo.Columns))
-	h := domain.GetAnalyzeStatsHandle(b.ctx)
-	colList, err := h.GetPredicateColumns(tblInfo)
+	do := domain.GetDomain(b.ctx)
+	h := do.StatsHandle()
+	colList, err := h.GetPredicateColumns(tblInfo.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -2704,9 +2581,12 @@ func (b *PlanBuilder) filterSkipColumnTypes(origin []*model.ColumnInfo, tbl *res
 	}
 	// If one column's type is in the skipTypes list and it doesn't exist in mustAnalyzedCols, we will skip it.
 	for _, colInfo := range origin {
+		// Vector type is skip by hardcoded. Just because that collecting it is meanless for current TiDB.
+		if colInfo.FieldType.GetType() == mysql.TypeTiDBVectorFloat32 {
+			skipCol = append(skipCol, colInfo)
+			continue
+		}
 		_, skip := skipTypes[types.TypeToStr(colInfo.FieldType.GetType(), colInfo.FieldType.GetCharset())]
-		// Vector columns are skipped whatever skipTypes says, since their statistics are useless for current TiDB.
-		skip = skip || colInfo.FieldType.GetType() == mysql.TypeTiDBVectorFloat32
 		// Currently, if the column exists in some index(except MV Index), we need to bring the column's sample values
 		// into TiDB to build the index statistics.
 		_, keep := mustAnalyze[colInfo.ID]
@@ -2721,9 +2601,7 @@ func (b *PlanBuilder) filterSkipColumnTypes(origin []*model.ColumnInfo, tbl *res
 		skipColNameMap[colInfo.Name.L] = struct{}{}
 	}
 
-	// Filter out generated columns that depend on skipped columns.
-	// A generated column can only depend on generated columns defined before it, so adding each
-	// skipped one to skipColNameMap also skips the generated columns that depend on it.
+	// Filter out generated columns that depend on skipped columns
 	filteredResult := make([]*model.ColumnInfo, 0, len(result))
 	for _, colInfo := range result {
 		shouldSkip := false
@@ -2737,7 +2615,6 @@ func (b *PlanBuilder) filterSkipColumnTypes(origin []*model.ColumnInfo, tbl *res
 			for depName := range colInfo.Dependences {
 				if _, exists := skipColNameMap[depName]; exists && !decodableFromStorage {
 					skipCol = append(skipCol, colInfo)
-					skipColNameMap[colInfo.Name.L] = struct{}{}
 					shouldSkip = true
 					break
 				}
@@ -2823,12 +2700,12 @@ func (b *PlanBuilder) buildAnalyzeFullSamplingTask(
 	var predicateCols, mustAnalyzedCols calcOnceMap
 	dynamicPrune := variable.PartitionPruneMode(b.ctx.GetSessionVars().PartitionPruneMode.Load()) == variable.Dynamic
 	isPartitioned := tbl.TableInfo.GetPartitionInfo() != nil
-	targetPhysicalIDsVersionMatch := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
+	targetPhysicalIDsVersionMatch := b.analyzeVersionMatchesForPhysicalIDs(tbl.TableInfo, physicalIDs, version)
 	if !isAnalyzeTable && dynamicPrune && isPartitioned {
 		// Dynamic partition analyze later merges all partitions into table-level stats, so this
 		// rewrite decision must follow table-level/global stats compatibility rather than only the
 		// requested partition IDs.
-		tableVersionMatches := b.analyzeVersionMatchesForTable(tbl.TableInfo, version)
+		tableVersionMatches := domain.GetDomain(b.ctx).StatsHandle().AnalyzeVersionMatchesForTable(tbl.TableInfo, version)
 		if !tableVersionMatches {
 			// Reanalyze all partitions so the global merge rewrites table-level stats with the
 			// session-selected version.
@@ -3071,7 +2948,7 @@ func (b *PlanBuilder) getSavedAnalyzeOpts(physicalID int64, tblInfo *model.Table
 	// Deliberately not the analyze source: reading saved options is lightweight
 	// metadata work, not the heavy scan that background throttling targets.
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnStatsForegroundPriority)
-	rows, _, err := exec.ExecRestrictedSQL(ctx, nil, "select sample_num,sample_rate,buckets,topn,column_choice,column_ids,ndv_rate from mysql.analyze_options where table_id = %?", physicalID)
+	rows, _, err := exec.ExecRestrictedSQL(ctx, nil, "select sample_num,sample_rate,buckets,topn,column_choice,column_ids from mysql.analyze_options where table_id = %?", physicalID)
 	if err != nil {
 		return nil, ast.DefaultChoice, nil, err
 	}
@@ -3095,9 +2972,6 @@ func (b *PlanBuilder) getSavedAnalyzeOpts(physicalID int64, tblInfo *model.Table
 	topn := row.GetInt64(3)
 	if topn >= 0 {
 		analyzeOptions[ast.AnalyzeOptNumTopN] = uint64(topn)
-	}
-	if ndvRate := row.GetFloat64(6); ndvRate > 0 {
-		analyzeOptions[ast.AnalyzeOptNDVRate] = math.Float64bits(ndvRate)
 	}
 	colType := row.GetEnum(4)
 	switch colType.Name {
@@ -3160,17 +3034,15 @@ func pickColumnList(astColChoice ast.ColumnChoice, astColList []*model.ColumnInf
 	return tblSavedColChoice, tblSavedColList
 }
 
-// analyzeVersionMatchesForTable reports whether the table already matches the requested
-// session version. For partitioned tables it checks the global stats and every partition;
-// for non-partitioned tables it checks the table stats alone.
-func (b *PlanBuilder) analyzeVersionMatchesForTable(tblInfo *model.TableInfo, requestedVersion int) bool {
-	physicalIDs := []int64{tblInfo.ID}
-	if pi := tblInfo.GetPartitionInfo(); pi != nil {
-		for _, def := range pi.Definitions {
-			physicalIDs = append(physicalIDs, def.ID)
+func (b *PlanBuilder) analyzeVersionMatchesForPhysicalIDs(tblInfo *model.TableInfo, physicalIDs []int64, requestedVersion int) bool {
+	statsHandle := domain.GetDomain(b.ctx).StatsHandle()
+	intest.Assert(statsHandle != nil, "statsHandle should not be nil")
+	for _, physicalID := range physicalIDs {
+		if !statistics.AnalyzeVersionMatchesForTableStats(statsHandle.GetPhysicalTableStats(physicalID, tblInfo), requestedVersion) {
+			return false
 		}
 	}
-	return domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, requestedVersion)
+	return true
 }
 
 func (b *PlanBuilder) appendAnalyzeVersionOverwriteWarning() {
@@ -3194,9 +3066,6 @@ func (b *PlanBuilder) buildAnalyzeTable(as *ast.AnalyzeTableStmt, opts map[ast.A
 		if tnW.TableInfo.IsSequence() {
 			return nil, errors.Errorf("analyze sequence %s is not supported now", tbl.Name.O)
 		}
-		if err := CheckMViewReadable(b.ctx.GetSessionVars(), tnW.TableInfo, tbl.Name.O); err != nil {
-			return nil, err
-		}
 
 		physicalIDs, partitionNames, err := GetPhysicalIDsAndPartitionNames(tnW.TableInfo, as.PartitionNames)
 		if err != nil {
@@ -3218,7 +3087,7 @@ func (b *PlanBuilder) buildAnalyzeIndex(as *ast.AnalyzeTableStmt, opts map[ast.A
 	if err != nil {
 		return nil, err
 	}
-	versionIsSame := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
+	versionIsSame := b.analyzeVersionMatchesForPhysicalIDs(tblInfo, physicalIDs, version)
 	if !versionIsSame {
 		b.appendAnalyzeVersionOverwriteWarning()
 	}
@@ -3232,7 +3101,7 @@ func (b *PlanBuilder) buildAnalyzeAllIndex(as *ast.AnalyzeTableStmt, opts map[as
 	if err != nil {
 		return nil, err
 	}
-	versionIsSame := domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(physicalIDs, version)
+	versionIsSame := b.analyzeVersionMatchesForPhysicalIDs(tblInfo, physicalIDs, version)
 	if !versionIsSame {
 		b.appendAnalyzeVersionOverwriteWarning()
 	}
@@ -3280,7 +3149,6 @@ var analyzeOptionLimit = map[ast.AnalyzeOptionType]uint64{
 	ast.AnalyzeOptCMSketchDepth: CMSketchSizeLimit,
 	ast.AnalyzeOptNumSamples:    5000000,
 	ast.AnalyzeOptSampleRate:    math.Float64bits(1),
-	ast.AnalyzeOptNDVRate:       math.Float64bits(1),
 }
 
 // AnalyzeOptionDefault returns the default analyze options.
@@ -3294,7 +3162,6 @@ func AnalyzeOptionDefault() map[ast.AnalyzeOptionType]uint64 {
 		ast.AnalyzeOptCMSketchDepth: 5,
 		ast.AnalyzeOptNumSamples:    0,
 		ast.AnalyzeOptSampleRate:    math.Float64bits(-1),
-		ast.AnalyzeOptNDVRate:       math.Float64bits(-1),
 	}
 }
 
@@ -3311,7 +3178,7 @@ func AnalyzeOptionDefault() map[ast.AnalyzeOptionType]uint64 {
 func handleAnalyzeOptions(opts []ast.AnalyzeOpt) (map[ast.AnalyzeOptionType]uint64, map[ast.AnalyzeOptionType]struct{}, error) {
 	optMap := make(map[ast.AnalyzeOptionType]uint64, len(analyzeOptionLimit))
 	resetOpts := make(map[ast.AnalyzeOptionType]struct{}, len(analyzeOptionLimit))
-	sampleNum, sampleRate, ndvRate := uint64(0), 0.0, 0.0
+	sampleNum, sampleRate := uint64(0), 0.0
 	for _, opt := range opts {
 		// Options are processed in statement order, so for repeated mentions of
 		// the same option the last one wins, matching the behavior for
@@ -3325,8 +3192,6 @@ func handleAnalyzeOptions(opts []ast.AnalyzeOpt) (map[ast.AnalyzeOptionType]uint
 				sampleNum = 0
 			case ast.AnalyzeOptSampleRate:
 				sampleRate = 0
-			case ast.AnalyzeOptNDVRate:
-				ndvRate = 0
 			}
 			continue
 		}
@@ -3339,7 +3204,7 @@ func handleAnalyzeOptions(opts []ast.AnalyzeOpt) (map[ast.AnalyzeOptionType]uint
 				return nil, nil, errors.Errorf("Value of analyze option %s should not be larger than %d", ast.AnalyzeOptionString[opt.Type], analyzeOptionLimit[opt.Type])
 			}
 			optMap[opt.Type] = v
-		case ast.AnalyzeOptSampleRate, ast.AnalyzeOptNDVRate:
+		case ast.AnalyzeOptSampleRate:
 			// Only Int/Float/decimal is accepted, so pass nil here is safe.
 			fVal, err := datumValue.ToFloat64(types.DefaultStmtNoWarningContext)
 			if err != nil {
@@ -3349,11 +3214,7 @@ func handleAnalyzeOptions(opts []ast.AnalyzeOpt) (map[ast.AnalyzeOptionType]uint
 			if fVal <= 0 || fVal > limit {
 				return nil, nil, errors.Errorf("Value of analyze option %s should not larger than %f, and should be greater than 0", ast.AnalyzeOptionString[opt.Type], limit)
 			}
-			if opt.Type == ast.AnalyzeOptSampleRate {
-				sampleRate = fVal
-			} else {
-				ndvRate = fVal
-			}
+			sampleRate = fVal
 			optMap[opt.Type] = math.Float64bits(fVal)
 		default:
 			v := datumValue.GetUint64()
@@ -3368,10 +3229,6 @@ func handleAnalyzeOptions(opts []ast.AnalyzeOpt) (map[ast.AnalyzeOptionType]uint
 	}
 	if sampleNum > 0 && sampleRate > 0 {
 		return nil, nil, errors.Errorf("You can only either set the value of the sample num or set the value of the sample rate. Don't set both of them")
-	}
-	// TiKV draws the TopN and histogram rows from the rows selected for NDV.
-	if ndvRate > 0 && ndvRate < sampleRate {
-		return nil, nil, errors.Errorf("%g NDVRATE must not be smaller than %g SAMPLERATE, because TopN and histograms sample only the rows selected for NDV", ndvRate, sampleRate)
 	}
 
 	return optMap, resetOpts, nil
@@ -3404,9 +3261,6 @@ func (b *PlanBuilder) buildAnalyze(as *ast.AnalyzeTableStmt) (base.Plan, error) 
 	stmtOpts, stmtResets, err := handleAnalyzeOptions(as.AnalyzeOpts)
 	if err != nil {
 		return nil, err
-	}
-	if bits, explicit := stmtOpts[ast.AnalyzeOptNDVRate]; explicit && math.Float64frombits(bits) < 1 && vardef.AnalyzeSampledNDVThreshold.Load() == 0 {
-		return nil, errors.Errorf("sampled NDV is disabled because %s is 0", vardef.TiDBAnalyzeSampledNDVThreshold)
 	}
 	// These options are the fallback used when tidb_persist_analyze_options is
 	// off, so there is no saved value for an option given as DEFAULT to reset and
@@ -3737,10 +3591,6 @@ func splitWhere(where ast.ExprNode) []ast.ExprNode {
 }
 
 func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.Plan, error) {
-	if show.Tp == ast.ShowImportJobs && show.RawImportJob && !kerneltype.IsNextGen() {
-		return nil, dbterror.ErrNotSupportedYet.GenWithStackByArgs("SHOW RAW IMPORT JOB(S) in classic kernel")
-	}
-
 	tnW := b.resolveCtx.GetTableName(show.Table)
 	p := logicalop.LogicalShow{
 		ShowContents: logicalop.ShowContents{
@@ -3761,7 +3611,6 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			Extended:              show.Extended,
 			Limit:                 show.Limit,
 			ImportJobID:           show.ImportJobID,
-			RawImportJob:          show.RawImportJob,
 			DistributionJobID:     show.DistributionJobID,
 			ImportGroupKey:        show.ShowGroupKey,
 		},
@@ -3773,15 +3622,15 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	buildPattern := true
 
 	switch show.Tp {
-	case ast.ShowDatabases, ast.ShowVariables, ast.ShowTables, ast.ShowMaterializedViews, ast.ShowMaterializedViewLogs, ast.ShowColumns, ast.ShowTableStatus, ast.ShowCollation, ast.ShowAffinity:
-		if (show.Tp == ast.ShowTables || show.Tp == ast.ShowTableStatus || show.Tp == ast.ShowMaterializedViews || show.Tp == ast.ShowMaterializedViewLogs) && p.DBName == "" {
+	case ast.ShowDatabases, ast.ShowVariables, ast.ShowTables, ast.ShowColumns, ast.ShowTableStatus, ast.ShowCollation, ast.ShowAffinity:
+		if (show.Tp == ast.ShowTables || show.Tp == ast.ShowTableStatus) && p.DBName == "" {
 			return nil, plannererrors.ErrNoDB
 		}
 		if extractor := newShowBaseExtractor(*show); extractor.Extract() {
 			p.Extractor = extractor
 			buildPattern = false
 		}
-	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowCreateMaterializedViewLog, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
+	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
 		var err error
 		if table, err := b.is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
 			isView = table.Meta().IsView()
@@ -3789,21 +3638,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			isTempTableLocal = table.Meta().TempTableType == model.TempTableLocal
 		}
 		user := b.ctx.GetSessionVars().User
-		if show.Tp == ast.ShowCreateMaterializedViewLog {
-			dbName := show.Table.Schema.L
-			if dbName == "" {
-				dbName = b.ctx.GetSessionVars().CurrentDB
-			}
-			mlogName := b.materializedViewLogNameForBaseTable(ctx, dbName, show.Table.Name)
-			if user != nil {
-				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, mlogName.L)
-			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName, mlogName.L, "", err)
-			if user != nil {
-				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, mlogName.L)
-			}
-			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName, mlogName.L, "", err)
-		} else if isView {
+		if isView {
 			if user != nil {
 				err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 			}
@@ -3832,34 +3667,6 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
-	case ast.ShowCreateMaterializedView:
-		var err error
-		user := b.ctx.GetSessionVars().User
-		if user != nil {
-			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
-		if user != nil {
-			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
-	case ast.ShowMaterializedViewRemainLogs:
-		var err error
-		if user := b.ctx.GetSessionVars().User; user != nil {
-			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
-	case ast.ShowMaterializedViewLogWaitPurge:
-		var err error
-		dbName := show.Table.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		mlogName := b.materializedViewLogNameForBaseTable(ctx, dbName, show.Table.Name)
-		if user := b.ctx.GetSessionVars().User; user != nil {
-			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", user.AuthUsername, user.AuthHostname, mlogName.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName, mlogName.L, "", err)
 	case ast.ShowBackups:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or BACKUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"BACKUP_ADMIN"}, false, err)
@@ -3980,18 +3787,6 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		np = sort
 	}
 	return np, nil
-}
-
-func (b *PlanBuilder) buildPurgeMaterializedViewLog(_ context.Context, stmt *ast.PurgeMaterializedViewLogStmt) (base.Plan, error) {
-	dbName := stmt.Table.Schema.L
-	if dbName == "" {
-		dbName = b.ctx.GetSessionVars().CurrentDB
-	}
-	if dbName == "" {
-		return nil, plannererrors.ErrNoDB
-	}
-
-	return &PurgeMaterializedViewLog{Statement: stmt}, nil
 }
 
 func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.Plan, error) {
@@ -4407,13 +4202,6 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 		}
 		return nil, err
 	}
-	op := "INSERT"
-	if insert.IsReplace {
-		op = "REPLACE"
-	}
-	if err := CheckMViewUpdatable(b.ctx.GetSessionVars(), tableInfo, tn.Name.O, op); err != nil {
-		return nil, err
-	}
 	// Build Schema with DBName otherwise ColumnRef with DBName cannot match any Column in Schema.
 	schema, names, err := expression.TableInfo2SchemaAndNames(b.ctx.GetExprCtx(), tn.Schema, tableInfo)
 	if err != nil {
@@ -4512,15 +4300,6 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	})
 	if err != nil {
 		return nil, err
-	}
-	if err = b.checkMaskingPolicyRestrictOnDuplicate(ctx, insertPlan, tableInfo); err != nil {
-		return nil, err
-	}
-	if len(insertPlan.OnDuplicate) > 0 {
-		// The assignments are evaluated on the existing row.
-		if err = recordMaskingPolicyRowRead(ctx, b.ctx, b.is, tableInfo); err != nil {
-			return nil, err
-		}
 	}
 
 	// Calculate generated columns.
@@ -4627,7 +4406,6 @@ func (b *PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *physical
 }
 
 func (b *PlanBuilder) buildValuesListOfInsert(ctx context.Context, insert *ast.InsertStmt, insertPlan *physicalop.Insert, mockTablePlan *logicalop.LogicalTableDual, checkRefColumn func(n ast.Node) ast.Node) error {
-	defer b.enterMaskedValueContext()()
 	affectedValuesCols, err := b.getAffectCols(insert, insertPlan)
 	if err != nil {
 		return err
@@ -4759,11 +4537,6 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	if err != nil {
 		return err
 	}
-	if lp, ok := selectPlan.(base.LogicalPlan); ok {
-		if err = b.checkMaskingPolicyRestrictOnSelectPlan(ctx, lp, ast.MaskingPolicyRestrictOpInsertIntoSelect); err != nil {
-			return err
-		}
-	}
 
 	// Check to guarantee that the length of the row returned by select is equal to that of affectedValuesCols.
 	if (actualColLen == -1 && selectPlan.Schema().Len() != len(affectedValuesCols)) || (actualColLen != -1 && actualColLen != len(affectedValuesCols)) {
@@ -4840,9 +4613,6 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 		options = append(options, &loadDataOpt)
 	}
 	tnW := b.resolveCtx.GetTableName(ld.Table)
-	if err := CheckMViewUpdatable(b.ctx.GetSessionVars(), tnW.TableInfo, tnW.TableInfo.Name.O, "LOAD"); err != nil {
-		return nil, err
-	}
 	p := LoadData{
 		FileLocRef:         ld.FileLocRef,
 		OnDuplicate:        ld.OnDuplicate,
@@ -4892,8 +4662,6 @@ var (
 		"Result_Message", "Create_Time", "Start_Time", "End_Time", "Created_By", "Last_Update_Time",
 		"Cur_Step", "Cur_Step_Processed_Size", "Cur_Step_Total_Size", "Cur_Step_Progress_Pct", "Cur_Step_Speed", "Cur_Step_ETA",
 	}
-	rawJobSchemaNames = []string{"Job_ID", "Group_Key", "Raw_Stats"}
-	rawJobSchemaTypes = []byte{mysql.TypeLonglong, mysql.TypeString, mysql.TypeJSON}
 	// ImportIntoSchemaFTypes store the field types of the show import jobs schema.
 	ImportIntoSchemaFTypes = []byte{
 		mysql.TypeLonglong, mysql.TypeString, mysql.TypeString, mysql.TypeString, mysql.TypeLonglong,
@@ -4914,6 +4682,9 @@ var (
 	showImportGroupsFTypes = []byte{mysql.TypeString, mysql.TypeLonglong,
 		mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong,
 		mysql.TypeTimestamp, mysql.TypeTimestamp}
+
+	// ImportIntoDataSource used inplannererrors.ErrLoadDataInvalidURI.
+	ImportIntoDataSource = "data source"
 )
 
 func init() {
@@ -5029,7 +4800,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	if ld.Select == nil {
 		u, err := url.Parse(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, err.Error())
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
@@ -5095,9 +4866,6 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	}
 
 	tnW := b.resolveCtx.GetTableName(ld.Table)
-	if err := CheckMViewUpdatable(b.ctx.GetSessionVars(), tnW.TableInfo, tnW.TableInfo.Name.O, "IMPORT"); err != nil {
-		return nil, err
-	}
 	if tnW.TableInfo.TempTableType != model.TempTableNone {
 		return nil, errors.Errorf("IMPORT INTO does not support temporary table")
 	} else if tnW.TableInfo.TableCacheStatusType != model.TableCacheStatusDisable {
@@ -5464,13 +5232,24 @@ func (b *PlanBuilder) convertValue(valueItem ast.ExprNode, mockTablePlan base.Lo
 	if err != nil {
 		return d, err
 	}
-	return regionsplit.ConvertValueToColumnType(value, col, b.ctx.GetSessionVars().StmtCtx.TypeCtx())
+	d, err = value.ConvertTo(b.ctx.GetSessionVars().StmtCtx.TypeCtx(), &col.FieldType)
+	if err != nil {
+		if !types.ErrTruncated.Equal(err) && !types.ErrTruncatedWrongVal.Equal(err) && !types.ErrBadNumber.Equal(err) {
+			return d, err
+		}
+		valStr, err1 := value.ToString()
+		if err1 != nil {
+			return d, err
+		}
+		return d, types.ErrTruncated.GenWithStack("Incorrect value: '%-.128s' for column '%.192s'", valStr, col.Name.O)
+	}
+	return d, nil
 }
 
 func (b *PlanBuilder) buildSplitTableRegion(node *ast.SplitRegionStmt) (base.Plan, error) {
 	tnW := b.resolveCtx.GetTableName(node.Table)
 	tblInfo := tnW.TableInfo
-	handleColInfos := regionsplit.GetHandleColumnInfos(tblInfo)
+	handleColInfos := buildHandleColumnInfos(tblInfo)
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	schema, names, err := expression.TableInfo2SchemaAndNames(b.ctx.GetExprCtx(), node.Table.Schema, tblInfo)
 	if err != nil {
@@ -5514,6 +5293,26 @@ func (b *PlanBuilder) buildSplitTableRegion(node *ast.SplitRegionStmt) (base.Pla
 	}
 	p.Num = int(node.SplitOpt.Num)
 	return p, nil
+}
+
+func buildHandleColumnInfos(tblInfo *model.TableInfo) []*model.ColumnInfo {
+	switch {
+	case tblInfo.PKIsHandle:
+		if col := tblInfo.GetPkColInfo(); col != nil {
+			return []*model.ColumnInfo{col}
+		}
+	case tblInfo.IsCommonHandle:
+		pkIdx := tables.FindPrimaryIndex(tblInfo)
+		pkCols := make([]*model.ColumnInfo, 0, len(pkIdx.Columns))
+		cols := tblInfo.Columns
+		for _, idxCol := range pkIdx.Columns {
+			pkCols = append(pkCols, cols[idxCol.Offset])
+		}
+		return pkCols
+	default:
+		return []*model.ColumnInfo{model.NewExtraHandleColInfo()}
+	}
+	return nil
 }
 
 const (
@@ -5696,18 +5495,6 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 					b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReferencesPriv, spec.Constraint.Refer.Table.Schema.L,
 						spec.Constraint.Refer.Table.Name.L, "", authErr)
 				}
-			} else if spec.Tp == ast.AlterTableAddMaskingPolicy {
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CREATE MASKING POLICY")
-				b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"CREATE MASKING POLICY"}, false, err)
-			} else if spec.Tp == ast.AlterTableEnableMaskingPolicy ||
-				spec.Tp == ast.AlterTableDisableMaskingPolicy ||
-				spec.Tp == ast.AlterTableModifyMaskingPolicyExpression ||
-				spec.Tp == ast.AlterTableModifyMaskingPolicyRestrictOn {
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or ALTER MASKING POLICY")
-				b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"ALTER MASKING POLICY"}, false, err)
-			} else if spec.Tp == ast.AlterTableDropMaskingPolicy {
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or DROP MASKING POLICY")
-				b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"DROP MASKING POLICY"}, false, err)
 			}
 		}
 	case *ast.AlterSequenceStmt:
@@ -5951,138 +5738,14 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 	case *ast.DropPlacementPolicyStmt, *ast.CreatePlacementPolicyStmt, *ast.AlterPlacementPolicyStmt:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or PLACEMENT_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"PLACEMENT_ADMIN"}, false, err)
-	case *ast.CreateMaskingPolicyStmt:
-		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CREATE MASKING POLICY")
-		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"CREATE MASKING POLICY"}, false, err)
-		if v.OrReplace {
-			err = plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or ALTER MASKING POLICY")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"ALTER MASKING POLICY"}, false, err)
-		}
 	case *ast.CreateResourceGroupStmt, *ast.DropResourceGroupStmt, *ast.AlterResourceGroupStmt:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RESOURCE_GROUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESOURCE_GROUP_ADMIN"}, false, err)
-	case *ast.CreateMaterializedViewStmt:
-		err := checkForUserVariables(v.Select)
-		if err != nil {
-			return nil, err
-		}
-		if err := mviewutil.CheckMaterializedViewSelect(v.Select); err != nil {
-			return nil, err
-		}
-		nodeW := resolve.NewNodeWWithCtx(v.Select, b.resolveCtx)
-		plan, err := b.Build(ctx, nodeW)
-		if err != nil {
-			return nil, err
-		}
-		if len(v.Cols) != plan.Schema().Len() {
-			return nil, dbterror.ErrViewWrongList
-		}
-		dbName := v.ViewName.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		if b.ctx.GetSessionVars().User != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("CREATE VIEW", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, v.ViewName.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.CreateViewPriv, dbName, v.ViewName.Name.L, "", authErr)
-	case *ast.DropMaterializedViewStmt:
-		dbName := v.ViewName.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		if b.ctx.GetSessionVars().User != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DROP", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, v.ViewName.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DropPriv, dbName, v.ViewName.Name.L, "", authErr)
-	case *ast.AlterMaterializedViewStmt:
-		dbName := v.ViewName.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		if b.ctx.GetSessionVars().User != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("ALTER", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, v.ViewName.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, dbName, v.ViewName.Name.L, "", authErr)
-	case *ast.CreateMaterializedViewLogStmt:
-		dbName := v.Table.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		mlogName := b.materializedViewLogNameForBaseTable(ctx, dbName, v.Table.Name)
-		var createAuthErr, selectAuthErr error
-		if user := b.ctx.GetSessionVars().User; user != nil {
-			createAuthErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("CREATE MATERIALIZED VIEW LOG", user.AuthUsername, user.AuthHostname, v.Table.Name.L)
-			selectAuthErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, v.Table.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.CreateViewPriv, dbName, mlogName.L, "", createAuthErr)
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName, v.Table.Name.L, "", selectAuthErr)
-	case *ast.DropMaterializedViewLogStmt:
-		dbName := v.Table.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		mlogName := b.materializedViewLogNameForBaseTable(ctx, dbName, v.Table.Name)
-		if b.ctx.GetSessionVars().User != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DROP MATERIALIZED VIEW LOG", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, v.Table.Name.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DropPriv, dbName, mlogName.L, "", authErr)
-	case *ast.AlterMaterializedViewLogStmt:
-		dbName := v.Table.Schema.L
-		if dbName == "" {
-			dbName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if dbName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		mlogName := b.materializedViewLogNameForBaseTable(ctx, dbName, v.Table.Name)
-		var selectAuthErr error
-		if b.ctx.GetSessionVars().User != nil {
-			selectAuthErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, v.Table.Name.L)
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("ALTER", b.ctx.GetSessionVars().User.AuthUsername,
-				b.ctx.GetSessionVars().User.AuthHostname, mlogName.L)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, dbName, mlogName.L, "", authErr)
-		for _, action := range v.Actions {
-			if action.Tp == ast.AlterMaterializedViewLogActionAddColumn {
-				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName, v.Table.Name.L, "", selectAuthErr)
-				break
-			}
-		}
 	case *ast.OptimizeTableStmt:
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("OPTIMIZE TABLE is not supported")
 	}
 	p := &DDL{Statement: node}
 	return p, nil
-}
-
-func (b *PlanBuilder) materializedViewLogNameForBaseTable(ctx context.Context, dbName string, baseName ast.CIStr) ast.CIStr {
-	if dbName == "" {
-		dbName = b.ctx.GetSessionVars().CurrentDB
-	}
-	if baseTable, err := b.is.TableByName(ctx, ast.NewCIStr(dbName), baseName); err == nil {
-		return model.MaterializedViewLogTableName(baseTable.Meta().Name)
-	}
-	return model.MaterializedViewLogTableName(baseName)
 }
 
 const (
@@ -6204,27 +5867,6 @@ func (b *PlanBuilder) buildExplainFor(explainFor *ast.ExplainForStmt) (base.Plan
 	if !ok || targetPlan == nil {
 		return &Explain{Format: explainForFormat}, nil
 	}
-	var explainRows [][]string
-	if explainForFormat == types.ExplainFormatROW {
-		explainRows = processInfo.PlanExplainRows
-	}
-	if processInfo.RedactPlanValues {
-		// The plan holds original values of a masked column, and belongs to
-		// a session that keeps running. Show the rows that session rendered
-		// without them, as a snapshot: the result does not refer to the plan,
-		// so nothing renders or encodes it again. The formats that need the
-		// plan itself are not available.
-		if len(explainRows) == 0 {
-			return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs(
-				"EXPLAIN FOR CONNECTION in this format for a statement that reads a masked column")
-		}
-		p := &Explain{Format: explainForFormat, Rows: make([][]string, 0, len(explainRows))}
-		for _, row := range explainRows {
-			p.Rows = append(p.Rows, slices.Clone(row))
-		}
-		p.SetSCtx(b.ctx)
-		return p, p.prepareSchema()
-	}
 	// TODO: support other explain formats for connection
 	if explainForFormat != types.ExplainFormatBrief && explainForFormat != types.ExplainFormatROW && explainForFormat != types.ExplainFormatVerbose {
 		return nil, errors.Errorf("explain format '%s' for connection is not supported now", explainForFormat)
@@ -6285,15 +5927,9 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 	var targetPlan base.Plan
 	if explain.Stmt != nil && !explain.Explore {
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
-		switch {
-		case b.hasUnboundParams:
-			// TODO(tidb#74342): Revisit this workaround when FTS score binding handles
-			// zero-row plans. Optimizing here can fold a placeholder NULL into an
-			// empty scan before the matching score projection is bound.
-			targetPlan, err = b.Build(ctx, nodeW)
-		case stmtCtx.ExplainFormat == types.ExplainFormatPlanCache:
+		if stmtCtx.ExplainFormat == types.ExplainFormatPlanCache {
 			targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
-		default:
+		} else {
 			targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
 		}
 		if err != nil {
@@ -6323,7 +5959,7 @@ func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) 
 	return &SelectInto{
 		TargetPlan:     targetPlan,
 		IntoOpt:        selectIntoInfo,
-		LineFieldsInfo: importdef.NewLineFieldsInfo(selectIntoInfo.FieldsInfo, selectIntoInfo.LinesInfo),
+		LineFieldsInfo: NewLineFieldsInfo(selectIntoInfo.FieldsInfo, selectIntoInfo.LinesInfo),
 	}, nil
 }
 
@@ -6440,18 +6076,6 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		if s.Full {
 			names = append(names, "Table_type")
 		}
-	case ast.ShowMaterializedViews:
-		names = []string{"mview_id", "mview_name"}
-		ftypes = []byte{mysql.TypeLonglong, mysql.TypeVarchar}
-	case ast.ShowMaterializedViewLogs:
-		names = []string{"mlog_id", "mlog_name", "base_table_id", "base_table_name"}
-		ftypes = []byte{mysql.TypeLonglong, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeVarchar}
-	case ast.ShowMaterializedViewRemainLogs:
-		names = []string{"mview_id", "mview_name", "mlog_id", "mlog_name", "remain_logs"}
-		ftypes = []byte{mysql.TypeLonglong, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeVarchar, mysql.TypeLonglong}
-	case ast.ShowMaterializedViewLogWaitPurge:
-		names = []string{"mlog_id", "mlog_name", "base_table_id", "base_table_name", "wait_purge"}
-		ftypes = []byte{mysql.TypeLonglong, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeVarchar, mysql.TypeLonglong}
 	case ast.ShowTableStatus:
 		names = []string{"Name", "Engine", "Version", "Row_format", "Rows", "Avg_row_length",
 			"Data_length", "Max_data_length", "Index_length", "Data_free", "Auto_increment",
@@ -6485,18 +6109,12 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		names = []string{"Policy", "Create Policy"}
 	case ast.ShowCreateResourceGroup:
 		names = []string{"Resource_Group", "Create Resource Group"}
-	case ast.ShowMaskingPolicies:
-		names = []string{"Policy_name", "Column_name", "Expression", "Status", "Function_type", "Restrict_on"}
 	case ast.ShowCreateUser:
 		if s.User != nil {
 			names = []string{fmt.Sprintf("CREATE USER for %s", s.User)}
 		}
 	case ast.ShowCreateView:
 		names = []string{"View", "Create View", "character_set_client", "collation_connection"}
-	case ast.ShowCreateMaterializedView:
-		names = []string{"Materialized View", "Create Materialized View", "character_set_client", "collation_connection"}
-	case ast.ShowCreateMaterializedViewLog:
-		names = []string{"Materialized View Log", "Create Materialized View Log"}
 	case ast.ShowCreateDatabase:
 		names = []string{"Database", "Create Database"}
 	case ast.ShowGrants:
@@ -6591,13 +6209,8 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		names = []string{"Session_states", "Session_token"}
 		ftypes = []byte{mysql.TypeJSON, mysql.TypeJSON}
 	case ast.ShowImportJobs:
-		if s.RawImportJob {
-			names = rawJobSchemaNames
-			ftypes = rawJobSchemaTypes
-		} else {
-			names = importIntoSchemaNames
-			ftypes = ImportIntoSchemaFTypes
-		}
+		names = importIntoSchemaNames
+		ftypes = ImportIntoSchemaFTypes
 	case ast.ShowImportGroups:
 		names = showImportGroupsNames
 		ftypes = showImportGroupsFTypes
@@ -6651,40 +6264,59 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
-func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
-	if pc.HistoricalStatsInfo != nil {
-		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
-	}
-
-	if pc.Capture || pc.Remove {
-		if !validPlanReplayerDigest(pc.SQLDigest) {
-			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")
-		}
-		if pc.PlanDigest != "*" && !validPlanReplayerDigest(pc.PlanDigest) {
-			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
-		}
-	}
+func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) base.Plan {
 	p := &PlanReplayer{ExecStmt: pc.Stmt, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
 		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest}
+
+	if pc.HistoricalStatsInfo != nil {
+		p.HistoricalStatsTS = calcTSForPlanReplayer(b.ctx, pc.HistoricalStatsInfo.TsExpr)
+	}
 
 	schema := newColumnsWithNames(2)
 	schema.Append(buildColumnWithName("", "Item", mysql.TypeVarchar, 32))
 	schema.Append(buildColumnWithName("", "Value", mysql.TypeVarchar, mysql.MaxBlobWidth))
 	p.SetSchema(schema.col2Schema())
 	p.SetOutputNames(schema.names)
-	return p, nil
+	return p
 }
 
-func validPlanReplayerDigest(digest string) bool {
-	if len(digest) == 0 || len(digest) > 128 {
-		return false
+func calcTSForPlanReplayer(sctx base.PlanContext, tsExpr ast.ExprNode) uint64 {
+	tsVal, err := evalAstExprWithPlanCtx(sctx, tsExpr)
+	if err != nil {
+		sctx.GetSessionVars().StmtCtx.AppendWarning(err)
+		return 0
 	}
-	for _, c := range digest {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return false
-		}
+	// mustn't be NULL
+	if tsVal.IsNull() {
+		return 0
 	}
-	return true
+
+	// first, treat it as a TSO
+	tpLonglong := types.NewFieldType(mysql.TypeLonglong)
+	tpLonglong.SetFlag(mysql.UnsignedFlag)
+	// We need a strict check, which means no truncate or any other warnings/errors, or it will wrongly try to parse
+	// a date/time string into a TSO.
+	// To achieve this, we create a new type context without re-using the one in statement context.
+	tso, err := tsVal.ConvertTo(types.DefaultStmtNoWarningContext.WithLocation(sctx.GetSessionVars().Location()), tpLonglong)
+	if err == nil {
+		return tso.GetUint64()
+	}
+
+	// if failed, treat it as a date/time
+	// this part is similar to CalculateAsOfTsExpr
+	tpDateTime := types.NewFieldType(mysql.TypeDatetime)
+	tpDateTime.SetDecimal(6)
+	timestamp, err := tsVal.ConvertTo(sctx.GetSessionVars().StmtCtx.TypeCtx(), tpDateTime)
+	if err != nil {
+		sctx.GetSessionVars().StmtCtx.AppendWarning(err)
+		return 0
+	}
+	goTime, err := timestamp.GetMysqlTime().GoTime(sctx.GetSessionVars().Location())
+	if err != nil {
+		sctx.GetSessionVars().StmtCtx.AppendWarning(err)
+		return 0
+	}
+	return oracle.GoTimeToTS(goTime)
 }
 
 func buildChecksumTableSchema() (*expression.Schema, []*types.FieldName) {
@@ -6904,7 +6536,7 @@ func checkStarterS3Path(u *url.URL) error {
 		}
 	}
 	if !hasExternalID {
-		return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "external ID is required for Starter deployments")
+		return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "external ID is required for Starter deployments")
 	}
 	return nil
 }
@@ -6936,12 +6568,6 @@ func checkNextGenS3PathWithSem(u *url.URL) error {
 		case s3like.S3RoleARN:
 			hasRoleARN = hasRoleARN || values.Get(k) != ""
 		}
-	}
-
-	// Volcengine STS AssumeRole does not accept an ExternalId parameter, so
-	// tenant-isolated role-arn authentication is unsupported for TOS under SEM.
-	if strings.EqualFold(u.Scheme, "tos") && hasRoleARN {
-		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from TOS with role ARN")
 	}
 
 	if !hasRoleARN && !(hasAccessKey && hasSecretAccessKey) {
@@ -7005,61 +6631,4 @@ func (b *PlanBuilder) checkSEMStmt(stmt ast.Node) error {
 	}
 
 	return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(stmtNode.Text())
-}
-
-func (b *PlanBuilder) buildCompareMaterializedView(_ context.Context, stmt *ast.CompareMaterializedViewStmt) (base.Plan, error) {
-	dbName := stmt.ViewName.Schema.L
-	if dbName == "" {
-		dbName = b.ctx.GetSessionVars().CurrentDB
-	}
-	if dbName == "" {
-		return nil, plannererrors.ErrNoDB
-	}
-
-	var authErr error
-	if user := b.ctx.GetSessionVars().User; user != nil {
-		authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(
-			"OPERATE VIEW",
-			user.AuthUsername,
-			user.AuthHostname,
-			stmt.ViewName.Name.L,
-		)
-	}
-	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.OperateViewPriv, dbName, stmt.ViewName.Name.L, "", authErr)
-
-	if stmt.OutputTable != nil {
-		outputDBName := stmt.OutputTable.Schema.L
-		if outputDBName == "" {
-			outputDBName = b.ctx.GetSessionVars().CurrentDB
-		}
-		if outputDBName == "" {
-			return nil, plannererrors.ErrNoDB
-		}
-		if user := b.ctx.GetSessionVars().User; user != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(
-				"CREATE",
-				user.AuthUsername,
-				user.AuthHostname,
-				stmt.OutputTable.Name.L,
-			)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.CreatePriv, outputDBName, stmt.OutputTable.Name.L, "", authErr)
-		if user := b.ctx.GetSessionVars().User; user != nil {
-			authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(
-				"INSERT",
-				user.AuthUsername,
-				user.AuthHostname,
-				stmt.OutputTable.Name.L,
-			)
-		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, outputDBName, stmt.OutputTable.Name.L, "", authErr)
-	}
-
-	p := &CompareMaterializedView{Statement: stmt}
-	if stmt.OutputTable == nil {
-		schema := newColumnsWithNames(1)
-		schema.Append(buildColumnWithName("", "compare result", mysql.TypeString, mysql.MaxBlobWidth))
-		p.SetSchemaAndNames(schema.col2Schema(), schema.names)
-	}
-	return p, nil
 }

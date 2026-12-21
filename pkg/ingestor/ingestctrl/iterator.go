@@ -62,12 +62,14 @@ func (p *pebbleIter) Value() []byte {
 var _ IngestLocalEngineIter = &pebbleIter{}
 
 type dupDetectIter struct {
+	keyAdapter  common.KeyAdapter
 	iter        *pebble.Iterator
 	dupDetector *common.DupDetector
 	err         error
 
 	curKey, curVal []byte
 	buf            *membuf.Buffer
+	logger         log.Logger
 }
 
 func (d *dupDetectIter) First() bool {
@@ -145,18 +147,6 @@ func (d *dupDetectIter) ReleaseBuf() {
 
 var _ IngestLocalEngineIter = &dupDetectIter{}
 
-func encodeDupIterOptions(keyAdapter common.KeyAdapter, opts *pebble.IterOptions) *pebble.IterOptions {
-	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
-	// Include all row IDs at the lower bound and exclude all at the upper bound.
-	if len(opts.LowerBound) > 0 {
-		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
-	}
-	if len(opts.UpperBound) > 0 {
-		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
-	}
-	return newOpts
-}
-
 func newDupDetectIter(
 	db *pebble.DB,
 	keyAdapter common.KeyAdapter,
@@ -166,16 +156,25 @@ func newDupDetectIter(
 	dupOpt common.DupDetectOpt,
 	buf *membuf.Buffer,
 ) *dupDetectIter {
-	newOpts := encodeDupIterOptions(keyAdapter, opts)
+	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
+	if len(opts.LowerBound) > 0 {
+		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
+	}
+	if len(opts.UpperBound) > 0 {
+		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
+	}
+
 	detector := common.NewDupDetector(keyAdapter, dupDB.NewBatch(), logger, dupOpt)
 	iter, err := db.NewIter(newOpts)
 	if err != nil {
 		panic("fail to create iterator")
 	}
 	return &dupDetectIter{
+		keyAdapter:  keyAdapter,
 		iter:        iter,
 		buf:         buf,
 		dupDetector: detector,
+		logger:      logger,
 	}
 }
 
@@ -239,11 +238,12 @@ type Iter interface {
 	Valid() bool
 	// Next moves this iter forward.
 	Next() bool
-	// Key returns the current pair's key. The returned slice is borrowed and
-	// remains valid until the next iterator movement or Close().
+	// Key returns current position pair's key. The key is accessible after more
+	// Next() or Key() invocations but is invalidated by Close() or ReleaseBuf().
 	Key() []byte
-	// Value returns the current pair's value. The returned slice is borrowed and
-	// remains valid until the next iterator movement or Close().
+	// Value returns current position pair's Value. The value is accessible after
+	// more Next() or Value() invocations but is invalidated by Close() or
+	// ReleaseBuf().
 	Value() []byte
 	// Close close this iter.
 	Close() error
@@ -254,7 +254,14 @@ type Iter interface {
 var _ Iter = &dupDBIter{}
 
 func newDupDBIter(dupDB *pebble.DB, keyAdapter common.KeyAdapter, opts *pebble.IterOptions) *dupDBIter {
-	iter, err := dupDB.NewIter(encodeDupIterOptions(keyAdapter, opts))
+	newOpts := &pebble.IterOptions{TableFilter: opts.TableFilter}
+	if len(opts.LowerBound) > 0 {
+		newOpts.LowerBound = keyAdapter.Encode(nil, opts.LowerBound, common.MinRowID)
+	}
+	if len(opts.UpperBound) > 0 {
+		newOpts.UpperBound = keyAdapter.Encode(nil, opts.UpperBound, common.MinRowID)
+	}
+	iter, err := dupDB.NewIter(newOpts)
 	if err != nil {
 		panic("fail to create iterator")
 	}

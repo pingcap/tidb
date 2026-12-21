@@ -69,54 +69,6 @@ func TestEventString(t *testing.T) {
 	require.Equal(t, expected, result)
 }
 
-func TestMVAlterEventConstructors(t *testing.T) {
-	mvTbl := &model.TableInfo{
-		ID:   101,
-		Name: ast.NewCIStr("mv"),
-	}
-	oldMVTbl := mvTbl.Clone()
-	mlogTbl := &model.TableInfo{
-		ID:   102,
-		Name: ast.NewCIStr("$mlog$t"),
-	}
-	oldMLogTbl := mlogTbl.Clone()
-
-	alterMVRefresh := NewAlterMaterializedViewRefreshEvent(mvTbl, oldMVTbl)
-	require.Equal(t, model.ActionAlterMaterializedViewRefresh, alterMVRefresh.GetType())
-	require.Same(t, mvTbl, alterMVRefresh.GetAlterMaterializedViewRefreshInfo())
-	require.Same(t, oldMVTbl, alterMVRefresh.inner.OldTableInfo)
-
-	alterMVAttrs := NewAlterMaterializedViewAttributesEvent(mvTbl, oldMVTbl)
-	require.Equal(t, model.ActionAlterMaterializedViewAttributes, alterMVAttrs.GetType())
-	require.Same(t, mvTbl, alterMVAttrs.GetAlterMaterializedViewAttributesInfo())
-	require.Same(t, oldMVTbl, alterMVAttrs.inner.OldTableInfo)
-
-	alterMLogPurge := NewAlterMaterializedViewLogPurgeEvent(mlogTbl, oldMLogTbl)
-	require.Equal(t, model.ActionAlterMaterializedViewLogPurge, alterMLogPurge.GetType())
-	require.Same(t, mlogTbl, alterMLogPurge.GetAlterMaterializedViewLogPurgeInfo())
-	require.Same(t, oldMLogTbl, alterMLogPurge.inner.OldTableInfo)
-
-	cutover := NewMViewRefreshOutOfPlaceCutoverEvent(mvTbl, oldMVTbl, mlogTbl, oldMLogTbl)
-	require.Equal(t, model.ActionMViewRefreshOutOfPlaceCutover, cutover.GetType())
-	newTableInfo, oldTableInfo := cutover.GetMViewRefreshOutOfPlaceCutoverInfo()
-	require.Same(t, mvTbl, newTableInfo)
-	require.Same(t, oldMVTbl, oldTableInfo)
-	newMLogInfo, oldMLogInfo := cutover.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
-	require.Same(t, mlogTbl, newMLogInfo)
-	require.Same(t, oldMLogTbl, oldMLogInfo)
-	encoded, err := cutover.MarshalJSON()
-	require.NoError(t, err)
-	var decoded SchemaChangeEvent
-	require.NoError(t, decoded.UnmarshalJSON(encoded))
-	newMLogInfo, oldMLogInfo = decoded.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
-	require.Equal(t, mlogTbl, newMLogInfo)
-	require.Equal(t, oldMLogTbl, oldMLogInfo)
-	withoutLog := NewMViewRefreshOutOfPlaceCutoverEvent(mvTbl, oldMVTbl, nil, nil)
-	newMLogInfo, oldMLogInfo = withoutLog.GetMViewRefreshOutOfPlaceCutoverMLogInfo()
-	require.Nil(t, newMLogInfo)
-	require.Nil(t, oldMLogInfo)
-}
-
 func TestDropSchemaEventMiniTableInfo(t *testing.T) {
 	table := &model.TableInfo{
 		ID:   101,

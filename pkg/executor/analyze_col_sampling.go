@@ -53,7 +53,6 @@ import (
 func (e *AnalyzeColumnsExec) analyzeColumnsPushDown(ctx context.Context, gp *gp.Pool) *statistics.AnalyzeResults {
 	intest.Assert(e.samplingStatsConcurrency > 0,
 		"samplingStatsConcurrency must be resolved by AnalyzeExec.Next before workers fan out")
-	intest.Assert(e.tableInfo != nil, "tableInfo must be set by the executor builder")
 	var ranges []*ranger.Range
 	if hc := e.handleCols; hc != nil {
 		if hc.IsInt() {
@@ -455,7 +454,7 @@ func (e *AnalyzeColumnsExec) handleNDVForSpecialIndexes(ctx context.Context, ind
 		results: make(map[int64]*statistics.AnalyzeResults, len(indexInfos)),
 	}
 	var err error
-	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
+	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
 	for panicCnt < samplingStatsConcurrency {
 		results, ok := <-resultsCh
 		if !ok {
@@ -494,7 +493,7 @@ func (e *AnalyzeColumnsExec) handleNDVForSpecialIndexes(ctx context.Context, ind
 // subIndexWorker receive the task for each index and return the result for them.
 func (e *AnalyzeColumnsExec) subIndexWorkerForNDV(ctx context.Context, taskCh chan *analyzeTask, resultsCh chan *statistics.AnalyzeResults) {
 	var task *analyzeTask
-	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
+	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
 	defer func() {
 		if r := recover(); r != nil {
 			logutil.BgLogger().Warn("analyze worker panicked", zap.Any("recover", r), zap.Stack("stack"))
@@ -647,7 +646,7 @@ func (e *AnalyzeColumnsExec) subMergeWorker(
 		e.memTracker.Release(retCollector.Base().MemSize)
 		retCollector.DestroyAndPutToPool()
 	}
-	statsHandle := domain.GetAnalyzeStatsHandle(e.ctx)
+	statsHandle := domain.GetDomain(e.ctx).StatsHandle()
 	// Merge sampled batches until the producer closes taskCh or cancellation arrives.
 	for {
 		select {
@@ -869,11 +868,15 @@ workLoop:
 				failpoint.InjectCall("analyzeSamplingBuildAfterReleaseCollectorMemory", collectorMemSize, e.memTracker.BytesConsumed())
 			}
 			numTopN := int(e.opts[ast.AnalyzeOptNumTopN])
-			if statistics.UniqueBySchema(e.tableInfo, !task.isColumn, task.id) {
-				// Distinct values have no frequent value for TopN, and their
-				// row count is their NDV.
-				numTopN = 0
-				collector.Unique = true
+			if task.isColumn {
+				if e.tableInfo != nil && isColumnCoveredBySingleColUniqueIndex(e.tableInfo, e.colsInfo[task.slicePos].Offset) {
+					numTopN = 0
+				}
+			} else {
+				idx := e.indexes[task.slicePos-colLen]
+				if isSingleColNonPrefixUniqueIndex(idx) {
+					numTopN = 0
+				}
 			}
 			hist, topn, err := statistics.BuildHistAndTopN(e.ctx, int(e.opts[ast.AnalyzeOptNumBuckets]), numTopN, task.id, collector, task.tp, task.isColumn, e.memTracker)
 			if err != nil {

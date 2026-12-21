@@ -154,13 +154,9 @@ func (m *MockBackendCtx) AdvanceWatermark(imported bool) error {
 
 // GetLocalBackend returns the local backend.
 func (m *MockBackendCtx) GetLocalBackend() *ingestctrl.Backend {
-	return &ingestctrl.Backend{
-		Ingestor: &ingestctrl.Ingestor{
-			BackendConfig: ingestctrl.BackendConfig{
-				LocalStoreDir: filepath.Join(os.TempDir(), "mock_backend", strconv.FormatInt(m.jobID, 10)),
-			},
-		},
-	}
+	b := &ingestctrl.Backend{}
+	b.LocalStoreDir = filepath.Join(os.TempDir(), "mock_backend", strconv.FormatInt(m.jobID, 10))
+	return b
 }
 
 // Close implements BackendCtx.

@@ -212,17 +212,11 @@ func NewTableImporter(
 		return nil, err
 	}
 
-	// Classic FROM SELECT writes local engines even with an inherited cloud URI.
-	localSort := e.IsLocalSort() || e.DataSourceType == DataSourceTypeQuery && e.QuerySource == nil
 	tidbCfg := tidb.GetGlobalConfig()
-	var dir string
-	var diskQuota int64
-	if localSort {
-		// todo: we only need to prepare this once on each node(we might call it 3 times in distribution framework)
-		dir, err = prepareSortDir(e, id, tidbCfg)
-		if err != nil {
-			return nil, err
-		}
+	// todo: we only need to prepare this once on each node(we might call it 3 times in distribution framework)
+	dir, err := prepareSortDir(e, id, tidbCfg)
+	if err != nil {
+		return nil, err
 	}
 
 	hostPort := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(tidbCfg.Status.StatusPort)))
@@ -239,25 +233,15 @@ func NewTableImporter(
 
 	backendConfig := e.getLocalBackendCfg(kvStore.GetKeyspace(), tidbCfg.Path, dir)
 	pdCli := kvStore.(tidbkv.StorageWithPD).GetPDClient().(*tikv.CodecPDClient)
-	var localBackend *ingestctrl.Backend
-	var ingestor *ingestctrl.Ingestor
-	if localSort {
-		localBackend, err = ingestctrl.NewBackend(ctx, tls, backendConfig, pdCli)
-	} else {
-		ingestor, err = ingestctrl.NewIngestor(ctx, tls, backendConfig, pdCli)
-	}
+	localBackend, err := ingestctrl.NewBackend(ctx, tls, backendConfig, pdCli)
 	if err != nil {
 		return nil, err
-	}
-	if localSort {
-		diskQuota = adjustDiskQuota(int64(e.DiskQuota), dir, e.logger)
 	}
 
 	return &TableImporter{
 		LoadDataController: e,
 		id:                 id,
 		backend:            localBackend,
-		ingestor:           ingestor,
 		kvStore:            kvStore,
 		tableInfo: &importdef.TableInfo{
 			ID:   e.Table.Meta().ID,
@@ -273,7 +257,7 @@ func NewTableImporter(
 		// todo: use different default for single-node import and distributed import.
 		regionSplitSize: 2 * int64(config.SplitRegionSize),
 		regionSplitKeys: 2 * int64(config.SplitRegionKeys),
-		diskQuota:       diskQuota,
+		diskQuota:       adjustDiskQuota(int64(e.DiskQuota), dir, e.logger),
 		diskQuotaLock:   new(syncutil.RWMutex),
 	}, nil
 }
@@ -286,7 +270,6 @@ type TableImporter struct {
 	// uuid. we use this id to create a unique directory for this importer.
 	id        string
 	backend   *ingestctrl.Backend
-	ingestor  *ingestctrl.Ingestor
 	kvStore   tidbkv.Storage
 	tableInfo *importdef.TableInfo
 	// this table has a separate id allocator used to record the max row id allocated.
@@ -330,27 +313,16 @@ func NewTableImporterForTest(
 		return nil, err
 	}
 
-	// Classic FROM SELECT writes local engines even with an inherited cloud URI.
-	localSort := e.IsLocalSort() || e.DataSourceType == DataSourceTypeQuery && e.QuerySource == nil
 	tidbCfg := tidb.GetGlobalConfig()
-	var dir string
-	if localSort {
-		dir, err = prepareSortDir(e, id, tidbCfg)
-		if err != nil {
-			return nil, err
-		}
+	dir, err := prepareSortDir(e, id, tidbCfg)
+	if err != nil {
+		return nil, err
 	}
 
 	backendConfig := e.getLocalBackendCfg("", tidbCfg.Path, dir)
-	var localBackend *ingestctrl.Backend
-	var ingestor *ingestctrl.Ingestor
-	if localSort {
-		localBackend, err = ingestctrl.NewBackendForTest(ctx, backendConfig, helper)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		ingestor = ingestctrl.NewIngestorForTest(ctx, backendConfig, helper)
+	localBackend, err := ingestctrl.NewBackendForTest(ctx, backendConfig, helper)
+	if err != nil {
+		return nil, err
 	}
 	keyspace := helper.GetTiKVCodec().GetKeyspace()
 
@@ -358,7 +330,6 @@ func NewTableImporterForTest(
 		LoadDataController: e,
 		id:                 id,
 		backend:            localBackend,
-		ingestor:           ingestor,
 		tableInfo: &importdef.TableInfo{
 			ID:   e.Table.Meta().ID,
 			Name: e.Table.Meta().Name.O,
@@ -650,17 +621,9 @@ func (ti *TableImporter) ImportAndCleanup(ctx context.Context, closedEngine *bac
 	return kvCount, multierr.Combine(importErr, cleanupErr)
 }
 
-// Backend returns the backend when the importer uses local engines.
+// Backend returns the backend of the importer.
 func (ti *TableImporter) Backend() *ingestctrl.Backend {
 	return ti.backend
-}
-
-// Ingestor returns the ingest controller shared by local and global sort.
-func (ti *TableImporter) Ingestor() *ingestctrl.Ingestor {
-	if ti.ingestor != nil {
-		return ti.ingestor
-	}
-	return ti.backend.Ingestor
 }
 
 // Close implements the io.Closer interface.
@@ -668,11 +631,7 @@ func (ti *TableImporter) Close() error {
 	if ti.LoadDataController != nil {
 		ti.LoadDataController.Close()
 	}
-	if ti.backend != nil {
-		ti.backend.Close()
-	} else {
-		ti.ingestor.Close()
-	}
+	ti.backend.Close()
 	return nil
 }
 

@@ -161,8 +161,7 @@ type pitrCollector struct {
 	// Mutable state.
 	ingestedSSTMeta     ingestedSSTsMeta
 	ingestedSSTMetaLock sync.Mutex
-	prepareMigLock      sync.Mutex
-	migrationPrepared   bool // Protected by prepareMigLock.
+	putMigOnce          sync.Once
 	writerRoutine       persisterHandle
 	concControl         *util.WorkerPool
 
@@ -417,14 +416,6 @@ func (c *pitrCollector) prepareMig(ctx context.Context) error {
 	if !c.enabled {
 		return nil
 	}
-	c.doWithMetaLock(func() {
-		c.resetCommitting()
-	})
-	// Publish only durable metadata: a failed restore retry uses a new path and
-	// cannot repair a missing object referenced by an earlier migration.
-	if err := c.persistExtraBackupMeta(ctx); err != nil {
-		return err
-	}
 
 	est := stream.MigrationExtension(c.taskStorage).WithOperationContext(c.operationContext)
 
@@ -436,21 +427,19 @@ func (c *pitrCollector) prepareMig(ctx context.Context) error {
 		return errors.Annotatef(err, "failed to add the extra backup at path %s", c.metaPath())
 	}
 
-	return nil
+	c.doWithMetaLock(func() {
+		c.resetCommitting()
+	})
+	// Persist the metadata in case of SSTs were uploaded but the meta wasn't,
+	// which leads to a leakage.
+	return c.persistExtraBackupMeta(ctx)
 }
 
-func (c *pitrCollector) prepareMigIfNeeded(ctx context.Context) error {
-	c.prepareMigLock.Lock()
-	defer c.prepareMigLock.Unlock()
-	if c.migrationPrepared {
-		return nil
-	}
-	if err := c.prepareMig(ctx); err != nil {
-		return err
-	}
-	// A failed attempt must not allow later batches to skip publication.
-	c.migrationPrepared = true
-	return nil
+func (c *pitrCollector) prepareMigIfNeeded(ctx context.Context) (err error) {
+	c.putMigOnce.Do(func() {
+		err = c.prepareMig(ctx)
+	})
+	return
 }
 
 func (c *pitrCollector) commit(ctx context.Context) (uint64, error) {

@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/conflictedkv"
-	"github.com/pingcap/tidb/pkg/dxf/importinto/taskinfo"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
@@ -41,7 +40,7 @@ type conflictResolutionStepExecutor struct {
 	taskexecutor.BaseStepExecutor
 	task     *proto.TaskBase
 	store    tidbkv.Storage
-	taskMeta *taskinfo.TaskMeta
+	taskMeta *TaskMeta
 	logger   *zap.Logger
 
 	tableImporter *importer.TableImporter
@@ -56,7 +55,7 @@ var _ execute.Collector = &conflictResolutionStepExecutor{}
 func NewConflictResolutionStepExecutor(
 	task *proto.TaskBase,
 	store tidbkv.Storage,
-	taskMeta *taskinfo.TaskMeta,
+	taskMeta *TaskMeta,
 	logger *zap.Logger,
 ) execute.StepExecutor {
 	return &conflictResolutionStepExecutor{

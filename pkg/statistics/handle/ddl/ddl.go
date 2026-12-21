@@ -21,36 +21,38 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
-	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics/handle/lockstats"
 	statslogutil "github.com/pingcap/tidb/pkg/statistics/handle/logutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
+	"github.com/pingcap/tidb/pkg/statistics/handle/types"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
-	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
 
-// Handler updates the stats for DDL events.
-type Handler struct {
-	ddlEventCh chan *notifier.SchemaChangeEvent
-	sub        *subscriber
+type ddlHandlerImpl struct {
+	ddlEventCh   chan *notifier.SchemaChangeEvent
+	statsWriter  types.StatsReadWriter
+	statsHandler types.StatsHandle
+	sub          *subscriber
 }
 
-// NewHandler creates a new Handler.
-func NewHandler() *Handler {
-	return &Handler{
-		ddlEventCh: make(chan *notifier.SchemaChangeEvent, 1000),
-		sub:        newSubscriber(),
+// NewDDLHandler creates a new ddl handler.
+func NewDDLHandler(
+	statsWriter types.StatsReadWriter,
+	statsHandler types.StatsHandle,
+) types.DDL {
+	return &ddlHandlerImpl{
+		ddlEventCh:   make(chan *notifier.SchemaChangeEvent, 1000),
+		statsWriter:  statsWriter,
+		statsHandler: statsHandler,
+		sub:          newSubscriber(statsHandler),
 	}
 }
 
 // HandleDDLEvent begins to process a ddl task.
-func (h *Handler) HandleDDLEvent(ctx context.Context, sctx sessionctx.Context, s *notifier.SchemaChangeEvent) error {
-	// A panic would stop the DDL notifier, and a new stats owner would replay the same event.
-	// So log the panic and skip the event, the same as an error below.
-	defer tidbutil.Recover(metrics.LabelStats, "ddlHandlerImpl.HandleDDLEvent", nil, false)
+func (h *ddlHandlerImpl) HandleDDLEvent(ctx context.Context, sctx sessionctx.Context, s *notifier.SchemaChangeEvent) error {
 	// Ideally, we shouldn't allow any errors to be ignored, but for now, some queries can fail.
 	// Temporarily ignore the error and we need to check all queries to ensure they are correct.
 	// See more at: https://github.com/pingcap/tidb/issues/59474
@@ -71,7 +73,7 @@ func (h *Handler) HandleDDLEvent(ctx context.Context, sctx sessionctx.Context, s
 }
 
 // DDLEventCh returns ddl events channel in handle.
-func (h *Handler) DDLEventCh() chan *notifier.SchemaChangeEvent {
+func (h *ddlHandlerImpl) DDLEventCh() chan *notifier.SchemaChangeEvent {
 	return h.ddlEventCh
 }
 

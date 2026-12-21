@@ -195,10 +195,6 @@ const (
 	// StorageClassTransitionNextGenBootTableVersion adds
 	// mysql.tidb_storage_class_transition_history.
 	StorageClassTransitionNextGenBootTableVersion NextGenBootTableVersion = 3
-	// MaterializedViewNextGenBootTableVersion adds materialized view maintenance metadata tables.
-	MaterializedViewNextGenBootTableVersion NextGenBootTableVersion = 4
-	// MaterializedViewRefreshSourceNextGenBootTableVersion adds mysql.tidb_mview_fast_refresh_source_info.
-	MaterializedViewRefreshSourceNextGenBootTableVersion NextGenBootTableVersion = 5
 )
 
 // DDLTableVersion is to display ddl related table versions
@@ -591,7 +587,7 @@ func (m *Mutator) checkPolicyNotExists(policyKey []byte) error {
 func (m *Mutator) checkMaskingPolicyExists(policyID int64, policyKey []byte) error {
 	v, err := m.txn.HGet(mMaskingPolicies, policyKey)
 	if err == nil && v == nil {
-		err = ErrMaskingPolicyNotExists.GenWithStack("masking policy id : %d doesn't exist", policyID)
+		err = errors.WithMessage(ErrMaskingPolicyNotExists, fmt.Sprintf("masking policy id : %d doesn't exist", policyID))
 	}
 	return errors.Trace(err)
 }
@@ -599,7 +595,7 @@ func (m *Mutator) checkMaskingPolicyExists(policyID int64, policyKey []byte) err
 func (m *Mutator) checkMaskingPolicyNotExists(policyID int64, policyKey []byte) error {
 	v, err := m.txn.HGet(mMaskingPolicies, policyKey)
 	if err == nil && v != nil {
-		err = ErrMaskingPolicyExists.GenWithStack("masking policy id : %d already exists", policyID)
+		err = errors.WithMessage(ErrMaskingPolicyExists, fmt.Sprintf("masking policy id : %d already exists", policyID))
 	}
 	return errors.Trace(err)
 }
@@ -621,11 +617,7 @@ func (m *Mutator) checkResourceGroupExists(groupKey []byte) error {
 }
 
 func (m *Mutator) checkDBExists(dbKey []byte) error {
-	return m.checkDBExistsWithContext(context.TODO(), dbKey)
-}
-
-func (m *Mutator) checkDBExistsWithContext(ctx context.Context, dbKey []byte) error {
-	v, err := m.txn.HGetWithContext(ctx, mDBs, dbKey)
+	v, err := m.txn.HGet(mDBs, dbKey)
 	if err == nil && v == nil {
 		err = ErrDBNotExists.GenWithStack("database doesn't exist")
 	}
@@ -1243,7 +1235,6 @@ func splitRangeInt64Max(n int64) [][]string {
 
 // IterAllTables iterates all the table at once, in order to avoid oom. It can use at most 15 concurrency to iterate.
 // This function is optimized for 'many databases' scenario. Only 1 concurrency can work for 'many tables in one database' scenario.
-// It calls fn from the worker goroutines, but never concurrently.
 func IterAllTables(ctx context.Context, store kv.Storage, startTs uint64, concurrency int, fn func(info *model.TableInfo) error) error {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1677,7 +1668,7 @@ func (m *Mutator) GetMaskingPolicy(policyID int64) (*model.MaskingPolicyInfo, er
 		return nil, errors.Trace(err)
 	}
 	if value == nil {
-		return nil, ErrMaskingPolicyNotExists.GenWithStack("masking policy id : %d doesn't exist", policyID)
+		return nil, errors.WithMessage(ErrMaskingPolicyNotExists, fmt.Sprintf("masking policy id : %d doesn't exist", policyID))
 	}
 
 	value, err = detachMagicByte(value)
@@ -1793,41 +1784,6 @@ func (m *Mutator) GetTable(dbID int64, tableID int64) (*model.TableInfo, error) 
 	err = json.Unmarshal(value, tableInfo)
 	tableInfo.DBID = dbID
 	return tableInfo, errors.Trace(err)
-}
-
-// GetTables gets table metadata in input order, returning nil for missing table IDs.
-func (m *Mutator) GetTables(ctx context.Context, dbID int64, tableIDs []int64) ([]*model.TableInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(tableIDs) == 0 {
-		return nil, nil
-	}
-	dbKey := m.dbKey(dbID)
-	if err := m.checkDBExistsWithContext(ctx, dbKey); err != nil {
-		return nil, errors.Trace(err)
-	}
-	fields := make([][]byte, len(tableIDs))
-	for i, id := range tableIDs {
-		fields[i] = m.tableKey(id)
-	}
-	values, err := m.txn.HGetBatch(ctx, dbKey, fields)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	tables := make([]*model.TableInfo, len(values))
-	for i, value := range values {
-		if value == nil {
-			continue
-		}
-		tbl := &model.TableInfo{}
-		if err := json.Unmarshal(value, tbl); err != nil {
-			return nil, errors.Trace(err)
-		}
-		tbl.DBID = dbID
-		tables[i] = tbl
-	}
-	return tables, nil
 }
 
 // CheckTableExists checks if the table is existed with dbID and tableID.
@@ -1993,17 +1949,12 @@ func (m *Mutator) GetLastHistoryDDLJobsIterator() (LastJobIterator, error) {
 }
 
 // GetLastHistoryDDLJobsIteratorWithFilter returns a iterator for getting latest history ddl jobs.
-// It filters schema/table names and uses a positive minJobID as an inclusive KV scan lower bound.
+// This iterator will also filter jobs using given schemaNames and tableNames
 func (m *Mutator) GetLastHistoryDDLJobsIteratorWithFilter(
 	schemaNames set.StringSet,
 	tableNames set.StringSet,
-	minJobID int64,
 ) (LastJobIterator, error) {
-	var lowerBound []byte
-	if minJobID > 0 {
-		lowerBound = m.jobIDKey(minJobID)
-	}
-	iter, err := structure.NewHashReverseIterWithLowerBound(m.txn, mDDLJobHistoryKey, lowerBound)
+	iter, err := structure.NewHashReverseIter(m.txn, mDDLJobHistoryKey)
 	if err != nil {
 		return nil, err
 	}
@@ -2094,7 +2045,7 @@ func IsJobMatch(job []byte, schemaNames, tableNames set.StringSet) (match bool, 
 		return
 	}
 	if (schemaNames.Count() == 0 || schemaNames.Exist(schemaName)) &&
-		(tableNames.Count() == 0 || tableNames.Exist(tableName)) {
+		tableNames.Count() == 0 || tableNames.Exist(tableName) {
 		match = true
 	}
 	return

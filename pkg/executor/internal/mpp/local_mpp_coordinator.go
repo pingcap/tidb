@@ -208,7 +208,11 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 	for i := range pf.Sink.Schema().Columns {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	setMPPEncodeType(c.sessionCtx, dagReq, pf.IsRoot)
+	if !pf.IsRoot {
+		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
+	} else {
+		dagReq.EncodeType = tipb.EncodeType_TypeChunk
+	}
 	zoneHelper := taskZoneInfoHelper{}
 	zoneHelper.init(allTiFlashStoreInfo)
 	tasks := pf.Sink.GetSelfTasks()
@@ -273,7 +277,7 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 			State:                  kv.MppTaskReady,
 			ResourceGroupName:      rgName,
 			ConnectionID:           c.sessionCtx.GetSessionVars().ConnectionID,
-			ConnectionAlias:        c.sessionCtx.GetSessionVars().SessionAlias,
+			ConnectionAlias:        c.sessionCtx.ShowProcess().SessionAlias,
 			SQLDigest:              sqlDigest,
 			PlanDigest:             planDigestStr,
 		}
@@ -975,12 +979,4 @@ func (c *localMppCoordinator) Execute(ctx context.Context) (kv.Response, []kv.Ke
 // GetNodeCnt returns the node count that involved in the mpp computation.
 func (c *localMppCoordinator) GetNodeCnt() int {
 	return c.nodeCnt
-}
-
-func setMPPEncodeType(sctx sessionctx.Context, dagReq *tipb.DAGRequest, isRoot bool) {
-	if !isRoot {
-		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
-		return
-	}
-	distsql.SetEncodeType(sctx.GetDistSQLCtx(), dagReq)
 }

@@ -81,41 +81,6 @@ func getLogicalMemTableWithRemained(t *testing.T, dom *domain.Domain, se session
 	panic("unreachable")
 }
 
-func TestInfoSchemaDDLJobIDExtractor(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	se, err := session.CreateSession4Test(store)
-	require.NoError(t, err)
-	defer se.Close()
-	p := parser.New()
-	for _, ca := range []struct {
-		condition string
-		minJobID  int64
-	}{
-		{"job_id >= 42", 42},
-		{"job_id >= 42 and job_id >= 100", 100},
-		{"job_id >= 9223372036854775807", 9223372036854775807},
-		{"job_id >= -1", 0},
-		{"job_id > 42", 0},
-		{"job_id <= 42", 0},
-		{"abs(job_id) >= 42", 0},
-		{"job_id >= 42 or table_name = 't'", 0},
-		{"table_name = 't'", 0},
-	} {
-		memTable, ok, remained := getLogicalMemTableWithRemained(t, dom, se, p,
-			"select * from information_schema.ddl_jobs where "+ca.condition)
-		require.True(t, ok, ca.condition)
-		extractor := memTable.Extractor.(*plannercore.InfoSchemaDDLExtractor)
-		require.Equal(t, ca.minJobID, extractor.MinJobID, ca.condition)
-		require.NotEmpty(t, remained, ca.condition)
-		if ca.minJobID > 0 {
-			require.Contains(t, extractor.ExplainInfo(nil), fmt.Sprintf("min_job_id:%d", ca.minJobID))
-		}
-		// Re-extraction must not retain a bound from a previous predicate set.
-		extractor.Extract(se.GetPlanCtx(), memTable.Schema(), memTable.OutputNames(), nil)
-		require.Zero(t, extractor.MinJobID)
-	}
-}
-
 func TestClusterConfigTableExtractor(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
@@ -1781,13 +1746,6 @@ func TestTikvRegionPeersExtractor(t *testing.T) {
 		skipRequest         bool
 	}{
 		// Test `region_id`, `store_id` columns.
-		{sql: "select * from information_schema.tikv_region_peers where region_id=-1", skipRequest: true},
-		{sql: "select * from information_schema.tikv_region_peers where store_id=-1", skipRequest: true},
-		{sql: "select * from information_schema.tikv_region_peers where region_id=0", skipRequest: true},
-		{sql: "select * from information_schema.tikv_region_peers where store_id=0", skipRequest: true},
-		{sql: "select * from information_schema.tikv_region_peers where region_id in (-1, 0)", skipRequest: true},
-		{sql: "select * from information_schema.tikv_region_peers where region_id in (-1, 0, 100)", regionIDs: []uint64{100}},
-		{sql: "select * from information_schema.tikv_region_peers where store_id in (-1, 0, 200)", storeIDs: []uint64{200}},
 		{
 			sql:       "select * from information_schema.tikv_region_peers where region_id=100",
 			regionIDs: []uint64{100},
@@ -1934,38 +1892,31 @@ func TestColumns(t *testing.T) {
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where lower(column_name)=lower('T');`,
 			columnName: set.NewStringSet("t"),
-			remained:   "[eq(lower(Column#4), t)]",
 		},
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where column_name=lower('T');`,
 			columnName: set.NewStringSet("t"),
-			remained:   "[eq(Column#4, t)]",
 		},
 		{
 			sql:        `select * from INFORMATION_SCHEMA.COLUMNS where column_name='T';`,
 			columnName: set.NewStringSet("t"),
-			remained:   "[eq(Column#4, T)]",
 		},
 		{
 			sql:         `select * from INFORMATION_SCHEMA.COLUMNS where table_schema='TEST';`,
 			tableSchema: set.NewStringSet("test"),
-			remained:    "[eq(Column#2, TEST)]",
 		},
 		{
 			sql:       `select * from INFORMATION_SCHEMA.COLUMNS where table_name='TEST';`,
 			tableName: set.NewStringSet("test"),
-			remained:  "[eq(Column#3, TEST)]",
 		},
 		{
 			sql:        "select * from information_schema.COLUMNS where table_name in ('TEST','t') and column_name in ('A','b')",
 			columnName: set.NewStringSet("a", "b"),
 			tableName:  set.NewStringSet("test", "t"),
-			remained:   "[in(Column#3, TEST, t) in(Column#4, A, b)]",
 		},
 		{
 			sql:       `select * from information_schema.COLUMNS where table_name='a' and table_name in ('a', 'B');`,
 			tableName: set.NewStringSet("a"),
-			remained:  "[eq(Column#3, a)]",
 		},
 		{
 			sql:         `select * from information_schema.COLUMNS where table_name='a' and table_name='B';`,
@@ -2501,342 +2452,6 @@ func TestInfoSchemaTableExtract(t *testing.T) {
 			require.Equal(t, ca.skipRequest, ex.GetBase().SkipRequest, "SQL: %v", ca.sql)
 			require.Equal(t, ca.colPredicates, ex.GetBase().ColPredicates, "SQL: %v", ca.sql)
 			require.Equal(t, ca.likePatterns, ex.GetBase().LikePatterns["table_name"], ca.sql)
-		}
-	}
-}
-
-func TestTiDBMViews(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-
-	se, err := session.CreateSession4Test(store)
-	require.NoError(t, err)
-
-	var cases = []struct {
-		sql                string
-		tableSchema        set.StringSet
-		mviewName          set.StringSet
-		mviewID            set.StringSet
-		tableSchemaPattern []string
-		mviewNamePattern   []string
-		skipRequest        bool
-	}{
-		{
-			sql:         `select * from information_schema.tidb_mviews where table_schema='TEST';`,
-			tableSchema: set.NewStringSet("test"),
-		},
-		{
-			sql:       `select * from information_schema.tidb_mviews where mview_name='MV_TEST';`,
-			mviewName: set.NewStringSet("mv_test"),
-		},
-		{
-			sql:     `select * from information_schema.tidb_mviews where mview_id in (1, 2, 3);`,
-			mviewID: set.NewStringSet("1", "2", "3"),
-		},
-		{
-			sql:              `select * from information_schema.tidb_mviews where mview_name like 'MV%';`,
-			mviewNamePattern: []string{"mv%"},
-		},
-		{
-			sql:                `select * from information_schema.tidb_mviews where table_schema like 'TE%';`,
-			tableSchemaPattern: []string{"te%"},
-		},
-		{
-			sql:         `select * from information_schema.tidb_mviews where mview_id=1 and mview_id=2;`,
-			skipRequest: true,
-		},
-	}
-
-	parser := parser.New()
-	for _, ca := range cases {
-		logicalMemTable, ok := getLogicalMemTable(t, dom, se, parser, ca.sql)
-		if !ok {
-			require.True(t, ca.skipRequest, "SQL: %s", ca.sql)
-			continue
-		}
-		require.NotNil(t, logicalMemTable.Extractor)
-
-		mviewExtractor := logicalMemTable.Extractor.(*plannercore.InfoSchemaTiDBMViewsExtractor)
-		require.Equal(t, ca.skipRequest, mviewExtractor.SkipRequest, "SQL: %v", ca.sql)
-
-		require.Equal(t, ca.tableSchema.Count(), mviewExtractor.ColPredicates["table_schema"].Count())
-		if ca.tableSchema.Count() > 0 && mviewExtractor.ColPredicates["table_schema"].Count() > 0 {
-			require.EqualValues(t, ca.tableSchema, mviewExtractor.ColPredicates["table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mviewName.Count(), mviewExtractor.ColPredicates["mview_name"].Count())
-		if ca.mviewName.Count() > 0 && mviewExtractor.ColPredicates["mview_name"].Count() > 0 {
-			require.EqualValues(t, ca.mviewName, mviewExtractor.ColPredicates["mview_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mviewID.Count(), mviewExtractor.ColPredicates["mview_id"].Count())
-		if ca.mviewID.Count() > 0 && mviewExtractor.ColPredicates["mview_id"].Count() > 0 {
-			require.EqualValues(t, ca.mviewID, mviewExtractor.ColPredicates["mview_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.tableSchemaPattern), len(mviewExtractor.LikePatterns["table_schema"]))
-		if len(ca.tableSchemaPattern) > 0 && len(mviewExtractor.LikePatterns["table_schema"]) > 0 {
-			require.EqualValues(t, ca.tableSchemaPattern, mviewExtractor.LikePatterns["table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.mviewNamePattern), len(mviewExtractor.LikePatterns["mview_name"]))
-		if len(ca.mviewNamePattern) > 0 && len(mviewExtractor.LikePatterns["mview_name"]) > 0 {
-			require.EqualValues(t, ca.mviewNamePattern, mviewExtractor.LikePatterns["mview_name"], "SQL: %v", ca.sql)
-		}
-	}
-}
-
-func TestTiDBMLogs(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-
-	se, err := session.CreateSession4Test(store)
-	require.NoError(t, err)
-
-	var cases = []struct {
-		sql                  string
-		tableSchema          set.StringSet
-		mlogName             set.StringSet
-		mlogID               set.StringSet
-		baseTableSchema      set.StringSet
-		baseTableName        set.StringSet
-		baseTableID          set.StringSet
-		tableSchemaPattern   []string
-		mlogNamePattern      []string
-		baseTableNamePattern []string
-		skipRequest          bool
-	}{
-		{
-			sql:         `select * from information_schema.tidb_mlogs where table_schema='TEST';`,
-			tableSchema: set.NewStringSet("test"),
-		},
-		{
-			sql:      `select * from information_schema.tidb_mlogs where mlog_name='$MLOG$T';`,
-			mlogName: set.NewStringSet("$mlog$t"),
-		},
-		{
-			sql:    `select * from information_schema.tidb_mlogs where mlog_id in (1, 2, 3);`,
-			mlogID: set.NewStringSet("1", "2", "3"),
-		},
-		{
-			sql:             `select * from information_schema.tidb_mlogs where base_table_schema='TEST';`,
-			baseTableSchema: set.NewStringSet("test"),
-		},
-		{
-			sql:           `select * from information_schema.tidb_mlogs where base_table_name='T';`,
-			baseTableName: set.NewStringSet("t"),
-		},
-		{
-			sql:         `select * from information_schema.tidb_mlogs where base_table_id in ('10', '11');`,
-			baseTableID: set.NewStringSet("10", "11"),
-		},
-		{
-			sql:             `select * from information_schema.tidb_mlogs where mlog_name like '$MLOG$%';`,
-			mlogNamePattern: []string{"$mlog$%"},
-		},
-		{
-			sql:                  `select * from information_schema.tidb_mlogs where base_table_name like 'T%';`,
-			baseTableNamePattern: []string{"t%"},
-		},
-		{
-			sql:         `select * from information_schema.tidb_mlogs where base_table_id='1' and base_table_id='2';`,
-			skipRequest: true,
-		},
-	}
-
-	parser := parser.New()
-	for _, ca := range cases {
-		logicalMemTable, ok := getLogicalMemTable(t, dom, se, parser, ca.sql)
-		if !ok {
-			require.True(t, ca.skipRequest, "SQL: %s", ca.sql)
-			continue
-		}
-		require.NotNil(t, logicalMemTable.Extractor)
-
-		mlogExtractor := logicalMemTable.Extractor.(*plannercore.InfoSchemaTiDBMLogsExtractor)
-		require.Equal(t, ca.skipRequest, mlogExtractor.SkipRequest, "SQL: %v", ca.sql)
-
-		require.Equal(t, ca.tableSchema.Count(), mlogExtractor.ColPredicates["table_schema"].Count())
-		if ca.tableSchema.Count() > 0 && mlogExtractor.ColPredicates["table_schema"].Count() > 0 {
-			require.EqualValues(t, ca.tableSchema, mlogExtractor.ColPredicates["table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mlogName.Count(), mlogExtractor.ColPredicates["mlog_name"].Count())
-		if ca.mlogName.Count() > 0 && mlogExtractor.ColPredicates["mlog_name"].Count() > 0 {
-			require.EqualValues(t, ca.mlogName, mlogExtractor.ColPredicates["mlog_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mlogID.Count(), mlogExtractor.ColPredicates["mlog_id"].Count())
-		if ca.mlogID.Count() > 0 && mlogExtractor.ColPredicates["mlog_id"].Count() > 0 {
-			require.EqualValues(t, ca.mlogID, mlogExtractor.ColPredicates["mlog_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.baseTableSchema.Count(), mlogExtractor.ColPredicates["base_table_schema"].Count())
-		if ca.baseTableSchema.Count() > 0 && mlogExtractor.ColPredicates["base_table_schema"].Count() > 0 {
-			require.EqualValues(t, ca.baseTableSchema, mlogExtractor.ColPredicates["base_table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.baseTableName.Count(), mlogExtractor.ColPredicates["base_table_name"].Count())
-		if ca.baseTableName.Count() > 0 && mlogExtractor.ColPredicates["base_table_name"].Count() > 0 {
-			require.EqualValues(t, ca.baseTableName, mlogExtractor.ColPredicates["base_table_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.baseTableID.Count(), mlogExtractor.ColPredicates["base_table_id"].Count())
-		if ca.baseTableID.Count() > 0 && mlogExtractor.ColPredicates["base_table_id"].Count() > 0 {
-			require.EqualValues(t, ca.baseTableID, mlogExtractor.ColPredicates["base_table_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.tableSchemaPattern), len(mlogExtractor.LikePatterns["table_schema"]))
-		if len(ca.tableSchemaPattern) > 0 && len(mlogExtractor.LikePatterns["table_schema"]) > 0 {
-			require.EqualValues(t, ca.tableSchemaPattern, mlogExtractor.LikePatterns["table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.mlogNamePattern), len(mlogExtractor.LikePatterns["mlog_name"]))
-		if len(ca.mlogNamePattern) > 0 && len(mlogExtractor.LikePatterns["mlog_name"]) > 0 {
-			require.EqualValues(t, ca.mlogNamePattern, mlogExtractor.LikePatterns["mlog_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.baseTableNamePattern), len(mlogExtractor.LikePatterns["base_table_name"]))
-		if len(ca.baseTableNamePattern) > 0 && len(mlogExtractor.LikePatterns["base_table_name"]) > 0 {
-			require.EqualValues(t, ca.baseTableNamePattern, mlogExtractor.LikePatterns["base_table_name"], "SQL: %v", ca.sql)
-		}
-	}
-}
-
-func TestTiDBTableMViewDependencies(t *testing.T) {
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-
-	se, err := session.CreateSession4Test(store)
-	require.NoError(t, err)
-
-	var cases = []struct {
-		sql              string
-		tableSchema      set.StringSet
-		tableName        set.StringSet
-		tableID          set.StringSet
-		mlogName         set.StringSet
-		mlogID           set.StringSet
-		mviewSchema      set.StringSet
-		mviewName        set.StringSet
-		mviewID          set.StringSet
-		tableNamePattern []string
-		mlogNamePattern  []string
-		mviewNamePattern []string
-		skipRequest      bool
-	}{
-		{
-			sql:         `select * from information_schema.tidb_table_mview_dependencies where table_schema='TEST';`,
-			tableSchema: set.NewStringSet("test"),
-		},
-		{
-			sql:       `select * from information_schema.tidb_table_mview_dependencies where table_name='BASE_T';`,
-			tableName: set.NewStringSet("base_t"),
-		},
-		{
-			sql:     `select * from information_schema.tidb_table_mview_dependencies where table_id in (1, 2, 3);`,
-			tableID: set.NewStringSet("1", "2", "3"),
-		},
-		{
-			sql:      `select * from information_schema.tidb_table_mview_dependencies where mlog_name='$MLOG$T';`,
-			mlogName: set.NewStringSet("$mlog$t"),
-		},
-		{
-			sql:    `select * from information_schema.tidb_table_mview_dependencies where mlog_id in (10, 11);`,
-			mlogID: set.NewStringSet("10", "11"),
-		},
-		{
-			sql:         `select * from information_schema.tidb_table_mview_dependencies where mview_schema='TEST';`,
-			mviewSchema: set.NewStringSet("test"),
-		},
-		{
-			sql:       `select * from information_schema.tidb_table_mview_dependencies where mview_name='MV';`,
-			mviewName: set.NewStringSet("mv"),
-		},
-		{
-			sql:     `select * from information_schema.tidb_table_mview_dependencies where mview_id in ('10', '11');`,
-			mviewID: set.NewStringSet("10", "11"),
-		},
-		{
-			sql:              `select * from information_schema.tidb_table_mview_dependencies where table_name like 'BASE%';`,
-			tableNamePattern: []string{"base%"},
-		},
-		{
-			sql:             `select * from information_schema.tidb_table_mview_dependencies where mlog_name like '$MLOG$%';`,
-			mlogNamePattern: []string{"$mlog$%"},
-		},
-		{
-			sql:              `select * from information_schema.tidb_table_mview_dependencies where mview_name like 'MV%';`,
-			mviewNamePattern: []string{"mv%"},
-		},
-		{
-			sql:         `select * from information_schema.tidb_table_mview_dependencies where mview_id='1' and mview_id='2';`,
-			skipRequest: true,
-		},
-	}
-
-	parser := parser.New()
-	for _, ca := range cases {
-		logicalMemTable, ok := getLogicalMemTable(t, dom, se, parser, ca.sql)
-		if !ok {
-			require.True(t, ca.skipRequest, "SQL: %s", ca.sql)
-			continue
-		}
-		require.NotNil(t, logicalMemTable.Extractor)
-
-		depExtractor := logicalMemTable.Extractor.(*plannercore.InfoSchemaTiDBTableMViewDependenciesExtractor)
-		require.Equal(t, ca.skipRequest, depExtractor.SkipRequest, "SQL: %v", ca.sql)
-
-		require.Equal(t, ca.tableSchema.Count(), depExtractor.ColPredicates["table_schema"].Count())
-		if ca.tableSchema.Count() > 0 && depExtractor.ColPredicates["table_schema"].Count() > 0 {
-			require.EqualValues(t, ca.tableSchema, depExtractor.ColPredicates["table_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.tableName.Count(), depExtractor.ColPredicates["table_name"].Count())
-		if ca.tableName.Count() > 0 && depExtractor.ColPredicates["table_name"].Count() > 0 {
-			require.EqualValues(t, ca.tableName, depExtractor.ColPredicates["table_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.tableID.Count(), depExtractor.ColPredicates["table_id"].Count())
-		if ca.tableID.Count() > 0 && depExtractor.ColPredicates["table_id"].Count() > 0 {
-			require.EqualValues(t, ca.tableID, depExtractor.ColPredicates["table_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mlogName.Count(), depExtractor.ColPredicates["mlog_name"].Count())
-		if ca.mlogName.Count() > 0 && depExtractor.ColPredicates["mlog_name"].Count() > 0 {
-			require.EqualValues(t, ca.mlogName, depExtractor.ColPredicates["mlog_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mlogID.Count(), depExtractor.ColPredicates["mlog_id"].Count())
-		if ca.mlogID.Count() > 0 && depExtractor.ColPredicates["mlog_id"].Count() > 0 {
-			require.EqualValues(t, ca.mlogID, depExtractor.ColPredicates["mlog_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mviewSchema.Count(), depExtractor.ColPredicates["mview_schema"].Count())
-		if ca.mviewSchema.Count() > 0 && depExtractor.ColPredicates["mview_schema"].Count() > 0 {
-			require.EqualValues(t, ca.mviewSchema, depExtractor.ColPredicates["mview_schema"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mviewName.Count(), depExtractor.ColPredicates["mview_name"].Count())
-		if ca.mviewName.Count() > 0 && depExtractor.ColPredicates["mview_name"].Count() > 0 {
-			require.EqualValues(t, ca.mviewName, depExtractor.ColPredicates["mview_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, ca.mviewID.Count(), depExtractor.ColPredicates["mview_id"].Count())
-		if ca.mviewID.Count() > 0 && depExtractor.ColPredicates["mview_id"].Count() > 0 {
-			require.EqualValues(t, ca.mviewID, depExtractor.ColPredicates["mview_id"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.tableNamePattern), len(depExtractor.LikePatterns["table_name"]))
-		if len(ca.tableNamePattern) > 0 && len(depExtractor.LikePatterns["table_name"]) > 0 {
-			require.EqualValues(t, ca.tableNamePattern, depExtractor.LikePatterns["table_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.mlogNamePattern), len(depExtractor.LikePatterns["mlog_name"]))
-		if len(ca.mlogNamePattern) > 0 && len(depExtractor.LikePatterns["mlog_name"]) > 0 {
-			require.EqualValues(t, ca.mlogNamePattern, depExtractor.LikePatterns["mlog_name"], "SQL: %v", ca.sql)
-		}
-
-		require.Equal(t, len(ca.mviewNamePattern), len(depExtractor.LikePatterns["mview_name"]))
-		if len(ca.mviewNamePattern) > 0 && len(depExtractor.LikePatterns["mview_name"]) > 0 {
-			require.EqualValues(t, ca.mviewNamePattern, depExtractor.LikePatterns["mview_name"], "SQL: %v", ca.sql)
 		}
 	}
 }

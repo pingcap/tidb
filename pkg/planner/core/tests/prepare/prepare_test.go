@@ -46,29 +46,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestParameterizedExplainPrepareMetadata(t *testing.T) {
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
-	tk.MustExec("use test")
-	tk.MustExec("create table t (a int primary key)")
-	for _, tc := range []struct {
-		sql         string
-		firstColumn string
-		count       int
-	}{
-		{"explain format='brief' select * from t where a = ?", "id", 5},
-		{"explain explore select * from t where a = ?", "statement", 14},
-	} {
-		id, params, fields, err := tk.Session().PrepareStmt(tc.sql)
-		require.NoError(t, err)
-		require.Equal(t, 1, params)
-		require.Len(t, fields, tc.count)
-		require.Equal(t, tc.firstColumn, fields[0].ColumnAsName.O)
-		require.NoError(t, tk.Session().DropPreparedStmt(id))
-	}
-	_, _, _, err := tk.Session().PrepareStmt("explain select missing_col from t where a = ?")
-	require.ErrorContains(t, err, "Unknown column")
-}
-
 func TestPointGetPreparedPlan4PlanCache(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk1 := testkit.NewTestKit(t, store)
@@ -297,16 +274,15 @@ func randValue(tk *testkit.TestKit, tbl, col, dtype, rtype string) string {
 			return fmt.Sprintf("'%v'", rand.Intn(4294967295))
 		}
 	case "float":
-		// Avoid generating negative zero after rounding, which cannot be pushed down.
 		switch rtype {
 		case "valid":
-			return fmt.Sprintf("%v0.%04dE%v", []string{"+", "-"}[rand.Intn(2)], rand.Intn(9999)+1, rand.Intn(38))
+			return fmt.Sprintf("%v%.4fE%v", []string{"+", "-"}[rand.Intn(2)], rand.Float32(), rand.Intn(38))
 		case "out-of-range":
-			return fmt.Sprintf("%v0.%04dE%v", []string{"+", "-"}[rand.Intn(2)], rand.Intn(9999)+1, rand.Intn(100)+38)
+			return fmt.Sprintf("%v%.4fE%v", []string{"+", "-"}[rand.Intn(2)], rand.Float32(), rand.Intn(100)+38)
 		case "invalid":
 			return "'invalid-float'"
 		case "str":
-			return fmt.Sprintf("'%v0.%04dE%v'", []string{"+", "-"}[rand.Intn(2)], rand.Intn(9999)+1, rand.Intn(38))
+			return fmt.Sprintf("'%v%.4fE%v'", []string{"+", "-"}[rand.Intn(2)], rand.Float32(), rand.Intn(38))
 		}
 	case "decimal": // (10,2)
 		switch rtype {
@@ -486,15 +462,8 @@ func TestPrepareOverMaxPreparedStmtCount(t *testing.T) {
 
 	// test change global limit and make it affected in test session.
 	tk.MustQuery("select @@max_prepared_stmt_count").Check(testkit.Rows("-1"))
-	// Earlier tests in this process can leave sessions open, so the process-wide
-	// prepared-statement count may already be at least 2.
-	limit := readGaugeInt(metrics.PreparedStmtGauge) + 1
-	if limit < 2 {
-		limit = 2
-	}
-	limitStr := strconv.Itoa(limit)
-	tk.MustExec("set @@global.max_prepared_stmt_count = " + limitStr)
-	tk.MustQuery("select @@global.max_prepared_stmt_count").Check(testkit.Rows(limitStr))
+	tk.MustExec("set @@global.max_prepared_stmt_count = 2")
+	tk.MustQuery("select @@global.max_prepared_stmt_count").Check(testkit.Rows("2"))
 
 	// test close session to give up all prepared stmt
 	tk.MustExec(`prepare stmt2 from "select 1"`)
@@ -505,10 +474,10 @@ func TestPrepareOverMaxPreparedStmtCount(t *testing.T) {
 
 	// test meet max limit.
 	tk.RefreshSession()
-	tk.MustQuery("select @@max_prepared_stmt_count").Check(testkit.Rows(limitStr))
+	tk.MustQuery("select @@max_prepared_stmt_count").Check(testkit.Rows("2"))
 	for i := 1; ; i++ {
 		prePrepared = readGaugeInt(metrics.PreparedStmtGauge)
-		if prePrepared >= limit {
+		if prePrepared >= 2 {
 			tk.MustGetErrCode(`prepare stmt`+strconv.Itoa(i)+` from "select 1"`, errno.ErrMaxPreparedStmtCountReached)
 			break
 		}
@@ -1410,34 +1379,6 @@ func TestCachedTable(t *testing.T) {
 	// PointGet
 	tk.MustQuery("execute pointGet using @a").Check(testkit.Rows("1"))
 	require.True(t, lastReadFromCache(tk))
-	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
-}
-
-func TestPlanCacheWithUnrelatedSchemaChange(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	ddl := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	ddl.MustExec("use test")
-	tk.MustExec("create table t (a int, b int)")
-	tk.MustExec("insert into t values (1, 10), (2, 20)")
-	tk.MustExec("set @@tidb_enable_prepared_plan_cache=1")
-	tk.MustExec("prepare stmt from 'select * from t where a < ?'")
-	tk.MustExec("set @a = 2")
-
-	tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
-	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
-	tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
-	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
-
-	ddl.MustExec("create table unrelated (a int)")
-	tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
-	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
-
-	ddl.MustExec("alter table t add index idx_a (a)")
-	tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
-	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
-	tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 }
 

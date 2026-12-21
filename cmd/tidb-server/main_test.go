@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
-	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -80,29 +79,6 @@ func TestExitCodeForSignal(t *testing.T) {
 	}
 }
 
-func TestOverrideConfigKeyspaceActivateMode(t *testing.T) {
-	originalArgs := os.Args
-	originalStarterAdditionalParams := starterAdditionalParams
-	os.Args = []string{"tidb-server"}
-	t.Cleanup(func() {
-		os.Args = originalArgs
-		starterAdditionalParams = originalStarterAdditionalParams
-	})
-
-	fset := initFlagSet()
-	require.NoError(t, fset.Parse([]string{
-		"--keyspace-activate=true",
-		"--starter-additional-params=pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true",
-	}))
-
-	cfg := config.NewConfig()
-	cfg.DeployMode = deploymode.Starter
-	overrideConfig(cfg, fset)
-	require.True(t, cfg.KeyspaceActivateMode)
-	require.True(t, cfg.StarterParams.EnableRGFallback)
-	require.Equal(t, "pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true", *starterAdditionalParams)
-}
-
 func TestDiagnosticModeFlag(t *testing.T) {
 	originalArgs := os.Args
 	originalDiagnosticMode := diagnosticMode
@@ -126,6 +102,29 @@ func TestDiagnosticModeFlag(t *testing.T) {
 			require.Equal(t, testCase.expected, *diagnosticMode)
 		})
 	}
+}
+
+func TestOverrideConfigKeyspaceActivateMode(t *testing.T) {
+	originalArgs := os.Args
+	originalStarterAdditionalParams := starterAdditionalParams
+	os.Args = []string{"tidb-server"}
+	t.Cleanup(func() {
+		os.Args = originalArgs
+		starterAdditionalParams = originalStarterAdditionalParams
+	})
+
+	fset := initFlagSet()
+	require.NoError(t, fset.Parse([]string{
+		"--keyspace-activate=true",
+		"--starter-additional-params=pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true",
+	}))
+
+	cfg := config.NewConfig()
+	cfg.DeployMode = deploymode.Starter
+	overrideConfig(cfg, fset)
+	require.True(t, cfg.KeyspaceActivateMode)
+	require.True(t, cfg.StarterParams.EnableRGFallback)
+	require.Equal(t, "pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true", *starterAdditionalParams)
 }
 
 func TestSetGlobalVars(t *testing.T) {
@@ -241,7 +240,6 @@ func (m *gcv2InitManager) InitializeGCV2(_ context.Context, gcLifeTime time.Dura
 }
 
 func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
-	t.Cleanup(diagnosticmode.SetForTest(false))
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set global tidb_gc_life_time = '24h'")
@@ -251,13 +249,6 @@ func TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime(t *testing.T) {
 
 	require.Equal(t, 1, mgr.initCnt)
 	require.Equal(t, 24*time.Hour, mgr.gcLifeTime)
-
-	t.Run("diagnostic mode", func(t *testing.T) {
-		t.Cleanup(diagnosticmode.SetForTest(true))
-		diagnosticMgr := &gcv2InitManager{}
-		initializeExternalWorkloadGCV2(context.Background(), store, diagnosticMgr)
-		require.Zero(t, diagnosticMgr.initCnt)
-	})
 }
 
 func TestCreateMgrClientRequiresPodIdentityInStarter(t *testing.T) {

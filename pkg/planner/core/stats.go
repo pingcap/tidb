@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/stats"
-	"github.com/pingcap/tidb/pkg/planner/mview"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
@@ -111,7 +110,6 @@ func deriveStats4LogicalIndexScan(lp base.LogicalPlan, selfSchema *expression.Sc
 // The ds.TableStats.RowCount >= ds.stats.RowCount >= ds.stats.CountAfterAccess
 func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, error) {
 	ds := lp.(*logicalop.DataSource)
-	hasFTSPushDown := ds.FTSQueryInfo() != nil
 	if ds.StatsInfo() != nil {
 		return ds.StatsInfo(), false, nil
 	}
@@ -129,46 +127,35 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 	for i, expr := range ds.PushedDownConds {
 		ds.PushedDownConds[i] = expression.EliminateNoPrecisionLossCast(exprCtx, expr)
 	}
+	// Index pruning is now done earlier in CollectPredicateColumnsPoint to avoid loading stats for pruned indexes.
+	// Fill index paths for all paths
 	ds.CheckPartialIndexes()
-	filledPaths := ds.AllPossibleAccessPaths
-	selectivityConds := ds.PushedDownConds
-	if hasFTSPushDown {
-		path := ds.PossibleAccessPaths[0]
-		for i, cond := range path.AccessConds {
-			path.AccessConds[i] = expression.EliminateNoPrecisionLossCast(exprCtx, cond)
+	for _, path := range ds.AllPossibleAccessPaths {
+		if path.IsTablePath() {
+			continue
 		}
-		selectivityConds = ftsSelectivityConds(selectivityConds)
-		// The FTS path's Index/AccessConds describe inverted access, not a
-		// B-tree statistics path. Let selectivity derive ordinary column and
-		// primary-index ranges directly from the logical predicates.
-		filledPaths = nil
-	} else {
-		for _, path := range filledPaths {
-			if path.IsTablePath() {
-				continue
-			}
-			if err := fillIndexPath(ds, path, ds.PushedDownConds); err != nil {
-				return nil, false, err
-			}
+		err := fillIndexPath(ds, path, ds.PushedDownConds)
+		if err != nil {
+			return nil, false, err
 		}
 	}
 	// TODO: Can we move ds.deriveStatsByFilter after pruning by heuristics? In this way some computation can be avoided
 	// when ds.PossibleAccessPaths are pruned.
-	ds.SetStats(deriveStatsByFilter(ds, selectivityConds, filledPaths))
-	if hasFTSPushDown {
-		path := ds.PossibleAccessPaths[0]
-		if err := deriveFullTextIndexStats(ds, path); err != nil {
-			return nil, false, err
-		}
-	} else {
-		if err := derivePathStatsAndTryHeuristics(ds); err != nil {
-			return nil, false, err
-		}
-		// Index merge paths are generated only from ordinary candidate paths.
-		if err := generateIndexMergePath(ds); err != nil {
-			return nil, false, err
-		}
+	ds.SetStats(deriveStatsByFilter(ds, ds.PushedDownConds, ds.AllPossibleAccessPaths))
+	// after heuristic pruning, the new path are stored into ds.PossibleAccessPaths.
+	err := derivePathStatsAndTryHeuristics(ds)
+	if err != nil {
+		return nil, false, err
 	}
+	// index merge path is generated from all conditions from ds based on ds.PossibleAccessPath.
+	// we should renew ds.PossibleAccessPath to AllPossibleAccessPath once a new DS is generated.
+	if err := generateIndexMergePath(ds); err != nil {
+		return nil, false, err
+	}
+	if err := cleanAccessPathForFTS(ds); err != nil {
+		return nil, false, err
+	}
+
 	indexForce := false
 	ds.AccessPathMinSelectivity, indexForce = getGeneralAttributesFromPaths(ds.PossibleAccessPaths, float64(ds.TblColHists.RealtimeCount))
 	if indexForce {
@@ -176,101 +163,6 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 	}
 
 	return ds.StatsInfo(), true, nil
-}
-
-// ftsSelectivityConds preserves the existing unknown selectivity of an FTS
-// search, while keeping ordinary SQL predicates visible to the estimator even
-// when the columnar index executes them. It does not alter the logical predicates.
-func ftsSelectivityConds(conds []expression.Expression) []expression.Expression {
-	result := make([]expression.Expression, 0, len(conds))
-	for _, cond := range conds {
-		if !expression.ContainsFullTextSearchFn(cond) {
-			result = append(result, cond)
-		}
-	}
-	return result
-}
-
-// deriveFullTextIndexStats estimates the single access stage: handle bounds
-// and inverted retrieval jointly produce candidates, before scalar rechecks.
-func deriveFullTextIndexStats(ds *logicalop.DataSource, path *util.AccessPath) error {
-	handle, err := ds.BuildHandleRanges()
-	if err != nil {
-		return err
-	}
-	path.Ranges = handle.Ranges
-	handleCount := statistics.RowEstimate{Est: float64(ds.StatisticTable.RealtimeCount)}
-	if ds.TableInfo.IsCommonHandle {
-		primary := ds.TableInfo.GetPrimaryKey()
-		cols, _, _, _ := util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, primary)
-		if len(handle.AccessConds) > 0 {
-			handleCount, err = cardinality.GetRowCountByIndexRanges(ds.SCtx(), ds.TableStats.HistColl, primary.ID, handle.Ranges, cols)
-		}
-		// Correlated access extends the constant prefix. Keep the same
-		// conditional-NDV estimate as ordinary common-handle scans.
-		hasCorrelatedAccess := slices.ContainsFunc(handle.AccessConds, func(cond expression.Expression) bool {
-			return len(expression.ExtractCorColumns(cond)) > 0
-		})
-		if hasCorrelatedAccess {
-			before := handleCount.Est
-			if ds.StatisticTable.Pseudo {
-				handleCount.Est = cardinality.PseudoAvgCountPerValue(ds.StatisticTable)
-			} else {
-				selectivity := before / float64(ds.StatisticTable.RealtimeCount)
-				for i := handle.EqOrInCount; i < len(handle.AccessConds) && i < len(cols); i++ {
-					ndv := max(1, cardinality.EstimateColumnNDV(ds.StatisticTable, cols[i].ID)*selectivity)
-					handleCount.Est /= ndv
-				}
-			}
-			if before > 0 {
-				handleCount.MinEst *= handleCount.Est / before
-				handleCount.MaxEst *= handleCount.Est / before
-			} else {
-				handleCount.MinEst, handleCount.MaxEst = handleCount.Est, handleCount.Est
-			}
-		}
-	} else if len(handle.AccessConds) > 0 || ds.Table.GetPartitionedTable() != nil {
-		if len(handle.AccessConds) > 0 && len(expression.ExtractCorColumns(handle.AccessConds[0])) > 0 {
-			handleCount.Est = 1
-		} else {
-			id := int64(model.ExtraHandleID)
-			if ds.TableInfo.PKIsHandle {
-				id = ds.TableInfo.GetPkColInfo().ID
-			}
-			handleCount, err = cardinality.GetRowCountByColumnRanges(ds.SCtx(), &ds.StatisticTable.HistColl, id, handle.Ranges, true)
-		}
-	}
-	if err != nil {
-		return err
-	}
-	path.CountAfterAccess = handleCount.Est
-	path.MinCountAfterAccess, path.MaxCountAfterAccess = handleCount.MinEst, handleCount.MaxEst
-	adjustCountAfterAccess(ds, path)
-	// Access predicates can constrain both representations. Estimate their
-	// union once, using the handle estimate only as an intermediate bound.
-	if indexConds := ftsSelectivityConds(path.AccessConds); len(indexConds) > 0 {
-		conds := expression.RemoveDupExprs(append(slices.Clone(handle.AccessConds), indexConds...))
-		count := deriveStatsByFilter(ds, conds, nil).RowCount
-		before := path.CountAfterAccess
-		path.CountAfterAccess = max(ds.StatsInfo().RowCount, min(before, count))
-		if before > 0 {
-			path.MinCountAfterAccess *= path.CountAfterAccess / before
-			path.MaxCountAfterAccess *= path.CountAfterAccess / before
-		}
-	}
-	// The inverted library has no additional selection after access.
-	path.CountAfterIndex = path.CountAfterAccess
-	path.IndexFilters = nil
-	path.TableFilters = nil
-	for _, cond := range handle.RemainedConds {
-		if !slices.ContainsFunc(path.AccessConds, func(indexCond expression.Expression) bool {
-			return indexCond.Equal(ds.SCtx().GetExprCtx().GetEvalCtx(), cond)
-		}) {
-			path.TableFilters = append(path.TableFilters, cond)
-		}
-	}
-	path.IsSingleScan = true
-	return nil
 }
 
 func fillIndexPath(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression) error {
@@ -296,7 +188,7 @@ func fillIndexPath(ds *logicalop.DataSource, path *util.AccessPath, conds []expr
 			}
 		}
 	}
-	err := detachCondAndBuildRangeForPath(ds.SCtx(), path, conds, ds.TableStats.HistColl, path.Index)
+	err := detachCondAndBuildRangeForPath(ds.SCtx(), path, conds, ds.TableStats.HistColl)
 	return err
 }
 
@@ -372,10 +264,7 @@ func scaleCorColCountAfterAccess(path *util.AccessPath, countBeforeSplit float64
 }
 
 // deriveIndexPathStats will fulfill the information that the AccessPath need.
-// conds is the conditions used to generate the DetachRangeResult for path.
-// isIm indicates whether this function derives an IndexMerge partial path. For
-// partial paths, it skips the CountAfterAccess lower-bound adjustment and lets
-// CountAfterIndex use the index-filter selectivity without the DataSource row-count lower bound.
+// isIm indicates whether this function is called to generate the partial path for IndexMerge.
 func deriveIndexPathStats(ds *logicalop.DataSource, path *util.AccessPath, _ []expression.Expression, isIm bool) {
 	if path.EqOrInCondCount == len(path.AccessConds) {
 		accesses, remained := path.SplitCorColAccessCondFromFilters(ds.SCtx(), path.EqOrInCondCount)
@@ -424,10 +313,10 @@ func deriveIndexPathStats(ds *logicalop.DataSource, path *util.AccessPath, _ []e
 }
 
 // deriveTablePathStats will fulfill the information that the AccessPath need.
-// skipCountAfterAccessAdjustment skips the CountAfterAccess lower-bound adjustment.
-func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression, skipCountAfterAccessAdjustment bool) error {
+// isIm indicates whether this function is called to generate the partial path for IndexMerge.
+func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression, isIm bool) error {
 	if path.IsCommonHandlePath {
-		return deriveCommonHandleTablePathStats(ds, path, conds, skipCountAfterAccessAdjustment)
+		return deriveCommonHandleTablePathStats(ds, path, conds, isIm)
 	}
 	var err error
 	path.CountAfterAccess = float64(ds.StatisticTable.RealtimeCount)
@@ -508,29 +397,22 @@ func deriveTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds
 		countEst, err = cardinality.GetRowCountByColumnRanges(ds.SCtx(), &ds.StatisticTable.HistColl, pkCol.ID, path.Ranges, true)
 		path.CountAfterAccess = countEst.Est
 	}
-	if !skipCountAfterAccessAdjustment {
+	if !isIm {
 		// Check if we need to apply a lower bound to CountAfterAccess
 		adjustCountAfterAccess(ds, path)
 	}
 	return err
 }
 
-func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression, skipCountAfterAccessAdjustment bool) error {
+func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.AccessPath, conds []expression.Expression, isIm bool) error {
 	path.CountAfterAccess = float64(ds.StatisticTable.RealtimeCount)
 	path.Ranges = ranger.FullNotNullRange()
-	// A TiFlash-only index can be attached to a table access path so the optimizer can
-	// select that storage path. The physical table range is still encoded by the
-	// common handle, so always derive it from the primary index instead of path.Index.
-	primaryIndex := ds.TableInfo.GetPrimaryKey()
-	if primaryIndex == nil || !primaryIndex.Primary {
-		return errors.New("primary index is missing for common handle table")
-	}
 	path.IdxCols, path.IdxColLens, path.FullIdxCols, path.FullIdxColLens =
-		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, primaryIndex)
+		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
 	if len(conds) == 0 {
 		return nil
 	}
-	if err := detachCondAndBuildRangeForPath(ds.SCtx(), path, conds, ds.TableStats.HistColl, primaryIndex); err != nil {
+	if err := detachCondAndBuildRangeForPath(ds.SCtx(), path, conds, ds.TableStats.HistColl); err != nil {
 		return err
 	}
 	if path.EqOrInCondCount == len(path.AccessConds) {
@@ -556,7 +438,7 @@ func deriveCommonHandleTablePathStats(ds *logicalop.DataSource, path *util.Acces
 			scaleCorColCountAfterAccess(path, countBeforeSplit)
 		}
 	}
-	if !skipCountAfterAccessAdjustment {
+	if !isIm {
 		// Check if we need to apply a lower bound to CountAfterAccess
 		adjustCountAfterAccess(ds, path)
 	}
@@ -568,7 +450,6 @@ func detachCondAndBuildRangeForPath(
 	path *util.AccessPath,
 	conds []expression.Expression,
 	histColl *statistics.HistColl,
-	statsIndex *model.IndexInfo,
 ) error {
 	if len(path.IdxCols) == 0 {
 		path.TableFilters = conds
@@ -592,9 +473,9 @@ func detachCondAndBuildRangeForPath(
 		}
 	}
 	indexCols := path.IdxCols
-	if len(indexCols) > len(statsIndex.Columns) {
+	if len(indexCols) > len(path.Index.Columns) {
 		// Trim appended handle dimensions and keep only real index-definition columns for stats estimation.
-		indexCols = indexCols[0:len(statsIndex.Columns)]
+		indexCols = indexCols[0:len(path.Index.Columns)]
 	}
 	needPruneEstimateRange := false
 	if len(indexCols) < len(path.IdxCols) {
@@ -614,7 +495,7 @@ func detachCondAndBuildRangeForPath(
 			return err
 		}
 	}
-	count, err := cardinality.GetRowCountByIndexRanges(sctx, histColl, statsIndex.ID, estimateRanges, indexCols)
+	count, err := cardinality.GetRowCountByIndexRanges(sctx, histColl, path.Index.ID, estimateRanges, indexCols)
 	if err != nil {
 		return err
 	}
@@ -657,7 +538,8 @@ func getGeneralAttributesFromPaths(paths []*util.AccessPath, totalRowCount float
 	minSelectivity := 1.0
 	indexForce := false
 	for _, path := range paths {
-		// Table and index-merge paths have no separate index selection stage.
+		// For table path and index merge path, AccessPath.CountAfterIndex is not set and meaningless,
+		// but we still consider their AccessPath.CountAfterAccess.
 		if totalRowCount > 0 {
 			if path.IsTablePath() || path.PartialIndexPaths != nil {
 				minSelectivity = min(minSelectivity, path.CountAfterAccess/totalRowCount)
@@ -760,15 +642,10 @@ func initStats(ds *logicalop.DataSource) {
 }
 
 func deriveStatsByFilter(ds *logicalop.DataSource, conds expression.CNFExprs, filledPaths []*util.AccessPath) *property.StatsInfo {
-	selectivityConds, mlogCommitTSSelectivity, hasMLogCommitTSSelectivity :=
-		mview.SplitMLogCommitTSFilterSelectivity(ds.SCtx(), ds.TableInfo, ds.Schema(), conds)
-	selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, selectivityConds, filledPaths)
+	selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, conds, filledPaths)
 	if err != nil {
 		logutil.BgLogger().Debug("something wrong happened, use the default selectivity", zap.Error(err))
 		selectivity = cost.SelectionFactor
-	}
-	if hasMLogCommitTSSelectivity {
-		selectivity *= mlogCommitTSSelectivity
 	}
 	// TODO: remove NewHistCollBySelectivity later on.
 	// if ds.SCtx().GetSessionVars().OptimizerSelectivityLevel >= 1 {

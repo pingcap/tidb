@@ -47,11 +47,10 @@ import (
 )
 
 const (
-	affinityReconcileInterval   = 5 * time.Minute
-	affinityReconcileTimeout    = 30 * time.Second
-	affinityReconcileBatchSize  = 100
-	maxEmptySchemaDiffScanSteps = 128
-	loadAllGCDeleteRangeQuery   = "SELECT HIGH_PRIORITY start_key, end_key FROM mysql.gc_delete_range"
+	affinityReconcileInterval  = 5 * time.Minute
+	affinityReconcileTimeout   = 30 * time.Second
+	affinityReconcileBatchSize = 100
+	loadAllGCDeleteRangeQuery  = "SELECT HIGH_PRIORITY start_key, end_key FROM mysql.gc_delete_range"
 )
 
 type parsedPDGroup struct {
@@ -94,6 +93,7 @@ func (p *inFlightAffinityProtection) isOwnerMutating(owner expectedGroupOwner) b
 
 type reconcileSnapshot struct {
 	schemaSynced   bool
+	schemaVersion  int64
 	inFlight       *inFlightAffinityProtection
 	expectedGroups map[string][]pdhttp.AffinityGroupKeyRange
 	expectedOwners map[string]expectedGroupOwner
@@ -169,6 +169,7 @@ type affinityReconciler struct {
 	isOwner   func() bool
 	minJobID  func() int64
 	interval  time.Duration
+	roundGate chan struct{}
 
 	bgMu       sync.Mutex
 	bgDisabled bool
@@ -189,7 +190,41 @@ func newAffinityReconciler(d *ddl) *affinityReconciler {
 			}
 			return 0
 		},
+		roundGate: make(chan struct{}, 1),
 	}
+}
+
+func (r *affinityReconciler) acquireRoundGate(ctx context.Context) error {
+	if r == nil || r.roundGate == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case r.roundGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *affinityReconciler) releaseRoundGate() {
+	if r == nil || r.roundGate == nil {
+		return
+	}
+	<-r.roundGate
+}
+
+// waitIdle waits until any in-flight reconciliation round on this DDL owner has
+// finished its PD mutations and released roundGate, without holding roundGate
+// during the caller's execution.
+func (r *affinityReconciler) waitIdle(ctx context.Context) error {
+	if err := r.acquireRoundGate(ctx); err != nil {
+		return err
+	}
+	r.releaseRoundGate()
+	return nil
 }
 
 func (r *affinityReconciler) checkIsOwner() bool {
@@ -261,22 +296,32 @@ func (r *affinityReconciler) runOneTick(ctx context.Context, sessPool *sess.Pool
 	}
 }
 
-// reconcileOnce runs one stateless reconciliation pass: it reads PD affinity
-// groups first (T1), then reads in-flight DDL jobs, InfoSchema, and pending
-// gc_delete_range at a single MVCC StartTS = S (T1 < S) so neither forward
-// (CREATE -> ACTIVE -> DROP -> GC) nor backward (RECOVER / FLASHBACK)
-// transitions can tear across sources. Orphan deletion runs before repair so
-// stale key ranges (e.g. after PITR) are released before PD overlap checks on
-// group creation. Each delete batch is filtered again with the latest
-// InfoSchema, so a group that an affinity table references again is kept.
-// A group written after that filter and before the delete RPC returns can
-// still be removed; the next round recreates it with the default balance policy.
+// reconcileOnce runs one stateless reconciliation pass: it acquires roundGate
+// for the duration of the round (so same-owner FLASHBACK CLUSTER StateDeleteOnly
+// validation and ALTER TABLE ... AFFINITY jobs can wait for any in-flight PD
+// mutations to finish before executing), reads PD affinity groups first (T1),
+// then reads in-flight DDL jobs, InfoSchema, and pending gc_delete_range at a
+// single MVCC StartTS = S (T1 < S) so neither forward (CREATE -> ACTIVE -> DROP
+// -> GC) nor backward (RECOVER / FLASHBACK) transitions can tear across
+// sources. Orphan deletion runs before repair so stale key ranges (e.g. after
+// PITR) are released before PD overlap checks on group creation. Before each PD
+// write batch, reconcileOnce checks whether the local InfoCache schema version
+// advanced past S and defers remaining writes to the next round if so. This
+// serializes rounds with same-owner DDLs; split-brain RPCs from a retired owner
+// remain outside owner-local coordination.
 func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
 	if !r.checkIsOwner() || ctx.Err() != nil {
+		return nil
+	}
+	if err := r.acquireRoundGate(ctx); err != nil {
+		return err
+	}
+	defer r.releaseRoundGate()
+	if !r.checkIsOwner() {
 		return nil
 	}
 
@@ -340,7 +385,7 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 	var deleteErr error
 	if len(pdGroups) > 0 {
 		if snap.inFlight.skipDeletion {
-			logutil.DDLLogger().Info("skip affinity orphan deletion due to in-flight schema-level or partitioning DDL")
+			logutil.DDLLogger().Info("skip affinity orphan deletion due to in-flight schema-level or batch-create DDL")
 		} else {
 			orphans := make([]string, 0)
 			for _, info := range pdGroups {
@@ -350,27 +395,24 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 				orphans = append(orphans, info.id)
 			}
 			if len(orphans) > 0 {
-				deleteErr = r.deleteOrphanGroups(ctx, orphans)
+				deleteErr = r.deleteOrphanGroups(ctx, orphans, snap.schemaVersion)
 			}
 		}
 	}
 
-	if !r.checkIsOwner() {
-		return errors.Trace(deleteErr)
-	}
-	if err := ctx.Err(); err != nil {
+	if stop, err := r.checkWritePreconditions(ctx, snap.schemaVersion, "repair"); stop {
 		return stderrors.Join(deleteErr, err)
 	}
 
 	var repairErr error
 	missing := collectMissingGroups(snap.expectedGroups, snap.expectedOwners, pdGroups, snap.inFlight)
 	if len(missing) > 0 {
-		repairErr = r.repairMissingGroups(ctx, missing)
+		repairErr = r.repairMissingGroups(ctx, missing, snap.schemaVersion)
 	}
 	return stderrors.Join(deleteErr, repairErr)
 }
 
-func resolveSnapshotInfoSchema(metaReader meta.Reader, infoCache *infoschema.InfoCache) (infoschema.InfoSchema, error) {
+func resolveSnapshotInfoSchema(ctx context.Context, metaReader meta.Reader, infoCache *infoschema.InfoCache) (infoschema.InfoSchema, error) {
 	v, err := metaReader.GetSchemaVersion()
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -394,15 +436,18 @@ func resolveSnapshotInfoSchema(metaReader meta.Reader, infoCache *infoschema.Inf
 		return is, nil
 	}
 	// The diff of current schema version v is not committed at txn.StartTS().
-	// Earlier versions (< v) have deterministic diffs; skip consecutive empty
-	// versions left by failed/cancelled DDLs so InfoCache lookup does not wedge.
-	v--
-	for range maxEmptySchemaDiffScanSteps {
+	// Earlier versions (< v) have deterministic diffs; walk past consecutive
+	// empty versions left by failed/cancelled DDLs until hitting an exact cached
+	// version or a non-empty diff.
+	for v--; v >= 0; v-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		is := infoCache.GetByVersion(v)
 		if is != nil && is.SchemaMetaVersion() == v {
 			return is, nil
 		}
-		if v <= 0 {
+		if v == 0 {
 			return nil, nil
 		}
 		diff, err = metaReader.GetSchemaDiff(v)
@@ -412,7 +457,6 @@ func resolveSnapshotInfoSchema(metaReader meta.Reader, infoCache *infoschema.Inf
 		if diff != nil {
 			return nil, nil
 		}
-		v--
 	}
 	return nil, nil
 }
@@ -453,7 +497,7 @@ func (r *affinityReconciler) loadReconcileSnapshot(
 	}
 	failpoint.InjectCall("afterAffinityReconcileReadDDLJobs")
 
-	is, err := resolveSnapshotInfoSchema(meta.NewReader(contextSnapshot{Snapshot: txn, ctx: ctx}), r.infoCache)
+	is, err := resolveSnapshotInfoSchema(ctx, meta.NewReader(contextSnapshot{Snapshot: txn, ctx: ctx}), r.infoCache)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -496,6 +540,7 @@ func (r *affinityReconciler) loadReconcileSnapshot(
 
 	return &reconcileSnapshot{
 		schemaSynced:   true,
+		schemaVersion:  is.SchemaMetaVersion(),
 		inFlight:       inFlight,
 		expectedGroups: expectedGroups,
 		expectedOwners: expectedOwners,
@@ -527,9 +572,38 @@ func collectMissingGroups(
 	return missing
 }
 
+func (r *affinityReconciler) schemaVersionChanged(snapshotSchemaVersion int64) bool {
+	if r.infoCache == nil {
+		return false
+	}
+	latest := r.infoCache.GetLatest()
+	return latest == nil || latest.SchemaMetaVersion() != snapshotSchemaVersion
+}
+
+func (r *affinityReconciler) checkWritePreconditions(
+	ctx context.Context,
+	snapshotSchemaVersion int64,
+	phase string,
+) (bool, error) {
+	if !r.checkIsOwner() {
+		logutil.DDLLogger().Info("abort affinity reconcile " + phase + " because DDL ownership was lost")
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if r.schemaVersionChanged(snapshotSchemaVersion) {
+		logutil.DDLLogger().Info("defer affinity reconcile "+phase+" because schema version changed since snapshot",
+			zap.Int64("snapshotSchemaVersion", snapshotSchemaVersion))
+		return true, nil
+	}
+	return false, nil
+}
+
 func (r *affinityReconciler) repairMissingGroups(
 	ctx context.Context,
 	missing map[string][]pdhttp.AffinityGroupKeyRange,
+	snapshotSchemaVersion int64,
 ) error {
 	ids := make([]string, 0, len(missing))
 	for id := range missing {
@@ -539,35 +613,90 @@ func (r *affinityReconciler) repairMissingGroups(
 
 	failpoint.InjectCall("beforeAffinityReconcileRepair")
 	var errs []error
+	var failedChunks [][]string
+
+	// Pass 1: attempt every chunk once so healthy chunks converge before any
+	// per-group fallback spends round budget on conflicting chunks.
 	for i := 0; i < len(ids); i += affinityReconcileBatchSize {
-		if !r.checkIsOwner() {
-			logutil.DDLLogger().Info("abort affinity reconcile repair because DDL ownership was lost")
-			return stderrors.Join(errs...)
-		}
-		if err := ctx.Err(); err != nil {
-			errs = append(errs, err)
+		if stop, err := r.checkWritePreconditions(ctx, snapshotSchemaVersion, "repair"); stop {
+			if err != nil {
+				errs = append(errs, err)
+			}
 			return stderrors.Join(errs...)
 		}
 		end := min(i+affinityReconcileBatchSize, len(ids))
-		if err := r.repairMissingChunk(ctx, ids[i:end], missing); err != nil {
-			errs = append(errs, err)
+		chunkIDs := ids[i:end]
+		err := createAffinityGroupBatch(ctx, chunkIDs, missing)
+		if err == nil {
+			continue
+		}
+		// HTTP 400 (such as an overlapping key range with an existing PD group)
+		// rejects the entire batch atomically. Defer to pass 2 so one conflicting
+		// group cannot block healthy chunks or healthy peers in the same chunk.
+		// CreateGroupsIfNotExists sets skip_exist_check, so an existing group is
+		// not a 409. 408, 429, and other 4xx statuses stay with this batch and are
+		// retried on the next round.
+		if len(chunkIDs) > 1 && ctx.Err() == nil && r.checkIsOwner() && isNonRetryablePDCreateError(err) {
+			failedChunks = append(failedChunks, chunkIDs)
+			continue
+		}
+		logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
+			zap.Strings("groupIDs", chunkIDs), zap.Error(err))
+		errs = append(errs, err)
+	}
+
+	// Pass 2: retry HTTP 400 chunks one group at a time. Each chunk is bounded
+	// by affinityReconcileBatchSize and the round timeout, so every healthy
+	// group in a conflicting chunk converges in the same round without
+	// cross-round state.
+	for _, chunkIDs := range failedChunks {
+		var (
+			failedIDs []string
+			firstErr  error
+		)
+		for _, id := range chunkIDs {
+			if stop, err := r.checkWritePreconditions(ctx, snapshotSchemaVersion, "repair"); stop {
+				if len(failedIDs) > 0 {
+					logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
+						zap.Strings("groupIDs", failedIDs), zap.Error(firstErr))
+					errs = append(errs, firstErr)
+				}
+				if err != nil {
+					errs = append(errs, err)
+				}
+				return stderrors.Join(errs...)
+			}
+			single := []string{id}
+			if err := createAffinityGroupBatch(ctx, single, missing); err != nil {
+				failedIDs = append(failedIDs, id)
+				if firstErr == nil {
+					firstErr = err
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
+						zap.Strings("groupIDs", failedIDs), zap.Error(firstErr))
+					errs = append(errs, firstErr)
+					if !stderrors.Is(firstErr, ctxErr) {
+						errs = append(errs, ctxErr)
+					}
+					return stderrors.Join(errs...)
+				}
+			}
+		}
+		if len(failedIDs) > 0 {
+			logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
+				zap.Strings("groupIDs", failedIDs), zap.Error(firstErr))
+			errs = append(errs, firstErr)
 		}
 	}
 	return stderrors.Join(errs...)
 }
 
-func (r *affinityReconciler) repairMissingChunk(
+func createAffinityGroupBatch(
 	ctx context.Context,
 	chunkIDs []string,
 	missing map[string][]pdhttp.AffinityGroupKeyRange,
 ) error {
-	if !r.checkIsOwner() {
-		logutil.DDLLogger().Info("abort affinity reconcile repair because DDL ownership was lost")
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	batch := make(map[string][]pdhttp.AffinityGroupKeyRange, len(chunkIDs))
 	for _, id := range chunkIDs {
 		batch[id] = missing[id]
@@ -575,56 +704,31 @@ func (r *affinityReconciler) repairMissingChunk(
 	logutil.DDLLogger().Info("reconcile creating missing affinity groups in PD",
 		zap.Int("count", len(batch)),
 		zap.Strings("groupIDs", chunkIDs))
-	err := affinity.CreateGroupsIfNotExists(ctx, batch)
-	if err == nil {
-		return nil
-	}
-	// HTTP 400 (such as an overlapping key range with an existing PD group)
-	// rejects the entire batch atomically. Bisect so one conflicting group
-	// cannot permanently starve the remaining healthy groups in the chunk.
-	// CreateGroupsIfNotExists sets skip_exist_check, so an existing group is
-	// not a 409. 408, 429, and other 4xx statuses stay with this batch and are
-	// retried on the next round.
-	if len(chunkIDs) > 1 && ctx.Err() == nil && r.checkIsOwner() && isNonRetryablePDCreateError(err) {
-		mid := len(chunkIDs) / 2
-		leftErr := r.repairMissingChunk(ctx, chunkIDs[:mid], missing)
-		if !r.checkIsOwner() {
-			return leftErr
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stderrors.Join(leftErr, ctxErr)
-		}
-		rightErr := r.repairMissingChunk(ctx, chunkIDs[mid:], missing)
-		return stderrors.Join(leftErr, rightErr)
-	}
-	logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
-		zap.Strings("groupIDs", chunkIDs), zap.Error(err))
-	return err
+	return affinity.CreateGroupsIfNotExists(ctx, batch)
 }
 
 func isNonRetryablePDCreateError(err error) bool {
 	return affinity.IsPDHTTPStatusError(err, http.StatusBadRequest)
 }
 
-func (r *affinityReconciler) deleteOrphanGroups(ctx context.Context, orphans []string) error {
+func (r *affinityReconciler) deleteOrphanGroups(
+	ctx context.Context,
+	orphans []string,
+	snapshotSchemaVersion int64,
+) error {
 	slices.Sort(orphans)
 
 	failpoint.InjectCall("beforeAffinityReconcileDelete")
 	var errs []error
 	for i := 0; i < len(orphans); i += affinityReconcileBatchSize {
-		if !r.checkIsOwner() {
-			logutil.DDLLogger().Info("abort affinity reconcile delete because DDL ownership was lost")
-			return stderrors.Join(errs...)
-		}
-		if err := ctx.Err(); err != nil {
-			errs = append(errs, err)
+		if stop, err := r.checkWritePreconditions(ctx, snapshotSchemaVersion, "delete"); stop {
+			if err != nil {
+				errs = append(errs, err)
+			}
 			return stderrors.Join(errs...)
 		}
 		end := min(i+affinityReconcileBatchSize, len(orphans))
-		chunk := r.withoutLiveAffinityGroups(orphans[i:end])
-		if len(chunk) == 0 {
-			continue
-		}
+		chunk := orphans[i:end]
 		logutil.DDLLogger().Info("reconcile deleting orphan affinity groups from PD",
 			zap.Strings("groupIDs", chunk))
 		if err := affinity.DeleteGroups(ctx, chunk); err != nil {
@@ -689,11 +793,12 @@ func applyInFlightJobRow(
 	for _, id := range tableIDs {
 		prot.activeTableIDs[id] = struct{}{}
 	}
-	// Partitioning reorg actions pre-allocate a NewTableID not recorded in
-	// mysql.tidb_ddl_job.table_ids, so skip orphan deletion defensively while in-flight.
-	if len(tableIDs) == 0 ||
-		jobType == model.ActionAlterTablePartitioning ||
-		jobType == model.ActionRemovePartitioning {
+	// Only actions that can create, drop, or recover affinity tables without
+	// listing all affected table IDs in mysql.tidb_ddl_job.table_ids disable
+	// orphan deletion cluster-wide. Unrelated zero-table-ID actions (such as a
+	// paused CREATE DATABASE or resource group DDL) must not block cleanup.
+	switch jobType {
+	case model.ActionCreateTables, model.ActionDropSchema, model.ActionRecoverSchema:
 		prot.skipDeletion = true
 		for _, id := range schemaIDs {
 			prot.mutatingSchemaIDs[id] = struct{}{}
@@ -761,63 +866,4 @@ func loadPendingGCPhysicalIDs(ctx context.Context, se *sess.Session) (map[int64]
 		pendingIDs[startID] = struct{}{}
 	}
 	return pendingIDs, nil
-}
-
-// withoutLiveAffinityGroups drops group IDs that the latest InfoSchema assigns
-// to an affinity table. Snapshot S can be stale by the time a delete batch runs.
-func (r *affinityReconciler) withoutLiveAffinityGroups(orphans []string) []string {
-	if r.store == nil {
-		return orphans
-	}
-	var is infoschema.InfoSchema
-	if r.infoCache != nil {
-		is = r.infoCache.GetLatest()
-	}
-	codec := r.store.GetCodec()
-	liveIDs, protectedTables := affinityGroupIDsFromInfoSchema(codec, is)
-	if len(liveIDs) == 0 && len(protectedTables) == 0 {
-		return orphans
-	}
-	kept := make([]string, 0, len(orphans))
-	for _, id := range orphans {
-		if _, ok := liveIDs[id]; ok {
-			continue
-		}
-		if tableID, _, _, ok := ParseAffinityGroupID(codec, id); ok {
-			if _, protected := protectedTables[tableID]; protected {
-				continue
-			}
-		}
-		kept = append(kept, id)
-	}
-	return kept
-}
-
-// affinityGroupIDsFromInfoSchema maps an InfoSchema to affinity group IDs with
-// the same rules as the snapshot pass. protectedTables holds table IDs whose
-// group definitions could not be built; those tables stay protected.
-func affinityGroupIDsFromInfoSchema(codec tikv.Codec, is infoschema.InfoSchema) (map[string]struct{}, map[int64]struct{}) {
-	liveIDs := make(map[string]struct{})
-	protectedTables := make(map[int64]struct{})
-	if is == nil {
-		return liveIDs, protectedTables
-	}
-	for _, res := range is.ListTablesWithSpecialAttribute(infoschemacontext.AffinityAttribute) {
-		for _, tblInfo := range res.TableInfos {
-			if tblInfo == nil || tblInfo.Affinity == nil {
-				continue
-			}
-			groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
-			if err != nil {
-				logutil.DDLLogger().Warn("failed to build expected affinity groups during reconcile; protecting table ID",
-					zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-				protectedTables[tblInfo.ID] = struct{}{}
-				continue
-			}
-			for groupID := range groups {
-				liveIDs[groupID] = struct{}{}
-			}
-		}
-	}
-	return liveIDs, protectedTables
 }

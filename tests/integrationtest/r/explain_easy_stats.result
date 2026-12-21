@@ -120,38 +120,36 @@ Limit	root		offset:0, count:1
 set @@session.tidb_opt_insubq_to_join_and_agg=0;
 explain format = 'plan_tree' select 1 in (select c2 from t2) from t1;
 id	task	access object	operator info
-HashJoin	root		Null-aware left outer semi join, left side:Projection, equal:[eq(Column, explain_easy_stats.t2.c2)]
+HashJoin	root		CARTESIAN left outer semi join, left side:IndexReader, other cond:eq(1, explain_easy_stats.t2.c2)
 ├─TableReader(Build)	root		data:TableFullScan
 │ └─TableFullScan	cop[tikv]	table:t2	keep order:false
-└─Projection(Probe)	root		1->Column
-  └─IndexReader	root		index:IndexFullScan
-    └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false
+└─IndexReader(Probe)	root		index:IndexFullScan
+  └─IndexFullScan	cop[tikv]	table:t1, index:c2(c2)	keep order:false
 explain format="dot" select 1 in (select c2 from t2) from t1;
 dot contents
 
-digraph HashJoin_9 {
-subgraph cluster9{
+digraph HashJoin_8 {
+subgraph cluster8{
 node [style=filled, color=lightgrey]
 color=black
 label = "root"
-"HashJoin_9" -> "Projection_10"
-"HashJoin_9" -> "TableReader_16"
-"Projection_10" -> "IndexReader_14"
+"HashJoin_8" -> "IndexReader_18"
+"HashJoin_8" -> "TableReader_20"
 }
-subgraph cluster15{
+subgraph cluster17{
 node [style=filled, color=lightgrey]
 color=black
 label = "cop"
-"TableFullScan_15"
+"IndexFullScan_17"
 }
-subgraph cluster13{
+subgraph cluster19{
 node [style=filled, color=lightgrey]
 color=black
 label = "cop"
-"IndexFullScan_13"
+"TableFullScan_19"
 }
-"TableReader_16" -> "TableFullScan_15"
-"IndexReader_14" -> "IndexFullScan_13"
+"IndexReader_18" -> "IndexFullScan_17"
+"TableReader_20" -> "TableFullScan_19"
 }
 
 explain format = 'plan_tree' select * from index_prune WHERE a = 1010010404050976781 AND b = 26467085526790 LIMIT 1;

@@ -514,9 +514,6 @@ func TestMakeEvalContextStatic(t *testing.T) {
 }
 
 func TestEvalCtxLoadSystemVars(t *testing.T) {
-	originalRedactLog := errors.RedactLogEnabled.Load()
-	t.Cleanup(func() { errors.RedactLogEnabled.Store(originalRedactLog) })
-
 	vars := []struct {
 		name   string
 		val    string
@@ -563,10 +560,10 @@ func TestEvalCtxLoadSystemVars(t *testing.T) {
 		},
 		{
 			name:  strings.ToUpper("tidb_redact_log"), // test for settings an upper case variable
-			val:   "MARKER",
+			val:   "ON",
 			field: "$.enableRedactLog",
 			assert: func(ctx *EvalContext, vars *variable.SessionVars) {
-				require.Equal(t, "MARKER", ctx.GetTiDBRedactLog())
+				require.Equal(t, "ON", ctx.GetTiDBRedactLog())
 				require.Equal(t, vars.EnableRedactLog, ctx.GetTiDBRedactLog())
 			},
 		},
