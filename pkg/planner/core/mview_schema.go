@@ -59,7 +59,7 @@ func InferMaterializedViewSchema(
 	node := resolve.NewNodeW(sel)
 	if err := Preprocess(ctx, sctx, node,
 		WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: planIS}),
-		useProvidedInfoSchemaAsIs,
+		forMViewSchemaInference,
 	); err != nil {
 		return nil, err
 	}

@@ -762,7 +762,7 @@ func updateDependentMaterializedViewColumns(
 	if len(resultTypes) != len(mview.Columns) {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view output schema mismatch")
 	}
-	var outputChanges []mvColumnChange
+	outputChanges := make([]mvColumnChange, 0, len(resultTypes))
 	for offset, fieldType := range resultTypes {
 		oldCol := mview.Columns[offset]
 		newType := fieldTypeForMVRelatedColumn(oldCol, &model.ColumnInfo{FieldType: *fieldType})

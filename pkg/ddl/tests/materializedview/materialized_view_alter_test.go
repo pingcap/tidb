@@ -720,6 +720,46 @@ func TestMaterializedViewSchemaInferenceIsolation(t *testing.T) {
 	other.MustQuery("select * from test.t_schema_private").Check(testkit.Rows("1 10"))
 }
 
+func TestMaterializedViewSchemaInferenceWithReadStaleness(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	beforeCreate, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	tk.MustExec("create table t_stale (k int not null, v int not null, index(k))")
+	tk.MustExec("create materialized view log on t_stale (k, v)")
+	tk.MustExec("create materialized view mv_stale (k, lo, cnt) as select k, min(v), count(1) from t_stale group by k")
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectSafeTS", fmt.Sprintf("return(%d)", beforeCreate.Ver))
+	tk.MustExec("set tidb_read_staleness = -60")
+	tk.MustExec("alter table t_stale modify column v bigint not null")
+	require.Equal(t, -60*time.Second, tk.Session().GetSessionVars().ReadStaleness)
+	tk.MustGetErrCode("select * from t_stale", mysql.ErrNoSuchTable)
+	tk.MustExec("set tidb_read_staleness = 0")
+	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t_stale', '$mlog$t_stale', 'mv_stale') and column_name in ('v', 'lo') order by table_name").
+		Check(testkit.Rows("$mlog$t_stale v bigint", "mv_stale lo bigint", "t_stale v bigint"))
+}
+
+func TestMaterializedViewCompositeIndexWideningRollback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_idx (k int not null, a varchar(100) not null, b varchar(100) not null, index(k)) charset=utf8mb4")
+	tk.MustExec("create materialized view log on t_idx (k, a, b)")
+	tk.MustExec("create materialized view mv_idx (k, mn, mx, cnt) as select k, min(a), max(b), count(1) from t_idx group by k")
+	tk.MustExec("create index idx_pair on mv_idx(mn, mx)")
+
+	const columnsSQL = "select table_name, column_name, character_maximum_length from information_schema.columns where table_schema = 'test' and table_name in ('t_idx', '$mlog$t_idx', 'mv_idx') and column_name in ('a', 'b', 'mn', 'mx') order by table_name, ordinal_position"
+	tk.MustGetErrCode("alter table t_idx modify column a varchar(500) not null, modify column b varchar(500) not null", mysql.ErrTooLongKey)
+	tk.MustQuery(columnsSQL).Check(testkit.Rows(
+		"$mlog$t_idx a 100", "$mlog$t_idx b 100", "mv_idx mn 100", "mv_idx mx 100", "t_idx a 100", "t_idx b 100",
+	))
+	tk.MustExec("alter table t_idx modify column a varchar(500) not null")
+	tk.MustQuery(columnsSQL).Check(testkit.Rows(
+		"$mlog$t_idx a 500", "$mlog$t_idx b 100", "mv_idx mn 500", "mv_idx mx 100", "t_idx a 500", "t_idx b 100",
+	))
+}
+
 func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
