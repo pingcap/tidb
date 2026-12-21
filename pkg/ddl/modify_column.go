@@ -762,6 +762,17 @@ func validateDependentMaterializedViewModifyColumn(
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view output schema mismatch")
 	}
 
+	// A virtual column is recomputed on read. Even with the same expression,
+	// widening its type can expose values that were truncated in the MV.
+	if oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated() {
+		oldType, newType := oldCol.FieldType, newCol.FieldType
+		oldType.DelFlag(mysql.NoDefaultValueFlag)
+		newType.DelFlag(mysql.NoDefaultValueFlag)
+		if oldCol.GeneratedExprString != newCol.GeneratedExprString || !oldType.Equals(&newType) {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", op, oldCol.Name.O, mviewTableInfo.Name.O)
+		}
+	}
+
 	if usage.isGroupKey && (oldCol.FieldType.GetCharset() != newCol.FieldType.GetCharset() ||
 		oldCol.FieldType.GetCollate() != newCol.FieldType.GetCollate() ||
 		mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {

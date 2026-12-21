@@ -1024,6 +1024,43 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 			tk.MustQuery("select * from sibling order by q").Check(testkit.Rows("1 10 1", "2147483648 20 1"))
 		})
 	}
+
+	t.Run("generated group keys", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table t (
+			v int, ts datetime(6), g int as (v + 1) virtual,
+			d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,
+			unused int as (v) virtual)`)
+		tk.MustExec("create materialized view log on t (g, d, s, unused)")
+		tk.MustExec("insert into t (v, ts) values (0, '2026-01-01 00:00:00.123456')")
+		const query = "select g, d, s, count(1) from t group by g, d, s"
+		tk.MustExec("create materialized view mv1 (g, d, s, cnt) as " + query)
+		tk.MustExec("create materialized view log on mv1 (g, d, s)")
+		tk.MustExec("create materialized view mv2 (g, d, s, cnt) as select g, d, s, count(1) from mv1 group by g, d, s")
+		tk.MustExec("alter table t modify column g int as (v + 1) virtual comment 'same expression'")
+		tk.MustExec("alter table t modify column unused int as (v + 2) virtual")
+		// Widening the stored group key only pads the existing value with zeros.
+		tk.MustExec("alter table t modify column s datetime(6) as (ts) stored")
+		for _, alter := range []string{
+			"modify column g int as (v + 2) virtual",
+			"change column g g bigint as (v + 1) virtual",
+			// Recomputing the virtual group key would expose the fractional seconds.
+			"modify column d datetime(6) as (ts) virtual",
+		} {
+			t.Run(alter, func(t *testing.T) {
+				err := tk.ExecToErr("alter table t " + alter)
+				require.ErrorContains(t, err, "materialized view expression")
+			})
+		}
+		tk.MustExec("refresh materialized view mv1 fast")
+		tk.MustExec("refresh materialized view mv2 fast")
+		expected := testkit.RowsWithSep("|", "1|2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1")
+		tk.MustQuery(query).Check(expected)
+		tk.MustQuery("select * from mv1").Check(expected)
+		tk.MustQuery("select * from mv2").Check(expected)
+	})
 }
 
 func TestNestedMaterializedViewModifyColumnUnreferencedOutput(t *testing.T) {
