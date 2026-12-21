@@ -1,0 +1,144 @@
+# Multi-Schema Change Dependency Planner
+
+- Author(s): [joechenrh](https://github.com/joechenrh)
+- Tracking Issue: https://github.com/pingcap/tidb/issues/74537, https://github.com/pingcap/tidb/issues/38897
+- Implementation PR: https://github.com/pingcap/tidb/pull/74549
+- Supersedes / Extends: [Multi-Schema Change (2022-04-15)](./2022-04-15-multi-schema-change.md)
+
+## Table of Contents
+
+* [Introduction](#introduction)
+* [Motivation and Background](#motivation-and-background)
+* [Detailed Design](#detailed-design)
+    * [Architecture Overview](#architecture-overview)
+    * [Stage 1: Three-Step Binding and Target Projection (`bindSpecs`)](#stage-1-three-step-binding-and-target-projection-bindspecs)
+    * [Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)](#stage-2-dependency-graph-and-conflict-detection-buildgraph)
+    * [Stage 3: Capability Gating (`checkCapabilities`)](#stage-3-capability-gating-checkcapabilities)
+    * [Stage 4: Two-Phase Compilation and Validation (`execute`)](#stage-4-two-phase-compilation-and-validation-execute)
+    * [DDL Owner Execution and Atomic Publication](#ddl-owner-execution-and-atomic-publication)
+* [Supported Scope and Boundaries](#supported-scope-and-boundaries)
+    * [Supported Dependencies](#supported-dependencies)
+    * [Unsupported Dependencies and Future Extensions](#unsupported-dependencies-and-future-extensions)
+    * [Compatibility with MySQL and Previous TiDB Versions](#compatibility-with-mysql-and-previous-tidb-versions)
+    * [Rolling Upgrade Compatibility](#rolling-upgrade-compatibility)
+* [Test Design](#test-design)
+
+## Introduction
+
+This document describes `multiSchemaPlanner`, a frontend planning layer inside `pkg/ddl` that replaces the legacy `StmtCtx.MultiSchemaInfo` interception mechanism for `ALTER TABLE` multi-schema changes. By projecting the target table schema and deriving an explicit dependency DAG before building sub-jobs, TiDB supports cross-clause column dependencies (such as adding a column and indexing it in either clause order, chained `AFTER`, and referencing a renamed column) without changing the persisted DDL job format.
+
+## Motivation and Background
+
+In the original multi-schema change implementation ([2022-04-15-multi-schema-change.md](./2022-04-15-multi-schema-change.md)), `alterTable` looped over `AlterTableSpec` clauses, invoked single-clause DDL builders against the pre-DDL `infoCache` snapshot, intercepted jobs through `StmtCtx.MultiSchemaInfo`, and checked conflicts using ten `json:"-"` build-only fields on `model.MultiSchemaInfo`.
+
+This design had three structural limitations:
+
+1. **Clauses were blind to each other**: Each builder only saw the original table metadata. Statements like `ALTER TABLE t ADD COLUMN c INT DEFAULT 1, ADD INDEX ic(c)` (or the reverse clause order) failed with `Key column 'c' doesn't exist`, and `RENAME COLUMN` could not be combined with indexes or `AFTER`.
+2. **Build state leaked into persisted models**: `model.MultiSchemaInfo` and `StatementContext` carried ten build-only fields that were never persisted.
+3. **Hard to extend and duplicated validation**: Foreign-key and materialized-view checks had to reconstruct the effective table shape by re-scanning collected `SubJobs`, and ad-hoc patches for individual dependency cases would fragment validation across builders.
+
+## Detailed Design
+
+### Architecture Overview
+
+MySQL natively supports forward and reverse cross-clause references because `mysql_prepare_alter_table` constructs a single target table definition before resolving indexes and executes the change under a table-level metadata lock. TiDB uses distributed online DDL (F1 asynchronous state machines) and must compile multi-schema changes into independent `SubJobs` that can backfill safely, roll back in reverse order, and publish atomically in a single KV transaction.
+
+`multiSchemaPlanner` splits these responsibilities cleanly:
+
+- **Frontend (`pkg/ddl/multi_schema_change_planner.go`)**: Borrows MySQL's staged target-table projection and derives an explicit DAG over stable object identities (`mscObjKey`), keeping all build state inside `pkg/ddl` via `*multiSchemaBuildCtx` and removing `StmtCtx.MultiSchemaInfo` along with all ten build-only fields from `model.MultiSchemaInfo`.
+- **Backend (DDL Owner)**: Executes standard `SubJobs` with zero changes to persisted `model.Job` / `model.SubJob` formats.
+
+```text
+ALTER TABLE specs
+  -> multiSchemaPlanner.prepare(specs)
+       1. bindSpecs()         : 3-step binding -> projectedTable + origNames/finalNames
+       2. buildGraph()        : conflict checks + directed dependency edges (DAG)
+       3. checkCapabilities() : statement-level allow-list + edge-level gating
+  -> multiSchemaPlanner.execute(...)
+       4. topoSort()          : 2-phase Kahn sort (Phase 0 non-rename, Phase 1 rename)
+          multiSchemaBuildCtx : translate renamed names back to owner-visible names
+          validate()          : unified column-limit, FK, and MV coverage checks
+          mergeAddIndex()     : preserve ordering before dependent rename sub-jobs
+  -> DDL Owner (Phase 1 backfill -> Phase 2 atomic publish -> Phase 3 drop cleanup)
+```
+
+### Stage 1: Three-Step Binding and Target Projection (`bindSpecs`)
+
+Existing columns and indexes keep their positive IDs; objects added by the statement receive negative planning-local IDs (`-1, -2, ...`) that never escape into persisted `JobArgs`. Together they form a rename-stable identity `mscObjKey{kind, id}` tracked across two symbol tables: `origNames` (pre-DDL names) and `finalNames` (projected names).
+
+Binding proceeds in three ordered passes aligned with MySQL semantics:
+
+1. **`bindMutations`**: Applies existing-object `DROP`, `RENAME`, `CHANGE`, `MODIFY`, `ALTER COLUMN`, and `ALTER INDEX ... INVISIBLE/VISIBLE` mutations to `finalNames` and `projectedTable`. Exact no-op renames (`RENAME COLUMN a TO a`, exact-case `RENAME INDEX i TO i`) are ignored; case-only `RENAME INDEX i TO I` is retained because it still produces a DDL job. Hidden columns are skipped on `DROP COLUMN` to match `dropColumn`'s visible-column lookup.
+2. **`bindAddColumns`**: Inserts `ADD COLUMN` clauses in statement order and recomputes column offsets. An `AFTER` clause can only reference columns already present or added by an earlier clause (so `ADD d INT AFTER c, ADD c INT` fails with `ErrBadField`, matching MySQL).
+3. **`bindReferences`**: Resolves column references in `ADD INDEX`, `ADD PRIMARY KEY`, `ADD FOREIGN KEY`, generated-column expressions, partial-index `WHERE` predicates, and `MODIFY`/`CHANGE ... AFTER` against `finalNames`. Because all column additions and renames are already bound, indexes can appear before or after the columns they reference.
+
+### Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)
+
+From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives three kinds of directed edges:
+
+- **`mscEdgeData` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
+- **`mscEdgePrePublishName` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before Phase 2 publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
+- **`mscEdgeNameRelease` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
+
+### Stage 3: Capability Gating (`checkCapabilities`)
+
+Capability checks are split into two granularities so unrelated clauses are not penalized by a dependency elsewhere in the same statement:
+
+- **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `bctx.submit()` with zero standalone job escapes.
+- **Edge-level gating**: Validates only the endpoints of each dependency edge. Unrelated clauses (such as `MODIFY COLUMN u BIGINT` alongside `ADD COLUMN c INT, ADD INDEX ic(c)`) remain allowed.
+
+### Stage 4: Two-Phase Compilation and Validation (`execute`)
+
+- **Two-phase topological sort (`topoSort`)**: Statements with no edges keep their original clause order. When edges exist, Kahn's algorithm orders nodes in two phases: Phase 0 contains all non-rename clauses (breaking ties by statement order), and Phase 1 defers `RENAME COLUMN` so index backfills always run before renames are published.
+- **Owner-name translation (`multiSchemaBuildCtx`)**: Translates projected column names back to pre-rename names for `ownerPosition` and `ownerIndexParts` without mutating the original AST, and tracks newly added index names so anonymous expression indexes cannot collide.
+- **Order-preserving `mergeAddIndex`**: Merges multiple `ActionAddIndex` sub-jobs into a single backfill job; when a dependent `ActionModifyColumn` (`RENAME COLUMN`) follows, the merged job is placed before it rather than appended to the end.
+- **Submission-time validation (`validate`)**: Refreshes `projectedTable.Indices` against the latest `baseTable` at submission (pruning concurrently dropped indexes and syncing both `State` and `Invisible` for retained indexes), normalizes full-width char prefix lengths via `normalizeIndexColumnLength`, and validates column limits, foreign keys (including incoming parent-table FK projections), and materialized-view `MIN`/`MAX` covering indexes in one place.
+
+### DDL Owner Execution and Atomic Publication
+
+The DDL owner state machine requires only minimal targeted updates and zero persisted format changes:
+
+- **Phase 1 (Backfill)**: New columns advance to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. Any failure or cancellation rolls back sub-jobs in reverse order.
+- **Phase 2 (Atomic Publish)**: Transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` preserves `PriKeyFlag | UniqueKeyFlag | MultipleKeyFlag` set by earlier sub-jobs in the same batch and refreshes index column names.
+- **Phase 3 (Drop Cleanup)**: Advances `DROP` sub-jobs to `StateNone`.
+
+## Supported Scope and Boundaries
+
+### Supported Dependencies
+
+- **New ordinary column + secondary / unique / global index** (either clause order), including composite indexes, `FIRST`/`AFTER`, and both Classic and Fast Reorg modes.
+- **Mixed expression index + new ordinary column**, e.g. `ADD COLUMN c INT DEFAULT 1, ADD INDEX imix((a + 1), c)`, where the expression references only existing unchanged columns.
+- **New `NOT NULL` column + nonclustered `PRIMARY KEY` / `GLOBAL PRIMARY KEY`** (either clause order); nullable new key columns return error 1171.
+- **Chained `ADD COLUMN ... AFTER`** in statement order (forward `AFTER` references return `ErrBadField`, matching MySQL).
+- **`RENAME COLUMN` + local secondary index / `AFTER`** (either clause order).
+- **Coexistence with unrelated clauses**, e.g. `MODIFY COLUMN` on an unrelated column in the same statement.
+
+### Unsupported Dependencies and Future Extensions
+
+- **New generated columns (both `VIRTUAL` and `STORED`) as dependency producers or consumers**: Rejected with `dependent generated column`. Allowing an index on a newly added `VIRTUAL` column is unsafe under concurrent online `INSERT`/`UPDATE` because `resolveGeneratedColumns` (`pkg/planner/core/planbuilder.go`) only evaluates `StatePublic` columns, causing `AddRecord` (`pkg/table/tables/tables.go`) to write `OriginDefaultValue` (`NULL`) into writable indexes. Marked with `TODO(joechenrh)` in `checkDependentColumn`.
+- **Dependent `CHANGE COLUMN`, renamed generated columns, dependent partial indexes, dependent primary keys or global indexes on renamed columns**: Rejected at edge-level capability gating.
+- **Same-name index / nonclustered primary key replacement (`mscEdgeNameRelease`)**: Reserved in the dependency graph for a dedicated follow-up PR that adds owner-side temporary-name backfill and atomic swap semantics.
+
+### Compatibility with MySQL and Previous TiDB Versions
+
+While frontend binding aligns with MySQL 8.0, backend execution remains constrained by TiDB's online DDL state machine, which conservatively retains `ErrOperateSameColumn` when two sub-jobs touch the same column (protecting against concurrent DML encoding mismatches on `MODIFY COLUMN + ADD INDEX`, and also conservatively rejecting `ALTER COLUMN ... SET/DROP DEFAULT` combined with an index or foreign key on the same column).
+
+Excluding three intentional conservative rejections, the supported statement set is a strict superset of previous TiDB versions:
+
+1. **`USING HYPO` in multi-schema changes**: Rejected at statement level because hypothetical indexes mutate session state immediately and cannot be rolled back if a sibling sub-job fails.
+2. **Partial index `WHERE` predicate column + `ALTER COLUMN` on the same column**: Now included in column read dependencies and conservatively rejected with `ErrOperateSameColumn` (MySQL has no partial indexes).
+3. **`ADD FOREIGN KEY` + `ALTER COLUMN ... SET DEFAULT` on the same column** (when a supporting index already exists): Now included in column read dependencies and conservatively rejected with `ErrOperateSameColumn` to match `ADD INDEX + SET DEFAULT`.
+
+Additionally, combining `READ WRITE` / `READ ONLY` with other clauses when table locks are disabled is now rejected instead of silently dropping preceding sub-jobs.
+
+### Rolling Upgrade Compatibility
+
+- **Old submitter -> New owner**: 100% compatible (no persisted job format changes).
+- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until Phase 2—both should only be used after all DDL owners are upgraded.
+
+## Test Design
+
+- **Planner unit tests (`pkg/ddl/multi_schema_change_planner_test.go`)**: Covers binding, graph construction, conflict/stale-name errors, capability gating, topological ordering, expression projection, hidden-column drop handling, normalized key lengths, and refreshed `baseTable` MV coverage validation.
+- **Execution and rollback tests (`pkg/ddl/multi_schema_change_test.go`)**: Covers forward/reverse clause orders, nonclustered PK, global indexes, mixed expression indexes, `RENAME COLUMN` dependencies, duplicate-key and cancellation rollbacks, and both Classic and Fast Reorg modes.
+- **Post-backfill concurrent DML tests (`TestMultiSchemaChangeDependencyDML`)**: Deterministically injects concurrent `INSERT`, `UPDATE` (including PK, expression-referenced, renamed, and cross-partition columns), `INSERT ... ON DUPLICATE KEY UPDATE`, and `DELETE` via `beforeRunOneJobStep` at `StateWriteReorganization && !Revertible` across 19 combinations, asserting `FORCE INDEX` == `IGNORE INDEX` and `ADMIN CHECK TABLE`.
+- **SQL integration tests (`tests/integrationtest/t/ddl/multi_schema_change.test`)**: Covers end-to-end SQL behavior and error codes.
