@@ -54,6 +54,7 @@ go_library(
         "//pkg/objstore/storeapi",
         "//pkg/parser",
         "//pkg/parser/ast",
+        "//pkg/parser/charset",
         "//pkg/parser/format",
         "//pkg/parser/mysql",
         "//pkg/store/helper",

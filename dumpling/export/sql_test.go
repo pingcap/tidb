@@ -776,14 +776,21 @@ func TestBuildTableSampleQueries(t *testing.T) {
 
 func TestTableSampleCollation(t *testing.T) {
 	for _, tc := range []struct {
-		name, collation, upper string
-		enabled, samePrefix    bool
+		name, collation     string
+		resultCharset       any
+		lower, upper        string
+		enabled, samePrefix bool
 	}{
-		{"case insensitive", "utf8mb4_general_ci", "a", true, true},
-		{"accent insensitive", "utf8mb4_unicode_ci", "Á", true, true},
-		{"legacy", "utf8mb4_general_ci", "a", false, false},
-		{"binary", "utf8mb4_bin", "a", true, false},
-		{"pad space", "utf8mb4_bin", "A ", true, true},
+		{"case insensitive", "utf8mb4_general_ci", "utf8mb4", "A", "a", true, true},
+		{"accent insensitive", "utf8mb4_unicode_ci", "utf8mb4", "A", "Á", true, true},
+		{"legacy", "utf8mb4_general_ci", "utf8mb4", "A", "a", false, false},
+		{"binary", "utf8mb4_bin", "utf8mb4", "A", "a", true, false},
+		{"pad space", "utf8mb4_bin", "utf8mb4", "A", "A ", true, true},
+		// GBK encodes 中 and 文 as D6D0 and CEC4 respectively.
+		{"distinct GBK", "utf8mb4_general_ci", "gbk", "\xd6\xd0", "\xce\xc4", true, false},
+		{"equivalent GBK", "utf8mb4_general_ci", "gbk", "\xd6\xd0A", "\xd6\xd0a", true, true},
+		{"binary results", "gbk_chinese_ci", "binary", "\xd6\xd0", "\xce\xc4", true, false},
+		{"null results", "gbk_chinese_ci", nil, "\xd6\xd0", "\xce\xc4", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tctx, mock, conn := newMockDumpConn(t)
@@ -802,19 +809,19 @@ func TestTableSampleCollation(t *testing.T) {
 			mock.ExpectQuery("SHOW INDEX FROM").WillReturnRows(sqlmock.NewRows(showIndexHeaders).
 				AddRow(table, 0, "PRIMARY", 1, "k", "A", 0, nil, nil, "", "BTREE", "", "").
 				AddRow(table, 0, "PRIMARY", 2, "id", "A", 0, nil, nil, "", "BTREE", "", ""))
-			mock.ExpectQuery("SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'").
-				WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(tc.enabled))
+			mock.ExpectQuery("SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a', @@character_set_results").
+				WillReturnRows(sqlmock.NewRows([]string{"enabled", "character_set_results"}).AddRow(tc.enabled, tc.resultCharset))
 			mock.ExpectQuery("SELECT .* TABLESAMPLE REGIONS").WillReturnRows(sqlmock.NewRows([]string{"k", "id"}).
-				AddRow("A", 1).AddRow(tc.upper, 2))
+				AddRow(tc.lower, 1).AddRow(tc.upper, 2))
 			tasks := make(chan Task, 3)
 			require.NoError(t, d.concurrentDumpTiDBTables(tctx, conn, meta, tasks))
 			require.Len(t, tasks, 3)
 			<-tasks
 			middle := (<-tasks).(*TaskTableData).Data.(*tableData).query
 			if tc.samePrefix {
-				require.Contains(t, middle, "`k`='A' and(`id`>=1 and `id`<2)")
+				require.Contains(t, middle, fmt.Sprintf("`k`='%s' and(`id`>=1 and `id`<2)", tc.lower))
 			} else {
-				require.Contains(t, middle, "`k`>'A' and `k`<'a'")
+				require.Contains(t, middle, fmt.Sprintf("`k`>'%s' and `k`<'%s'", tc.lower, tc.upper))
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
