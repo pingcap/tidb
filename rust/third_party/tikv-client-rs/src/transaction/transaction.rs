@@ -9200,14 +9200,14 @@ impl<PdC: PdClient> Committer<PdC> {
             pre();
         }
         // client-go `go func() { ... commitSecondaries }`.
-        crate::go::go_detached(async move {
+        crate::go::go_sync(move || {
             let skip_async_commit = crate::go::block_on(crate::util::eval_failpoint_async("asyncCommitDoNothing", |_| ()))
                 .ok()
                 .flatten()
                 .is_some();
             if !skip_async_commit {
                 let commit_ts = secondary_commit_ts.version();
-                if let Err(error) = crate::go::block_on(Box::pin(secondary.commit_secondary(secondary_commit_ts))) {
+                if let Err(error) = secondary.commit_secondary_blocking(secondary_commit_ts) {
                     if async_commit {
                         log::warn!(
                             sessionID = session_id,
@@ -11814,153 +11814,151 @@ impl<PdC: PdClient> Committer<PdC> {
         self
     }
 
-    /// Not an `async fn`: as one it held the committer twice (its argument
-    /// and the detached copy) beside the future below, which holds it again.
-    fn commit_secondary(self, commit_version: Timestamp) -> impl Future<Output = Result<()>> + Send {
-        // client-go uses store.Ctx() for secondary commits, including async commit.
+    /// client-go `commitSecondaries` on the calling goroutine (a goroutine
+    /// of its own, `go func()`), under the store's context (`store.Ctx()`)
+    /// rather than the caller's: secondary commits, async commit's included.
+    /// A store context already cancelled ends it before any send; a later
+    /// cancellation reaches its sends and backoffs through that context.
+    fn commit_secondary_blocking(self, commit_version: Timestamp) -> Result<()> {
         let committer = self.detached();
         let cancellation = committer.lock_resolver_context.background_cancellation();
-        crate::async_util::with_background_rpc_context(cancellation.clone(), async move {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Err(Error::ContextCanceled),
-                result = committer.commit_secondary_in_background(commit_version) => result,
-            }
+        if cancellation.is_cancelled() {
+            return Err(Error::ContextCanceled);
+        }
+        crate::async_util::with_background_rpc_context_blocking(cancellation, move || {
+            committer.commit_secondaries_blocking(commit_version)
         })
     }
 
-    /// Not an `async fn`: as one it held the committer twice (its argument
-    /// and the local the argument moves into); the block captures it once.
-    fn commit_secondary_in_background(
-        mut self,
-        commit_version: Timestamp,
-    ) -> impl Future<Output = Result<()>> + Send {
-        async move {
-            // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
-            if self.settings.session_id > 0 && !self.options.async_commit {
-                if let Some(value) = crate::util::eval_failpoint_async("beforeCommitSecondaries", crate::util::FailpointValue).await.ok().flatten() {
-                    match value.as_string() {
-                        Some("skip") => return Ok(()),
-                        None => Box::pin(crate::go::transport::sleep(Duration::from_secs(2))).await,
-                        _ => {},
-                    }
+    /// The secondary commit [`Self::commit_secondary_blocking`] runs.
+    fn commit_secondaries_blocking(mut self, commit_version: Timestamp) -> Result<()> {
+        // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
+        if self.settings.session_id > 0 && !self.options.async_commit {
+            if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async(
+                "beforeCommitSecondaries",
+                crate::util::FailpointValue,
+            ))
+            .ok()
+            .flatten()
+            {
+                match value.as_string() {
+                    Some("skip") => return Ok(()),
+                    None => crate::go::block_on(crate::go::transport::sleep(Duration::from_secs(2))),
+                    _ => {}
                 }
             }
-
-            let start_version = self.start_version.clone();
-            let mutations_len = self.mutations.len();
-            let primary_batch = std::mem::take(&mut self.primary_commit_batch);
-            let primary_only = mutations_len <= primary_batch.len().max(1);
-            let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
-            let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
-            #[cfg(not(feature = "integration-tests"))]
-            let mutations = self.mutations.into_iter();
-
-            #[cfg(feature = "integration-tests")]
-            let mutations = self.mutations.into_iter().take({
-                // Truncate mutation to a new length as `percent/100`.
-                // Return error when truncate to zero.
-                let fp = || -> Result<usize> {
-                    #[allow(unused_mut)]
-                    let mut new_len = mutations_len;
-                    fail_point!("before-commit-secondary", |percent| {
-                        let percent = percent.unwrap().parse::<usize>().unwrap();
-                        new_len = mutations_len * percent / 100;
-                        if new_len == 0 {
-                            Err(Error::StringError(
-                                "failpoint: before-commit-secondary return error".to_owned(),
-                            ))
-                        } else {
-                            Ok(new_len)
-                        }
-                    });
-                    Ok(new_len)
-                };
-                fp()?
-            });
-
-            let mut req = if self.options.async_commit {
-                let keys = mutations.map(|m| m.key.into());
-                new_commit_request(keys, start_version.clone(), commit_version)
-            } else if primary_only {
-                return Ok(());
-            } else {
-                let keys = mutations
-                    .map(|m| Key::from(m.key))
-                    // client-go commits the batches after the primary's; the
-                    // primary batch is in key order (`primary_commit_batch`).
-                    .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
-                new_commit_request(keys, start_version.clone(), commit_version)
-            };
-            req.primary_key = primary_key.clone().into();
-            req.use_async_commit = self.options.async_commit;
-            req.commit_role = if req
-                .keys
-                .iter()
-                .any(|key| key == <&[u8]>::from(&primary_key))
-            {
-                kvrpcpb::CommitRole::Primary
-            } else {
-                kvrpcpb::CommitRole::Secondary
-            } as i32;
-            self.settings
-                .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
-            let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-            let resource_group_tagger = self.settings.resource_group_tagger.clone();
-            let lock_resolver_context = self.lock_resolver_context;
-            let mut plan = plan_with_keyspace_name(
-                self.rpc,
-                self.keyspace,
-                self.keyspace_name.as_deref(),
-                self.rpc_interceptor,
-                self.resource_group_name.as_deref(),
-                self.resource_control,
-                self.ru_details,
-                ReplicaReadConfig::default(),
-                req,
-            );
-            if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-                plan = plan.decorate_shard_request(
-                    |request| request.keys.clone(),
-                    move |request| {
-                        apply_transaction_resource_group_tagger(
-                            request,
-                            has_static_resource_group_tag,
-                            resource_group_tagger.as_ref(),
-                        );
-                    },
-                );
-            }
-            let plan = plan
-                .priority(self.options.priority)
-                .resolve_lock_with_context(
-                    start_version,
-                    self.options.retry_options.lock_backoff,
-                    self.keyspace,
-                    lock_resolver_context,
-                );
-            if let Some(owner) = source_retry_owner {
-                plan.source_retry_owner(Arc::clone(&owner))
-                    .retry_multi_region_with_source_retry_owner(
-                        self.options.retry_options.region_backoff,
-                        owner,
-                    )
-                    .extract_error()
-                    .plan()
-                    .execute_once()
-                    .await?;
-            } else {
-                Box::pin(
-                    plan.retry_multi_region(self.options.retry_options.region_backoff)
-                        .extract_error()
-                        .plan()
-                        .execute_once(),
-                )
-                .await?;
-            }
-            Ok(())
         }
+
+        let start_version = self.start_version.clone();
+        let mutations_len = self.mutations.len();
+        let primary_batch = std::mem::take(&mut self.primary_commit_batch);
+        let primary_only = mutations_len <= primary_batch.len().max(1);
+        let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
+        let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
+        #[cfg(not(feature = "integration-tests"))]
+        let mutations = self.mutations.into_iter();
+
+        #[cfg(feature = "integration-tests")]
+        let mutations = self.mutations.into_iter().take({
+            // Truncate mutation to a new length as `percent/100`.
+            // Return error when truncate to zero.
+            let fp = || -> Result<usize> {
+                #[allow(unused_mut)]
+                let mut new_len = mutations_len;
+                fail_point!("before-commit-secondary", |percent| {
+                    let percent = percent.unwrap().parse::<usize>().unwrap();
+                    new_len = mutations_len * percent / 100;
+                    if new_len == 0 {
+                        Err(Error::StringError(
+                            "failpoint: before-commit-secondary return error".to_owned(),
+                        ))
+                    } else {
+                        Ok(new_len)
+                    }
+                });
+                Ok(new_len)
+            };
+            fp()?
+        });
+
+        let mut req = if self.options.async_commit {
+            let keys = mutations.map(|m| m.key.into());
+            new_commit_request(keys, start_version.clone(), commit_version)
+        } else if primary_only {
+            return Ok(());
+        } else {
+            let keys = mutations
+                .map(|m| Key::from(m.key))
+                // client-go commits the batches after the primary's; the
+                // primary batch is in key order (`primary_commit_batch`).
+                .filter(|key| &primary_key != key && primary_batch.binary_search(key).is_err());
+            new_commit_request(keys, start_version.clone(), commit_version)
+        };
+        req.primary_key = primary_key.clone().into();
+        req.use_async_commit = self.options.async_commit;
+        req.commit_role = if req
+            .keys
+            .iter()
+            .any(|key| key == <&[u8]>::from(&primary_key))
+        {
+            kvrpcpb::CommitRole::Primary
+        } else {
+            kvrpcpb::CommitRole::Secondary
+        } as i32;
+        self.settings
+            .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
+        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
+        let resource_group_tagger = self.settings.resource_group_tagger.clone();
+        let lock_resolver_context = self.lock_resolver_context;
+        let mut plan = plan_with_keyspace_name(
+            self.rpc,
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            self.rpc_interceptor,
+            self.resource_group_name.as_deref(),
+            self.resource_control,
+            self.ru_details,
+            ReplicaReadConfig::default(),
+            req,
+        );
+        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
+            plan = plan.decorate_shard_request(
+                |request| request.keys.clone(),
+                move |request| {
+                    apply_transaction_resource_group_tagger(
+                        request,
+                        has_static_resource_group_tag,
+                        resource_group_tagger.as_ref(),
+                    );
+                },
+            );
+        }
+        let plan = plan
+            .priority(self.options.priority)
+            .resolve_lock_with_context(
+                start_version,
+                self.options.retry_options.lock_backoff,
+                self.keyspace,
+                lock_resolver_context,
+            );
+        if let Some(owner) = source_retry_owner {
+            plan.source_retry_owner(Arc::clone(&owner))
+                .retry_multi_region_with_source_retry_owner(
+                    self.options.retry_options.region_backoff,
+                    owner,
+                )
+                .extract_error()
+                .plan()
+                .execute_once_blocking()?;
+        } else {
+            plan.retry_multi_region(self.options.retry_options.region_backoff)
+                .extract_error()
+                .plan()
+                .execute_once_blocking()?;
+        }
+        Ok(())
     }
+
 
     #[cfg(test)]
     async fn execute_cleanup_request(
@@ -14122,11 +14120,8 @@ mod tests {
         );
 
         assert_eq!(committer.prewrite().await.unwrap().unwrap().version(), 2);
-        committer
-            .clone()
-            .commit_secondary(Timestamp::from_version(3))
-            .await
-            .unwrap();
+        let secondary = committer.clone();
+        crate::go::run_sync(move || secondary.commit_secondary_blocking(Timestamp::from_version(3))).unwrap();
         committer
             .rollback(true, crate::async_util::Cancellation::default())
             .await
