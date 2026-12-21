@@ -732,6 +732,19 @@ func (store *MVCCStore) buildPessimisticLock(m *kvrpcpb.Mutation, item *badger.I
 	return lock, lockedWithConflictTS, nil
 }
 
+// matchesExtraTxnStatusKey reports whether extraKey is an extraTxnStatus entry for the exact user key.
+// EncodeExtraTxnStatusKey appends an 8-byte descending startTS directly after key and increments key[0],
+// so a range scan for "target" can also visit keys with a longer prefix such as "targetx".
+func matchesExtraTxnStatusKey(extraKey, key []byte) bool {
+	if len(key) == 0 || len(extraKey) != len(key)+8 {
+		return false
+	}
+	if extraKey[0] != tableExtraPrefix && extraKey[0] != metaExtraPrefix {
+		return false
+	}
+	return extraKey[0]-1 == key[0] && bytes.Equal(extraKey[1:len(key)], key[1:])
+}
+
 // findConflictingExtraTxnStatus returns the startTS and commitTS of a committed Op_Lock
 // record for key whose commitTS is greater than startTS (ignoring rollbacks with commitTS == 0
 // and entries belonging to startTS itself).
@@ -747,12 +760,11 @@ func (store *MVCCStore) findConflictingExtraTxnStatus(reqCtx *requestCtx, key []
 		if len(rbEndKey) != 0 && bytes.Compare(item.Key(), rbEndKey) > 0 {
 			break
 		}
-		extraKey := item.Key()
-		if len(extraKey) == 0 || (extraKey[0] != tableExtraPrefix && extraKey[0] != metaExtraPrefix) {
+		if !matchesExtraTxnStatusKey(item.Key(), key) {
 			continue
 		}
 		meta := mvcc.DBUserMeta(item.UserMeta())
-		if len(meta) == 0 || meta.CommitTS() == 0 {
+		if len(meta) < 16 || meta.CommitTS() == 0 {
 			continue
 		}
 		if meta.CommitTS() > startTS && meta.StartTS() != startTS {
@@ -764,27 +776,32 @@ func (store *MVCCStore) findConflictingExtraTxnStatus(reqCtx *requestCtx, key []
 
 // getLatestExtraMetaForKey returns the userMeta of the extra txn status key with the biggest commit ts.
 // It's used to assert whether a key has been written / locked by another transaction in the fair locking mechanism.
-// Theoretically, the rollback record should be ignored. But we have no way to check the rollback record in the
-// unistore. Returning record with a bigger commit ts may cause extra retry, but it's safe.
+// Because EncodeExtraTxnStatusKey orders entries by startTS descending rather than commitTS,
+// it scans all entries matching m.Key to pick the maximum commitTS.
 func (store *MVCCStore) getLatestExtraMetaForKey(reqCtx *requestCtx, m *kvrpcpb.Mutation) mvcc.DBUserMeta {
 	it := reqCtx.getDBReader().GetExtraIter()
 	rbStartKey := mvcc.EncodeExtraTxnStatusKey(m.Key, math.MaxUint64)
 	rbEndKey := mvcc.EncodeExtraTxnStatusKey(m.Key, 0)
 
+	var latest mvcc.DBUserMeta
 	for it.Seek(rbStartKey); it.Valid(); it.Next() {
 		item := it.Item()
 		if len(rbEndKey) != 0 && bytes.Compare(item.Key(), rbEndKey) > 0 {
 			break
 		}
-		key := item.Key()
-		if len(key) == 0 || (key[0] != tableExtraPrefix && key[0] != metaExtraPrefix) {
+		if !matchesExtraTxnStatusKey(item.Key(), m.Key) {
 			continue
 		}
 
 		meta := mvcc.DBUserMeta(item.UserMeta())
-		return meta
+		if len(meta) < 16 {
+			continue
+		}
+		if latest == nil || meta.CommitTS() > latest.CommitTS() {
+			latest = slices.Clone(meta)
+		}
 	}
-	return nil
+	return latest
 }
 
 // Prewrite implements the MVCCStore interface.
@@ -1811,14 +1828,24 @@ func (store *MVCCStore) getExtraMvccInfo(rawkey []byte,
 			break
 		}
 		key := item.Key()
-		if len(key) == 0 || (key[0] != tableExtraPrefix && key[0] != metaExtraPrefix) {
+		if !matchesExtraTxnStatusKey(key, rawkey) {
 			continue
 		}
-		rollbackTs := mvcc.DecodeKeyTS(key)
-		curRecord := &kvrpcpb.MvccWrite{
-			Type:     kvrpcpb.Op_Rollback,
-			StartTs:  rollbackTs,
-			CommitTs: rollbackTs,
+		startTs := mvcc.DecodeKeyTS(key)
+		meta := mvcc.DBUserMeta(item.UserMeta())
+		var curRecord *kvrpcpb.MvccWrite
+		if len(meta) >= 16 && meta.CommitTS() > 0 {
+			curRecord = &kvrpcpb.MvccWrite{
+				Type:     kvrpcpb.Op_Lock,
+				StartTs:  startTs,
+				CommitTs: meta.CommitTS(),
+			}
+		} else {
+			curRecord = &kvrpcpb.MvccWrite{
+				Type:     kvrpcpb.Op_Rollback,
+				StartTs:  startTs,
+				CommitTs: startTs,
+			}
 		}
 		mvccInfo.Writes = append(mvccInfo.Writes, curRecord)
 	}
@@ -2168,8 +2195,14 @@ func (f *GCCompactionFilter) Filter(key, value, userMeta []byte) badger.Decision
 			return badger.DecisionMarkTombstone
 		}
 	case metaExtraPrefix, tableExtraPrefix:
-		// For latest version, we can only remove `delete` key, which has value len 0.
-		if mvcc.DBUserMeta(userMeta).StartTS() < f.safePoint {
+		// For committed Op_Lock records, retain entries whose commitTS is still at or above safePoint;
+		// for rollbacks (commitTS == 0), fall back to startTS.
+		meta := mvcc.DBUserMeta(userMeta)
+		gcTS := meta.CommitTS()
+		if gcTS == 0 {
+			gcTS = meta.StartTS()
+		}
+		if gcTS < f.safePoint {
 			return badger.DecisionDrop
 		}
 	}
