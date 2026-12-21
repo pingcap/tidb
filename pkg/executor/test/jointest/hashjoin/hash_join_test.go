@@ -1484,19 +1484,23 @@ func TestOrderPreservingHashJoinErrorPaths(t *testing.T) {
 		}
 	}
 
-	panicFp := "github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic"
-	require.NoError(t, failpoint.Enable(panicFp, "panic(\"processOneProbeChunkPanic\")"))
-	for _, q := range queries {
-		require.EqualErrorf(t, run(q), "failpoint panic: processOneProbeChunkPanic", "%s", q)
+	// withFailpoint disables the failpoint even when an assertion stops the test, so that it
+	// cannot leak into the checks below or into other tests.
+	withFailpoint := func(name, term string, f func()) {
+		require.NoError(t, failpoint.Enable(name, term))
+		defer func() { require.NoError(t, failpoint.Disable(name)) }()
+		f()
 	}
-	require.NoError(t, failpoint.Disable(panicFp))
-
-	killFp := "github.com/pingcap/tidb/pkg/executor/join/killedDuringProbe"
-	require.NoError(t, failpoint.Enable(killFp, "return(true)"))
-	for _, q := range queries {
-		require.Equalf(t, exeerrors.ErrQueryInterrupted, run(q), "%s", q)
-	}
-	require.NoError(t, failpoint.Disable(killFp))
+	withFailpoint("github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic", "panic(\"processOneProbeChunkPanic\")", func() {
+		for _, q := range queries {
+			require.EqualErrorf(t, run(q), "failpoint panic: processOneProbeChunkPanic", "%s", q)
+		}
+	})
+	withFailpoint("github.com/pingcap/tidb/pkg/executor/join/killedDuringProbe", "return(true)", func() {
+		for _, q := range queries {
+			require.Equalf(t, exeerrors.ErrQueryInterrupted, run(q), "%s", q)
+		}
+	})
 
 	// The session is still usable and the joins still return ordered rows.
 	for _, q := range queries {
