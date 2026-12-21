@@ -1299,7 +1299,15 @@ func delayForAsyncCommit() {
 		// - 'wait schema synced' finish
 		// - schema state -> StatePublic and job state -> JobStateDone with version V+2; commit-ts of this
 		//   transaction must > TS, so it's safe for T to commit.
-		return
+		for {
+			remaining := vardef.MDLWaitSafeWindowRemaining()
+			if remaining <= 0 {
+				return
+			}
+			logutil.DDLLogger().Info("sleep remaining MDL transition safe window before DDL finishes",
+				zap.Duration("duration", remaining))
+			time.Sleep(remaining)
+		}
 	}
 	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
 	duration := cfg.SafeWindow + cfg.AllowedClockDrift

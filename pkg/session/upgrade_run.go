@@ -153,7 +153,7 @@ func initMDLVariable(store kv.Storage, policy mdlInitPolicy) (isNull bool, err e
 	if err != nil {
 		return isNull, err
 	}
-	vardef.SetEnableMDL(enable)
+	vardef.InitEnableMDL(enable)
 	return isNull, nil
 }
 

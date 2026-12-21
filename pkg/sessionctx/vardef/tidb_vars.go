@@ -19,6 +19,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	goatomic "sync/atomic"
 	"time"
 
@@ -2095,7 +2096,10 @@ var (
 	EnableDistTask                      = atomic.NewBool(DefTiDBEnableDistTask)
 	EnableFastCreateTable               = atomic.NewBool(DefTiDBEnableFastCreateTable)
 	EnableNoopVariables                 = atomic.NewBool(DefTiDBEnableNoopVariables)
-	enableMDL                           = atomic.NewBool(false)
+	mdlState                            goatomic.Uint64
+	mdlSwitchMu                         sync.Mutex
+	mdlMonotonicBase                    = time.Now()
+	mdlSafeDeadline                     goatomic.Int64
 	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
 	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
 	// TODO: set value by session variable
@@ -2552,12 +2556,97 @@ func IsMDLEnabled() bool {
 		// even in test.
 		return true
 	}
-	return enableMDL.Load()
+	return mdlState.Load()&1 == 1
 }
 
-// SetEnableMDL sets the MDL enable status.
+// GetMDLState atomically returns whether MDL is enabled and its transition epoch.
+func GetMDLState() (enabled bool, epoch uint64) {
+	if kerneltype.IsNextGen() {
+		return true, 0
+	}
+	state := mdlState.Load()
+	return state&1 == 1, state >> 1
+}
+
+func setMDLStateLocked(enabled bool) {
+	old := mdlState.Load()
+	if (old&1 == 1) == enabled {
+		return
+	}
+	epoch := (old >> 1) + 1
+	var bit uint64
+	if enabled {
+		bit = 1
+	}
+	mdlState.Store((epoch << 1) | bit)
+}
+
+// InitEnableMDL sets the initial MDL enable status during startup or bootstrap
+// without arming a runtime OFF->ON safe-window wait.
+func InitEnableMDL(enabled bool) {
+	mdlSwitchMu.Lock()
+	defer mdlSwitchMu.Unlock()
+	mdlSafeDeadline.Store(0)
+	setMDLStateLocked(enabled)
+}
+
+// SetEnableMDL sets the MDL enable status. On Classic, a runtime OFF->ON transition
+// arms a monotonic safe-window deadline before publishing the enabled state so MDL
+// sync and DDL wait out in-flight pre-MDL 1PC/async-commit transactions.
 func SetEnableMDL(enabled bool) {
-	enableMDL.Store(enabled)
+	mdlSwitchMu.Lock()
+	defer mdlSwitchMu.Unlock()
+	if kerneltype.IsNextGen() {
+		mdlSafeDeadline.Store(0)
+		setMDLStateLocked(enabled)
+		return
+	}
+	if (mdlState.Load()&1 == 1) == enabled {
+		return
+	}
+	if !enabled {
+		mdlSafeDeadline.Store(0)
+		setMDLStateLocked(false)
+		return
+	}
+	// Publish the sentinel deadline before enabling MDL so any observer that sees
+	// IsMDLEnabled() == true also observes a non-zero wait until the deadline is set.
+	mdlSafeDeadline.Store(math.MaxInt64)
+	setMDLStateLocked(true)
+	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
+	safeDur := cfg.SafeWindow + cfg.AllowedClockDrift
+	if safeDur <= 0 {
+		mdlSafeDeadline.Store(0)
+		return
+	}
+	deadline := int64(time.Since(mdlMonotonicBase) + safeDur)
+	if deadline <= 0 {
+		deadline = 1
+	} else if deadline == math.MaxInt64 {
+		deadline = math.MaxInt64 - 1
+	}
+	mdlSafeDeadline.Store(deadline)
+}
+
+// MDLWaitSafeWindowRemaining returns the remaining wait duration after a runtime
+// OFF->ON MDL transition before MDL sync or DDL may bypass delayForAsyncCommit.
+func MDLWaitSafeWindowRemaining() time.Duration {
+	if kerneltype.IsNextGen() {
+		return 0
+	}
+	deadline := mdlSafeDeadline.Load()
+	if deadline == 0 {
+		return 0
+	}
+	if deadline == math.MaxInt64 {
+		return time.Millisecond
+	}
+	remaining := time.Duration(deadline) - time.Since(mdlMonotonicBase)
+	if remaining <= 0 {
+		mdlSafeDeadline.CompareAndSwap(deadline, 0)
+		return 0
+	}
+	return remaining
 }
 
 // GetDefaultTxnAssertionLevel returns the default assertion level based on kernel type.

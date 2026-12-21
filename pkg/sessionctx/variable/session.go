@@ -243,6 +243,8 @@ type TxnCtxNoNeedToRestore struct {
 	TemporaryTables map[int64]tableutil.TempTable
 	// EnableMDL indicates whether to enable the MDL lock for the transaction.
 	EnableMDL bool
+	// MDLEpoch records the MDL transition epoch observed when EnableMDL was initialized.
+	MDLEpoch uint64
 	// mdlRequestSource snapshots whether this transaction runs in an internal session and
 	// its request source type for concurrent MDL census logging. Protected by tdmLock.
 	mdlRequestSource kv.RequestSource
@@ -449,6 +451,7 @@ func (tc *TransactionContext) Cleanup() {
 	tc.IsStaleness = false
 	tc.Savepoints = nil
 	tc.EnableMDL = false
+	tc.MDLEpoch = 0
 }
 
 // SetRequestSource updates the request source metadata for MDL diagnostics under tdmLock.

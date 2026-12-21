@@ -230,7 +230,7 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 			return
 		}
 
-		if !vardef.IsMDLEnabled() {
+		if !vardef.IsMDLEnabled() || vardef.MDLWaitSafeWindowRemaining() > 0 {
 			continue
 		}
 
