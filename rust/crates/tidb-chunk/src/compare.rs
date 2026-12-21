@@ -165,7 +165,7 @@ pub fn get_column_compare_func(field_type: &FieldType) -> Option<ColumnCompareFu
         | FieldTypeCode::TinyBlob
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob => {
-            let collator = get_collator(field_type.collation_name());
+            let collator = string_key_collator(field_type).expect("a string type has a collator");
             Box::new(move |left, left_row, right, right_row| {
                 column_null_order(left, left_row, right, right_row).unwrap_or_else(|| {
                     compare_column_strings(collator, left, left_row, right, right_row)
@@ -201,6 +201,42 @@ pub fn get_column_compare_func(field_type: &FieldType) -> Option<ColumnCompareFu
         _ => return None,
     };
     Some(func)
+}
+
+/// The collator a string-typed sort key compares by (Go `keyCmpFuncs`'s
+/// `cmpStringWithCollationInfo`), `None` for any other type.
+#[must_use]
+pub fn string_key_collator(field_type: &FieldType) -> Option<Collator> {
+    matches!(
+        field_type.code(),
+        FieldTypeCode::String
+            | FieldTypeCode::VarString
+            | FieldTypeCode::Varchar
+            | FieldTypeCode::Blob
+            | FieldTypeCode::TinyBlob
+            | FieldTypeCode::MediumBlob
+            | FieldTypeCode::LongBlob
+    )
+    .then(|| get_collator(field_type.collation_name()))
+}
+
+/// [`get_column_compare_func`]'s string comparison over cells borrowed once
+/// ([`crate::column::Column::var_cells_view`]): NULL first, then the
+/// collation's order.
+#[inline]
+#[must_use]
+pub fn compare_var_cells(
+    collator: Collator,
+    left: &crate::column::VarCellsView<'_>,
+    left_row: usize,
+    right: &crate::column::VarCellsView<'_>,
+    right_row: usize,
+) -> Ordering {
+    let (left_null, right_null) = (left.is_null(left_row), right.is_null(right_row));
+    if left_null || right_null {
+        return cmp_null(left_null, right_null);
+    }
+    collator.compare(left.cell(left_row), right.cell(right_row))
 }
 
 /// Go's `cmp.Compare` for floats: a NaN is less than every non-NaN and equal to
@@ -917,6 +953,39 @@ mod tests {
 
     fn json_int(value: i64) -> BinaryJSON {
         BinaryJSON::from_typed_value(&BinaryJSONValue::Int64(value)).expect("an int is valid JSON")
+    }
+
+    /// A string key compared through borrowed cells orders every pair as
+    /// the column comparator does (NULL first, then the collation), for a
+    /// case-insensitive and a binary collation.
+    #[test]
+    fn borrowed_string_cells_compare_as_the_column_comparator() {
+        for collation in ["utf8mb4_general_ci", "utf8mb4_bin"] {
+            let field = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
+            let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 8);
+            let values = [Some("b"), None, Some("A"), Some("a"), Some(""), None, Some("a "), Some("B")];
+            for value in values {
+                match value {
+                    Some(value) => chunk.append_string(0, value),
+                    None => chunk.append_null(0),
+                }
+            }
+            let compare = get_column_compare_func(&field).unwrap();
+            let collator = string_key_collator(&field).unwrap();
+            let column = chunk.column(0);
+            let view = column.var_cells_view().expect("an owned string column");
+            for left in 0..values.len() {
+                for right in 0..values.len() {
+                    assert_eq!(
+                        compare_var_cells(collator, &view, left, &view, right),
+                        compare(&column, left, &column, right),
+                        "{collation}: {:?} vs {:?}",
+                        values[left],
+                        values[right]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
