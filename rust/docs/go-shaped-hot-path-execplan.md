@@ -854,7 +854,13 @@ scheduling applies to every KV wait.
   sort comparisons ~67 (80303c58a4); start-ts registry lock (692f06cb7c).
   The per-statement glue (~41 us point select, ~58 read_only, against Go's
   ~28) is the common gap: a flat tail of Arc clones and lock pairs.
-- [ ] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS
+- [x] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS.
+  Met with a profile-guided build (scripts/pgo-build.sh; profile from the
+  four workloads): g51 with the profile ran point select 182.9k (2.07x),
+  write_only 14,227 (1.86x), read_only 6,941 (2.02x), read_write 4,660
+  (2.01x), against 138.6k / 9,594 / 4,699 / 2,983 without it. Same queries
+  per transaction, no errors. The notes below are the state before PGO.
+  Earlier text: goal: every sysbench workload at least 1.5x Go's TPS
   (Go: point select 88.5k, write_only ~7,650, read_only ~3,430, read_write
   ~2,314). g51 (bacd15815a + THP): point select 138.6k (1.57x), read_only
   4,699 (1.37x), read_write 2,983 (1.29x), write_only 9,594 (1.25x).
