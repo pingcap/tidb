@@ -859,7 +859,13 @@ scheduling applies to every KV wait.
   four workloads): g51 with the profile ran point select 182.9k (2.07x),
   write_only 14,227 (1.86x), read_only 6,941 (2.02x), read_write 4,660
   (2.01x), against 138.6k / 9,594 / 4,699 / 2,983 without it. Same queries
-  per transaction, no errors. The notes below are the state before PGO.
+  per transaction, no errors. x86-64-v3 on top of the profile measured
+  neutral (point select +1%, read_only +2%, write_only -3%, read_write
+  -2%, within run noise), so builds stay portable. The head at 7424321659
+  built by scripts/pgo-build.sh with that older profile (g53p) held it:
+  point select 182.1k (2.06x), write_only 14,452 (1.89x), read_only 6,984
+  (2.04x), read_write 4,562 (1.97x). The notes below are the
+  state before PGO.
   Earlier text: goal: every sysbench workload at least 1.5x Go's TPS
   (Go: point select 88.5k, write_only ~7,650, read_only ~3,430, read_write
   ~2,314). g51 (bacd15815a + THP): point select 138.6k (1.57x), read_only
