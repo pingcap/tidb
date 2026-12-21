@@ -111,7 +111,8 @@ Key behaviors:
 
 - In `StatePublic`, the worker prepares the full set of affinity groups that
   will be needed after the truncate. It uses replacement IDs only for partitions
-  that still match and backfills missing groups for untouched partitions. It
+  that still match and backfills missing groups for untouched partitions. A
+  new replacement group inherits the balance policy of the old group in PD. It
   persists `AffinityGroupsPrepared` in the job arguments before publishing new
   partition IDs. During an upgrade, `StateWriteOnly` prepares any job missing
   this flag before publishing. Rollback deletes only replacement groups and
@@ -128,10 +129,11 @@ Key behaviors:
   diff, and delete-range GC to the partitions this job replaced. Only jobs
   published by an older owner without `AffinityGroupsPrepared` create groups in
   this step. For partition affinity they request groups for all current
-  partitions, including untouched ones. They retry creation errors with a delay
-  because the replacement IDs are already visible. The truncate notification
-  pairs each dropped definition with the replacement ID originally assigned to
-  its old ID.
+  partitions, including untouched ones, and the replacement groups can inherit
+  their policies before the old groups are deleted. The worker retries creation
+  errors with a delay because the replacement IDs are already visible. The
+  truncate notification pairs each dropped definition with the replacement ID
+  originally assigned to its old ID.
 
 ## REORGANIZE PARTITION (`ActionReorganizePartition`)
 
