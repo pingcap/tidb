@@ -3666,8 +3666,8 @@ def go_deps():
         name = "com_github_mjonss_tidb_geo",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/mjonss/tidb-geo",
-        sum = "h1:31C5bNTLM/HByjvYq5VYUxx2MZRpsTJ0/a12HrMQc6s=",
-        version = "v0.1.4",
+        sum = "h1:QXEKwpQC5ZsjS/AYibNLMQQ84yc9l5EFXz+zhsgHb9g=",
+        version = "v0.1.5",
     )
     go_repository(
         name = "com_github_moby_docker_image_spec",
