@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux && !darwin && !freebsd
+package autoanalyze
 
-package util
+var (
+	// OrderByUsedSlots exports orderByUsedSlots for test.
+	OrderByUsedSlots = orderByUsedSlots
+	// PlaceTask places a task the way the schedulers of this process do, for test.
+	PlaceTask = placed.place
+	// ReleaseTask releases the place of a task for test.
+	ReleaseTask = placed.release
+)
 
-import "syscall"
-
-// probeConnAlive is a fallback for platforms without a supported raw-socket
-// peek implementation (for example Windows). It reports "unknown" so callers
-// treat the connection as alive and never kill a running statement based on an
-// unavailable check. The probe still never touches the shared bufio.Reader, so
-// it cannot corrupt the connection read loop on these platforms either.
-func probeConnAlive(_ syscall.Conn) int {
-	return -1
+// PlacedTasks returns the number of tasks that hold a place, for test.
+func PlacedTasks() int {
+	placed.mu.Lock()
+	defer placed.mu.Unlock()
+	return len(placed.nodes)
 }

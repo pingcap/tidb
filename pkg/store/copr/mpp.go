@@ -62,23 +62,17 @@ func (c *batchCopTask) GetAddress() string {
 func (c *MPPClient) ConstructMPPTasks(ctx context.Context, req *kv.MPPBuildTasksRequest, ttl time.Duration, dispatchPolicy tiflashcompute.DispatchPolicy, tiflashReplicaReadPolicy tiflash.ReplicaRead, appendWarning func(error)) ([]kv.MPPTaskMeta, error) {
 	ctx = context.WithValue(ctx, tikv.TxnStartKey(), req.StartTS)
 	bo := backoff.NewBackofferWithVars(ctx, copBuildTaskMaxBackoff, nil)
-	var tasks []*batchCopTask
-	var err error
+	var keyRanges []*KeyRanges
+	var partitionIDs []int64
 	if req.PartitionIDAndRanges != nil {
-		rangesForEachPartition := make([]*KeyRanges, len(req.PartitionIDAndRanges))
-		partitionIDs := make([]int64, len(req.PartitionIDAndRanges))
-		for i, p := range req.PartitionIDAndRanges {
-			rangesForEachPartition[i] = NewKeyRanges(p.KeyRanges)
-			partitionIDs[i] = p.ID
-		}
-		tasks, err = buildBatchCopTasksForPartitionedTable(ctx, bo, c.store, rangesForEachPartition, kv.TiFlash, true, ttl, true, 20, partitionIDs, dispatchPolicy, tiflashReplicaReadPolicy, appendWarning)
+		keyRanges, partitionIDs = splitPartitionRanges(req.PartitionIDAndRanges)
 	} else {
 		if req.KeyRanges == nil {
 			return nil, errors.New("KeyRanges in MPPBuildTasksRequest is nil")
 		}
-		ranges := NewKeyRanges(req.KeyRanges)
-		tasks, err = buildBatchCopTasksForNonPartitionedTable(ctx, bo, c.store, ranges, kv.TiFlash, true, ttl, true, 20, dispatchPolicy, tiflashReplicaReadPolicy, appendWarning)
+		keyRanges = []*KeyRanges{NewKeyRanges(req.KeyRanges)}
 	}
+	tasks, err := buildBatchCopTasks(ctx, bo, c.store, keyRanges, partitionIDs, kv.TiFlash, req.RequiresFTS, true, ttl, true, 20, dispatchPolicy, tiflashReplicaReadPolicy, appendWarning)
 
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -135,7 +129,7 @@ func (c *MPPClient) DispatchMPPTask(param kv.DispatchMPPTaskParam) (resp *mpp.Di
 
 	// TODO: Handle dispatch task response correctly, including retry logic and cancel logic.
 	var rpcResp *tikvrpc.Response
-	invalidPDCache := config.GetGlobalConfig().DisaggregatedTiFlash && !config.GetGlobalConfig().UseAutoScaler
+	invalidPDCache := config.GetGlobalConfig().DisaggregatedTiFlash && (!config.GetGlobalConfig().UseAutoScaler || config.GetGlobalConfig().UseColumnar)
 	bo := backoff.NewBackofferWithTikvBo(param.Bo)
 
 	// If copTasks is not empty, we should send request according to region distribution.
@@ -209,7 +203,7 @@ func (c *MPPClient) CancelMPPTasks(param kv.CancelMPPTasksParam) {
 	wrappedReq.StoreTp = getEndPointType(kv.TiFlash)
 
 	// send cancel cmd to all stores where tasks run
-	invalidPDCache := config.GetGlobalConfig().DisaggregatedTiFlash && !config.GetGlobalConfig().UseAutoScaler
+	invalidPDCache := config.GetGlobalConfig().DisaggregatedTiFlash && (!config.GetGlobalConfig().UseAutoScaler || config.GetGlobalConfig().UseColumnar)
 	wg := util.WaitGroupWrapper{}
 	gotErr := atomic.Bool{}
 	for addr := range usedStoreAddrs {
@@ -269,7 +263,7 @@ func (c *MPPClient) EstablishMPPConns(param kv.EstablishMPPConnsParam) (*tikvrpc
 			stream.Close()
 		}
 		logutil.BgLogger().Warn("establish mpp connection meet error", zap.String("error", err.Error()), zap.Uint64("timestamp", taskMeta.StartTs), zap.Int64("task", taskMeta.TaskId), zap.Int64("mpp-version", taskMeta.MppVersion))
-		if config.GetGlobalConfig().DisaggregatedTiFlash && !config.GetGlobalConfig().UseAutoScaler {
+		if config.GetGlobalConfig().DisaggregatedTiFlash && (!config.GetGlobalConfig().UseAutoScaler || config.GetGlobalConfig().UseColumnar) {
 			c.store.GetRegionCache().InvalidateTiFlashComputeStores()
 		}
 		if errors.Cause(err) == context.Canceled || status.Code(errors.Cause(err)) == codes.Canceled {

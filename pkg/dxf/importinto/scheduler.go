@@ -401,10 +401,9 @@ func (sch *importScheduler) OnNextSubtasksBatch(
 	ctx context.Context,
 	taskHandle storage.TaskHandle,
 	task *proto.Task,
-	execIDs []string,
+	nodeCnt int,
 	nextStep proto.Step,
 ) (resSubtaskMeta [][]byte, err error) {
-	nodeCnt := len(execIDs)
 	if kerneltype.IsNextGen() {
 		// in nextgen, node resource are scaled out automatically, we only consider
 		// the max allowed node for the task, and ignore how many node currently
@@ -914,7 +913,7 @@ func (sch *importScheduler) finishJob(ctx context.Context, logger *zap.Logger,
 				// for it.
 				// auto analyze is triggered when the table have more than
 				// AutoAnalyzeMinCnt(1000) rows, and tidb_auto_analyze_ratio(0.5)
-				// portion of rows are changed, see NeedAnalyzeTable too.
+				// portion of rows are changed, see CalculateChangePercentage too.
 				// so if the table is small, there is no analyze triggered.
 				if err := statsstorage.UpdateStatsMeta(ctx, se, txn.StartTS(), tableStatsDelta); err != nil {
 					logger.Warn("flush table stats failed", zap.Error(err))

@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	field_types "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -65,6 +66,9 @@ const (
 	mviewCutoverPurgeLockTimeout                          = time.Minute
 	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
+
+// This job-only authorization stays in a map preserved by pre-fix owner codecs.
+const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
 
 func (w *worker) acquireMLogPurgeAdvisoryLockForCutover(jobCtx *jobContext, job *model.Job, mlogID int64) (err error) {
 	timeout := mviewCutoverPurgeLockTimeout
@@ -298,6 +302,12 @@ func InitMViewSession(
 	mviewInfo *model.MaterializedViewInfo,
 	currentDB, resourceGroup string,
 ) (func(), error) {
+	if mviewInfo == nil {
+		return nil, errors.New("materialized view: missing definition metadata")
+	}
+	if mviewInfo.DefinitionDivPrecisionIncrement < 0 || mviewInfo.DefinitionDivPrecisionIncrement > int(variable.GetSysVar(vardef.DivPrecisionIncrement).MaxValue) {
+		return nil, errors.New("materialized view: invalid maintenance numeric metadata")
+	}
 	timezone := mviewInfo.DefinitionTimeZone.Clone()
 	loc, err := timezone.GetLocation()
 	if err != nil {
@@ -522,6 +532,11 @@ func checkMaterializedViewEnabled(ctx sessionctx.Context) error {
 			"Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
 		)
 	}
+	if !vardef.IsMDLEnabled() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
+		)
+	}
 	return nil
 }
 
@@ -686,6 +701,16 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
+	if sel.Where != nil {
+		// Current-time functions can be folded within one statement, but their
+		// results can change between refreshes without producing any MLog rows.
+		currentTimeChecker := &mviewCurrentTimeChecker{}
+		ast.Walk(sel.Where, currentTimeChecker)
+		if currentTimeChecker.hasCurrentTime {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		}
+	}
+
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -696,6 +721,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	)
 	if err != nil {
 		return err
+	}
+	// FAST refresh uses the stored SUM as its starting point. Clipping it on overflow
+	// would lose information needed by subsequent refreshes.
+	if queryAnalysis.HasSum && !sessionVars.SQLMode.HasStrictMode() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)")
 	}
 	groupByInfos := queryAnalysis.GroupByInfos
 	normalizeMVDefinitionHintDBNames(s.Select, schemaName)
@@ -847,6 +877,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	}
 	if err := initMaterializedViewReorgMetaFromVariables(job, ctx); err != nil {
 		return err
+	}
+	if privilege.CanWriteReadOnlySchema(ctx, schema.Name.L) {
+		job.SessionVars[mviewBuildReadOnlySchemaKey] = schema.Name.L
 	}
 	job.AddSystemVars(vardef.TiDBScatterRegion, getScatterScopeFromSessionctx(ctx))
 	AddMViewExecutionSessionVarsToJob(job, sessionVars)
@@ -1656,6 +1689,7 @@ type mviewGroupByInfo struct {
 type mviewQueryAnalysis struct {
 	GroupByInfos []mviewGroupByInfo
 	GroupByCols  []string
+	HasSum       bool
 	HasMinOrMax  bool
 }
 
@@ -1718,6 +1752,8 @@ func validateCreateMaterializedViewQuery(
 	groupByCols := make([]string, 0, len(sel.GroupBy.Items))
 	groupByNotNull := make(map[string]bool, len(sel.GroupBy.Items))
 	countExprCols := make(map[string]struct{})
+	sumExprCols := make(map[string]struct{})
+	avgExprCols := make(map[string]struct{})
 	nullableSumCols := make(map[string]struct{})
 	usedCols := make(map[string]struct{}, 8)
 
@@ -1759,6 +1795,7 @@ func validateCreateMaterializedViewQuery(
 
 	selectColIdx := make(map[string]int, len(sel.Fields.Fields))
 	hasCountStarOrOne := false
+	hasSum := false
 	hasMinOrMax := false
 	for i, f := range sel.Fields.Fields {
 		if f.WildCard != nil {
@@ -1783,9 +1820,6 @@ func validateCreateMaterializedViewQuery(
 				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function")
 			}
 			aggFunc := strings.ToLower(expr.F)
-			if aggFunc != ast.AggFuncCount && aggFunc != ast.AggFuncSum && aggFunc != ast.AggFuncMin && aggFunc != ast.AggFuncMax {
-				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg %s", expr.F)
-			}
 			switch aggFunc {
 			case ast.AggFuncCount:
 				if len(expr.Args) != 1 {
@@ -1809,7 +1843,7 @@ func validateCreateMaterializedViewQuery(
 					return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports count(*)/count(1)")
 				}
 				hasCountStarOrOne = true
-			case ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
+			case ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax, ast.AggFuncAvg:
 				if len(expr.Args) != 1 {
 					return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("aggregate function must have exactly one argument in CREATE MATERIALIZED VIEW")
 				}
@@ -1821,19 +1855,40 @@ func validateCreateMaterializedViewQuery(
 				if err != nil {
 					return nil, err
 				}
+				baseCol := baseColMap[colName]
 				if aggFunc == ast.AggFuncSum {
-					tp := baseColMap[colName].GetType()
+					hasSum = true
+					sumExprCols[colName] = struct{}{}
+					tp := baseCol.GetType()
 					if types.IsTypeTime(tp) || tp == mysql.TypeDuration {
 						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column")
 					}
-					if !mysql.HasNotNullFlag(baseColMap[colName].GetFlag()) {
+					if !mysql.HasNotNullFlag(baseCol.GetFlag()) {
 						nullableSumCols[colName] = struct{}{}
 					}
+				}
+				if aggFunc == ast.AggFuncAvg {
+					baseColType := baseCol.GetType()
+					switch baseColType {
+					case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeNewDecimal:
+					case mysql.TypeFloat, mysql.TypeDouble:
+						// A fixed-scale floating-point SUM is rounded before the next FAST refresh.
+						if baseCol.GetDecimal() != types.UnspecifiedLength {
+							return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)")
+						}
+					default:
+						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+							fmt.Sprintf("CREATE MATERIALIZED VIEW AVG does not support column type %d", baseColType),
+						)
+					}
+					avgExprCols[colName] = struct{}{}
 				}
 				if aggFunc == ast.AggFuncMin || aggFunc == ast.AggFuncMax {
 					hasMinOrMax = true
 				}
 				usedCols[colName] = struct{}{}
+			default:
+				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg %s", expr.F)
 			}
 		default:
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported SELECT expression in CREATE MATERIALIZED VIEW")
@@ -1846,6 +1901,13 @@ func validateCreateMaterializedViewQuery(
 		if _, ok := countExprCols[colName]; !ok {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
 				fmt.Sprintf("CREATE MATERIALIZED VIEW SUM on nullable column %s requires matching COUNT(%s) in SELECT list", colName, colName),
+			)
+		}
+	}
+	for colName := range avgExprCols {
+		if _, ok := sumExprCols[colName]; !ok {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("unsupported aggregate function: CREATE MATERIALIZED VIEW AVG on column %s requires matching SUM(%s) in SELECT list", colName, colName),
 			)
 		}
 	}
@@ -1877,6 +1939,7 @@ func validateCreateMaterializedViewQuery(
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
 		GroupByCols:  groupByCols,
+		HasSum:       hasSum,
 		HasMinOrMax:  hasMinOrMax,
 	}, nil
 }
@@ -1934,6 +1997,29 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 		return "", infoschema.ErrColumnNotExists.GenWithStackByArgs(col.Name.O, baseTableName.Name.O)
 	}
 	return colName, nil
+}
+
+type mviewCurrentTimeChecker struct {
+	hasCurrentTime bool
+}
+
+func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+	if fn, ok := node.(*ast.FuncCallExpr); ok {
+		switch fn.FnName.L {
+		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
+			ast.Curdate, ast.CurrentDate, ast.UTCDate,
+			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
+			ast.TiDBCurrentTso:
+			c.hasCurrentTime = true
+		case ast.UnixTimestamp:
+			c.hasCurrentTime = len(fn.Args) == 0
+		}
+	}
+	return c.hasCurrentTime
+}
+
+func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
+	return !c.hasCurrentTime
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {
@@ -2054,6 +2140,9 @@ func (e *executor) CreateMaterializedViewShadowTable(
 	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
 	refreshTargetName := shadowTableInfo.Name
 	if sourceMView, ok := e.infoCache.GetLatest().TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
+		if err := checkTableModeIsNormal(sourceMView.Meta()); err != nil {
+			return err
+		}
 		refreshTargetName = sourceMView.Meta().Name
 		involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{Database: schemaName.L, Table: sourceMView.Meta().Name.L, Mode: model.SharedInvolving})
 	}
@@ -2185,6 +2274,9 @@ func buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
 			"refresh materialized view complete OUT OF PLACE cutover: old materialized view metadata missing",
 		)
+	}
+	if err := checkTableModeIsNormal(oldMView); err != nil {
+		return nil, err
 	}
 	var inputMLogIDs []int64
 	for _, id := range oldMView.MaterializedView.BaseTableIDs {

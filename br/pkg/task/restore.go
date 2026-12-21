@@ -2069,7 +2069,9 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		}
 	}
 
-	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(mgr.GetStorage().GetCodec(), preAllocRange)
+	store := mgr.GetStorage()
+	codec := store.GetCodec()
+	compactProtectStartKey, compactProtectEndKey := encodeCompactAndCheckKey(codec, preAllocRange)
 	rtCtx := snapclient.RestoreTablesContext{
 		LogProgress:    cfg.LogProgress,
 		SplitSizeBytes: kvConfigs.MergeRegionSize.Value,
@@ -2087,15 +2089,15 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		CompactProtectStartKey: compactProtectStartKey,
 		CompactProtectEndKey:   compactProtectEndKey,
 
-		Glue: g,
+		InvalidateSplitRegions: newSplitRegionInvalidator(mgr.GetStore().GetRegionCache(), codec),
+		Glue:                   g,
 	}
 	if err := client.RestoreTables(ctx, rtCtx); err != nil {
 		return errors.Trace(err)
 	}
 
 	plCtx := snapclient.PipelineContext{
-		// pipeline checksum only when enabled and is not incremental snapshot repair mode cuz incremental doesn't have
-		// enough information in backup meta to validate checksum
+		// Incremental snapshots lack the metadata needed to validate checksums.
 		Checksum:             cfg.Checksum && !client.IsIncremental(),
 		LoadStats:            cfg.LoadStats,
 		LoadStatsPhysical:    loadStatsPhysical,
@@ -2107,7 +2109,7 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 		StatsConcurrency:    cfg.StatsConcurrency,
 		RestoreTS:           restoreTS,
 
-		KvClient:   mgr.GetStorage().GetClient(),
+		KvClient:   store.GetClient(),
 		ExtStorage: s,
 		Glue:       g,
 	}
@@ -2155,6 +2157,57 @@ func runSnapshotRestore(c context.Context, mgr *conn.Mgr, g glue.Glue, cmdName s
 	// Set task summary to success status.
 	summary.SetSuccessStatus(true)
 	return nil
+}
+
+func newSplitRegionInvalidator(cache *tikv.RegionCache, codec tikv.Codec) func(context.Context, [][]byte) {
+	if cache == nil {
+		log.Warn("region cache unavailable for restore split points")
+		return nil
+	}
+	return func(ctx context.Context, splitKeys [][]byte) {
+		if len(splitKeys) == 0 {
+			return
+		}
+		start := time.Now()
+		keyspace := codec.GetKeyspace()
+		var invalid, lookups, invalidationCalls int
+		for _, encodedKey := range splitKeys {
+			if ctx.Err() != nil {
+				break
+			}
+			// Check the keyspace before decoding because the codec may log keys with unexpected prefixes.
+			if len(encodedKey) == 0 || !bytes.HasPrefix(encodedKey, keyspace) {
+				invalid++
+				continue
+			}
+			key, err := codec.DecodeKey(encodedKey)
+			if err != nil || len(key) == 0 {
+				invalid++
+				continue
+			}
+			lookups++
+			loc := cache.TryLocateKey(key)
+			if loc == nil || bytes.Equal(key, loc.StartKey) {
+				continue
+			}
+			// A point strictly inside the cached region indicates that its boundaries may be stale.
+			cache.InvalidateCachedRegion(loc.Region)
+			invalidationCalls++
+		}
+		fields := []zap.Field{
+			zap.Int("input", len(splitKeys)),
+			zap.Int("invalid_keys", invalid),
+			zap.Int("lookups", lookups),
+			zap.Int("invalidation_calls", invalidationCalls),
+			zap.Bool("canceled", ctx.Err() != nil),
+			zap.Duration("elapsed", time.Since(start)),
+		}
+		if invalid > 0 {
+			log.Warn("skipped invalid restore split keys while checking cached regions", fields...)
+		} else {
+			log.Info("checked cached regions at restore split points", fields...)
+		}
+	}
 }
 
 func checkPreallocIDReusable(ctx context.Context, cfg *SnapshotRestoreConfig, hash []byte, checkpointExist bool) (prealloc *checkpoint.PreallocIDs, err error) {
@@ -2916,10 +2969,11 @@ func rewriteKeyRanges(codec tikv.Codec, preAlloced [2]int64) [][2]kv.Key {
 type DDLJobFilterRule func(ddlJob *model.Job) bool
 
 var incrementalRestoreActionBlockList = map[model.ActionType]struct{}{
-	model.ActionSetTiFlashReplica:          {},
-	model.ActionUpdateTiFlashReplicaStatus: {},
-	model.ActionLockTable:                  {},
-	model.ActionUnlockTable:                {},
+	model.ActionSetTiFlashReplica:               {},
+	model.ActionUpdateTiFlashReplicaStatus:      {},
+	model.ActionRecalculateStorageClassInterval: {},
+	model.ActionLockTable:                       {},
+	model.ActionUnlockTable:                     {},
 }
 
 var logIncrementalRestoreCompactibleBlockList = map[model.ActionType]struct{}{
@@ -3116,9 +3170,10 @@ func RunRestoreAbort(c context.Context, g glue.Glue, cmdName string, cfg *Restor
 	}
 	defer mgr.Close()
 
+	isStreamRestore := IsStreamRestore(cmdName)
 	// get upstream cluster ID and startTS from backup storage if not already set
 	if cfg.UpstreamClusterID == 0 {
-		if IsStreamRestore(cmdName) {
+		if isStreamRestore {
 			// For PiTR restore, get cluster ID from log storage
 			_, s, err := GetStorage(ctx, cfg.Config.Storage, &cfg.Config)
 			if err != nil {
@@ -3218,19 +3273,28 @@ func RunRestoreAbort(c context.Context, g glue.Glue, cmdName string, cfg *Restor
 	cfg.RestoreID = deletedRestoreID
 	setOperationContextRestoreID(&cfg.OperationContext, deletedRestoreID)
 
-	// initialize all checkpoint managers for cleanup (deletion is noop if checkpoints not exist)
+	// Initialize the checkpoint managers for the same restore mode as the paused task.
+	defer cfg.CloseCheckpointMetaManager()
 	if len(cfg.CheckpointStorage) > 0 {
 		clusterID := mgr.GetPDClient().GetClusterID(ctx)
 		log.Info("initializing storage checkpoint meta managers for cleanup",
 			zap.Uint64("restoreID", deletedRestoreID),
 			zap.Uint64("clusterID", clusterID))
-		if err := cfg.newStorageCheckpointMetaManagerPITR(ctx, clusterID, deletedRestoreID); err != nil {
+		newManager := cfg.newStorageCheckpointMetaManagerSnapshot
+		if isStreamRestore {
+			newManager = cfg.newStorageCheckpointMetaManagerPITR
+		}
+		if err := newManager(ctx, clusterID, deletedRestoreID); err != nil {
 			log.Warn("failed to initialize storage checkpoint meta managers for cleanup", zap.Error(err))
 		}
 	} else {
 		log.Info("initializing table checkpoint meta managers for cleanup",
 			zap.Uint64("restoreID", deletedRestoreID))
-		if err := cfg.newTableCheckpointMetaManagerPITR(g, mgr.GetDomain(), deletedRestoreID); err != nil {
+		newManager := cfg.newTableCheckpointMetaManagerSnapshot
+		if isStreamRestore {
+			newManager = cfg.newTableCheckpointMetaManagerPITR
+		}
+		if err := newManager(g, mgr.GetDomain(), deletedRestoreID); err != nil {
 			log.Warn("failed to initialize table checkpoint meta managers for cleanup", zap.Error(err))
 		}
 	}

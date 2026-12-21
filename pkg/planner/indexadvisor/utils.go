@@ -286,6 +286,13 @@ func flattenDNF(expr ast.ExprNode) []ast.ExprNode {
 	return cnf
 }
 
+func hasParamMarker(stmt ast.StmtNode) bool {
+	return !ast.Walk(stmt, &nodeVisitor{leave: func(n ast.Node) bool {
+		_, isMarker := n.(ast.ParamMarkerExpr)
+		return !isMarker
+	}})
+}
+
 // RestoreSchemaName restores the schema name of the given Query set.
 func RestoreSchemaName(defaultSchema string, sqls s.Set[Query], ignoreErr bool) (s.Set[Query], error) {
 	s := s.NewSet[Query]()
@@ -299,6 +306,10 @@ func RestoreSchemaName(defaultSchema string, sqls s.Set[Query], ignoreErr bool) 
 				continue
 			}
 			return nil, fmt.Errorf("invalid query: %v, err: %v", sql.Text, err)
+		}
+		// Explicit workloads need concrete values for cost estimation.
+		if !ignoreErr && hasParamMarker(stmt) {
+			return nil, fmt.Errorf("RECOMMEND INDEX does not support parameter markers (?), use literal values instead")
 		}
 		sql.Text = parser2.RestoreWithDefaultDB(stmt, sql.SchemaName, sql.Text)
 		s.Add(sql)

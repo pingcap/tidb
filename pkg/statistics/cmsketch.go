@@ -21,7 +21,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -100,17 +99,6 @@ func newTopNHelper(sample [][]byte, numTop uint32) *topNHelper {
 		}
 	}
 	slices.SortStableFunc(sorted, func(i, j dataCnt) int { return -cmp.Compare(i.cnt, j.cnt) })
-	failpoint.Inject("StabilizeV1AnalyzeTopN", func(val failpoint.Value) {
-		if val.(bool) {
-			// The earlier TopN entry will modify the CMSketch, therefore influence later TopN entry's row count.
-			// So we need to make the order here fully deterministic to make the stats from analyze ver1 stable.
-			// See (*SampleCollector).ExtractTopN(), which calls this function, for details
-			sort.SliceStable(sorted, func(i, j int) bool {
-				return sorted[i].cnt > sorted[j].cnt ||
-					(sorted[i].cnt == sorted[j].cnt && string(sorted[i].data) < string(sorted[j].data))
-			})
-		}
-	})
 
 	var (
 		sumTopN   uint64
@@ -291,38 +279,6 @@ func (c *CMSketch) queryHashValue(_ planctx.PlanContext, h1, h2 uint64) (result 
 	return uint64(res)
 }
 
-// MergeTopNAndUpdateCMSketch merges the src TopN into the dst, and spilled values will be inserted into the CMSketch.
-func MergeTopNAndUpdateCMSketch(dst, src *TopN, c *CMSketch, numTop uint32) []TopNMeta {
-	topNs := []*TopN{src, dst}
-	mergedTopN, popedTopNPair := MergeTopN(topNs, numTop)
-	if mergedTopN == nil {
-		// mergedTopN == nil means the total count of the input TopN are equal to zero
-		return popedTopNPair
-	}
-	dst.TopN = mergedTopN.TopN
-	for _, topNMeta := range popedTopNPair {
-		c.InsertBytesByCount(topNMeta.Encoded, topNMeta.Count)
-	}
-	return popedTopNPair
-}
-
-// MergeCMSketch merges two CM Sketch.
-func (c *CMSketch) MergeCMSketch(rc *CMSketch) error {
-	if c == nil || rc == nil {
-		return nil
-	}
-	if c.depth != rc.depth || c.width != rc.width {
-		return errors.New("Dimensions of Count-Min Sketch should be the same")
-	}
-	c.count += rc.count
-	for i := range c.table {
-		for j := range c.table[i] {
-			c.table[i][j] += rc.table[i][j]
-		}
-	}
-	return nil
-}
-
 // CMSketchToProto converts CMSketch to its protobuf representation.
 func CMSketchToProto(c *CMSketch, topn *TopN) *tipb.CMSketch {
 	protoSketch := &tipb.CMSketch{}
@@ -474,12 +430,6 @@ func (c *CMSketch) Copy() *CMSketch {
 // GetWidthAndDepth returns the width and depth of CM Sketch.
 func (c *CMSketch) GetWidthAndDepth() (width, depth int32) {
 	return c.width, c.depth
-}
-
-// CalcDefaultValForAnalyze calculate the default value for Analyze.
-// The value of it is count / NDV in CMSketch. This means count and NDV are not include topN.
-func (c *CMSketch) CalcDefaultValForAnalyze(ndv uint64) {
-	c.defaultValue = c.count / max(1, ndv)
 }
 
 // TopN stores most-common values, which is used to estimate point queries.
@@ -742,11 +692,11 @@ func NewTopN(n int) *TopN {
 
 // MergeTopN is used to merge more TopN structures to generate a new TopN struct by the given size.
 // The input parameters are multiple TopN structures to be merged and the size of the new TopN that will be generated.
-// The output parameters are the newly generated TopN structure and the remaining numbers.
+// The output parameter is the newly generated TopN structure.
 // Notice: The n can be 0. So n has no default value, we must explicitly specify this value.
-func MergeTopN(topNs []*TopN, n uint32) (*TopN, []TopNMeta) {
+func MergeTopN(topNs []*TopN, n uint32) *TopN {
 	if CheckEmptyTopNs(topNs) {
-		return nil, nil
+		return nil
 	}
 	// Different TopN structures may hold the same value, we have to merge them.
 	counter := make(map[hack.MutableString]uint64)
@@ -760,7 +710,7 @@ func MergeTopN(topNs []*TopN, n uint32) (*TopN, []TopNMeta) {
 	}
 	numTop := len(counter)
 	if numTop == 0 {
-		return nil, nil
+		return nil
 	}
 	sorted := make([]TopNMeta, 0, numTop)
 	for value, cnt := range counter {
@@ -800,12 +750,12 @@ func TopnMetaCompare(i, j TopNMeta) int {
 }
 
 // GetMergedTopNFromSortedSlice returns merged topn
-func GetMergedTopNFromSortedSlice(sorted []TopNMeta, n uint32) (*TopN, []TopNMeta) {
+func GetMergedTopNFromSortedSlice(sorted []TopNMeta, n uint32) *TopN {
 	SortTopnMeta(sorted)
 	n = min(uint32(len(sorted)), n)
 
 	var finalTopN TopN
 	finalTopN.TopN = sorted[:n]
 	finalTopN.Sort()
-	return &finalTopN, sorted[n:]
+	return &finalTopN
 }

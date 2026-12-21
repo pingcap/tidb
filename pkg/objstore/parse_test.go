@@ -285,6 +285,7 @@ func TestFormatBackendURL(t *testing.T) {
 		{name: "s3-compatible", provider: "aws", scheme: "s3"},
 		{name: "unknown-provider", provider: "unknown", scheme: "s3"},
 		{name: "oss", provider: s3like.OSSProvider, scheme: "oss", parsedProvider: s3like.OSSProvider},
+		{name: "tos", provider: s3like.TOSProvider, scheme: "tos", parsedProvider: s3like.TOSProvider},
 		{name: "ks3", provider: s3like.KS3SDKProvider, scheme: "ks3", parsedProvider: s3like.KS3SDKProvider},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -558,6 +559,14 @@ func TestS3NoProfileCredentialsValidation(t *testing.T) {
 }
 
 func TestParseBackend(t *testing.T) {
+	for _, rawURL := range []string{"s3://bucket", "ks3://bucket", "oss://bucket", "tos://bucket", "gcs://bucket", "azure://bucket", "local:///tmp"} {
+		u, err := ParseRawURL(rawURL)
+		require.NoError(t, err)
+		backend, err := ParseBackend(rawURL, nil)
+		require.NoError(t, err)
+		require.Equal(t, backend.GetS3() != nil, IsS3Like(u), rawURL)
+	}
+
 	for _, rawURL := range []string{
 		"s3://FAKE_BACKEND_USER:FAKE_BACKEND_PASS@bucket/path%zz?access-key=FAKE_BACKEND_AK&secret-access-key=FAKE_BACKEND_SK",
 		"s3:///path?access-key=FAKE_BACKEND_AK&secret-access-key=FAKE_BACKEND_SK&unknown-token=FAKE_BACKEND_TOKEN",
@@ -682,6 +691,19 @@ func TestParseBackend(t *testing.T) {
 }
 
 func TestS3DefaultForceStylePath(t *testing.T) {
+	for _, tc := range []struct {
+		uri  string
+		want bool
+	}{
+		{"s3://bucket?provider=volcengine", false},
+		{"s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force-path-style=true", true},
+		{"s3://bucket/prefix?provider=volcengine&endpoint=https://tos-s3-cn-beijing.volces.com&force_path_style=true", true},
+		{"tos://bucket?provider=aws&force-path-style=true&sse-kms-context=%7B%7D", false},
+	} {
+		backend, err := ParseBackend(tc.uri, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, backend.GetS3().ForcePathStyle, tc.uri)
+	}
 	s, err := ParseBackend(`s3://bucket3/prefix/path?endpoint=http://xxx.amazonaws.com`, nil)
 	require.NoError(t, err)
 	require.False(t, s.GetS3().ForcePathStyle)

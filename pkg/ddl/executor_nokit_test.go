@@ -285,6 +285,39 @@ func TestMergeCreateTableJobsOfSameSchema(t *testing.T) {
 }
 
 func TestMergeCreateTableJobs(t *testing.T) {
+	t.Run("captured week formats are preserved", func(t *testing.T) {
+		jobs := make([]*JobWrapper, 0, 4)
+		for i, mode := range []string{"", "0", "3", "3"} {
+			job := &model.Job{
+				Version:    model.GetJobVerInUse(),
+				SchemaName: "db",
+				Type:       model.ActionCreateTable,
+			}
+			if mode != "" {
+				job.SessionVars = map[string]string{"default_week_format": mode}
+			}
+			jobs = append(jobs, NewJobWrapperWithArgs(job, &model.CreateTableArgs{
+				TableInfo: &model.TableInfo{Name: ast.NewCIStr(fmt.Sprintf("t%d", i))},
+			}, false))
+		}
+		merged, err := mergeCreateTableJobs(jobs)
+		require.NoError(t, err)
+		require.Len(t, merged, 3)
+		groups := make(map[string][]string)
+		for _, job := range merged {
+			mode := job.SessionVars["default_week_format"]
+			if job.Type == model.ActionCreateTables {
+				for _, arg := range job.JobArgs.(*model.BatchCreateTableArgs).Tables {
+					groups[mode] = append(groups[mode], arg.TableInfo.Name.L)
+				}
+			} else {
+				groups[mode] = append(groups[mode], job.JobArgs.(*model.CreateTableArgs).TableInfo.Name.L)
+			}
+		}
+		require.Equal(t, []string{"t0"}, groups[""])
+		require.Equal(t, []string{"t1"}, groups["0"])
+		require.ElementsMatch(t, []string{"t2", "t3"}, groups["3"])
+	})
 	t.Run("replica writer bypass is not shared across jobs", func(t *testing.T) {
 		jobs := make([]*JobWrapper, 0, 3)
 		for i, check := range []bool{false, true, true} {

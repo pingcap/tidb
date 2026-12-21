@@ -15,11 +15,16 @@
 package ddl
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/ddl/logutil"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -90,6 +95,7 @@ func convertAddIdxJob2RollbackJob(
 		return ver, errors.Trace(err1)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	// TODO(tangenta): get duplicate column and match index.
 	err = completeErr(err, allIndexInfos[0])
 	return ver, errors.Trace(err)
@@ -359,17 +365,36 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 		return ver, nil
 	}
 	pi := tblInfo.Partition
+	args, argsErr := model.GetTruncateTableArgs(job)
+	if tblInfo.Affinity != nil && tblInfo.Affinity.Level == ast.TableAffinityLevelPartition {
+		// PD may have created groups before the replacement IDs reached table metadata.
+		deleteErr := argsErr
+		if deleteErr == nil && args != nil && len(args.NewPartitionIDs) != 0 {
+			deleteErr = deleteTableAffinityGroupsWithTimeout(jobCtx, tblInfo, partitionDefinitionsFromIDs(args.NewPartitionIDs))
+		}
+		if deleteErr != nil {
+			logutil.DDLLogger().Warn("failed to delete replacement partition affinity groups during rollback", zap.Error(deleteErr), zap.Int64("tableID", tblInfo.ID))
+		}
+	}
 	if len(pi.NewPartitionIDs) != 0 || pi.DDLAction != model.ActionNone || pi.DDLState != model.StateNone {
 		// Rollback the changes, note that no new partitions has been used yet!
 		// so only metadata rollback and we can cancel the DDL
 		tblInfo.Partition.NewPartitionIDs = nil
 		tblInfo.Partition.DDLAction = model.ActionNone
 		tblInfo.Partition.DDLState = model.StateNone
+		// Transitioning into JobStateRollingback makes runOneJobStep re-encode job
+		// arguments, so refill the decoded args first to keep V1/V2 partition IDs intact.
+		if argsErr == nil && args != nil {
+			jobCtx.jobArgs = args
+			job.FillArgs(args)
+		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
-		return ver, nil
+		job.State = model.JobStateRollingback
+		keepRollbackTransition(jobCtx, ver)
+		return ver, errors.Trace(otherwiseErr)
 	}
 	// No change yet, just cancel the job.
 	job.State = model.JobStateCancelled
@@ -392,6 +417,7 @@ func convertAddTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job,
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -513,6 +539,7 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -609,71 +636,153 @@ func rollingbackTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64, er
 	return cancelOnlyNotHandledJob(job, model.StateNone)
 }
 
-func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+// deleteAffinityGroupsOfCancelledJob deletes the affinity groups that a
+// cancelled job may have created in PD. Rolling back the DDL transaction does
+// not undo PD changes, so groups created by an earlier attempt, or by the
+// current attempt before PD returned an error, remain after the cancellation.
+// It reads the metadata through the transaction that persists the cancellation
+// and only deletes groups that this metadata does not use. It is best effort.
+func deleteAffinityGroupsOfCancelledJob(jobCtx *jobContext, job *model.Job) {
+	var err error
 	switch job.Type {
-	case model.ActionAddColumn:
-		ver, err = rollingbackAddColumn(jobCtx, job)
-	case model.ActionAddIndex:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddPrimaryKey:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddColumnarIndex:
-		ver, err = rollingbackAddColumanrIndex(w, jobCtx, job)
-	case model.ActionCreateMaterializedView:
-		ver, err = rollingbackCreateMaterializedView(jobCtx, job)
-	case model.ActionAddTablePartition:
-		ver, err = rollingbackAddTablePartition(jobCtx, job)
-	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
-		model.ActionAlterTablePartitioning:
-		ver, err = onRollbackReorganizePartition(jobCtx, job)
-	case model.ActionDropColumn:
-		ver, err = rollingbackDropColumn(jobCtx, job)
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		ver, err = rollingbackDropIndex(w.sess.Session(), jobCtx, job)
-	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence,
-		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow:
-		err = rollingbackDropTableOrView(jobCtx, job)
-	case model.ActionDropTablePartition:
-		ver, err = rollingbackDropTablePartition(jobCtx, job)
-	case model.ActionExchangeTablePartition:
-		ver, err = rollingbackExchangeTablePartition(jobCtx, job)
-	case model.ActionDropSchema:
-		err = rollingbackDropSchema(jobCtx, job)
-	case model.ActionRenameIndex:
-		ver, err = rollingbackRenameIndex(jobCtx, job)
+	case model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
+		var args *model.CreateTableArgs
+		if args, err = model.GetCreateTableArgs(job); err == nil {
+			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, []*model.TableInfo{args.TableInfo})
+		}
+	case model.ActionCreateTables:
+		var args *model.BatchCreateTableArgs
+		if args, err = model.GetBatchCreateTableArgs(job); err == nil {
+			tables := make([]*model.TableInfo, 0, len(args.Tables))
+			for _, tblArgs := range args.Tables {
+				tables = append(tables, tblArgs.TableInfo)
+			}
+			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, tables)
+		}
+	case model.ActionAlterTableAffinity:
+		err = deleteAlterTableAffinityNewGroups(jobCtx, job)
 	case model.ActionTruncateTable:
-		ver, err = rollingbackTruncateTable(jobCtx, job)
-	case model.ActionModifyColumn:
-		ver, err = rollingbackModifyColumn(jobCtx, job)
-	case model.ActionDropForeignKey:
-		ver, err = cancelOnlyNotHandledJob(job, model.StatePublic)
+		err = deleteTruncateTableReplacementAffinityGroups(jobCtx, job)
 	case model.ActionTruncateTablePartition:
-		ver, err = rollingbackTruncateTablePartition(jobCtx, job)
-	case model.ActionCreateMaterializedViewShadow:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionRebaseAutoID, model.ActionShardRowID, model.ActionAddForeignKey,
-		model.ActionRenameTable, model.ActionRenameTables,
-		model.ActionModifyTableCharsetAndCollate,
-		model.ActionMViewRefreshOutOfPlaceCutover,
-		model.ActionModifySchemaCharsetAndCollate, model.ActionRepairTable,
-		model.ActionModifyTableAutoIDCache, model.ActionAlterIndexVisibility,
-		model.ActionModifySchemaDefaultPlacement, model.ActionRecoverSchema:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionMultiSchemaChange:
-		err = rollingBackMultiSchemaChange(job)
-	case model.ActionAddCheckConstraint:
-		ver, err = rollingBackAddConstraint(jobCtx, job)
-	case model.ActionDropCheckConstraint:
-		ver, err = rollingBackDropConstraint(jobCtx, job)
-	case model.ActionAlterCheckConstraint:
-		ver, err = rollingBackAlterConstraint(jobCtx, job)
-	case model.ActionModifySchemaReadOnly:
-		ver, err = rollbackModifySchemaReadOnly(jobCtx, job)
+		err = deleteTruncatePartitionReplacementAffinityGroups(jobCtx, job)
 	default:
-		job.State = model.JobStateCancelled
-		err = dbterror.ErrCancelledDDLJob
+		return
 	}
+	if err != nil {
+		logutil.DDLLogger().Warn("failed to delete affinity groups of the cancelled job",
+			zap.Int64("jobID", job.ID), zap.Stringer("type", job.Type), zap.Error(err))
+	}
+}
+
+// getTableOfCancelledJob returns the job's table as the cancellation persists
+// it, or nil if the table does not exist.
+func getTableOfCancelledJob(jobCtx *jobContext, job *model.Job) (*model.TableInfo, error) {
+	tblInfo, err := jobCtx.metaMut.GetTable(job.SchemaID, job.TableID)
+	if meta.ErrDBNotExists.Equal(err) {
+		return nil, nil
+	}
+	return tblInfo, errors.Trace(err)
+}
+
+// deleteAffinityGroupsOfTablesNotCreated deletes the groups of the tables that
+// a cancelled CREATE TABLE job leaves out of the metadata.
+func deleteAffinityGroupsOfTablesNotCreated(jobCtx *jobContext, job *model.Job, tables []*model.TableInfo) error {
+	codec := jobCtx.store.GetCodec()
+	ids := make([]string, 0, len(tables))
+	for _, tblInfo := range tables {
+		if tblInfo == nil || tblInfo.Affinity == nil {
+			continue
+		}
+		// CREATE TABLE with foreign keys persists the table before its last step,
+		// so a cancelled job can keep the table and its groups.
+		exists, err := jobCtx.metaMut.CheckTableExists(job.SchemaID, tblInfo.ID)
+		if err != nil && !meta.ErrDBNotExists.Equal(err) {
+			return errors.Trace(err)
+		}
+		if exists {
+			continue
+		}
+		groups, err := buildAffinityGroupDefinitions(codec, tblInfo, nil)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		ids = append(ids, collectAffinityGroupIDs(groups)...)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(jobCtx.ctx, affinityCleanupTimeout)
+	defer cancel()
+	logutil.DDLLogger().Info("deleting affinity groups of tables the cancelled job did not create",
+		zap.Int64("jobID", job.ID), zap.Strings("groupIDs", ids))
+	return affinity.DeleteGroupsWithRetry(ctx, ids)
+}
+
+// deleteAlterTableAffinityNewGroups deletes the groups of the new level of a
+// cancelled ALTER TABLE ... AFFINITY job. Groups of an unchanged level are the
+// table's current groups and stay.
+func deleteAlterTableAffinityNewGroups(jobCtx *jobContext, job *model.Job) error {
+	args, err := model.GetAlterTableAffinityArgs(job)
+	if err != nil || args.Affinity == nil {
+		return errors.Trace(err)
+	}
+	tblInfo, err := getTableOfCancelledJob(jobCtx, job)
+	if err != nil || tblInfo == nil {
+		return errors.Trace(err)
+	}
+	if tblInfo.Affinity != nil && tblInfo.Affinity.Level == args.Affinity.Level {
+		return nil
+	}
+	newTblInfo := &model.TableInfo{ID: tblInfo.ID, Name: tblInfo.Name, Affinity: args.Affinity, Partition: tblInfo.Partition}
+	return deleteTableAffinityGroupsWithTimeout(jobCtx, newTblInfo, nil)
+}
+
+// deleteTruncateTableReplacementAffinityGroups deletes the groups of the
+// replacement table of a cancelled TRUNCATE TABLE job. Only the job arguments
+// retain the replacement IDs.
+func deleteTruncateTableReplacementAffinityGroups(jobCtx *jobContext, job *model.Job) error {
+	// The original table is still in the metadata, so the replacement IDs are unused.
+	tblInfo, err := getTableOfCancelledJob(jobCtx, job)
+	if err != nil || tblInfo == nil || tblInfo.Affinity == nil {
+		return errors.Trace(err)
+	}
+	args, err := model.GetTruncateTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	replacement := &model.TableInfo{ID: args.NewTableID, Name: tblInfo.Name, Affinity: tblInfo.Affinity}
+	return deleteTableAffinityGroupsWithTimeout(jobCtx, replacement, partitionDefinitionsFromIDs(args.NewPartitionIDs))
+}
+
+func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *model.Job) error {
+	tblInfo, err := getTableOfCancelledJob(jobCtx, job)
+	if err != nil || tblInfo == nil || tblInfo.Affinity == nil || tblInfo.Affinity.Level != ast.TableAffinityLevelPartition {
+		return errors.Trace(err)
+	}
+	args, err := model.GetTruncateTableArgs(job)
+	if err != nil || len(args.NewPartitionIDs) == 0 {
+		return errors.Trace(err)
+	}
+
+	// A previous step may already have committed some replacement partitions.
+	committedIDs := make(map[int64]struct{}, len(tblInfo.Partition.Definitions))
+	for _, def := range tblInfo.Partition.Definitions {
+		committedIDs[def.ID] = struct{}{}
+	}
+	var unused []model.PartitionDefinition
+	for _, id := range args.NewPartitionIDs {
+		if _, committed := committedIDs[id]; !committed {
+			unused = append(unused, model.PartitionDefinition{ID: id})
+		}
+	}
+	if len(unused) == 0 {
+		return nil
+	}
+	return deleteTableAffinityGroupsWithTimeout(jobCtx, tblInfo, unused)
+}
+
+func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
+	ver, err = runCancelStep(w, jobCtx, job)
 
 	logger := jobCtx.logger
 	if err != nil {
@@ -698,7 +807,9 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			if job.ErrorCount > errorCount {
+			// Once the read-only flag was published, recovery must finish before
+			// the job can enter a terminal state, even after repeated failures.
+			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -778,6 +889,10 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
+func needsSchemaReadOnlyRollback(job *model.Job) bool {
+	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
+}
+
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	// The execution path records progress before writing database metadata.
 	// A cancelled queued job must not undo a preceding job's successful change.
@@ -791,7 +906,6 @@ func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64
 	}
 	args, err := model.GetModifySchemaArgs(job)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	dbInfo.ReadOnly = !args.ReadOnly
