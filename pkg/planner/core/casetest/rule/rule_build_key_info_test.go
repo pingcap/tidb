@@ -77,6 +77,9 @@ func TestUniqueKeyWithoutConstantColumns(t *testing.T) {
 		require.Equal(t, c.agg, hasAgg(c.sql), c.sql)
 		tk.MustQuery(c.sql).Sort().Check(testkit.Rows(c.result...))
 	}
+	// TABLESAMPLE keeps the conditions in a Selection above the sample, so the
+	// sampled table itself has no reduced key.
+	require.True(t, hasAgg("select distinct c from t tablesample regions() where a = 1 and b = 'x'"))
 	// A unique index with a prefix column allows values that are equal under
 	// the collation but differ in the indexed prefix: 'ß' and 'ss' here. Its
 	// key is not reduced, whichever column the condition fixes.

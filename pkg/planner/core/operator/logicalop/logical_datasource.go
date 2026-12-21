@@ -376,8 +376,10 @@ func (ds *DataSource) BuildKeyInfo(selfSchema *expression.Schema, _ []*expressio
 		}
 	}
 	// The conditions pushed down to this DataSource apply to every row it
-	// returns, so the keys they reduce hold for its schema.
-	ds.AppendKeysWithoutConstCols(selfSchema, ds.AllConds)
+	// returns, so the keys they reduce hold for its schema. AllConds does not
+	// qualify: under TABLESAMPLE, for example, it holds conditions that stay in
+	// a Selection above the sample.
+	ds.AppendKeysWithoutConstCols(selfSchema, ds.PushedDownConds)
 }
 
 // AppendKeysWithoutConstCols adds to schema the unique keys of the table

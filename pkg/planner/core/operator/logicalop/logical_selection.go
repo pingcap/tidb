@@ -159,7 +159,14 @@ func (p *LogicalSelection) BuildKeyInfo(selfSchema *expression.Schema, childSche
 		}
 	}
 	p.SetMaxOneRow(ruleutil.CheckMaxOneRowCond(eqCols, childSchema[0]))
-	if ds, ok := p.Children()[0].(*DataSource); ok && !p.MaxOneRow() {
+	if p.MaxOneRow() || len(p.Children()) == 0 {
+		// A Selection inside a memo group expression has no child plan to look at.
+		return
+	}
+	// A sampled DataSource never takes the conditions: they stay in this Selection,
+	// and the schema the two share would claim keys that the sample's own output
+	// does not have.
+	if ds, ok := p.Children()[0].(*DataSource); ok && ds.SampleInfo == nil {
 		// Before predicate push down the conditions on a table are still in
 		// this Selection. It shares the schema of the DataSource, which has no
 		// other parent, so nothing reads these keys without the conditions.
