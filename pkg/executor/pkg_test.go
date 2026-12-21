@@ -391,7 +391,7 @@ func TestIndexReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, ranges, 1)
 		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
-		groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs, scan.NullsHighColIdxs)
 		require.NoError(t, err)
 		require.Same(t, ranges[0], groupedRanges[0][0])
 		return &IndexReaderExecutor{
@@ -437,7 +437,7 @@ func TestIndexLookUpCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, ranges, 1)
 				require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
-				groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+				groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs, scan.NullsHighColIdxs)
 				require.NoError(t, err)
 				return &IndexLookUpExecutor{
 					BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
@@ -516,7 +516,7 @@ func TestTableReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 		require.Len(t, ranges, 1)
 		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
 		require.Same(t, ranges[0], scan.Ranges[0])
-		groupedRanges, err := plannercore.GroupRangesByCols(ranges, []int{0})
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, []int{0}, nil)
 		require.NoError(t, err)
 		return &TableReaderExecutor{
 			BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),

@@ -63,7 +63,8 @@ type Analyzer struct {
 }
 
 // NewAnalyzer creates an Analyzer that analyzes the outdated tables in the sessions
-// of pool. It finds them from the stats in statsCache and tableStats.
+// of pool. It finds them from the stats in statsCache and tableStats. A non-nil dispatcher
+// runs the statements when exec.EnableDistTaskAutoAnalyze is true.
 func NewAnalyzer(
 	ctx context.Context,
 	pool statsutil.SessionPool,
@@ -73,8 +74,9 @@ func NewAnalyzer(
 	tableStats statstypes.NonPseudoPhysicalTableStatsGetter,
 	sysProcTracker sysproctrack.Tracker,
 	ddlNotifier *notifier.DDLNotifier,
+	dispatcher exec.Dispatcher,
 ) *Analyzer {
-	runner := exec.NewRunner(procIDs, sysProcTracker)
+	runner := exec.NewRunner(procIDs, sysProcTracker, dispatcher)
 	r := refresher.NewRefresher(ctx, pool, tables, statsCache, tableStats, runner, ddlNotifier)
 	return &Analyzer{
 		analyzeJobRecorder: newAnalyzeJobRecorder(pool),

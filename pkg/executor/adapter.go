@@ -756,7 +756,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		}
 		sVal, err2 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, vardef.TiDBSysProcScanConcurrency)
 		terror.Log(err2)
-		if err2 == nil {
+		// A DDL waits for its ANALYZE, so the background scan concurrency does not
+		// apply to it. The DDL worker sets the scan concurrency of this session.
+		if err2 == nil && !sctx.GetSessionVars().EnableDDLAnalyzeExecOpt {
 			concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
 			terror.Log(err3)
 			if err3 == nil {
@@ -1810,9 +1812,10 @@ func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults boo
 				// Only record the read keys in write statement which affect row more than 0.
 				a.Ctx.GetTxnWriteThroughputSLI().AddReadKeys(processedKeys)
 			}
-			sessVars.KeysExamined += uint64(processedKeys)
 		}
 	}
+	// Count the same keys as the tidb_max_keys_read budget.
+	sessVars.KeysExamined += sessVars.StmtCtx.KeysRead.Load()
 	succ := err == nil
 	if a.Plan != nil {
 		// If this statement has a Plan, the StmtCtx.plan should have been set when it comes here,

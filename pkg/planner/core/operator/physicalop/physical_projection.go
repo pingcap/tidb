@@ -72,6 +72,9 @@ func ExhaustPhysicalPlans4LogicalProjection(super base.LogicalPlan, prop *proper
 		newProps = append(newProps, mppProp)
 	}
 	// lift the recursive check of canPushToCop(tikv)
+	if newProp.TaskTp != property.CopSingleReadTaskType {
+		sessionVars.RecordRelevantOptVar(vardef.TiDBOptProjectionPushDown)
+	}
 	if newProp.TaskTp != property.CopSingleReadTaskType && sessionVars.AllowProjectionPushDown &&
 		expression.CanExprsPushDown(pushDownCtx, p.Exprs, kv.TiKV) && !expression.ContainVirtualColumn(p.Exprs) &&
 		expression.ProjectionBenefitsFromPushedDown(p.Exprs, childSchema.Len()) {
@@ -197,6 +200,28 @@ func (p *PhysicalProjection) ToPB(ctx *base.BuildPBContext, storeType kv.StoreTy
 // Attach2Task implements PhysicalPlan interface.
 func (p *PhysicalProjection) Attach2Task(tasks ...base.Task) base.Task {
 	return utilfuncp.Attach2Task4PhysicalProjection(p, tasks...)
+}
+
+// Attach2MPPTask preserves a hash distribution only if every key survives unchanged.
+func (p *PhysicalProjection) Attach2MPPTask(t *MppTask) base.Task {
+	p.SetChildren(t.Plan())
+	t.SetPlan(p)
+	if t.partTp == property.HashType {
+		for _, key := range t.HashCols {
+			if key.IsProjectedUnchanged(p.Schema(), p.Exprs) {
+				continue
+			}
+			// The child may have satisfied its requirement with an equivalent key
+			// that is now gone. Enforce the requirement above the projection.
+			if len(p.childrenReqProps) > 0 && p.childrenReqProps[0] != nil &&
+				p.childrenReqProps[0].MPPPartitionTp == property.HashType {
+				return base.InvalidTask
+			}
+			t.partTp, t.HashCols = property.AnyType, nil
+			break
+		}
+	}
+	return t
 }
 
 // RequiresSkipScan reports whether the projection was planned over a Skip Scan subtree.
