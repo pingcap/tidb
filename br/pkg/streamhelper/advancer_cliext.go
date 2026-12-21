@@ -424,10 +424,11 @@ func (t MetaDataClient) waitCheckpointEvent(
 		watchCh     clientv3.WatchChan
 	)
 	for attempt, timeout := range metadataWatchCreateTimeouts {
-		watchCtx, cancelWatch = context.WithCancel(clientv3.WithRequireLeader(ctx))
+		attemptCtx, cancelAttempt := context.WithCancel(clientv3.WithRequireLeader(ctx))
 		// etcd Watch may block before returning the watch channel when creating the watch stream.
 		watcher = t.getWatcher()
 		var watchCreateState atomic.Int32
+		resetDone := make(chan struct{})
 		watchCreateTimer := time.AfterFunc(timeout, func() {
 			if !watchCreateState.CompareAndSwap(metadataWatchCreating, metadataWatchCreateTimedOut) {
 				return
@@ -441,10 +442,11 @@ func (t MetaDataClient) waitCheckpointEvent(
 				zap.Int("max-attempts", len(metadataWatchCreateTimeouts)),
 				zap.Bool("retry", attempt+1 < len(metadataWatchCreateTimeouts)),
 				zap.Duration("timeout", timeout))
-			cancelWatch()
+			cancelAttempt()
 			t.resetWatcher()
+			close(resetDone)
 		})
-		watchCh = watcher.Watch(watchCtx, key, clientv3.WithRev(rev), clientv3.WithProgressNotify())
+		watchCh = watcher.Watch(attemptCtx, key, clientv3.WithRev(rev), clientv3.WithProgressNotify())
 		if watchCreateState.CompareAndSwap(metadataWatchCreating, metadataWatchCreated) {
 			watchCreateTimer.Stop()
 		}
@@ -456,7 +458,8 @@ func (t MetaDataClient) waitCheckpointEvent(
 				zap.Int64("revision", rev),
 				zap.Int("attempt", attempt+1),
 				zap.Int("max-attempts", len(metadataWatchCreateTimeouts)))
-			cancelWatch()
+			// The timeout CAS can win before the callback finishes resetting the shared watcher.
+			<-resetDone
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -465,6 +468,7 @@ func (t MetaDataClient) waitCheckpointEvent(
 			}
 			return berrors.ErrPiTRCheckpointWatchRestart.GenWithStackByArgs()
 		}
+		watchCtx, cancelWatch = attemptCtx, cancelAttempt
 		break
 	}
 	if watchCh == nil {

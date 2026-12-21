@@ -716,6 +716,56 @@ func TestTaskListenerCancelsFailedAttempts(t *testing.T) {
 	require.ErrorIs(t, env.attempts[2].Err(), context.Canceled)
 }
 
+type blockingCheckpointWatcher struct {
+	clientv3.Watcher
+	attempts chan context.Context
+	ready    chan struct{}
+	closing  chan struct{}
+	release  chan struct{}
+}
+
+func (w *blockingCheckpointWatcher) Watch(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+	w.attempts <- ctx
+	<-w.ready
+	return make(chan clientv3.WatchResponse)
+}
+
+func (w *blockingCheckpointWatcher) Close() error {
+	close(w.closing)
+	<-w.release
+	return nil
+}
+
+func TestCheckpointWatchRetryWaitsForReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w := &blockingCheckpointWatcher{
+			attempts: make(chan context.Context, 1),
+			ready:    make(chan struct{}),
+			closing:  make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		meta := NewMetaDataClient(&clientv3.Client{Watcher: w})
+		done := make(chan error, 1)
+		go func() { done <- meta.waitCheckpointEvent(ctx, "checkpoint", 100, 1) }()
+		first := <-w.attempts
+		<-w.closing
+		// Substitute a mock for the newly installed etcd watcher while Close is blocked.
+		meta.Client.Watcher = &blockingCheckpointWatcher{attempts: w.attempts, ready: w.ready}
+		close(w.ready)
+		synctest.Wait()
+		earlyRetry := len(w.attempts) != 0
+		close(w.release)
+		second := <-w.attempts
+		require.False(t, earlyRetry, "retried before the previous watcher finished closing")
+		require.ErrorIs(t, first.Err(), context.Canceled)
+		require.NoError(t, second.Err())
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+}
+
 type taskEventWatcher struct {
 	clientv3.Watcher
 	responses chan clientv3.WatchResponse
