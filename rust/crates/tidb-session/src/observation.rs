@@ -303,7 +303,14 @@ impl Session {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        let manager = match self.statement_handles.runaway_manager.get() {
+            Some(manager) => Arc::clone(manager),
+            None => {
+                let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+                let _ = self.statement_handles.runaway_manager.set(Arc::clone(&manager));
+                manager
+            }
+        };
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
             original_sql: Arc::clone(original_sql),

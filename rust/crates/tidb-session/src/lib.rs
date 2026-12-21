@@ -4458,6 +4458,10 @@ pub(crate) struct StatementHandles {
     /// same catalog image reuses (Go reads the session's infoschema in
     /// place).
     pub(crate) sequence_snapshot_cache: std::cell::RefCell<Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>>>,
+    /// The domain's runaway manager, which the domain starts once and never
+    /// replaces: each statement's runaway deriver takes it from here, not by
+    /// upgrading the domain (a count every session writes).
+    pub(crate) runaway_manager: std::cell::OnceCell<std::sync::Arc<tidb_resourcegroup_runaway::Manager>>,
     /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
     /// sent to the DDL owner ask for the owner (`getDDLOwner`).
     ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
@@ -4532,6 +4536,7 @@ impl Default for StatementHandles {
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
+            runaway_manager: std::cell::OnceCell::new(),
             ddl_owner_manager: None,
             ddl_owner_info: Self::owner_info(None),
             stmt_related_table_ids,
