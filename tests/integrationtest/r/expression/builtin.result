@@ -3576,6 +3576,7 @@ select mask_date(cast('2012-01-02' as date), 'Y-13-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
 select mask_date('2012-01-02', '2020-01-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
+set tidb_enable_vectorized_expression = 0;
 SELECT INET_ATON('');
 INET_ATON('')
 NULL
@@ -3589,3 +3590,12 @@ SELECT INET_ATON('') OR c0 FROM (SELECT 'Y' AS c0 UNION ALL SELECT 'N') t;
 INET_ATON('') OR c0
 NULL
 NULL
+SELECT INET_ATON(c0) FROM (SELECT '' AS c0 UNION ALL SELECT '') t;
+INET_ATON(c0)
+NULL
+NULL
+SELECT INET_ATON(c0) OR c1 FROM (SELECT '' AS c0, 'Y' AS c1 UNION ALL SELECT '', 'N') t;
+INET_ATON(c0) OR c1
+NULL
+NULL
+set tidb_enable_vectorized_expression = default;
