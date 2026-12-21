@@ -283,9 +283,20 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
-		if _, err = analyzeModifyColumn(tblInfo, oldCol, args.Column); err != nil {
-			job.State = model.JobStateCancelled
+		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
+		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {
+			err = dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+				"the saved plan cannot safely reuse existing rows, please retry the DDL")
+		}
+		if err != nil {
+			if noReorg && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
 			return ver, errors.Trace(err)
 		}
 	}
@@ -302,8 +313,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible &&
-		(args.ModifyColumnType == model.ModifyTypeNoReorg || args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck) {
+	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible && noReorg {
 		// Reject unsupported descendant changes before this sub-job's last reversible
 		// point. Applying the change rechecks dependencies, which can grow outside
 		// the submitted involving set between job steps.
@@ -1023,21 +1033,35 @@ func (w *worker) doModifyColumnWithCheck(
 
 // preserveOriginDefaultValue retains oldCol's origin default value when
 // MODIFY COLUMN reuses existing row storage without rewriting rows.
-func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) {
+func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) error {
 	newCol.OriginDefaultValue = oldCol.OriginDefaultValue
 	newCol.OriginDefaultValueBit = oldCol.OriginDefaultValueBit
 	newCol.Version = oldCol.Version
 	if newCol.GetOriginDefaultValue() == nil || oldCol.FieldType.Equals(&newCol.FieldType) {
-		return
+		return nil
 	}
-	// If the old origin default does not fit the narrowed target type (possible
-	// only when no row depends on it, otherwise data validation would have failed),
-	// clear it so coprocessor scans do not emit truncation warnings when encoding defaults.
 	ctx := exprctx.CtxWithHandleTruncateErrLevel(newReorgExprCtx(), errctx.LevelError)
-	if _, err := table.GetColOriginDefaultValue(ctx, newCol); err != nil {
-		newCol.OriginDefaultValue = nil
-		newCol.OriginDefaultValueBit = nil
+	if isStringStorageType(oldCol.GetType()) && isStringStorageType(newCol.GetType()) {
+		// Older versions could leave an oversized origin default after narrowing.
+		// Decode it as SELECT would, then enforce the target length strictly.
+		readCtx := exprctx.CtxWithHandleTruncateErrLevel(ctx, errctx.LevelWarn)
+		value, err := table.GetColOriginDefaultValue(readCtx, oldCol)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		converted, err := table.CastColumnValue(ctx, value, newCol, false, false)
+		if err == nil {
+			newCol.OriginDefaultValue = converted.GetString()
+			return nil
+		}
+	} else if _, err := table.GetColOriginDefaultValue(ctx, newCol); err == nil {
+		return nil
 	}
+	// A narrowed type can exclude an unused origin default. Data validation
+	// already checked every row that still depends on it.
+	newCol.OriginDefaultValue = nil
+	newCol.OriginDefaultValueBit = nil
+	return nil
 }
 
 func adjustTableInfoAfterModifyColumn(
@@ -1045,7 +1069,9 @@ func adjustTableInfoAfterModifyColumn(
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
-	preserveOriginDefaultValue(newCol, oldCol)
+	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+		return err
+	}
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
 		// For cases like `modify column b after b`, it should report this error.
 		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
@@ -1189,7 +1215,7 @@ func buildCheckSQLFromModifyColumn(
 				lengthFunc = "LENGTH"
 			}
 			conditions = append(conditions, fmt.Sprintf("%s(%s) > %d", lengthFunc, checkColName, changingCol.GetFlen()))
-			if oldTp == mysql.TypeVarchar && changingTp == mysql.TypeString {
+			if needsTrailingSpaceCheck(oldCol, changingCol) {
 				conditions = append(conditions, fmt.Sprintf("%s LIKE '%% '", checkColName))
 			}
 		}
@@ -1624,7 +1650,9 @@ func (w *worker) doModifyColumnIndexReorg(
 			oldName := oldCol.Name
 			oldID := oldCol.ID
 			newCol := args.Column.Clone()
-			preserveOriginDefaultValue(newCol, oldCol)
+			if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+				return ver, err
+			}
 			tblInfo.Columns[oldCol.Offset] = newCol
 			tblInfo.Columns[oldCol.Offset].ChangingFieldType = &oldTp
 			tblInfo.Columns[oldCol.Offset].Offset = oldCol.Offset
