@@ -2456,7 +2456,7 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 					&model.IndexArg{
 						IndexID:  indexID,
 						IfExist:  dropArgs.IndexArgs[i].IfExist,
-						IsGlobal: dropArgs.IndexArgs[i].IsGlobal,
+						IsGlobal: allIndexInfos[i].Global,
 					})
 			}
 			job.FillFinishedArgs(addIndexArgs)

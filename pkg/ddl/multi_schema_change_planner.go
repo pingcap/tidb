@@ -71,6 +71,8 @@ const (
 	// DROP INDEX ix must release the name before ADD INDEX ix(a) claims it.
 	// checkCapabilities currently rejects this combination.
 	mscEdgeReleaseBeforeClaim
+	// DROP FOREIGN KEY fk must precede DROP INDEX ip so owner FK checks pass.
+	mscEdgeDropForeignKeyBeforeIndex
 )
 
 // An mscEdge orders sub-jobs from -> to. The owner advances them to their last
@@ -365,7 +367,11 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[mscObjKey]*mscNode)
 	claims := make(map[mscNameSlot]*mscNode)
 	releases := make(map[mscNameSlot]*mscNode)
+	var dropForeignKeys []int
 	for _, n := range p.nodes {
+		if n.spec.Tp == ast.AlterTableDropForeignKey {
+			dropForeignKeys = append(dropForeignKeys, n.id)
+		}
 		for _, key := range n.writes {
 			if writers[key] != nil {
 				return mscConflict(mscNameSlot{key.kind, p.objects[key].origName.L})
@@ -383,6 +389,12 @@ func (p *multiSchemaPlanner) buildGraph() error {
 		}
 	}
 	for _, n := range p.nodes {
+		// Phase 2 checks for remaining foreign keys when it starts dropping an index.
+		if n.spec.Tp == ast.AlterTableDropIndex || n.spec.Tp == ast.AlterTableDropPrimaryKey {
+			for _, id := range dropForeignKeys {
+				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeDropForeignKeyBeforeIndex})
+			}
+		}
 		for _, key := range n.reads {
 			w := writers[key]
 			if w == nil {
@@ -549,6 +561,8 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, edge := range p.edges {
 		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
 		switch edge.kind {
+		case mscEdgeDropForeignKeyBeforeIndex:
+			continue
 		case mscEdgeReleaseBeforeClaim:
 			slot := p.nodes[edge.to].nameClaims[0]
 			if slot.kind == mscObjIndex {

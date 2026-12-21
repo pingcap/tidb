@@ -2136,6 +2136,33 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table parent(id int primary key)")
+	const createChild = "create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))"
+	for _, tc := range []struct {
+		clauses string
+		indexes []string
+	}{
+		{"drop index ip, drop foreign key fk", nil},
+		{"drop index ip, drop foreign key fk, add index ix(v)", []string{"ix"}},
+		{"drop index ip, add index j(pid)", []string{"j"}},
+		{"add index j(pid), drop index ip", []string{"j"}},
+		{"drop index ip, add index j(pid), add index k(v)", []string{"j", "k"}},
+		{"add index j(pid), drop index ip, add index k(v)", []string{"j", "k"}},
+	} {
+		t.Run(tc.clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec(createChild)
+			defer tk.MustExec("drop table child")
+			tk.MustExec("alter table child " + tc.clauses)
+			tk.MustQuery("show index from child").CheckAt([]int{2}, testkit.Rows(tc.indexes...))
+			if strings.Contains(tc.clauses, "drop foreign key") {
+				tk.MustExec("insert into child values(1,10)")
+			} else {
+				tk.MustGetErrCode("insert into child values(1,10)", errno.ErrNoReferencedRow2)
+			}
+		})
+	}
+
 	tk.MustExec("create table child(pid int)")
 	tk.MustExec("alter table child add constraint fk foreign key (pid) references parent(id)")
 	tk.MustGetErrCode("insert into child values(1)", errno.ErrNoReferencedRow2)
@@ -2153,9 +2180,13 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 
 	tk.MustExec("create table p(a int, index ia(a))")
 	tk.MustExec("create table c(a int, foreign key (a) references p(a))")
+	tk.MustExec("drop table child")
+	tk.MustExec(createChild)
 	const fp = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
 	testfailpoint.EnableCall(t, fp, func() { t.Error("unexpected DDL job submission") })
 	tk.MustGetErrCode("alter table p rename column a to x, drop index ia", errno.ErrDropIndexNeededInForeignKey)
+	tk.MustGetErrCode("alter table child drop column pid, drop foreign key fk", errno.ErrFkColumnCannotDrop)
+	tk.MustGetErrCode("alter table child drop foreign key fk, drop column pid", errno.ErrFkColumnCannotDrop)
 	testfailpoint.Disable(t, fp)
 	tk.MustExec("alter table p add index ia2(a)")
 	tk.MustExec("alter table p rename column a to x, drop index ia")
