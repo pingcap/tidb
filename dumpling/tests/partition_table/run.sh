@@ -49,4 +49,19 @@ INSERT INTO `t` (`id`,`v`) VALUES
 INSERT INTO `t` (`id`,`v`) VALUES
 (2,30);
 EOF
+
+# Distinct GBK samples for 中, 文 and 新 must not collapse into one prefix.
+run_sql "create table t_gbk (
+  k varchar(8) character set utf8mb4 collate utf8mb4_general_ci not null,
+  id int not null, primary key (k, id) clustered
+) partition by hash(id) partitions 3"
+run_sql "insert into t_gbk values ('中',0),('中',3),('文',4),('新',2)"
+set -- --params 'character_set_results=gbk,character_set_connection=gbk,character_set_client=gbk' \
+  --column-filter '{ matcher = ["partition_table_ci.t_gbk"], columns = ["id"] }'
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/split" run_dumpling "$@" --rows 1
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/sequential" run_dumpling "$@"
+for mode in split sequential; do
+  awk '/^\(/ { sub(/[,;]$/, ""); print }' "$DUMPLING_OUTPUT_DIR/$mode"/partition_table_ci.t_gbk.[0-9]*.sql | sort > "$DUMPLING_OUTPUT_DIR/$mode/actual"
+  printf '%s\n' '(0)' '(2)' '(3)' '(4)' | diff -u - "$DUMPLING_OUTPUT_DIR/$mode/actual"
+done
 run_sql "drop database partition_table_ci"

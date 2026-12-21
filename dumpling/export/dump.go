@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/helper"
@@ -70,6 +71,7 @@ type Dumper struct {
 
 	tidbPDClientForGC             pd.Client
 	newCollationEnabled           *bool
+	characterSetResults           string
 	tidbUseKeyspaceGC             bool
 	tidbKeyspaceName              string
 	tidbKeyspaceID                uint32
@@ -1315,13 +1317,19 @@ func (d *Dumper) L() log.Logger {
 	return d.tctx.L()
 }
 
+type samplePrefixCollator struct {
+	collate.Collator
+	encoding charset.Encoding
+	previous string
+}
+
 // samplePrefixCollators returns collators for key columns that can precede a range bound.
-func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields []string) ([]collate.Collator, error) {
+func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields []string) ([]samplePrefixCollator, error) {
 	tm, ok := meta.(*tableMeta)
 	if !ok || len(pkFields) < 2 || len(tm.pkCollations) == 0 {
 		return nil, nil
 	}
-	var collators []collate.Collator
+	var collators []samplePrefixCollator
 	for i, field := range pkFields[:len(pkFields)-1] {
 		name := tm.pkCollations[field]
 		if name == "" {
@@ -1329,23 +1337,34 @@ func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, m
 		}
 		if d.newCollationEnabled == nil {
 			// Probe the source once without requiring SELECT on mysql.tidb.
-			const query = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'"
+			const query = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a', @@character_set_results"
 			var enabled bool
-			if err := conn.DBConn.QueryRowContext(tctx, query).Scan(&enabled); err != nil {
+			var results sql.NullString
+			if err := conn.DBConn.QueryRowContext(tctx, query).Scan(&enabled, &results); err != nil {
 				return nil, errors.Trace(err)
 			}
 			d.newCollationEnabled = &enabled
+			d.characterSetResults = results.String
 		}
 		if !*d.newCollationEnabled {
 			return nil, nil
 		}
-		if _, err := collate.GetCollationByName(name); err != nil {
+		col, err := collate.GetCollationByName(name)
+		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		if collators == nil {
-			collators = make([]collate.Collator, len(pkFields))
+		// TiDB sends the column's own encoding for NULL or binary results.
+		chs := d.characterSetResults
+		if chs == "" || chs == charset.CharsetBin || col.CharsetName == charset.CharsetBin {
+			chs = col.CharsetName
 		}
-		collators[i] = collate.GetCollatorWithCollate(true, name)
+		if collators == nil {
+			collators = make([]samplePrefixCollator, len(pkFields))
+		}
+		collators[i] = samplePrefixCollator{
+			Collator: collate.GetCollatorWithCollate(true, name),
+			encoding: charset.FindEncodingTakeUTF8AsNoop(chs),
+		}
 	}
 	return collators, nil
 }
@@ -1355,7 +1374,6 @@ func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, m
 	if err != nil {
 		return nil, err
 	}
-	previous := make([]string, len(collators))
 	query := buildTiDBTableSampleQuery(pkFields, meta.DatabaseName(), meta.TableName(), partitions...)
 	pkValNum := len(pkFields)
 	var iter SQLRowIter
@@ -1380,15 +1398,20 @@ func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, m
 		rawRow = rowRec.appendRawBytes(rawRow[:0])
 		pkValRow := make([]string, 0, pkValNum)
 		for i, raw := range rawRow {
-			// Compare unescaped values and reuse one SQL literal for equivalent
-			// prefixes so buildBetweenClause can constrain the remaining columns.
-			if collators != nil && collators[i] != nil {
-				value := string(raw)
-				if len(pkVals) > 0 && collators[i].Compare(previous[i], value) == 0 {
+			// Collators expect UTF-8. Keep the wire bytes for SQL literals.
+			if collators != nil && collators[i].Collator != nil {
+				c := &collators[i]
+				decoded, err := c.encoding.Transform(nil, raw, charset.OpDecode)
+				if err != nil {
+					return errors.New("failed to decode TABLESAMPLE key prefix")
+				}
+				value := string(decoded)
+				// Reuse one literal so buildBetweenClause can constrain the remaining columns.
+				if len(pkVals) > 0 && c.Compare(c.previous, value) == 0 {
 					pkValRow = append(pkValRow, pkVals[len(pkVals)-1][i])
 					continue
 				}
-				previous[i] = value
+				c.previous = value
 			}
 			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
 			pkValRow = append(pkValRow, string(valBuf))
