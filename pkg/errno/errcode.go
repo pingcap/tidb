@@ -830,6 +830,7 @@ const (
 	ErrAggregateOrderNonAggQuery                             = 3029
 	ErrGISDifferentSRIDs                                     = 3033
 	ErrGISInvalidData                                        = 3037
+	ErrStdOverflow                                           = 3049
 	ErrGISDataWrongEndianess                                 = 3055
 	ErrUserLockWrongName                                     = 3057
 	ErrUserLockDeadlock                                      = 3058
@@ -915,6 +916,7 @@ const (
 	ErrWrongSRIDForColumn                                    = 3643
 	ErrBadNullNotIgnored                                     = 3673
 	ErrNotImplementedForCartesianSRS                         = 3704
+	ErrNonPositiveRadius                                     = 3706
 	ErrInvalidDefaultUTF8MB4Collation                        = 3721
 	ErrSRSNotGeographic                                      = 3726
 	ErrForeignKeyCannotDropParent                            = 3730

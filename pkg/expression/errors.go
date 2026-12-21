@@ -61,6 +61,8 @@ var (
 	ErrGISDifferentSRIDs              = dbterror.ClassExpression.NewStd(mysql.ErrGISDifferentSRIDs)
 	ErrNotImplementedForGeographicSRS = dbterror.ClassExpression.NewStd(mysql.ErrNotImplementedForGeographicSRS)
 	ErrNotImplementedForCartesianSRS  = dbterror.ClassExpression.NewStd(mysql.ErrNotImplementedForCartesianSRS)
+	ErrNonPositiveRadius              = dbterror.ClassExpression.NewStd(mysql.ErrNonPositiveRadius)
+	ErrStdOverflow                    = dbterror.ClassExpression.NewStd(mysql.ErrStdOverflow)
 
 	// All the un-exported errors are defined here:
 	errZlibZData                     = dbterror.ClassExpression.NewStd(mysql.ErrZlibZData)

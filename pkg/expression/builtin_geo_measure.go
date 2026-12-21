@@ -20,6 +20,9 @@ import (
 
 	"github.com/mjonss/tidb-geo/ellipsoid"
 	"github.com/mjonss/tidb-geo/planar"
+	"github.com/mjonss/tidb-geo/sphere"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
+	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -28,10 +31,12 @@ import (
 )
 
 var (
+	_ functionClass = &stDistanceSphereFunctionClass{}
 	_ functionClass = &stLengthFunctionClass{}
 )
 
 var (
+	_ builtinFunc = &builtinStDistanceSphereSig{}
 	_ builtinFunc = &builtinStLengthSig{}
 )
 
@@ -43,6 +48,10 @@ type measuredGeometry struct {
 
 func (g *measuredGeometry) empty() bool {
 	return len(g.shape.Points) == 0 && len(g.shape.Lines) == 0 && len(g.shape.Polygons) == 0
+}
+
+func (g *measuredGeometry) pointOperand() bool {
+	return g.typ == geocodec.TypePoint || g.typ == geocodec.TypeMultiPoint
 }
 
 var errUnmeasurable = errors.New("unmeasurable geometry")
@@ -78,6 +87,153 @@ func readMeasured(ctx EvalContext, fn string, arg Expression, val string) (uint3
 		return 0, measuredGeometry{}, errGeometryData(fn)
 	}
 	return srid, g, nil
+}
+
+// evalMeasuredPair returns NULL for a NULL argument before either is read; differing SRIDs are
+// 3033.
+func evalMeasuredPair(ctx EvalContext, fn string, args []Expression, row chunk.Row) (uint32, [2]measuredGeometry, bool, error) {
+	var gs [2]measuredGeometry
+	var vals [2]string
+	for i := range vals {
+		val, isNull, err := args[i].EvalString(ctx, row)
+		if isNull || err != nil {
+			return 0, gs, isNull, err
+		}
+		vals[i] = val
+	}
+	var srids [2]uint32
+	for i := range vals {
+		var err error
+		if srids[i], gs[i], err = readMeasured(ctx, fn, args[i], vals[i]); err != nil {
+			return 0, gs, false, err
+		}
+	}
+	if srids[0] != srids[1] {
+		return 0, gs, false, ErrGISDifferentSRIDs.GenWithStackByArgs(fn, srids[0], srids[1])
+	}
+	return srids[0], gs, false, nil
+}
+
+func typePair(gs [2]measuredGeometry) string {
+	return geometryTypeName(gs[0].typ) + ", " + geometryTypeName(gs[1].typ)
+}
+
+// killCheck returns the session's kill signal check, or nil without a session.
+func killCheck(ctx EvalContext, r expropt.SessionVarsPropReader) (func() error, error) {
+	if !ctx.GetOptionalPropSet().Contains(exprctx.OptPropSessionVars) {
+		return nil, nil
+	}
+	vars, err := r.GetSessionVars(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return vars.SQLKiller.HandleSignal, nil
+}
+
+type stDistanceSphereFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stDistanceSphereFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	argTps := []types.EvalType{types.ETString, types.ETString, types.ETReal}[:len(args)]
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETReal, argTps...)
+	if err != nil {
+		return nil, err
+	}
+	return &builtinStDistanceSphereSig{baseBuiltinFunc: bf}, nil
+}
+
+type builtinStDistanceSphereSig struct {
+	baseBuiltinFunc
+	expropt.SessionVarsPropReader
+}
+
+func (b *builtinStDistanceSphereSig) Clone() builtinFunc {
+	newSig := &builtinStDistanceSphereSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// RequiredOptionalEvalProps implements the RequireOptionalEvalProps interface.
+func (*builtinStDistanceSphereSig) RequiredOptionalEvalProps() OptionalEvalPropKeySet { return 0 }
+
+// AllowedOptionalEvalProps lets KILL and max_execution_time stop a long call when there is a session.
+func (b *builtinStDistanceSphereSig) AllowedOptionalEvalProps() OptionalEvalPropKeySet {
+	return b.SessionVarsPropReader.RequiredOptionalEvalProps()
+}
+
+// evalReal keeps MySQL's check order: geometries, radius (NULL, or 3706 when not positive),
+// operand types (3618 geographic, 3704 Cartesian), then on SRID 0 the degree range (3616/3617).
+// SRID 0 coordinates are longitude and latitude in degrees. Overflow is 3049.
+func (b *builtinStDistanceSphereSig) evalReal(ctx EvalContext, row chunk.Row) (float64, bool, error) {
+	const fn = ast.StDistanceSphere
+	srid, ops, isNull, err := evalMeasuredPair(ctx, fn, b.args, row)
+	if isNull || err != nil {
+		return 0, isNull, err
+	}
+	geographic := geosrs.Geographic(srid)
+	radius := sphere.DefaultRadiusSRID0
+	if geographic {
+		radius = sphere.DefaultRadiusWGS84
+	}
+	if len(b.args) == 3 {
+		if radius, isNull, err = b.args[2].EvalReal(ctx, row); isNull || err != nil {
+			return 0, isNull, err
+		}
+		if radius <= 0 {
+			return 0, false, ErrNonPositiveRadius.GenWithStackByArgs(fn)
+		}
+	}
+	if !ops[0].pointOperand() || !ops[1].pointOperand() {
+		if geographic {
+			return 0, false, ErrNotImplementedForGeographicSRS.GenWithStackByArgs(fn, typePair(ops))
+		}
+		return 0, false, ErrNotImplementedForCartesianSRS.GenWithStackByArgs(fn, typePair(ops))
+	}
+	if !geographic {
+		for _, g := range ops {
+			if err := checkSphereRange(g.shape.Points); err != nil {
+				return 0, false, errCoordinateRange(fn, err)
+			}
+		}
+	}
+	if ops[0].empty() || ops[1].empty() {
+		return 0, true, nil
+	}
+	check, err := killCheck(ctx, b.SessionVarsPropReader)
+	if err != nil {
+		return 0, false, err
+	}
+	var d float64
+	if geographic {
+		d, err = sphere.PointsDistanceGeoDeg(ops[0].shape.Points, ops[1].shape.Points, ellipsoid.DegToRad4326, radius, check)
+	} else {
+		d, err = sphere.PointsDistanceSRID0Deg(ops[0].shape.Points, ops[1].shape.Points, radius, check)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if math.IsInf(d, 0) || math.IsNaN(d) {
+		return 0, false, ErrStdOverflow.GenWithStackByArgs("INFINITY", fn)
+	}
+	return d, false, nil
+}
+
+// checkSphereRange checks degrees on an SRS that is not geographic, point by point, longitude
+// first: a longitude within (-180, 180], a latitude within [-90, 90].
+func checkSphereRange(xy []float64) error {
+	for i := 0; i+1 < len(xy); i += 2 {
+		switch {
+		case xy[i] <= -180 || xy[i] > 180:
+			return &geosrs.RangeError{Value: xy[i]}
+		case xy[i+1] < -90 || xy[i+1] > 90:
+			return &geosrs.RangeError{Latitude: true, Value: xy[i+1]}
+		}
+	}
+	return nil
 }
 
 type stLengthFunctionClass struct {

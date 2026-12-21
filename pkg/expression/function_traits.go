@@ -166,6 +166,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.StAsWKB:           {},
 	ast.StCoordDim:        {},
 	ast.StDistance:        {},
+	ast.StDistanceSphere:  {},
 	ast.StGeomFromEWKB:    {},
 	ast.StGeomFromWKB:     {},
 	ast.StGeometryFromWKB: {},
