@@ -31,9 +31,9 @@ const (
 	bareEmptyInner = "0x00000000010700000001000000010700000000000000"
 )
 
-// TestGeometryDistance: ST_Distance between two points, as MySQL 9.7.2, whose results these are
+// TestGeometryPointDistance: ST_Distance between two points, as MySQL 9.7.2, whose results these are
 // to the last bit: in SRS units on SRID 0, in metres on 4326 by Andoyer's formula.
-func TestGeometryDistance(t *testing.T) {
+func TestGeometryPointDistance(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -82,8 +82,6 @@ func TestGeometryDistance(t *testing.T) {
 	srids := sqlError{code: errno.ErrGISDifferentSRIDs, state: "HY000"}
 	longitude := sqlError{code: errno.ErrGeometryParamLongitudeOutOfRange, state: "22S02"}
 	latitude := sqlError{code: errno.ErrGeometryParamLatitudeOutOfRange, state: "22S03"}
-	cartesian := sqlError{code: errno.ErrNotImplementedForCartesianSRS, state: "22S00"}
-	geographic := sqlError{code: errno.ErrNotImplementedForGeographicSRS, state: "22S00"}
 	paramCount := sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"}
 	for sql, want := range map[string]sqlError{
 		"SELECT ST_Distance('abc', Point(1, 1))": invalid,
@@ -109,18 +107,13 @@ func TestGeometryDistance(t *testing.T) {
 		// TiDB only: MySQL 9.7.2 has 3857, and a third argument, the length unit.
 		"SELECT ST_Distance(" + bare3857 + ", " + bare3857 + ")":                              noSRS,
 		"SELECT ST_Distance(ST_SRID(Point(0, 0), 4326), ST_SRID(Point(1, 0), 4326), 'metre')": paramCount,
-		// TiDB only: MySQL 9.7.2 measures every other type.
-		"SELECT ST_Distance(Point(0, 0), " + bareLine + ")":                    cartesian,
-		"SELECT ST_Distance(" + bareMultiPoint + ", Point(0, 0))":              cartesian,
-		"SELECT ST_Distance(" + bareCollection + ", Point(0, 0))":              cartesian,
-		"SELECT ST_Distance(" + bareLine4326 + ", ST_SRID(Point(0, 0), 4326))": geographic,
+		// TiDB only: on 4326 point operands only, where MySQL 9.7.2 measures every type.
+		"SELECT ST_Distance(" + bareLine4326 + ", ST_SRID(Point(0, 0), 4326))": {code: errno.ErrNotImplementedForGeographicSRS, state: "22S00"},
 	} {
 		requireSQLError(t, tk, sql, want)
 	}
 	requireSQLError(t, tk, "SELECT ST_Distance(Point(0, 0), ST_SRID(Point(1, 0), 4326))", sqlError{errno.ErrGISDifferentSRIDs, "HY000",
 		"Binary geometry function st_distance given two geometries of different srids: 0 and 4326, which should have been identical."})
-	requireSQLError(t, tk, "SELECT ST_Distance(Point(0, 0), "+bareLine+")", sqlError{errno.ErrNotImplementedForCartesianSRS, "22S00",
-		"st_distance(POINT, LINESTRING) has not been implemented for Cartesian spatial reference systems."})
 	requireSQLError(t, tk, "SELECT ST_Distance("+bareLine4326+", "+bare4326+")", sqlError{errno.ErrNotImplementedForGeographicSRS, "22S00",
 		"st_distance(LINESTRING, POINT) has not been implemented for geographic spatial reference systems."})
 }

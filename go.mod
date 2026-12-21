@@ -92,7 +92,7 @@ require (
 	github.com/lestrrat-go/jwx/v2 v2.0.21
 	github.com/mgechev/revive v1.17.0
 	github.com/mitchellh/copystructure v1.2.0
-	github.com/mjonss/tidb-geo v0.1.4
+	github.com/mjonss/tidb-geo v0.1.5
 	github.com/ncw/directio v1.0.5
 	github.com/ngaut/pools v0.0.0-20180318154953-b7bc8c42aac7
 	github.com/ngaut/sync2 v0.0.0-20141008032647-7a24ed77b2ef

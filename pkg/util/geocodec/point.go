@@ -129,6 +129,20 @@ func SetPointXY(bare []byte, x, y float64) ([]byte, error) {
 	return stored, nil
 }
 
+// VisitParts gives visit each point, linestring and polygon of a bare value in order, as x, y
+// pairs: a point or a linestring as one sequence, a polygon as its rings. Empty parts give
+// nothing. It returns visit's first error; a value CheckBare refuses is its error instead.
+func VisitParts(bare []byte, visit func(typ GeomType, seqs [][]float64) error) error {
+	if len(bare) < sridSize {
+		return ErrInvalid
+	}
+	v := validator{c: cursor{buf: bare[sridSize:]}, part: visit}
+	if err := v.run(); err != nil {
+		return err
+	}
+	return v.visitErr
+}
+
 // VisitXY gives each position's X and Y to visit, in order, and returns visit's first error;
 // a value CheckBare refuses is its error instead.
 func VisitXY(bare []byte, visit func(x, y float64) error) error {

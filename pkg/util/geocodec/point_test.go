@@ -179,3 +179,36 @@ func TestVisitXY(t *testing.T) {
 func hexUpper(b []byte) string {
 	return strings.ToUpper(hex.EncodeToString(b))
 }
+
+func TestVisitParts(t *testing.T) {
+	type part struct {
+		typ  GeomType
+		seqs [][]float64
+	}
+	var got []part
+	visit := func(typ GeomType, seqs [][]float64) error {
+		got = append(got, part{typ, seqs})
+		return nil
+	}
+	// GEOMETRYCOLLECTION(POINT M (1 2 9),POINT EMPTY,LINESTRING M (3 4 9,5 6 9),
+	// POLYGON M ((0 0 9,1 0 9,0 1 9,0 0 9)),POLYGON M EMPTY,LINESTRING M EMPTY): M is not given.
+	b := "00000000 0107000040 06000000" +
+		" 0101000040 000000000000F03F 0000000000000040 0000000000002240" +
+		" 0101000040 000000000000F87F 000000000000F87F 000000000000F87F" +
+		" 0102000040 02000000 0000000000000840 0000000000001040 0000000000002240 0000000000001440 0000000000001840 0000000000002240" +
+		" 0103000040 01000000 04000000 0000000000000000 0000000000000000 0000000000002240 000000000000F03F 0000000000000000 0000000000002240" +
+		" 0000000000000000 000000000000F03F 0000000000002240 0000000000000000 0000000000000000 0000000000002240" +
+		" 0103000040 00000000" +
+		" 0102000040 00000000"
+	require.NoError(t, VisitParts(mustHex(t, b), visit))
+	require.Equal(t, []part{
+		{TypePoint, [][]float64{{1, 2}}},
+		{TypeLineString, [][]float64{{3, 4, 5, 6}}},
+		{TypePolygon, [][]float64{{0, 0, 1, 0, 0, 1, 0, 0}}},
+	}, got)
+
+	stop := errors.New("stop")
+	require.ErrorIs(t, VisitParts(mustHex(t, b), func(GeomType, [][]float64) error { return stop }), stop)
+	require.ErrorIs(t, VisitParts(mustHex(t, b[:len(b)-2]), visit), ErrInvalid)
+	require.ErrorIs(t, VisitParts(nil, visit), ErrInvalid)
+}

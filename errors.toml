@@ -2226,6 +2226,11 @@ error = '''
 Invalid GIS data provided to function %s.
 '''
 
+["expression:3049"]
+error = '''
+Overflow error: %-.256s in function %s.
+'''
+
 ["expression:3055"]
 error = '''
 Geometry byte string must be little endian.
@@ -2284,6 +2289,11 @@ error = '''
 ["expression:3704"]
 error = '''
 %.192s(%.80s) has not been implemented for Cartesian spatial reference systems.
+'''
+
+["expression:3706"]
+error = '''
+Invalid radius provided to function %s: Radius must be greater than zero.
 '''
 
 ["expression:3726"]
