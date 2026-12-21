@@ -214,3 +214,21 @@ func TestIndexJoinInnerResultCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexHashJoinMatchedInnerRowPtrsMemTracked(t *testing.T) {
+	parent := memory.NewTracker(-1, -1)
+	base := parent.BytesConsumed()
+	task := &indexHashJoinTask{
+		lookUpJoinTask:      &lookUpJoinTask{memTracker: memory.NewTracker(-1, -1)},
+		matchedInnerRowPtrs: [][][]chunk.RowPtr{make([][]chunk.RowPtr, 2)},
+	}
+	task.memTracker.AttachTo(parent)
+
+	for i := range 100 {
+		task.appendMatchedInnerRowPtr(0, 1, chunk.RowPtr{ChkIdx: 0, RowIdx: uint32(i)})
+	}
+	require.Equal(t, int64(cap(task.matchedInnerRowPtrs[0][1])*chunk.RowPtrSize), parent.BytesConsumed()-base)
+
+	task.memTracker.Detach()
+	require.Equal(t, base, parent.BytesConsumed())
+}
