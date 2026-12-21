@@ -198,13 +198,23 @@ impl<T: 'static> TaskLocal<T> {
                 }
                 None => return,
             };
-            cell = boxed
-                .downcast_ref::<std::cell::RefCell<Option<T>>>()
-                .expect("a task-local's cell holds its type");
+            // Index `index` belongs to this `TaskLocal<T>` alone, so the
+            // cell is a `RefCell<Option<T>>`: no `type_id` call per lookup.
+            debug_assert!(boxed.is::<std::cell::RefCell<Option<T>>>(), "a task-local's cell holds its type");
+            // SAFETY: the cell at `index` was boxed by this `TaskLocal<T>`
+            // as `RefCell<Option<T>>` (the debug assertion checks it).
+            cell = unsafe { &*(&**boxed as *const dyn std::any::Any).cast::<std::cell::RefCell<Option<T>>>() };
         };
         match GOROUTINE_LOCAL.get() {
             Some(slot) => (slot.with)(&mut |boxed| match boxed {
-                Some(cells) => find(cells.downcast_mut::<TaskLocalCells>().expect("the client's goroutine slot holds its task-locals")),
+                Some(cells) => {
+                    // The slot holds only the client's cells (it is the
+                    // client's alone): no `type_id` call per lookup.
+                    debug_assert!(cells.is::<TaskLocalCells>(), "the client's goroutine slot holds its task-locals");
+                    // SAFETY: only this function fills the slot, with a
+                    // `TaskLocalCells` (the debug assertion checks it).
+                    find(unsafe { &mut *(&mut **cells as *mut dyn std::any::Any).cast::<TaskLocalCells>() })
+                }
                 None if create => find(
                     boxed
                         .insert(Box::new(TaskLocalCells::default()))
