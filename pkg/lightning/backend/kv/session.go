@@ -130,6 +130,22 @@ func (mb *MemBuf) AllocateBuf(size int) {
 	mb.Unlock()
 }
 
+// copyKV copies k, v, and rowID into the active BytesBuf. If the previous
+// BytesBuf was filled and replaced, it is returned in fullBuf so the caller
+// can recycle it after the batch is consumed.
+func (mb *MemBuf) copyKV(k, v, rowID []byte) (pair common.KvPair, fullBuf *BytesBuf) {
+	size := len(k) + len(v) + len(rowID)
+	if mb.buf == nil || mb.buf.cap-mb.buf.idx < size {
+		fullBuf = mb.buf
+		mb.AllocateBuf(size)
+	}
+	return common.KvPair{
+		Key:   mb.buf.add(k),
+		Val:   mb.buf.add(v),
+		RowID: mb.buf.add(rowID),
+	}, fullBuf
+}
+
 // Set sets the key-value pair.
 func (mb *MemBuf) Set(k kv.Key, v []byte) error {
 	kvPairs := mb.kvPairs

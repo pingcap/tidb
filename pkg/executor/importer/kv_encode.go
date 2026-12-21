@@ -105,6 +105,16 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	return en.Record2KV(record, row, rowID)
 }
 
+// EncodeToBatch encodes a table row and appends its record and index KVs directly to batch.
+func (en *TableKVEncoder) EncodeToBatch(row []types.Datum, rowID int64, batch *kv.GroupedBatch) error {
+	defer en.TruncateWarns()
+	record, err := en.parserData2TableData(row, rowID)
+	if err != nil {
+		return err
+	}
+	return en.Record2GroupedBatch(record, row, rowID, batch)
+}
+
 // todo merge with code in load_data.go
 func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID int64) ([]types.Datum, error) {
 	if cap(en.insertColumnRowCache) < len(en.insertColumns) {

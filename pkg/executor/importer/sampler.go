@@ -360,8 +360,9 @@ func (s *kvSizeSampler) sampleOneFile(
 
 	var (
 		count   int
-		kvBatch = newEncodedKVGroupBatch(ksCodec, maxRowCount)
+		kvBatch = kv.NewGroupedBatch(ksCodec, maxRowCount)
 	)
+	defer kvBatch.Clear()
 	for count < maxRowCount {
 		startPos, _ := parser.Pos()
 		if s.cfg.Format != DataFormatParquet && startPos >= chunk.EndOffset {
@@ -379,17 +380,14 @@ func (s *kvSizeSampler) sampleOneFile(
 		lastRow := parser.LastRow()
 		sourceSize += s.sampledRowSourceSize(parser, startPos, lastRow)
 
-		kvs, encodeErr := encoder.Encode(lastRow.Row, lastRow.RowID)
+		encodeErr := encoder.EncodeToBatch(lastRow.Row, lastRow.RowID, kvBatch)
 		parser.RecycleRow(lastRow)
 		if encodeErr != nil {
 			return 0, 0, 0, common.ErrEncodeKV.Wrap(encodeErr).GenWithStackByArgs(chunk.GetKey(), startPos)
 		}
-		if _, err = kvBatch.add(kvs); err != nil {
-			return 0, 0, 0, err
-		}
 		count++
 	}
-	dataKVSize, indexKVSize = kvBatch.groupChecksum.DataAndIndexSumSize()
+	dataKVSize, indexKVSize = kvBatch.Checksum.DataAndIndexSumSize()
 	return sourceSize, dataKVSize, indexKVSize, nil
 }
 

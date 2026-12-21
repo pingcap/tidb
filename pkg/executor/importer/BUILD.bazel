@@ -69,7 +69,6 @@ go_library(
         "//pkg/store",
         "//pkg/table",
         "//pkg/table/tables",
-        "//pkg/tablecodec",
         "//pkg/types",
         "//pkg/util",
         "//pkg/util/cdcutil",
