@@ -57,6 +57,11 @@ var (
 	ErrGeometryParamLongitudeOutOfRange = dbterror.ClassExpression.NewStd(mysql.ErrGeometryParamLongitudeOutOfRange)
 	ErrGeometryParamLatitudeOutOfRange  = dbterror.ClassExpression.NewStd(mysql.ErrGeometryParamLatitudeOutOfRange)
 
+	// Measurement function errors.
+	ErrGISDifferentSRIDs              = dbterror.ClassExpression.NewStd(mysql.ErrGISDifferentSRIDs)
+	ErrNotImplementedForGeographicSRS = dbterror.ClassExpression.NewStd(mysql.ErrNotImplementedForGeographicSRS)
+	ErrNotImplementedForCartesianSRS  = dbterror.ClassExpression.NewStd(mysql.ErrNotImplementedForCartesianSRS)
+
 	// All the un-exported errors are defined here:
 	errZlibZData                     = dbterror.ClassExpression.NewStd(mysql.ErrZlibZData)
 	errZlibZBuf                      = dbterror.ClassExpression.NewStd(mysql.ErrZlibZBuf)

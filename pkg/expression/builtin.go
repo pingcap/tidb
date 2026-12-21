@@ -1065,6 +1065,7 @@ var geometryFuncs = map[string]functionClass{
 	ast.StHasZ:             &stDimensionsFunctionClass{baseFunctionClass{ast.StHasZ, 1, 1}},
 	ast.StHasM:             &stDimensionsFunctionClass{baseFunctionClass{ast.StHasM, 1, 1}},
 	ast.StCoordDim:         &stDimensionsFunctionClass{baseFunctionClass{ast.StCoordDim, 1, 1}},
+	ast.StDistance:         &stDistanceFunctionClass{baseFunctionClass{ast.StDistance, 2, 2}},
 }
 
 // TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
