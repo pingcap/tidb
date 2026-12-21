@@ -846,7 +846,14 @@ scheduling applies to every KV wait.
   (d) dropped: warnings are drained on every `Next` (6 locks per
   statement), but a cursor fetch's EOF reports the count so far (Go reads
   `sc.WarningCount()` live), so draining only at EOF would change it.
-  (e) measure oltp_read_only and oltp_read_write (first measured with g46).
+  (e) done: g46 read_only 4,349/4,364 TPS against Go's 3,412-3,444 (3,614
+  against ~4,620 us/txn); read_write 2,682/2,742 against 2,309-2,319.
+  Read stages against Go (us/txn, Go without its runtime column): glue 923
+  against ~448, table reader 668 against 491 (open 228 against 99: a
+  synchronous region walk, b7fdb1d82a; the cluster id read per transport);
+  sort comparisons ~67 (80303c58a4); start-ts registry lock (692f06cb7c).
+  The per-statement glue (~41 us point select, ~58 read_only, against Go's
+  ~28) is the common gap: a flat tail of Arc clones and lock pairs.
 
 ## Surprises & Discoveries
 

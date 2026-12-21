@@ -251,8 +251,10 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
 }
 
 impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
+    /// Go `KVStore.GetClusterID`: the id the store recorded when it
+    /// connected, not a PD call.
     fn cluster_id(&self) -> u64 {
-        self.block_on_client(self.store().pd_client().cluster_id())
+        TikvStore::cluster_id(self)
     }
 
     fn locate<'a>(

@@ -226,7 +226,6 @@ fn observation_time() -> Duration {
 /// Go `copr.CopClient` over the node's client-rust store.
 pub struct NativeCopTransport<S: ?Sized> {
     store: Arc<S>,
-    cluster_id: std::sync::OnceLock<u64>,
     config: CopRuntimeConfig,
     event_callback: Option<tidb_trxevents::EventCallback>,
 }
@@ -238,7 +237,6 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
     pub fn new(store: Arc<S>, config: CopRuntimeConfig) -> Self {
         Self {
             store,
-            cluster_id: std::sync::OnceLock::new(),
             config,
             event_callback: None,
         }
@@ -338,7 +336,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let trace_parent = tidb_tracing::current_span();
         let shared = Arc::new(NativeCopShared {
             store: Arc::clone(&self.store),
-            cluster_id: *self.cluster_id.get_or_init(|| self.store.cluster_id()),
+            cluster_id: self.store.cluster_id(),
             trace: self.config.trace.clone(),
             trace_parent,
             event_callback: self.event_callback.clone(),
