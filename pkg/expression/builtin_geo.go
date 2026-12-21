@@ -43,6 +43,37 @@ var geometryOrderingFuncs = set.NewStringSet(
 	ast.AggFuncVarPop, ast.AggFuncVarSamp, ast.AggFuncJsonArrayagg, ast.AggFuncJsonObjectAgg,
 )
 
+// A geometry as a JSON value, or compared with JSON, raises 1235 until GeoJSON is written.
+// geometryJSONValues gives each function's first value argument and the step to the next.
+var geometryJSONValues = map[string]struct{ first, step int }{
+	ast.JSONArray: {0, 1}, ast.JSONObject: {1, 2}, ast.JSONArrayAppend: {2, 2}, ast.JSONArrayInsert: {2, 2},
+	ast.JSONInsert: {2, 2}, ast.JSONReplace: {2, 2}, ast.JSONSet: {2, 2},
+}
+
+var geometryJSONComparisons = set.NewStringSet(ast.EQ, ast.NE, ast.NullEQ, ast.In)
+
+func errGeometryAsJSON(what string) error {
+	return ErrNotSupportedYet.GenWithStackByArgs(what)
+}
+
+func checkGeometryAsJSON(ctx EvalContext, fn string, args []Expression) error {
+	if v, ok := geometryJSONValues[fn]; ok {
+		for i := v.first; i < len(args); i += v.step {
+			if IsGeometry(ctx, args[i]) {
+				return errGeometryAsJSON("a geometry as a JSON value")
+			}
+		}
+		return nil
+	}
+	if !geometryJSONComparisons.Exist(fn) || !slices.ContainsFunc(args, func(e Expression) bool { return IsGeometry(ctx, e) }) {
+		return nil
+	}
+	if slices.ContainsFunc(args, func(e Expression) bool { return e.GetType(ctx).EvalType() == types.ETJson }) {
+		return errGeometryAsJSON("comparing a geometry with JSON")
+	}
+	return nil
+}
+
 func geometryOrderingName(fn string) (string, bool) {
 	if symbol, ok := geometryOrderingOperators[fn]; ok {
 		return symbol, true
@@ -90,15 +121,20 @@ func refuseGeometry(ctx EvalContext, name string, args []Expression) error {
 	return nil
 }
 
-// checkGeometryOrderingCall reports a wrong argument count before 1210.
+// checkGeometryOrderingCall reports a wrong argument count before 1210 or 1235.
 func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
-	if _, ok := geometryOrderingName(fn); !ok {
+	_, ordering := geometryOrderingName(fn)
+	_, jsonValues := geometryJSONValues[fn]
+	if !ordering && !jsonValues && !geometryJSONComparisons.Exist(fn) {
 		return nil
 	}
 	if err := fc.verifyArgsByCount(len(args)); err != nil {
 		return err
 	}
-	return CheckGeometryOrdering(ctx, fn, args)
+	if err := CheckGeometryOrdering(ctx, fn, args); err != nil {
+		return err
+	}
+	return checkGeometryAsJSON(ctx, fn, args)
 }
 
 func setGeometryResultType(bf baseBuiltinFunc) {
