@@ -484,3 +484,29 @@ func TestBenchDaily(t *testing.T) {
 		BenchmarkInfoschemaTables,
 	)
 }
+
+func TestUnionScanDescKeepOrderInPredicate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY k (b))")
+	tk.MustExec("INSERT INTO t VALUES (1, 1), (2, 9)")
+
+	// Control without uncommitted writes.
+	tk.MustQuery("SELECT b FROM t WHERE b IN (1, 9) ORDER BY b DESC LIMIT 4").Check(testkit.Rows("9", "1"))
+	tk.MustQuery("SELECT a FROM t WHERE a IN (1, 9) ORDER BY a DESC LIMIT 4").Check(testkit.Rows("1"))
+
+	tk.MustExec("BEGIN")
+	tk.MustExec("INSERT INTO t VALUES (3, 5)")
+
+	// IndexReader descending UnionScan must not reverse kvReq.KeyRanges in place.
+	tk.MustQuery("SELECT b FROM t WHERE b IN (1, 9) ORDER BY b ASC LIMIT 4").Check(testkit.Rows("1", "9"))
+	tk.MustQuery("SELECT b FROM t WHERE b IN (1, 9) ORDER BY b DESC LIMIT 4").Check(testkit.Rows("9", "1"))
+	tk.MustQuery("SELECT b FROM t WHERE b IN (1, 9) ORDER BY b DESC LIMIT 6").Check(testkit.Rows("9", "1"))
+
+	// TableReader descending UnionScan must not reverse kvReq.KeyRanges in place.
+	tk.MustExec("INSERT INTO t VALUES (9, 2)")
+	tk.MustQuery("SELECT a FROM t WHERE a IN (1, 9) ORDER BY a DESC LIMIT 4").Check(testkit.Rows("9", "1"))
+	tk.MustQuery("SELECT a FROM t WHERE a IN (1, 9) ORDER BY a DESC LIMIT 6").Check(testkit.Rows("9", "1"))
+	tk.MustExec("ROLLBACK")
+}
