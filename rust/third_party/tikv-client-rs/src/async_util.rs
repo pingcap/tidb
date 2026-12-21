@@ -226,9 +226,10 @@ pub enum RunLoopError {
     Cancelled,
 }
 
-/// A cancellation scope's waiters. A scope waited on from one thread (a
-/// transaction's, a request's) keeps one list; a scope waited on from
-/// several (the store's background scope, which every request in flight
+/// A cancellation scope's waiters. A child scope (a request's, a forked
+/// Backoffer's) has one list, as Go's `cancelCtx` has one `done` channel:
+/// one goroutine waits on it, from whichever worker it runs on. A root
+/// scope (the store's background scope, which every request in flight
 /// waits on) grows one list per thread shard on the second thread's first
 /// wait, so the workers stop sharing one `Notify` mutex. A cancel sets the
 /// flag, then wakes the first list and every shard; a waiter registers, then
@@ -249,7 +250,10 @@ const NOTIFY_SHARDS: usize = 8;
 struct CachePadded<T>(T);
 
 impl ShardedNotify {
-    fn waiters(&self) -> &Notify {
+    fn waiters(&self, sharded: bool) -> &Notify {
+        if !sharded {
+            return &self.first;
+        }
         let me = thread_token();
         // A read first: the owner is set once, and a compare-exchange that
         // fails still takes the line from the threads that read it.
@@ -287,12 +291,17 @@ fn thread_token() -> usize {
 }
 
 /// A scope's live children, Go `cancelCtx.children`: a cancel reaches them
-/// through it. One list per thread shard, so the store's background scope,
-/// the parent of every request's scope, is not one lock for every request.
+/// through it. A child scope keeps one list; a root scope one per thread
+/// shard, so the store's background scope, the parent of every request's
+/// scope, is not one lock for every request.
 #[derive(Default)]
 struct ChildSet {
+    first: std::sync::Mutex<ChildSlab>,
     shards: std::sync::OnceLock<Box<[CachePadded<std::sync::Mutex<ChildSlab>>; NOTIFY_SHARDS]>>,
 }
+
+/// [`ChildSet`]'s unsharded list, as a registration's shard.
+const FIRST_CHILDREN: usize = NOTIFY_SHARDS;
 
 #[derive(Default)]
 struct ChildSlab {
@@ -301,10 +310,21 @@ struct ChildSlab {
 }
 
 impl ChildSet {
-    fn insert(&self, child: std::sync::Weak<CancellationInner>) -> (usize, usize) {
-        let shard = thread_token() % NOTIFY_SHARDS;
-        let shards = self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())));
-        let mut slab = shards[shard].0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn slab(&self, shard: usize) -> Option<&std::sync::Mutex<ChildSlab>> {
+        if shard == FIRST_CHILDREN {
+            return Some(&self.first);
+        }
+        self.shards.get().map(|shards| &shards[shard].0)
+    }
+
+    fn insert(&self, child: std::sync::Weak<CancellationInner>, sharded: bool) -> (usize, usize) {
+        let shard = if sharded { thread_token() % NOTIFY_SHARDS } else { FIRST_CHILDREN };
+        let slab = if sharded {
+            &self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())))[shard].0
+        } else {
+            &self.first
+        };
+        let mut slab = slab.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = match slab.free.pop() {
             Some(key) => {
                 slab.slots[key] = Some(child);
@@ -321,10 +341,10 @@ impl ChildSet {
     /// Removes the child at `slot` if it is still `child` (a cancel may have
     /// taken it, and the slot may hold a later child).
     fn remove(&self, (shard, key): (usize, usize), child: *const CancellationInner) {
-        let Some(shards) = self.shards.get() else {
+        let Some(slab) = self.slab(shard) else {
             return;
         };
-        let mut slab = shards[shard].0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slab = slab.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if slab.slots.get(key).and_then(Option::as_ref).is_some_and(|slot| std::ptr::eq(slot.as_ptr(), child)) {
             slab.slots[key] = None;
             slab.free.push(key);
@@ -333,9 +353,10 @@ impl ChildSet {
 
     fn take_all(&self) -> Vec<std::sync::Weak<CancellationInner>> {
         let mut children = Vec::new();
-        if let Some(shards) = self.shards.get() {
-            for shard in shards.iter() {
-                let mut slab = shard.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shards = self.shards.get().into_iter().flat_map(|shards| shards.iter().map(|shard| &shard.0));
+        {
+            for shard in std::iter::once(&self.first).chain(shards) {
+                let mut slab = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ChildSlab { slots, free } = &mut *slab;
                 for (key, slot) in slots.iter_mut().enumerate() {
                     if let Some(child) = slot.take() {
@@ -372,6 +393,10 @@ pub struct Cancellation {
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
+    /// A root a long-lived owner shares ([`Cancellation::default`]: the
+    /// store's background scope, a pool's): its waiters and children are
+    /// sharded per thread. A child scope (one goroutine's) is not.
+    sharded: bool,
     notify: ShardedNotify,
     /// Go `ctx.Deadline()`: the earliest of this scope's own deadline
     /// (`context.WithDeadline`) and its parents', fixed when it is created.
@@ -436,6 +461,7 @@ impl Cancellation {
     fn new_child(&self, deadline: Option<std::time::Instant>) -> Self {
         let inner = Arc::new(CancellationInner {
             cancelled: AtomicBool::new(false),
+            sharded: false,
             notify: ShardedNotify::default(),
             deadline,
             parent: self.inner.is_some().then(|| self.clone()),
@@ -445,7 +471,7 @@ impl Cancellation {
             before_wait: Mutex::new(None),
         });
         if let Some(parent) = &self.inner {
-            let registration = parent.children.insert(Arc::downgrade(&inner));
+            let registration = parent.children.insert(Arc::downgrade(&inner), parent.sharded);
             let _ = inner.registration.set(registration);
             if parent.cancelled.load(Ordering::SeqCst) {
                 inner.cancel();
@@ -530,7 +556,7 @@ impl Cancellation {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
             // the gap between the check and suspending this task.
-            let notified = inner.notify.waiters().notified();
+            let notified = inner.notify.waiters(inner.sharded).notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -553,7 +579,11 @@ impl Cancellation {
 impl Default for Cancellation {
     fn default() -> Self {
         Self {
-            inner: Some(Arc::new(CancellationInner::default())),
+            inner: Some(Arc::new({
+                let mut root = CancellationInner::default();
+                root.sharded = true;
+                root
+            })),
         }
     }
 }
@@ -799,6 +829,37 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    /// Go's `cancelCtx` has one `done` channel and one children map. A child
+    /// scope, one goroutine's, keeps one waiter list and one child list
+    /// whichever threads wait on it or make its children (a goroutine
+    /// resumes on any worker); only a root shards them.
+    #[test]
+    fn a_child_scope_keeps_one_waiter_list_and_one_child_list() {
+        let root = Cancellation::default();
+        let child = root.child();
+        let grandchildren: Vec<_> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                                let _ = tokio::time::timeout(Duration::from_millis(1), child.cancelled()).await;
+                            });
+                            child.child()
+                        })
+                        .join()
+                        .unwrap()
+                })
+                .collect()
+        });
+        let inner = child.inner.as_ref().unwrap();
+        assert!(inner.notify.shards.get().is_none(), "a child's waiters sharded");
+        assert!(inner.children.shards.get().is_none(), "a child's children sharded");
+        assert_eq!(inner.children.first.lock().unwrap().slots.len(), 4);
+        root.cancel();
+        assert!(grandchildren.iter().all(Cancellation::is_cancelled));
+    }
 
     #[tokio::test]
     async fn cancellation_cannot_be_lost_between_check_and_wait() {
