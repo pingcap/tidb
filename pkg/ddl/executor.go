@@ -3612,6 +3612,50 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
+func checkColumnOriginDefaultCompatible(sourceCol, targetCol *model.ColumnInfo) bool {
+	sourceVal := sourceCol.GetOriginDefaultValue()
+	targetVal := targetCol.GetOriginDefaultValue()
+	if sourceVal == nil && targetVal == nil {
+		return true
+	}
+	if sourceVal == nil || targetVal == nil {
+		return false
+	}
+	// For TIMESTAMP columns, Version 0 interprets OriginDefaultValue in the system
+	// timezone whereas Version >= 1 stores it in UTC.
+	if sourceCol.GetType() == mysql.TypeTimestamp &&
+		(sourceCol.Version == model.ColumnInfoVersion0) != (targetCol.Version == model.ColumnInfoVersion0) {
+		return false
+	}
+	if sStr, ok := sourceVal.(string); ok {
+		if tStr, ok := targetVal.(string); ok && sStr == tStr {
+			return true
+		}
+	}
+	// Compare the encoded default values sent to storage so equivalent textual
+	// forms (e.g., DECIMAL "1" vs "1.00", BIT "\x01" vs "\x00\x01") match while
+	// distinct stored values (e.g., 'a' vs 'A' under CI collation, trailing spaces
+	// in VARCHAR) do not.
+	ctx := newReorgExprCtx()
+	sourceDatum, err := table.GetColOriginDefaultValueWithoutStrictSQLMode(ctx, sourceCol)
+	if err != nil {
+		return false
+	}
+	targetDatum, err := table.GetColOriginDefaultValueWithoutStrictSQLMode(ctx, targetCol)
+	if err != nil {
+		return false
+	}
+	sourceBytes, err := tablecodec.EncodeValue(ctx.GetEvalCtx().Location(), nil, sourceDatum)
+	if err != nil {
+		return false
+	}
+	targetBytes, err := tablecodec.EncodeValue(ctx.GetEvalCtx().Location(), nil, targetDatum)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(sourceBytes, targetBytes)
+}
+
 func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
@@ -3652,6 +3696,9 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		}
 		if sourceCol.ID != targetCol.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("column: %s", sourceCol.Name))
+		}
+		if !checkColumnOriginDefaultCompatible(sourceCol, targetCol) {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("origin default of column: %s", sourceCol.Name))
 		}
 	}
 	if len(source.Indices) != len(target.Indices) {

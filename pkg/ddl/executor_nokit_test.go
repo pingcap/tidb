@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -601,4 +602,134 @@ func TestMaterializedViewShadowTableExpiration(t *testing.T) {
 			require.Equal(t, tc.expired, isMaterializedViewShadowTableExpired(tc.name, now))
 		})
 	}
+}
+
+func TestCheckColumnOriginDefaultCompatible(t *testing.T) {
+	makeCol := func(tp byte, flag uint, flen, decimal int, chs, collate string, elems []string, version uint64, originDefault any, originDefaultBit []byte) *model.ColumnInfo {
+		ft := parser_types.NewFieldType(tp)
+		if flag != 0 {
+			ft.AddFlag(flag)
+		}
+		if flen != 0 {
+			ft.SetFlen(flen)
+		}
+		if decimal != 0 {
+			ft.SetDecimal(decimal)
+		}
+		if chs != "" {
+			ft.SetCharset(chs)
+		}
+		if collate != "" {
+			ft.SetCollate(collate)
+		}
+		if elems != nil {
+			ft.SetElems(elems)
+		}
+		return &model.ColumnInfo{
+			Name:                  ast.NewCIStr("c"),
+			FieldType:             *ft,
+			Version:               version,
+			OriginDefaultValue:    originDefault,
+			OriginDefaultValueBit: originDefaultBit,
+		}
+	}
+
+	t.Run("both nil", func(t *testing.T) {
+		c1 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, nil, nil)
+		c2 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, nil, nil)
+		require.True(t, checkColumnOriginDefaultCompatible(c1, c2))
+	})
+
+	t.Run("nil vs non-nil", func(t *testing.T) {
+		// INT NOT NULL: nil vs "0" must be incompatible even though non-strict default yields 0.
+		c1 := makeCol(mysql.TypeLong, mysql.NotNullFlag, 11, 0, "", "", nil, model.ColumnInfoVersion1, nil, nil)
+		c2 := makeCol(mysql.TypeLong, mysql.NotNullFlag, 11, 0, "", "", nil, model.ColumnInfoVersion1, "0", nil)
+		require.False(t, checkColumnOriginDefaultCompatible(c1, c2))
+		require.False(t, checkColumnOriginDefaultCompatible(c2, c1))
+
+		// VARCHAR NOT NULL: nil vs "" must be incompatible.
+		s1 := makeCol(mysql.TypeVarchar, mysql.NotNullFlag, 10, 0, "utf8mb4", "utf8mb4_bin", nil, model.ColumnInfoVersion1, nil, nil)
+		s2 := makeCol(mysql.TypeVarchar, mysql.NotNullFlag, 10, 0, "utf8mb4", "utf8mb4_bin", nil, model.ColumnInfoVersion1, "", nil)
+		require.False(t, checkColumnOriginDefaultCompatible(s1, s2))
+
+		// ENUM NOT NULL: nil vs first element "a" must be incompatible.
+		e1 := makeCol(mysql.TypeEnum, mysql.NotNullFlag, 0, 0, "utf8mb4", "utf8mb4_bin", []string{"a", "b"}, model.ColumnInfoVersion1, nil, nil)
+		e2 := makeCol(mysql.TypeEnum, mysql.NotNullFlag, 0, 0, "utf8mb4", "utf8mb4_bin", []string{"a", "b"}, model.ColumnInfoVersion1, "a", nil)
+		require.False(t, checkColumnOriginDefaultCompatible(e1, e2))
+
+		// BIT: nil vs OriginDefaultValueBit []byte{0} must be incompatible.
+		b1 := makeCol(mysql.TypeBit, 0, 8, 0, "", "", nil, model.ColumnInfoVersion1, nil, nil)
+		b2 := makeCol(mysql.TypeBit, 0, 8, 0, "", "", nil, model.ColumnInfoVersion1, "\x00", []byte{0})
+		require.False(t, checkColumnOriginDefaultCompatible(b1, b2))
+	})
+
+	t.Run("decimal normalization", func(t *testing.T) {
+		d1 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1", nil)
+		d2 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
+		d3 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.01", nil)
+		require.True(t, checkColumnOriginDefaultCompatible(d1, d2))
+		require.False(t, checkColumnOriginDefaultCompatible(d2, d3))
+	})
+
+	t.Run("bit normalization", func(t *testing.T) {
+		b1 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x01", []byte{1})
+		b2 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x00\x01", []byte{0, 1})
+		b3 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x02", []byte{2})
+		require.True(t, checkColumnOriginDefaultCompatible(b1, b2))
+		require.False(t, checkColumnOriginDefaultCompatible(b1, b3))
+	})
+
+	t.Run("varchar ci collation and trailing spaces", func(t *testing.T) {
+		v1 := makeCol(mysql.TypeVarchar, 0, 10, 0, "utf8mb4", "utf8mb4_general_ci", nil, model.ColumnInfoVersion1, "a", nil)
+		v2 := makeCol(mysql.TypeVarchar, 0, 10, 0, "utf8mb4", "utf8mb4_general_ci", nil, model.ColumnInfoVersion1, "A", nil)
+		v3 := makeCol(mysql.TypeVarchar, 0, 10, 0, "utf8mb4", "utf8mb4_general_ci", nil, model.ColumnInfoVersion1, "a ", nil)
+		require.False(t, checkColumnOriginDefaultCompatible(v1, v2))
+		require.False(t, checkColumnOriginDefaultCompatible(v1, v3))
+	})
+
+	t.Run("timestamp column info versions", func(t *testing.T) {
+		t0 := makeCol(mysql.TypeTimestamp, 0, 0, 0, "", "", nil, model.ColumnInfoVersion0, "2020-01-01 00:00:00", nil)
+		t1 := makeCol(mysql.TypeTimestamp, 0, 0, 0, "", "", nil, model.ColumnInfoVersion1, "2020-01-01 00:00:00", nil)
+		t2 := makeCol(mysql.TypeTimestamp, 0, 0, 0, "", "", nil, model.ColumnInfoVersion2, "2020-01-01 00:00:00", nil)
+		require.False(t, checkColumnOriginDefaultCompatible(t0, t1))
+		require.True(t, checkColumnOriginDefaultCompatible(t1, t2))
+	})
+
+	t.Run("uncomparable values do not panic", func(t *testing.T) {
+		c1 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, []byte("1"), nil)
+		c2 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, []byte("1"), nil)
+		require.NotPanics(t, func() {
+			_ = checkColumnOriginDefaultCompatible(c1, c2)
+		})
+	})
+}
+
+func TestCheckTableDefCompatibleOriginDefault(t *testing.T) {
+	makeTbl := func(originDefault any) *model.TableInfo {
+		ft := parser_types.NewFieldType(mysql.TypeLong)
+		ft.SetFlen(11)
+		col := &model.ColumnInfo{
+			ID:                 1,
+			Name:               ast.NewCIStr("v"),
+			Offset:             0,
+			State:              model.StatePublic,
+			FieldType:          *ft,
+			OriginDefaultValue: originDefault,
+			Version:            model.ColumnInfoVersion1,
+		}
+		return &model.TableInfo{
+			Name:    ast.NewCIStr("t"),
+			Columns: []*model.ColumnInfo{col},
+		}
+	}
+
+	t.Run("mismatched origin default", func(t *testing.T) {
+		err := checkTableDefCompatible(makeTbl(nil), makeTbl("5"))
+		require.True(t, dbterror.ErrPartitionExchangeDifferentOption.Equal(err), "err: %v", err)
+		require.ErrorContains(t, err, "origin default of column: v")
+	})
+
+	t.Run("matching origin default", func(t *testing.T) {
+		require.NoError(t, checkTableDefCompatible(makeTbl("5"), makeTbl("5")))
+	})
 }
