@@ -94,6 +94,187 @@ func TestCorrelateAlternativeChoosesApply(t *testing.T) {
 	tk.MustQuery(sql).Check(testkit.Rows("1 1"))
 }
 
+func TestCorrelateNotIn(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table files (id int primary key, state int not null, key(state))")
+	tk.MustExec("create table batches (id int primary key, file_id int not null, key(file_id))")
+	tk.MustExec("create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type))")
+	tk.MustExec("insert into files values (1,1),(2,1),(3,1),(4,2)")
+	tk.MustExec("insert into batches values (10,1),(20,2),(40,4)")
+	tk.MustExec("insert into entries values (10,1),(10,1),(20,2),(40,1)")
+
+	// File 1 matches twice, file 2 has only a different transaction type,
+	// and file 3 has no batches.
+	const query = `select f.id from files f
+		where f.state = 1 and f.id not in (
+			select f2.id from files f2
+			join batches b on b.file_id = f2.id
+			join entries e on e.batch_id = b.id
+			where e.txn_type = 1
+		) limit 1000`
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = OFF")
+	tk.MustQuery("explain format='brief' " + query).CheckNotContain("Apply")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("2", "3"))
+
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
+	plan := tk.MustQuery("explain format='brief' " + query).String()
+	require.Regexp(t, `Apply .*anti semi join`, plan)
+	require.Regexp(t, `Limit\(Probe\) .*offset:0, count:1\b`, plan)
+	require.Contains(t, plan, "range: decided by [eq(test.batches.file_id, test.files.id)]")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("2", "3"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+
+	tk.MustExec("delete from entries")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "3"))
+}
+
+func TestCorrelateNotInOuterAggregation(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table u (a bigint(21) not null, key(a))")
+	tk.MustExec("insert into u values (0)")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// A global COUNT produces a real probe key even when its input is empty.
+	const query = `select c from (select count(*) as c from u where a = 42) d
+		where c not in (select a from u)`
+
+	// An IndexJoin exposes only its outer executor to aggExecutorTreeInputEmpty.
+	// The COUNT below the join can therefore still cause Apply to skip the probe.
+	tk.MustExec("create table v (k bigint(21) primary key)")
+	const joined = `select c from (select count(*) as c from u where a = 42) d
+		left join v on d.c = v.k where c not in (select a from u)`
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+		tk.MustQuery(query).Check(testkit.Rows())
+		tk.MustQuery(joined).Check(testkit.Rows())
+		tk.MustQuery(`select c from (select count(*) as c from u where a = 42) d
+			where c not in (select a from u where a > 0)`).Check(testkit.Rows("0"))
+		tk.MustQuery(`select c from (select count(*) as c from u) d
+			where c not in (select a from u)`).Check(testkit.Rows("1"))
+	}
+	tk.MustNotHavePlan(query, "Apply")
+	tk.MustNotHavePlan(joined, "Apply")
+
+	// GROUP BY does not produce a row on empty input.
+	tk.MustQuery(`select c from (select count(*) as c from u group by a) d
+		where c not in (select a from u)`).Check(testkit.Rows("1"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+}
+
+func TestCorrelateInVolatileSubquery(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int primary key)")
+	tk.MustExec("create table s (a int primary key)")
+	tk.MustExec("insert into t values (1),(2),(3)")
+	tk.MustExec("insert into s values (2)")
+	tk.MustExec("analyze table t, s")
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = off")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// Only the sibling NOT IN requests the correlate round. The one-row IN
+	// must still advance the sequence just once, even below LIMIT.
+	for _, tc := range []struct {
+		inner string
+		want  string
+	}{
+		{"select ifnull(nextval(seq), 0) from s limit 1", "1"},
+		{"select x from (select ifnull(nextval(seq), 0) as x from s limit 1) d", "1"},
+		{"select a from s where nextval(seq) > 0 limit 1", "2"},
+	} {
+		sql := "select a from t where a in (" + tc.inner + ") and a not in (select a from t where a > 2) and a <= 3"
+		for _, mode := range []string{"off", "on"} {
+			tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+			tk.MustExec("create sequence seq start with 1")
+			tk.MustQuery(sql).Check(testkit.Rows(tc.want))
+			if mode == "on" {
+				require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, sql)
+			}
+			tk.MustQuery("select lastval(seq)").Check(testkit.Rows("1"))
+			tk.MustExec("drop sequence seq")
+		}
+	}
+}
+
+func TestCorrelateNotInEligibility(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
+	tk.MustExec("create table t (a int primary key, b int)")
+	tk.MustExec("create table s (a int primary key, b int)")
+	tk.MustExec("insert into t values (1,1), (2,null), (3,3)")
+	tk.MustExec("insert into s values (1,1), (2,null)")
+
+	// A nullable key on either side can make NOT IN return UNKNOWN.
+	// A left join can also introduce NULLs into a primary key.
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{"select a from t where a not in (select b from s)", nil},
+		{"select a from t where b not in (select a from s)", []string{"3"}},
+		{"select a from t where a not in (select s.a from t left join s on t.a=s.a)", nil},
+		{"select t.a from t left join s on t.a=s.a where s.a not in (select a from s)", nil},
+		{"select a not in (select a from s) from t", []string{"0", "0", "1"}},
+		{"select a from t where (a,a) not in (select a,a from s)", []string{"3"}},
+		{"select a from t where a not in (select a from s where s.a=t.a)", []string{"3"}},
+		{"select a from t where a not in (select a from s order by a limit 1 offset 1)", []string{"1", "3"}},
+		{"select a from t where a not in (select a from s where rand() < 0)", []string{"1", "2", "3"}},
+		{"select a from t where a not in (select max(a) from s)", []string{"1", "3"}},
+		{"select a from t where a not in (select cast(a as char) from s)", []string{"3"}},
+	} {
+		tk.MustQuery(tc.sql).Sort().Check(testkit.Rows(tc.want...))
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, tc.sql)
+	}
+
+	// The first predicate triggers the round. The second still needs NULL-aware semantics.
+	tk.MustQuery("select a from t where a not in (select a from s) and a not in (select b from s)").Check(testkit.Rows())
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+
+	// A sampled table anywhere in the inner plan rules out per-key probes.
+	tk.MustExec("delete from s where a = 1")
+	for _, sql := range []string{
+		"select a from t where a not in (select a from s tablesample regions())",
+		"select a from t where a not in (select x.a from s tablesample regions() join t x on x.a = s.a)",
+	} {
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("1", "3"))
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, sql)
+	}
+
+	// Only NOT IN requests the correlate round. Probing the sampled IN for
+	// key 1 would exhaust the sampler before it can match key 2.
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = off")
+	const sampledIn = `select a from t
+		where a in (select a from s tablesample regions())
+		and a not in (select a from t where a > 2)
+		and a <= 3`
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = off")
+	tk.MustQuery(sampledIn).Check(testkit.Rows("2"))
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+	tk.MustHavePlan(sampledIn, "TableSample")
+	tk.MustQuery(sampledIn).Check(testkit.Rows("2"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = default")
+
+	// Favor Apply for the second NOT IN. Probing the sample for key 1 would
+	// exhaust it before key 2 is checked, incorrectly returning both keys.
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
+	const query = `select a from t
+		where a not in (select a from s tablesample regions())
+		and a not in (select a from t where a = 3)`
+	// A sample in the outer child must not block the other NOT IN.
+	plan := tk.MustQuery("explain format='brief' " + query).String()
+	require.Contains(t, plan, "TableSample")
+	require.Regexp(t, `Apply .*anti semi join`, plan)
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+}
+
 func TestCorrelatedInApplyEliminatesDistinct(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -336,6 +517,7 @@ func TestCorrelateLimitedSubqueryKeepsRows(t *testing.T) {
 	// derived; the clone's access paths must still get their ranges, or the
 	// probe side becomes a TableDual and the semi join returns no rows.
 	plan := tk.MustQuery("explain format = 'brief' select * from t1 where a in (select a from t2 limit 5)").Rows()
+	require.True(t, explainContains(plan, "Apply"), joinExplainRows(plan))
 	for _, row := range plan {
 		require.NotContains(t, fmt.Sprint(row), "TableDual")
 	}

@@ -374,7 +374,7 @@ func TestDualPasswordCachingSha2PasswordStorage(t *testing.T) {
 	tk.MustExec("CREATE USER dpsha2 IDENTIFIED WITH caching_sha2_password BY 'p1'")
 	tk.MustExec("ALTER USER dpsha2 IDENTIFIED BY 'p2' RETAIN CURRENT PASSWORD")
 
-	// Both hashes must be in the plugin's own storage format ($A$005$... for
+	// Both hashes must be in the plugin's own storage format ($A$00A$... for
 	// the sha2 crypt) and verify against the corresponding plaintext.
 	rows := tk.MustQuery(`SELECT plugin, authentication_string, JSON_UNQUOTE(JSON_EXTRACT(user_attributes, '$.additional_password'))
 		FROM mysql.user WHERE User = 'dpsha2'`).Rows()
@@ -382,8 +382,8 @@ func TestDualPasswordCachingSha2PasswordStorage(t *testing.T) {
 	require.Equal(t, "caching_sha2_password", fmt.Sprint(rows[0][0]))
 	primary := fmt.Sprint(rows[0][1])
 	secondary := fmt.Sprint(rows[0][2])
-	require.True(t, strings.HasPrefix(primary, "$A$005$"), "primary: %q", primary)
-	require.True(t, strings.HasPrefix(secondary, "$A$005$"), "secondary: %q", secondary)
+	require.True(t, strings.HasPrefix(primary, "$A$00A$"), "primary: %q", primary)
+	require.True(t, strings.HasPrefix(secondary, "$A$00A$"), "secondary: %q", secondary)
 	require.NotEqual(t, primary, secondary)
 	ok, err := auth.CheckHashingPassword([]byte(primary), "p2", mysql.AuthCachingSha2Password)
 	require.NoError(t, err)
@@ -882,7 +882,7 @@ func TestDualPasswordLegacyEmptyPluginEncodesWithResolvedPlugin(t *testing.T) {
 	require.NoError(t, authPlain("dplegacyenc", "p1"))
 
 	// ALTER USER ... RETAIN on the legacy row: the new primary must be stored
-	// in caching_sha2 ($A$005$...) format, NOT mysql_native (*HEX) format,
+	// in caching_sha2 ($A$00A$...) format, NOT mysql_native (*HEX) format,
 	// and the plugin column must stay empty (legacy value preserved).
 	tk.MustExec("ALTER USER dplegacyenc IDENTIFIED BY 'p2' RETAIN CURRENT PASSWORD")
 	rows := tk.MustQuery(`SELECT plugin, authentication_string,
@@ -890,8 +890,8 @@ func TestDualPasswordLegacyEmptyPluginEncodesWithResolvedPlugin(t *testing.T) {
 		FROM mysql.user WHERE User = 'dplegacyenc'`).Rows()
 	require.Len(t, rows, 1)
 	require.Equal(t, "", fmt.Sprint(rows[0][0]))
-	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][1]), "$A$005$"), "primary not sha2-encoded: %q", rows[0][1])
-	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][2]), "$A$005$"), "secondary not sha2-encoded: %q", rows[0][2])
+	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][1]), "$A$00A$"), "primary not sha2-encoded: %q", rows[0][1])
+	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][2]), "$A$00A$"), "secondary not sha2-encoded: %q", rows[0][2])
 	// Both the new primary and the retained secondary authenticate.
 	require.NoError(t, authPlain("dplegacyenc", "p2"))
 	require.NoError(t, authPlain("dplegacyenc", "p1"))
@@ -903,8 +903,8 @@ func TestDualPasswordLegacyEmptyPluginEncodesWithResolvedPlugin(t *testing.T) {
 		FROM mysql.user WHERE User = 'dplegacyenc'`).Rows()
 	require.Len(t, rows, 1)
 	require.Equal(t, "", fmt.Sprint(rows[0][0]))
-	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][1]), "$A$005$"), "primary not sha2-encoded: %q", rows[0][1])
-	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][2]), "$A$005$"), "secondary not sha2-encoded: %q", rows[0][2])
+	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][1]), "$A$00A$"), "primary not sha2-encoded: %q", rows[0][1])
+	require.True(t, strings.HasPrefix(fmt.Sprint(rows[0][2]), "$A$00A$"), "secondary not sha2-encoded: %q", rows[0][2])
 	require.NoError(t, authPlain("dplegacyenc", "p3"))
 	require.NoError(t, authPlain("dplegacyenc", "p2"))
 	require.Error(t, authPlain("dplegacyenc", "p1"))
