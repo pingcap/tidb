@@ -86,6 +86,42 @@ struct State {
 pub struct MaskingPolicyCache {
     state: Mutex<State>,
     factory: Option<MaskingPolicySessionFactory>,
+    /// `state.loaded && state.policies.is_empty()`, republished by every
+    /// [`StateGuard`] before it unlocks: the cache sits on the published
+    /// schema every session shares, and each cached execution asks this
+    /// ([`Self::loaded_without_policies`]) without taking the lock.
+    loaded_empty: std::sync::atomic::AtomicBool,
+}
+
+/// The state under the lock; on drop it republishes
+/// [`MaskingPolicyCache::loaded_empty`] before releasing the lock, so a
+/// change is visible to the lock-free read once the change completes.
+struct StateGuard<'a> {
+    state: tidb_goruntime::sync::MutexGuard<'a, State>,
+    loaded_empty: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.loaded_empty.store(
+            self.state.loaded && self.state.policies.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 impl std::fmt::Debug for MaskingPolicyCache {
@@ -97,10 +133,11 @@ impl std::fmt::Debug for MaskingPolicyCache {
 }
 
 impl MaskingPolicyCache {
-    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> StateGuard<'_> {
+        StateGuard {
+            state: self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            loaded_empty: &self.loaded_empty,
+        }
     }
 
     /// Go `Builder.InitWithOldInfoSchema`: copy maps, loaded state and
@@ -113,6 +150,7 @@ impl MaskingPolicyCache {
         }
         state.load = None;
         Self {
+            loaded_empty: std::sync::atomic::AtomicBool::new(state.loaded && state.policies.is_empty()),
             state: Mutex::new(state),
             factory: self.factory.clone(),
         }
@@ -161,6 +199,7 @@ impl MaskingPolicyCache {
         state.loaded = false;
         state.policies = BTreeMap::new();
         state.load = None;
+        *self.loaded_empty.get_mut() = false;
     }
 
     /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
@@ -173,6 +212,9 @@ impl MaskingPolicyCache {
     /// factory loads by marking itself loaded, as
     /// [`Self::has_masking_policies`] would.
     pub fn loaded_without_policies(&self) -> bool {
+        if self.loaded_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
         let mut state = self.lock();
         if self.factory.is_none() {
             state.loaded = true;
@@ -956,6 +998,37 @@ mod snapshot_tests {
     /// The plan cache's one-lock check equals Go's `MaskingPoliciesLoaded`
     /// followed by `!HasMaskingPolicies`, for a cold cache, a loaded one with
     /// and without policies, and one with no factory.
+    /// The lock-free answer follows every change: a load with no rows, a
+    /// reset of the builder's image and a load that finds policies.
+    #[test]
+    fn loaded_without_policies_follows_loads_and_resets() {
+        let with_rows = |rows: bool| {
+            MaskingPolicyCache::default().with_factory_and_ts(
+                Some(Arc::new(move || {
+                    struct Session(bool);
+                    impl MaskingPolicySession for Session {
+                        fn exec_restricted_sql(&self, _: u64, _: &str, _: &[i64]) -> Result<Vec<Vec<Datum>>, MysqlError> {
+                            Ok(if self.0 { vec![row(1, "p", "ENABLED")] } else { Vec::new() })
+                        }
+                    }
+                    Ok(Box::new(Session(rows)) as Box<dyn MaskingPolicySession>)
+                })),
+                1,
+            )
+        };
+        let mut empty = with_rows(false);
+        assert!(!empty.loaded_without_policies(), "cold");
+        empty.preload_masking_policies(&Context::background()).unwrap();
+        assert!(empty.loaded_without_policies());
+        empty.reset_masking_policy_cache();
+        assert!(!empty.loaded_without_policies(), "a reset image is cold again");
+        let full = with_rows(true);
+        full.preload_masking_policies(&Context::background()).unwrap();
+        assert!(!full.loaded_without_policies());
+        assert!(!full.clone_for_builder().loaded_without_policies());
+        assert!(empty.clone_for_builder().loaded_without_policies() == empty.loaded_without_policies());
+    }
+
     #[test]
     fn loaded_without_policies_matches_the_two_calls() {
         let two_calls = |cache: &MaskingPolicyCache| {
