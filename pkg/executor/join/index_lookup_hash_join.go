@@ -551,6 +551,12 @@ func (e *IndexNestedLoopHashJoin) newInnerWorker(taskCh chan *indexHashJoinTask,
 func (iw *indexHashJoinInnerWorker) run(ctx context.Context, cancelFunc context.CancelFunc) {
 	defer trace.StartRegion(ctx, "IndexHashJoinInnerWorker").End()
 	var task *indexHashJoinTask
+	// Release the last task's memory on every exit path (error, cancel, panic).
+	defer func() {
+		if task != nil && task.memTracker != nil {
+			task.memTracker.Detach()
+		}
+	}()
 	joinResult, ok := iw.getNewJoinResult(ctx)
 	if !ok {
 		cancelFunc()
