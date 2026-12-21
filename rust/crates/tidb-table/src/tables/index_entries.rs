@@ -79,7 +79,7 @@ pub(crate) struct UniquePointRead {
 impl UniquePointRead {
     pub fn get(
         self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
     ) -> Result<Option<TableHandle>, KvTableError> {
         Ok(self.get_with_partition(store)?.map(|(handle, _)| handle))
     }
@@ -88,7 +88,7 @@ impl UniquePointRead {
     /// row (Go `tablecodec.SplitIndexValue(value).PartitionID`).
     pub(crate) fn get_with_partition(
         self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
     ) -> Result<Option<(TableHandle, Option<i64>)>, KvTableError> {
         for physical_id in self.physical_ids {
             let key = Key::from_bytes(encode_index_seek_key(
@@ -139,7 +139,7 @@ impl TableCommon {
     /// Storage errors are never evidence of absence.
     pub fn check_insert_key(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         key: &Key,
         duplicate_value: &str,
         duplicate_key: &str,
@@ -153,7 +153,7 @@ impl TableCommon {
     /// Builds diagnostic text only when returning or deferring a duplicate.
     pub(super) fn check_insert_key_with_hint<'a>(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         key: &Key,
         lazy: bool,
         hint: impl Fn() -> (Cow<'a, str>, Cow<'a, str>),
@@ -168,7 +168,7 @@ impl TableCommon {
     /// Go `txn.CacheTableInfo(physicalTableID, tblInfo)` (`addRecord`,
     /// `index.create`): the table a deferred duplicate check names its key
     /// by when prewrite or a lock finds it present.
-    pub(super) fn cache_table_info_for(&self, store: &mut dyn TableStorage, key: &Key) {
+    pub(super) fn cache_table_info_for(&self, store: &dyn TableStorage, key: &Key) {
         let physical_id = tidb_tablecodec::table_key::decode_table_id(key.as_bytes());
         store.cache_table_info(physical_id, &self.meta);
     }
@@ -177,7 +177,7 @@ impl TableCommon {
     /// The caller records a deferred hint when it is ready to write the value.
     pub(super) fn probe_insert_key<'a>(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         key: &Key,
         lazy: bool,
         hint: impl FnOnce() -> (Cow<'a, str>, Cow<'a, str>),
@@ -210,7 +210,7 @@ impl TableCommon {
     /// Every stored entry of one index, as `(entry key, the handle it names)`.
     pub fn index_entries_for_check(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
     ) -> Result<Vec<(Vec<u8>, TableHandle)>, KvTableError> {
         Ok(self
@@ -223,7 +223,7 @@ impl TableCommon {
     /// Every entry of index `index_id`, as `ADMIN CHECK` reads them.
     pub fn index_entry_records_for_check(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
     ) -> Result<Vec<IndexEntryForCheck>, KvTableError> {
         let Some(index) = self
@@ -290,7 +290,7 @@ impl TableCommon {
     /// `handle` (Go returns `kv.ErrKeyExists` with the handle it names).
     pub fn index_exist_for_check(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &Index,
         row: &[Datum],
         handle: &TableHandle,
@@ -998,7 +998,7 @@ impl TableCommon {
     /// index as Go's `index.Create` does with `ErrKeyExists`.
     pub fn write_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         handle: &TableHandle,
         physical_id: i64,
@@ -1057,7 +1057,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub fn create_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &Index,
         row: &[Datum],
         handle: &TableHandle,
@@ -1170,7 +1170,7 @@ impl TableCommon {
     /// un-commit flag").
     fn write_untouched_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &Index,
         row: &[Datum],
         handle: &TableHandle,
@@ -1221,7 +1221,7 @@ impl TableCommon {
     /// filed.
     fn remove_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &Index,
         row: &[Datum],
         handle: &TableHandle,
@@ -1240,7 +1240,7 @@ impl TableCommon {
     /// Removes every index entry for `row`.
     pub fn delete_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         handle: &TableHandle,
         physical_id: i64,
@@ -1290,7 +1290,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rewrite_changed_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         old_row: &[Datum],
         new_row: &[Datum],
         handle: &TableHandle,
@@ -1509,7 +1509,7 @@ impl TableCommon {
     /// `PointGetPlan` on a unique key. `None` when no entry matches.
     pub fn lookup_unique(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         values: &[Datum],
         zone: &SessionTimeZone,
@@ -1524,7 +1524,7 @@ impl TableCommon {
     /// records for its row.
     pub fn lookup_unique_with_partition(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         values: &[Datum],
         zone: &SessionTimeZone,
@@ -1681,7 +1681,7 @@ impl TableCommon {
     /// Resolves [`Self::unique_batch_index_keys`] through one `BatchGet`.
     pub fn lookup_unique_index_keys(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keys: &[Option<(Key, Option<i64>)>],
     ) -> Result<Vec<Option<(TableHandle, Option<i64>)>>, KvTableError> {
         let request = keys

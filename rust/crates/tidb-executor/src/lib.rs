@@ -245,7 +245,7 @@ pub use kv_table::{KvTableReader, RowDecodeContextExt};
 ///
 /// A statement context built without a store, which is a construction bug.
 #[track_caller]
-pub fn statement_store(ctx: &StmtContext) -> Box<dyn tidb_kv::storage::TableStorage> {
+pub fn statement_store(ctx: &StmtContext) -> std::sync::Arc<dyn tidb_kv::storage::TableStorage> {
     ctx.txn_store()
         .expect("a statement runs over its session's transaction store")
 }
@@ -278,7 +278,7 @@ pub trait WithStatementStore {
     fn with_statement_store<R>(
         &mut self,
         ctx: &StmtContext,
-        f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+        f: impl FnOnce(&mut TableCommon, &dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R;
 }
 
@@ -287,7 +287,7 @@ impl WithStatementStore for TableCommon {
     fn with_statement_store<R>(
         &mut self,
         ctx: &StmtContext,
-        f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+        f: impl FnOnce(&mut TableCommon, &dyn tidb_kv::storage::TableStorage) -> R,
     ) -> R {
         with_statement_store(ctx, self, f)
     }
@@ -300,12 +300,10 @@ impl WithStatementStore for TableCommon {
 pub fn with_statement_store_ref<R>(
     ctx: &StmtContext,
     table: &TableCommon,
-    f: impl FnOnce(&TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+    f: impl FnOnce(&TableCommon, &dyn tidb_kv::storage::TableStorage) -> R,
 ) -> R {
-    match ctx.txn_store() {
-        Some(mut store) => f(table, &mut *store),
-        None => panic!("a statement runs over its session's transaction store"),
-    }
+    // Go: the row write calls the session's `txn` in place.
+    f(table, statement_store_ref(ctx))
 }
 
 /// [`statement_store`] for a write: `f` gets the table and the statement's
@@ -314,12 +312,9 @@ pub fn with_statement_store_ref<R>(
 pub fn with_statement_store<R>(
     ctx: &StmtContext,
     table: &mut TableCommon,
-    f: impl FnOnce(&mut TableCommon, &mut dyn tidb_kv::storage::TableStorage) -> R,
+    f: impl FnOnce(&mut TableCommon, &dyn tidb_kv::storage::TableStorage) -> R,
 ) -> R {
-    match ctx.txn_store() {
-        Some(mut store) => f(table, &mut *store),
-        None => panic!("a statement runs over its session's transaction store"),
-    }
+    f(table, statement_store_ref(ctx))
 }
 use tidb_table::tables::{TableCommon, RowDecodeContext, TableCharset};
 pub use limit::LimitExec;

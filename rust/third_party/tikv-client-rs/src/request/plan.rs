@@ -199,30 +199,13 @@ where
 #[derive(Clone)]
 pub struct Dispatch<Req: KvRequest> {
     pub request: Req,
-    /// Optional hook run once when a logical request is materialized as a
-    /// physical region/batch request. Unlike `request_preparer`, this is not
-    /// repeated for transport retries of the same physical request.
-    pub(crate) request_shard_decorator: Option<Arc<dyn Fn(&mut Req) + Send + Sync + 'static>>,
     /// Identity of the request fields selected by sharding. A retry that
     /// relocates the same batch retains its decoration, while a split that
     /// changes the physical batch runs the decorator again.
     pub(crate) request_shard_identity:
         Option<Arc<dyn Fn(&Req) -> Vec<Vec<u8>> + Send + Sync + 'static>>,
     pub(crate) decorated_shard_identity: Option<Vec<Vec<u8>>>,
-    /// Optional logical-request hook run immediately before every physical
-    /// dispatch, including region and lock-resolution retries.
-    pub(crate) request_preparer:
-        Option<Arc<dyn Fn(&mut Req) -> Result<()> + Send + Sync + 'static>>,
     pub kv_client: Option<Arc<dyn KvClient + Send + Sync>>,
-    /// Optional caller-specific physical RPC deadline. `None` retains the
-    /// client-wide transport timeout.
-    pub request_timeout: Option<Duration>,
-    /// Source snapshot reads use an operation-specific timeout after the
-    /// first retry, even when their initial send used `SetKVReadTimeout`.
-    pub(crate) retry_request_timeout: Option<Duration>,
-    /// Optional client-go read-timestamp validation run before every physical
-    /// dispatch, including sender retries.
-    pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
     /// Address of the current TiKV target, set when the request is assigned to a store.
     pub target: crate::store::StoreAddr,
     /// Logical TiKV target used only when this request is physically sent to
@@ -233,7 +216,6 @@ pub struct Dispatch<Req: KvRequest> {
     /// Unadjusted snapshot selector settings used to recompute client-go's
     /// per-region BatchGet adjustment after sharding and locked-key retries.
     pub(crate) snapshot_replica_read_base_config: Option<ReplicaReadConfig>,
-    pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Region route retained so a stale read that meets a lock can rebuild a
     /// direct leader request before its next physical send (a shared
     /// region, one pointer).
@@ -251,18 +233,50 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) resource_control_replica_number: i64,
     pub(crate) resource_control_access_location: AccessLocationType,
     pub(crate) predicted_read_bytes: u64,
-    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
     pub(crate) store_token_count: Option<Arc<AtomicI64>>,
     pub(crate) store_token_store_id: StoreId,
-    /// Optional source request-sender statistics shared by every shard and
-    /// retry owned by this logical request.
-    pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     pub(crate) logical_peer_id: Option<u64>,
     pub(crate) logical_store_id: Option<StoreId>,
     pub(crate) request_stale_read: bool,
     pub(crate) request_replica_read: bool,
+    /// Original request invariant retained when a stale read falls back to a
+    /// normal leader read after meeting a lock.
+    pub(crate) network_stale_read: bool,
+    pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
+    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
+    /// The plan-wide handles every shard of this request shares (Go: the
+    /// `RegionRequestSender`'s and the request's pointers), one reference
+    /// for a shard to clone; a shard that changes one copies the bundle.
+    pub(crate) env: Arc<DispatchEnv<Req>>,
+}
+
+/// [`Dispatch::env`]: the handles one request's plan shares across its
+/// shards and attempts.
+pub(crate) struct DispatchEnv<Req: KvRequest> {
+    /// Optional hook run once when a logical request is materialized as a
+    /// physical region/batch request. Unlike `request_preparer`, this is not
+    /// repeated for transport retries of the same physical request.
+    pub(crate) request_shard_decorator: Option<Arc<dyn Fn(&mut Req) + Send + Sync + 'static>>,
+    /// Optional logical-request hook run immediately before every physical
+    /// dispatch, including region and lock-resolution retries.
+    pub(crate) request_preparer:
+        Option<Arc<dyn Fn(&mut Req) -> Result<()> + Send + Sync + 'static>>,
+    /// Optional caller-specific physical RPC deadline. `None` retains the
+    /// client-wide transport timeout.
+    pub(crate) request_timeout: Option<Duration>,
+    /// Source snapshot reads use an operation-specific timeout after the
+    /// first retry, even when their initial send used `SetKVReadTimeout`.
+    pub(crate) retry_request_timeout: Option<Duration>,
+    /// Optional client-go read-timestamp validation run before every physical
+    /// dispatch, including sender retries.
+    pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
+    pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
+    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
+    /// Optional source request-sender statistics shared by every shard and
+    /// retry owned by this logical request.
+    pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     /// Optional transaction-level decorator for this physical RPC.
-    pub interceptor: Option<RpcInterceptorChain>,
+    pub(crate) interceptor: Option<RpcInterceptorChain>,
     /// Task-scoped execution-detail trace sink captured before this dispatch
     /// may move into a fan-out task.
     pub(crate) execution_details_trace_handler: Option<crate::trace::ExecutionDetailsTraceHandler>,
@@ -277,15 +291,64 @@ pub struct Dispatch<Req: KvRequest> {
     /// The `with_exec_details` scope's `ExecDetails` captured when the
     /// request was built, for shards sent from spawned tasks.
     pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
-    /// Original request invariant retained when a stale read falls back to a
-    /// normal leader read after meeting a lock.
-    pub(crate) network_stale_read: bool,
     /// Optional client-go-compatible resource-group controller applied before
     /// the user interceptor and settled after a successful response.
-    pub resource_control: Option<ResourceGroupControllerHandle>,
-    pub response_codec: Option<super::keyspace::ApiV2Codec>,
-    pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
-    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
+    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
+    pub(crate) response_codec: Option<super::keyspace::ApiV2Codec>,
+}
+
+impl<Req: KvRequest> Clone for DispatchEnv<Req> {
+    fn clone(&self) -> Self {
+        Self {
+            request_shard_decorator: self.request_shard_decorator.clone(),
+            request_preparer: self.request_preparer.clone(),
+            request_timeout: self.request_timeout.clone(),
+            retry_request_timeout: self.retry_request_timeout.clone(),
+            read_timestamp_validation: self.read_timestamp_validation.clone(),
+            snapshot_replica_read_adjuster: self.snapshot_replica_read_adjuster.clone(),
+            ru_details: self.ru_details.clone(),
+            region_request_runtime_stats: self.region_request_runtime_stats.clone(),
+            interceptor: self.interceptor.clone(),
+            execution_details_trace_handler: self.execution_details_trace_handler.clone(),
+            client_span_context: self.client_span_context.clone(),
+            trace_context: self.trace_context.clone(),
+            network_traffic_details: self.network_traffic_details.clone(),
+            exec_details: self.exec_details.clone(),
+            resource_control: self.resource_control.clone(),
+            response_codec: self.response_codec.clone(),
+        }
+    }
+}
+
+impl<Req: KvRequest> Default for DispatchEnv<Req> {
+    fn default() -> Self {
+        Self {
+            request_shard_decorator: Default::default(),
+            request_preparer: Default::default(),
+            request_timeout: Default::default(),
+            retry_request_timeout: Default::default(),
+            read_timestamp_validation: Default::default(),
+            snapshot_replica_read_adjuster: Default::default(),
+            ru_details: Default::default(),
+            region_request_runtime_stats: Default::default(),
+            interceptor: Default::default(),
+            execution_details_trace_handler: Default::default(),
+            client_span_context: Default::default(),
+            trace_context: Default::default(),
+            network_traffic_details: Default::default(),
+            exec_details: Default::default(),
+            resource_control: Default::default(),
+            response_codec: Default::default(),
+        }
+    }
+}
+
+impl<Req: KvRequest> Dispatch<Req> {
+    /// The plan-wide handles to change (copied first when a shard shares
+    /// them).
+    pub(crate) fn env_mut(&mut self) -> &mut DispatchEnv<Req> {
+        Arc::make_mut(&mut self.env)
+    }
 }
 
 #[derive(Clone)]
@@ -301,24 +364,24 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// statement's `ExecDetails` in the trace context the request was built
     /// in, else the one current when it was built.
     fn exec_details(&self) -> Option<Arc<crate::util::ExecDetails>> {
-        crate::util::exec_details_from_context(&self.trace_context)
+        crate::util::exec_details_from_context(&self.env.trace_context)
             .cloned()
-            .or_else(|| self.exec_details.clone())
+            .or_else(|| self.env.exec_details.clone())
     }
 
     /// The `RuDetails` this send charges: the plan's own, else the one in its
     /// trace context, as client-go's resource-control interceptor charges the
     /// `util.RUDetailsCtxKey` value of the request's ctx.
     fn ru_details(&self) -> Option<&Arc<crate::RuDetails>> {
-        self.ru_details
+        self.env.ru_details
             .as_ref()
-            .or_else(|| crate::util::ru_details_from_context(&self.trace_context))
+            .or_else(|| crate::util::ru_details_from_context(&self.env.trace_context))
     }
 
     pub(crate) fn refresh_snapshot_replica_read_adjustment(&mut self) {
         let (Some(base), Some(adjuster)) = (
             self.snapshot_replica_read_base_config.as_ref(),
-            self.snapshot_replica_read_adjuster.as_ref(),
+            self.env.snapshot_replica_read_adjuster.as_ref(),
         ) else {
             return;
         };
@@ -436,7 +499,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         lookup: impl Fn(&crate::trace::TraceContext) -> Option<&V>,
         charge: impl FnOnce(&V),
     ) {
-        match lookup(&self.trace_context) {
+        match lookup(&self.env.trace_context) {
             Some(value) => charge(value),
             None => {
                 crate::trace::with_active_trace_context(|context| {
@@ -456,7 +519,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     async fn execute(&self) -> Result<Self::Result> {
         let _store_token = self.acquire_dispatch_token().await?;
         let mut request = self.request.clone();
-        if let Some(prepare) = &self.request_preparer {
+        if let Some(prepare) = &self.env.request_preparer {
             prepare(&mut request)?;
         }
         self.apply_dispatch_context(&mut request);
@@ -471,13 +534,13 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             // sends, in place, before each `SendReq`: the attempt owns the
             // plan, so its request is prepared where it is rather than in a
             // copy. The preparer recomputes every field it writes.
-            if let Some(prepare) = &self.request_preparer {
+            if let Some(prepare) = &self.env.request_preparer {
                 prepare(&mut self.request)?;
             }
             let mut dispatched_target = None;
             let result = {
-                let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
-                let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+                let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
+                let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
                 let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
                 if !own_context && self.request.tikv_context_mut().is_none() {
                     self.send_copy(&mut dispatched_target).await
@@ -589,7 +652,7 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
 
     fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
         let trace_id = dispatch
-            .trace_context
+            .env.trace_context
             .trace_id()
             .filter(|id| !id.is_empty())
             .map(<[u8]>::to_vec);
@@ -640,7 +703,7 @@ impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
 
 impl<Req: KvRequest> Dispatch<Req> {
     async fn acquire_dispatch_token(&self) -> Result<Option<crate::store::StoreToken>> {
-        if let Some(validation) = &self.read_timestamp_validation {
+        if let Some(validation) = &self.env.read_timestamp_validation {
             validation
                 .validator
                 .validate_read_timestamp(
@@ -693,7 +756,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         // client-go `SendReqCtx`'s `validateReadTS`: a check against the
         // oracle's cached timestamp, which parks only when it must ask PD.
-        if let Some(validation) = &self.read_timestamp_validation {
+        if let Some(validation) = &self.env.read_timestamp_validation {
             crate::go::block_on(validation.validator.validate_read_timestamp(
                 validation.read_timestamp,
                 validation.stale_read,
@@ -702,13 +765,13 @@ impl<Req: KvRequest> Dispatch<Req> {
             .map_err(Error::Oracle)?;
         }
         let _store_token = self.acquire_store_token()?;
-        if let Some(prepare) = &self.request_preparer {
+        if let Some(prepare) = &self.env.request_preparer {
             prepare(&mut self.request)?;
         }
         let mut dispatched_target = None;
         let result = {
-            let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
-            let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+            let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
+            let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
             let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
             if !own_context && self.request.tikv_context_mut().is_none() {
                 let mut request = self.request.clone();
@@ -741,14 +804,14 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// Whether [`Self::execute_attempt_blocking`] runs the attempt itself:
     /// nothing on the send needs the async scopes or the async interceptor.
     fn sends_blocking(&self) -> bool {
-        self.execution_details_trace_handler.is_none()
+        self.env.execution_details_trace_handler.is_none()
             && crate::trace::current_execution_details_trace_handler().is_none()
             && crate::trace::current_client_span_context().is_none()
             && self
-                .interceptor
+                .env.interceptor
                 .as_ref()
                 .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
-            && crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context)
+            && crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
                 .as_ref()
                 .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
     }
@@ -783,7 +846,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         let admission_result = std::mem::replace(&mut admission.result, Ok(()));
         let (charged, applied) = (admission.charged, admission.applied);
         let (trace_kv_request, started_at) = (admission.trace_kv_request, admission.started_at);
-        let controller = match self.resource_control.as_ref() {
+        let controller = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => admission.global_rc.as_deref(),
         };
@@ -801,15 +864,15 @@ impl<Req: KvRequest> Dispatch<Req> {
             .kv_client
             .as_ref()
             .expect("Unreachable: kv_client has not been initialised in Dispatch");
-        let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        let snapshot_read = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
         // client-go `interceptedClient.SendRequest`: the ctx's interceptor
         // around the send, the transaction's own chained after it.
-        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context)
+        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
             .filter(|chain| !chain.is_passthrough());
-        let own_interceptor = self.interceptor.as_ref().filter(|chain| !chain.is_passthrough());
+        let own_interceptor = self.env.interceptor.as_ref().filter(|chain| !chain.is_passthrough());
         let send = || {
             let started = snapshot_read.and_then(|hook| hook.start(request));
-            let result = client.send_request_blocking(ctx, request, None, self.request_timeout, &self.forwarded_host);
+            let result = client.send_request_blocking(ctx, request, None, self.env.request_timeout, &self.forwarded_host);
             if let Some(hook) = snapshot_read {
                 hook.finish(request, started, &result);
             }
@@ -854,10 +917,10 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// it is.
     fn apply_dispatch_context(&self, request: &mut Req) {
         crate::store::edit_request_context(request, |context| {
-            if let Some(trace_id) = self.trace_context.trace_id().filter(|id| !id.is_empty()) {
+            if let Some(trace_id) = self.env.trace_context.trace_id().filter(|id| !id.is_empty()) {
                 context.trace_id = trace_id.to_vec();
             }
-            context.trace_control_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+            context.trace_control_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
         });
     }
 
@@ -903,11 +966,11 @@ impl<Req: KvRequest> Dispatch<Req> {
     // stack is theirs for the call, not the attempt's for the whole send.
     #[inline(never)]
     fn admit(&self, request: &Req) -> Admission {
-        let global_rc = match self.resource_control {
+        let global_rc = match self.env.resource_control {
             Some(_) => None,
             None => crate::resource_control::global_controller(),
         };
-        let resource_control = match self.resource_control.as_ref() {
+        let resource_control = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => global_rc.as_deref(),
         };
@@ -940,7 +1003,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         if trace_kv_request {
             crate::trace::trace_event(
-                &self.trace_context,
+                &self.env.trace_context,
                 crate::trace::Category::KvRequest,
                 "kv.request.send",
                 &request_trace_fields(self, request),
@@ -1005,7 +1068,7 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// caller boxes it: a send that waits is not the common one, and the
     /// wait's state would otherwise sit in every send's future.
     async fn admit_wait(&self, request: &Req, admission: &mut Admission) {
-        let controller = match self.resource_control.as_ref() {
+        let controller = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => admission.global_rc.as_deref(),
         };
@@ -1033,7 +1096,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (admission.async_first_send, admission.trace_kv_request, admission.started_at);
         let stats = &admission.stats;
         let request: Cow<'_, Req> = Cow::Borrowed(request);
-        let controller = match self.resource_control.as_ref() {
+        let controller = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => admission.global_rc.as_deref(),
         };
@@ -1055,23 +1118,23 @@ impl<Req: KvRequest> Dispatch<Req> {
             .as_ref()
             .expect("Unreachable: kv_client has not been initialised in Dispatch");
         let execution_details_trace_handler = self
-            .execution_details_trace_handler
+            .env.execution_details_trace_handler
             .clone()
             .or_else(crate::trace::current_execution_details_trace_handler);
         // client-go `interceptedClient.SendRequest`: the ctx's interceptor
         // runs around every send, with the transaction's own chained after
         // it (`interceptor.WithRPCInterceptor(ctx, txn.interceptor)`).
-        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context);
+        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context);
         let has_active_interceptor = ctx_interceptor
             .as_ref()
             .is_some_and(|chain| !chain.is_passthrough())
             || self
-                .interceptor
+                .env.interceptor
                 .as_ref()
                 .is_some_and(|chain| !chain.is_passthrough());
         // A snapshot read's accounting, around the transport call (client-go
         // `KVSnapshot.get` inline).
-        let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        let snapshot_read = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
         let result = match admission_result {
             Ok(()) if !has_active_interceptor => {
                 if let Some(slot) = dispatched_target.as_deref_mut() {
@@ -1083,7 +1146,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                     client.dispatch_patched(
                         request.as_ref(),
                         patch,
-                        self.request_timeout,
+                        self.env.request_timeout,
                         &self.forwarded_host,
                     ),
                 );
@@ -1097,7 +1160,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 result
             }
             Ok(()) => {
-                let interceptor = match (ctx_interceptor, &self.interceptor) {
+                let interceptor = match (ctx_interceptor, &self.env.interceptor) {
                     (Some(mut chain), Some(own)) => {
                         chain.link(Arc::new(own.clone()));
                         chain
@@ -1119,7 +1182,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                             client.dispatch_patched(
                                 request.as_ref(),
                                 patch,
-                                self.request_timeout,
+                                self.env.request_timeout,
                                 &self.forwarded_host,
                             ),
                         );
@@ -1166,13 +1229,13 @@ impl<Req: KvRequest> Dispatch<Req> {
         selected_resource_control: Option<crate::resource_control::SelectedResourceControl<'_, '_>>,
     ) -> Result<Req::Response> {
         let request: Cow<'_, Req> = Cow::Borrowed(request);
-        if let Some(hook) = self.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
+        if let Some(hook) = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
             hook.observe_response(request.as_ref(), &result);
         }
         // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
         // read once for every account of this send.
         let rpc_duration = started_at.elapsed();
-        if let Some(runtime_stats) = &self.region_request_runtime_stats {
+        if let Some(runtime_stats) = &self.env.region_request_runtime_stats {
             if let Some(command) = CommandType::from_request_label(self.request.label()) {
                 runtime_stats.record_rpc(command, rpc_duration);
             }
@@ -1207,7 +1270,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             endpoint_type: self.physical_endpoint_type,
             exec_details,
             details: self
-                .network_traffic_details
+                .env.network_traffic_details
                 .clone()
                 .or_else(crate::traffic::current_network_traffic_details),
         };
@@ -1295,7 +1358,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 }
             }
             crate::trace::trace_event(
-                &self.trace_context,
+                &self.env.trace_context,
                 crate::trace::Category::KvRequest,
                 "kv.request.result",
                 &fields,
@@ -1317,7 +1380,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                             ),
                         );
                         crate::trace::trace_event(
-                            &self.trace_context,
+                            &self.env.trace_context,
                             crate::trace::Category::KvRequest,
                             "cop.other_error",
                             &fields,
@@ -1354,7 +1417,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 );
             }
             self.request
-                .decode_response(&mut response, self.response_codec.as_ref())?;
+                .decode_response(&mut response, self.env.response_codec.as_ref())?;
             self.request
                 .decode_v1_response(&mut response, self.v1_response_codec.as_ref())?;
             Ok(response)
@@ -1405,7 +1468,7 @@ fn request_trace_fields<Req: KvRequest>(
     fields.extend(request_route_trace_fields(dispatch));
     fields.push(crate::trace::TraceField::new(
         "timeout",
-        dispatch.request_timeout.unwrap_or_default(),
+        dispatch.env.request_timeout.unwrap_or_default(),
     ));
     if let Some(region) = dispatch.region_with_leader.as_ref() {
         fields.push(crate::trace::TraceField::new(
@@ -1614,7 +1677,7 @@ const SNAPSHOT_MAX_BACKOFF_MS: u64 = crate::transaction::GET_MAX_BACKOFF_MS;
 
 pub(crate) fn new_snapshot_retry_owner(variables: Arc<Variables>) -> Arc<Mutex<RetryBackoffer>> {
     Arc::new(Mutex::new(RetryBackoffer::with_variables(
-        Cancellation::default(),
+        Cancellation::background(),
         SNAPSHOT_MAX_BACKOFF_MS,
         variables,
     )))
@@ -4537,18 +4600,8 @@ pub struct DefaultProcessor;
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
     pub inner: P,
     pub timestamp: Timestamp,
-    pub pd_client: Arc<PdC>,
-    pub backoff: Backoff,
     pub keyspace: Keyspace,
-    pub keyspace_name: Option<String>,
-    pub rpc_interceptor: Option<RpcInterceptorChain>,
-    pub resource_group_name: Option<String>,
-    pub resource_control: Option<ResourceGroupControllerHandle>,
-    pub ru_details: Option<Arc<crate::RuDetails>>,
-    pub(crate) resolve_locks_context: ResolveLocksContext,
     pub(crate) read_lock_context: Option<ReadLockContext>,
-    /// Present only for snapshot reads that enabled runtime statistics.
-    pub(crate) snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     /// Snapshot reads own client-go's cumulative `txnLockFast` state.
     pub(crate) snapshot_lock_backoff: Option<SnapshotLockBackoff>,
     /// Leave pair-level locks in the response for scanner-owned point reads.
@@ -4562,9 +4615,45 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
     /// Count the first response of a native concurrent BatchGet shard using
     /// client-go's async callback result labels.
     pub(crate) record_async_batch_get_metric: bool,
+    /// The plan-wide handles every clone of this plan shares; a clone
+    /// that changes one copies the bundle first.
+    pub(crate) env: Arc<ResolveLockEnv<PdC>>,
+}
+
+/// [`ResolveLock::env`]: the handles one request's plan shares across its
+/// shards and attempts.
+pub(crate) struct ResolveLockEnv<PdC: PdClient> {
+    pub(crate) pd_client: Arc<PdC>,
+    pub(crate) backoff: Backoff,
+    pub(crate) keyspace_name: Option<String>,
+    pub(crate) rpc_interceptor: Option<RpcInterceptorChain>,
+    pub(crate) resource_group_name: Option<String>,
+    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
+    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
+    pub(crate) resolve_locks_context: ResolveLocksContext,
+    /// Present only for snapshot reads that enabled runtime statistics.
+    pub(crate) snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     /// Source LockCtx wait/deadline check after a pessimistic conflict.
     pub(crate) pessimistic_lock_wait: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
+
+impl<PdC: PdClient> Clone for ResolveLockEnv<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            pd_client: self.pd_client.clone(),
+            backoff: self.backoff.clone(),
+            keyspace_name: self.keyspace_name.clone(),
+            rpc_interceptor: self.rpc_interceptor.clone(),
+            resource_group_name: self.resource_group_name.clone(),
+            resource_control: self.resource_control.clone(),
+            ru_details: self.ru_details.clone(),
+            resolve_locks_context: self.resolve_locks_context.clone(),
+            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
+            pessimistic_lock_wait: self.pessimistic_lock_wait.clone(),
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PrewriteLockConflict {
@@ -4586,28 +4675,27 @@ impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
 }
 
 impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
+    /// The plan-wide handles to change (copied first when a clone shares
+    /// them).
+    pub(crate) fn env_mut(&mut self) -> &mut ResolveLockEnv<PdC> {
+        Arc::make_mut(&mut self.env)
+    }
+}
+
+impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     /// This plan around `inner` in place of its own inner plan.
     pub(crate) fn clone_with_inner(&self, inner: P) -> Self {
         ResolveLock {
             inner,
             timestamp: self.timestamp.clone(),
-            pd_client: self.pd_client.clone(),
-            backoff: self.backoff.clone(),
             keyspace: self.keyspace,
-            keyspace_name: self.keyspace_name.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            resource_group_name: self.resource_group_name.clone(),
-            resource_control: self.resource_control.clone(),
-            ru_details: self.ru_details.clone(),
-            resolve_locks_context: self.resolve_locks_context.clone(),
             read_lock_context: self.read_lock_context.clone(),
-            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             snapshot_lock_backoff: self.snapshot_lock_backoff.clone(),
             response_locks_only: self.response_locks_only,
             prewrite_lock_conflict: self.prewrite_lock_conflict,
             max_timestamp_point_get: self.max_timestamp_point_get,
             record_async_batch_get_metric: self.record_async_batch_get_metric,
-            pessimistic_lock_wait: self.pessimistic_lock_wait.clone(),
+            env: Arc::clone(&self.env),
         }
     }
 }
@@ -4899,7 +4987,7 @@ where
             // not an orphan-cleanup RPC. Shared-lock wrappers have already
             // been expanded by `HasLocks`, so apply the source threshold to
             // every holder independently.
-            if clone.resolve_locks_context.pessimistic_region_resolve {
+            if clone.env.resolve_locks_context.pessimistic_region_resolve {
                 const SKIP_RESOLVE_THRESHOLD_MS: u64 = 300;
                 let before = locks.len();
                 locks.retain(|lock| {
@@ -4916,7 +5004,7 @@ where
                 }
             }
 
-            if self.backoff.is_none() && clone.pessimistic_lock_wait.is_none() {
+            if self.env.backoff.is_none() && clone.env.pessimistic_lock_wait.is_none() {
                 return Err(Error::ResolveLockError(locks));
             }
 
@@ -4924,7 +5012,7 @@ where
                 guard.update(&locks);
             } else {
                 resolving_locks_guard = Some(ResolvingLocksGuard::new(
-                    self.resolve_locks_context.clone(),
+                    self.env.resolve_locks_context.clone(),
                     &locks,
                     self.timestamp.version(),
                 ));
@@ -4954,9 +5042,9 @@ where
 
             // Only resolve holders retained by the source filters above.
             let resolver_locks = locks.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-            let pd_client = self.pd_client.clone();
+            let pd_client = self.env.pd_client.clone();
             let charges_detail = resolve_lock_detail_charged();
-            let started = (self.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
+            let started = (self.env.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
             let lock_result = match &self.read_lock_context {
                 // Boxed: lock resolution is the cold path, and inline its
                 // future is most of every request's plan future.
@@ -4966,8 +5054,8 @@ where
                         self.timestamp.clone(),
                         pd_client.clone(),
                         self.keyspace,
-                        self.keyspace_name.as_deref(),
-                        self.resolve_locks_context.clone(),
+                        self.env.keyspace_name.as_deref(),
+                        self.env.resolve_locks_context.clone(),
                         read_lock_context,
                     ))
                     .await
@@ -4975,20 +5063,20 @@ where
                 None => {
                     Box::pin(resolve_locks_with_context_result(
                         resolver_locks,
-                        if clone.pessimistic_lock_wait.is_some() {
+                        if clone.env.pessimistic_lock_wait.is_some() {
                             Timestamp::from_version(0)
                         } else {
                             self.timestamp.clone()
                         },
                         pd_client.clone(),
                         self.keyspace,
-                        self.keyspace_name.as_deref(),
-                        self.resolve_locks_context.clone(),
+                        self.env.keyspace_name.as_deref(),
+                        self.env.resolve_locks_context.clone(),
                     ))
                     .await
                 }
             };
-            if let (Some(stats), Some(started)) = (&self.snapshot_runtime_stats, started) {
+            if let (Some(stats), Some(started)) = (&self.env.snapshot_runtime_stats, started) {
                 stats.record_resolve_lock(started.elapsed());
             }
             if let (true, Some(started)) = (charges_detail, started) {
@@ -4996,7 +5084,7 @@ where
             }
             let lock_result = lock_result?;
             let live_locks = lock_result.live_locks;
-            if clone.pessimistic_lock_wait.is_some() || !live_locks.is_empty() {
+            if clone.env.pessimistic_lock_wait.is_some() || !live_locks.is_empty() {
                 clone
                     .wait_for_lock_retry(
                         Some(lock_result.ms_before_expired),
@@ -5015,7 +5103,7 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     // retry policy. The Go wait callback is installed only for default options;
     // explicit Rust backoffs must retain their attempt limit on every path.
     async fn wait_for_lock_retry(&mut self, ttl_ms: Option<i64>, exhausted: Error) -> Result<()> {
-        if let Some(wait) = &self.pessimistic_lock_wait {
+        if let Some(wait) = &self.env.pessimistic_lock_wait {
             if ttl_ms.is_none_or(|ttl| ttl > 0) {
                 wait()?;
             }
@@ -5029,13 +5117,13 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
                     .await?;
             }
         } else {
-            let delay = self.backoff.next_delay_duration().ok_or(exhausted)?;
+            let delay = self.env_mut().backoff.next_delay_duration().ok_or(exhausted)?;
             let delay = ttl_ms
                 .and_then(|ttl| u64::try_from(ttl).ok())
                 .map(Duration::from_millis)
                 .map_or(delay, |ttl| delay.min(ttl));
             sleep(delay).await;
-            if let Some(stats) = &self.snapshot_runtime_stats {
+            if let Some(stats) = &self.env.snapshot_runtime_stats {
                 stats.record_backoff("txnLockFast", delay);
             }
         }
@@ -5109,7 +5197,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
         if let Some(region) = self.inner.lock_retry_region() {
             let ver_id = region.ver_id();
             let store = match self
-                .pd_client
+                .env.pd_client
                 .map_region_to_store_with_replica(
                     region,
                     self.inner.replica_read_config(),
@@ -5122,7 +5210,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
                 // Source `SendReqCtx` with `rpcCtx == nil`: the region left
                 // the cache meanwhile; the owner re-splits on `EpochNotMatch`.
                 Err(Error::EntryNotFoundInRegionCache) => {
-                    self.pd_client.invalidate_region_cache(ver_id).await;
+                    self.env.pd_client.invalidate_region_cache(ver_id).await;
                     return Err(Error::RegionError(Box::new(errorpb::Error {
                         message: "region missing in cache".to_owned(),
                         epoch_not_match: Some(errorpb::EpochNotMatch::default()),
@@ -8064,7 +8152,7 @@ mod test {
             (BO_REGION_MISS, crate::error::ERR_REGION_UNAVAILABLE),
             (BO_TXN_LOCK_FAST, crate::error::ERR_RESOLVE_LOCK_TIMEOUT),
         ] {
-            let owner = Arc::new(Mutex::new(RetryBackoffer::new(Cancellation::default(), 1)));
+            let owner = Arc::new(Mutex::new(RetryBackoffer::new(Cancellation::background(), 1)));
             let mut region =
                 SnapshotRegionBackoff::with_owner(Backoff::no_jitter_backoff(1, 1, 1), owner);
             region
@@ -8239,23 +8327,25 @@ mod test {
             inner: ResolveLock {
                 inner: ErrPlan,
                 timestamp: Timestamp::default(),
+                keyspace: Keyspace::Disable,
+                read_lock_context: None,
+                snapshot_lock_backoff: None,
+                response_locks_only: false,
+                prewrite_lock_conflict: None,
+                max_timestamp_point_get: false,
+                record_async_batch_get_metric: false,
+                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff: Backoff::no_backoff(),
                 pd_client: Arc::new(MockPdClient::default()),
-                keyspace: Keyspace::Disable,
                 keyspace_name: None,
                 rpc_interceptor: None,
                 resource_group_name: None,
                 resource_control: None,
                 ru_details: None,
                 resolve_locks_context: ResolveLocksContext::default(),
-                read_lock_context: None,
                 snapshot_runtime_stats: None,
-                snapshot_lock_backoff: None,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
                 pessimistic_lock_wait: None,
+                }),
             },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
@@ -8442,23 +8532,25 @@ mod test {
         let plan = ResolveLock {
             inner: CloneCountingPlan(Arc::clone(&clones)),
             timestamp: Timestamp::default(),
+            keyspace: Keyspace::Disable,
+            read_lock_context: None,
+            snapshot_lock_backoff: None,
+            response_locks_only: false,
+            prewrite_lock_conflict: None,
+            max_timestamp_point_get: false,
+            record_async_batch_get_metric: false,
+            env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
-            keyspace: Keyspace::Disable,
             keyspace_name: None,
             rpc_interceptor: None,
             resource_group_name: None,
             resource_control: None,
             ru_details: None,
             resolve_locks_context: ResolveLocksContext::default(),
-            read_lock_context: None,
             snapshot_runtime_stats: None,
-            snapshot_lock_backoff: None,
-            response_locks_only: false,
-            prewrite_lock_conflict: None,
-            max_timestamp_point_get: false,
-            record_async_batch_get_metric: false,
             pessimistic_lock_wait: None,
+            }),
         };
         plan.execute().await.unwrap();
         // The one copy is `execute_inner`'s, which carries the request's
@@ -8858,23 +8950,25 @@ mod test {
         let mut plan = ResolveLock {
             inner: CloneCountingPlan(Arc::clone(&clones)),
             timestamp: Timestamp::default(),
+            keyspace: Keyspace::Disable,
+            read_lock_context: None,
+            snapshot_lock_backoff: None,
+            response_locks_only: false,
+            prewrite_lock_conflict: None,
+            max_timestamp_point_get: false,
+            record_async_batch_get_metric: false,
+            env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
-            keyspace: Keyspace::Disable,
             keyspace_name: None,
             rpc_interceptor: None,
             resource_group_name: None,
             resource_control: None,
             ru_details: None,
             resolve_locks_context: ResolveLocksContext::default(),
-            read_lock_context: None,
             snapshot_runtime_stats: None,
-            snapshot_lock_backoff: None,
-            response_locks_only: false,
-            prewrite_lock_conflict: None,
-            max_timestamp_point_get: false,
-            record_async_batch_get_metric: false,
             pessimistic_lock_wait: None,
+            }),
         };
         plan.execute_attempt().await.unwrap();
         assert_eq!(
@@ -8916,7 +9010,7 @@ mod test {
         let mut plan = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
             .retry_multi_region(Backoff::no_backoff())
             .plan();
-        plan.inner.trace_context =
+        plan.inner.env_mut().trace_context =
             crate::trace::TraceContext::default().with_trace_id(b"override".to_vec());
         plan.inner.kv_client = Some(Arc::new(client));
         plan.inner.execute_attempt().await.unwrap();
@@ -9007,7 +9101,7 @@ mod test {
             .retry_multi_region(Backoff::no_backoff())
             .plan();
         plan.inner.kv_client = Some(Arc::new(client));
-        plan.inner.resource_control = Some(Arc::new(Admitting));
+        plan.inner.env_mut().resource_control = Some(Arc::new(Admitting));
         plan.inner.execute_attempt().await.unwrap();
         assert_eq!(
             *sent.lock().unwrap(),

@@ -450,7 +450,7 @@ impl<PdC: PdClient> Client<PdC> {
     }
 
     fn retry_backoffer(&self) -> RetryBackoffer {
-        RetryBackoffer::new(Cancellation::default(), RAWKV_MAX_BACKOFF_MS)
+        RetryBackoffer::new(Cancellation::background(), RAWKV_MAX_BACKOFF_MS)
     }
 
     /// Build a raw request carrying client-go's server-side execution budget.

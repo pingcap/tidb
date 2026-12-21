@@ -72,9 +72,9 @@ impl<'a> DeleteRecords<'a> {
                     .map_err(|error| kv_read_error("row delete failed", error))?;
                 // Go `mlogTable.RemoveRecord`: the removed row's MV log row.
                 if let Some(mlog) = self.mlogs.and_then(|mlogs| mlogs.get(database, name)) {
-                    let mut store = crate::statement_store(ctx);
+                    let store = crate::statement_store(ctx);
                     mlog.borrow_mut()
-                        .remove_record(&mut *store, old, ctx)
+                        .remove_record(&*store, old, ctx)
                         .map_err(super::kv_write_error)?;
                 }
             }

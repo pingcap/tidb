@@ -355,10 +355,10 @@ pub fn run_mview_complete_delta_apply(
                         })
                         .map_err(super::dml::kv_write_error)?;
                         if let Some(mlog) = &mlog {
-                            let mut store = crate::statement_store(ctx);
+                            let store = crate::statement_store(ctx);
                             let mut mlog = mlog.borrow_mut();
                             let had_removed_conflict = mlog.take_removed_conflict();
-                            mlog.add_record(&mut *store, &new, false, had_removed_conflict, true, ctx).map_err(super::dml::kv_write_error)?;
+                            mlog.add_record(&*store, &new, false, had_removed_conflict, true, ctx).map_err(super::dml::kv_write_error)?;
                         }
                     }
                     DIFF_OP_DELETE => {
@@ -368,8 +368,8 @@ pub fn run_mview_complete_delta_apply(
                         kv.with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, &handle, &old, ctx))
                             .map_err(super::dml::kv_write_error)?;
                         if let Some(mlog) = &mlog {
-                            let mut store = crate::statement_store(ctx);
-                            mlog.borrow_mut().remove_record(&mut *store, &old, ctx).map_err(super::dml::kv_write_error)?;
+                            let store = crate::statement_store(ctx);
+                            mlog.borrow_mut().remove_record(&*store, &old, ctx).map_err(super::dml::kv_write_error)?;
                         }
                     }
                     DIFF_OP_UPDATE => {
@@ -391,9 +391,9 @@ pub fn run_mview_complete_delta_apply(
                         })
                         .map_err(super::dml::kv_write_error)?;
                         if let Some(mlog) = &mlog {
-                            let mut store = crate::statement_store(ctx);
+                            let store = crate::statement_store(ctx);
                             mlog.borrow_mut()
-                                .update_record(&mut *store, &old, &new, &|offset| touched.contains(&offset), true, ctx)
+                                .update_record(&*store, &old, &new, &|offset| touched.contains(&offset), true, ctx)
                                 .map_err(super::dml::kv_write_error)?;
                         }
                     }

@@ -112,7 +112,7 @@ pub struct PointGetExecutor {
     /// The snapshot this reader reads (Go's `txn` / `snapshot`); `None`
     /// (as the statement's other loans below) while the executor is kept
     /// between executions ([`Executor::kept_for_reuse`]).
-    store: Option<Box<dyn tidb_kv::storage::TableStorage>>,
+    store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Go `handle`, set by a handle plan.
     handle: Option<TableHandle>,
     /// Go `idxInfo`'s id and `idxVals`, set by a unique-index plan.
@@ -169,7 +169,7 @@ pub(crate) struct PointGetInit {
     /// reader kept over another one is not reused.
     pub(crate) table: std::sync::Arc<TableCommon>,
     pub(crate) alloc_pool: Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>>,
-    pub(crate) store: Box<dyn tidb_kv::storage::TableStorage>,
+    pub(crate) store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     pub(crate) handle: Option<TableHandle>,
     pub(crate) idx: Option<(i64, Vec<Datum>)>,
     pub(crate) lock: Option<PointLock>,
@@ -233,7 +233,7 @@ impl PointGetExecutor {
     pub(crate) fn new_by_handle(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
         output: PointOutput,
         decode_context: tidb_table::tables::RowDecodeContext,
@@ -246,7 +246,7 @@ impl PointGetExecutor {
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
         output: PointOutput,
@@ -259,7 +259,7 @@ impl PointGetExecutor {
     fn new(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
         output: PointOutput,
@@ -359,7 +359,7 @@ impl PointGetExecutor {
         if !ignored.is_empty() && self.lock.as_ref().is_some_and(|lock| !lock.read_committed) {
             let snapshot = self
                 .table
-                .lookup_unique_with_partition(self.store.as_deref_mut().ok_or_else(released)?, index_id, index_values, &zone)
+                .lookup_unique_with_partition(self.store.as_deref().ok_or_else(released)?, index_id, index_values, &zone)
                 .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
             if snapshot.is_some_and(|(_, partition)| partition.is_some_and(|pid| ignored.contains(&pid))) {
                 return Ok(None);
@@ -369,12 +369,12 @@ impl PointGetExecutor {
         // (`lockKeyIfNeeded`) and reads it from the lock cache; read
         // committed locks it only if it exists (`lockKeyIfExists`).
         if let (Some(lock), Some(keys)) = (self.lock.clone(), idx_keys.as_ref()) {
-            lock.lock(self.store.as_deref_mut().ok_or_else(released)?, keys, lock.read_committed)?;
+            lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
         let idx_key = idx_keys.and_then(|keys| keys.into_iter().next()).map(|key| key.as_bytes().to_vec());
         let found = self
             .table
-            .lookup_unique_with_partition(self.store.as_deref_mut().ok_or_else(released)?, index_id, index_values, &zone)
+            .lookup_unique_with_partition(self.store.as_deref().ok_or_else(released)?, index_id, index_values, &zone)
             .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
         if found.is_some() {
             // Go: "The injection is used to simulate following scenario: 1.
@@ -471,11 +471,11 @@ impl PointGetExecutor {
         // only if it exists (`lockKeyIfExists`).
         let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
         if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
-            lock.lock(self.store.as_deref_mut().ok_or_else(released)?, keys, lock.read_committed)?;
+            lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
         let value = self
             .table
-            .stored_record(self.store.as_deref_mut().ok_or_else(released)?, &handle)
+            .stored_record(self.store.as_deref().ok_or_else(released)?, &handle)
             .map_err(ExecError::from)?
             .map(|(_, bytes)| bytes);
         let Some(value) = value else {

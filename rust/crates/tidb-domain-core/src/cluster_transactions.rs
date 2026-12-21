@@ -1546,7 +1546,7 @@ impl fmt::Debug for ClusterKvStorage {
 impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_txn(
         &self,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         // Go's internal transactions run in the default resource group.
         let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
@@ -1560,7 +1560,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_write_txn(
         &self,
         source_type: &str,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {

@@ -824,7 +824,7 @@ impl PointReadValues {
 }
 
 fn read_stored_record_one(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     physical_id: i64,
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
@@ -836,7 +836,7 @@ fn read_stored_record_one(
 }
 
 fn read_stored_record_key(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     key: Key,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     match store.get(&key) {
@@ -847,7 +847,7 @@ fn read_stored_record_key(
 }
 
 fn read_stored_record(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     physical_ids: Vec<i64>,
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
@@ -1431,7 +1431,7 @@ impl TableCommon {
     /// # Errors
     ///
     /// [`KvTableError::Storage`] when the backend refuses a scan.
-    pub fn partition_row_counts(&self, store: &mut dyn TableStorage) -> Result<Vec<(String, usize)>, KvTableError> {
+    pub fn partition_row_counts(&self, store: &dyn TableStorage) -> Result<Vec<(String, usize)>, KvTableError> {
         if self.partition.is_none() {
             return Ok(Vec::new());
         }
@@ -1462,7 +1462,7 @@ impl TableCommon {
     /// partition's keyspace. Stats-meta rows are keyed by these IDs.
     pub fn stats_row_count_for_physical_id(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_table_id: i64,
     ) -> Result<i64, KvTableError> {
         let (low, high) = get_table_handle_key_range(physical_table_id);
@@ -1727,7 +1727,7 @@ impl TableCommon {
     /// path tests count.
     pub fn stored_record(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
     ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
         if self.read_partitions.is_none() && self.partition.is_none() {
@@ -1775,7 +1775,7 @@ impl TableCommon {
     /// [`TableCommon::stored_record`] without the bytes.
     fn stored_record_key(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
     ) -> Result<Option<Key>, KvTableError> {
         Ok(self.stored_record(store, handle)?.map(|(key, _)| key))
@@ -1790,7 +1790,7 @@ impl TableCommon {
     /// row is absent yields `None`, Go's point get that finds nothing.
     pub fn stored_records_batched(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         physical_ids: Option<&[i64]>,
     ) -> Result<PointReadValues, KvTableError> {
@@ -1920,7 +1920,7 @@ impl TableCommon {
     /// carries a statement budget.
     pub fn scan_iterator(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         low: &Key,
         high: &Key,
         descending: bool,
@@ -2779,7 +2779,7 @@ impl TableCommon {
     }
 
     /// Borrows the table metadata without retaining a separate shared handle.
-    pub fn read_meta(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::TableInfo> {
+    pub fn read_meta(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::TableInfo> {
         self.meta.read()
     }
 
@@ -2827,7 +2827,7 @@ impl TableCommon {
     /// Removes the index's physical key ranges without evaluating rows. Go's
     /// delete-range worker has the same key ownership; this existing direct
     /// DDL path stages deletion in its transaction, pending durable GC jobs.
-    pub fn drop_index(&mut self, store: &mut dyn TableStorage, name: &str) -> Result<bool, KvTableError> {
+    pub fn drop_index(&mut self, store: &dyn TableStorage, name: &str) -> Result<bool, KvTableError> {
         let Some(position) = self
             .indexes
             .iter()
@@ -3138,7 +3138,7 @@ impl TableCommon {
     /// prefix.
     pub fn row_conflicts(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<RowConflict>, KvTableError> {
@@ -3150,7 +3150,7 @@ impl TableCommon {
     /// explicitly supplied heap ID.
     pub fn row_conflicts_with_row_id(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3160,7 +3160,7 @@ impl TableCommon {
 
     fn row_conflicts_reported_as(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3176,7 +3176,7 @@ impl TableCommon {
             row_id.map(TableHandle::Int)
         };
         if let Some(handle) = candidate_handle {
-            if read_stored_record_one(&mut *store, physical_id, &handle)?.is_some() {
+            if read_stored_record_one(&*store, physical_id, &handle)?.is_some() {
                 // Go `getKeysNeedCheckOneRow`: a common handle reports its
                 // columns' row values through `dataToStrings`, an integer
                 // handle its value.
@@ -3310,7 +3310,7 @@ impl TableCommon {
     /// checks then read. Returns the entries found.
     pub fn prefetch_unique_indices(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<std::collections::HashMap<Key, Vec<u8>>, KvTableError> {
@@ -3336,7 +3336,7 @@ impl TableCommon {
     /// reads next.
     pub fn prefetch_conflicted_old_rows(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         values: &std::collections::HashMap<Key, Vec<u8>>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3391,7 +3391,7 @@ impl TableCommon {
     /// explicit transaction falls back rather than hiding a duplicate.
     pub fn all_clustered_insert_keys_absent(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[Vec<Datum>],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Option<bool>, KvTableError> {
@@ -3864,7 +3864,7 @@ impl TableCommon {
     /// (`pkg/kv/union_store.go`); this tier gives each table its own
     /// [`tidb_kv::storage::TableStorage`], so the whole key set is readable
     /// directly.
-    pub fn stored_keys(&self, store: &mut dyn TableStorage) -> Result<Vec<Vec<u8>>, KvTableError> {
+    pub fn stored_keys(&self, store: &dyn TableStorage) -> Result<Vec<Vec<u8>>, KvTableError> {
         // Every key of the table lies under one of its physical ids' `t{id}`
         // prefixes: the logical id (records, global indexes) and each
         // partition's. A store shared with other tables is read range by
@@ -3895,7 +3895,7 @@ impl TableCommon {
     /// exactly the bytes a TiKV-backed table would store.
     pub fn insert_row(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<TableHandle, KvTableError> {
@@ -3916,7 +3916,7 @@ impl TableCommon {
     /// draw from it. Ignored when the table declares no shard bits.
     pub fn insert_row_with_row_id(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -3937,7 +3937,7 @@ impl TableCommon {
     /// key retains its own absence check and duplicate diagnostic.
     pub fn insert_row_with_row_id_checked(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -3969,9 +3969,9 @@ impl TableCommon {
     /// (see [`tidb_kv::storage::TableStorage::attach_txn_staging`]).
     fn with_txn_staging<T>(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         ctx: &dyn tidb_tblctx::MutateContext,
-        write: impl FnOnce(&Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
+        write: impl FnOnce(&Self, &dyn TableStorage) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         // Go `addTemporaryTable` + `checkTempTableSize` before the write, and
         // `defer handleTempTableSize(tmpTable, txn.Size(), txn)` after it.
@@ -3991,14 +3991,14 @@ impl TableCommon {
         let txn_size_before = store.size_bytes();
         let optimistic = ctx.optimistic_transaction();
         let result = if !optimistic && !ctx.pessimistic_transaction() {
-            write(self, &mut *store)
+            write(self, &*store)
         } else {
             store.attach_txn_staging(Some(TxnStaging {
                 writes: ctx.staged_writes_handle(),
                 table_id: self.table_id,
                 optimistic,
             }));
-            let result = write(self, &mut *store);
+            let result = write(self, &*store);
             store.attach_txn_staging(None);
             result
         };
@@ -4013,7 +4013,7 @@ impl TableCommon {
     /// The bytes `key` holds in this table's store, if any: COMMIT's check
     /// of a key an INSERT presumed absent.
     #[must_use]
-    pub fn stored_raw_value(&self, store: &mut dyn TableStorage, key: &[u8]) -> Option<Vec<u8>> {
+    pub fn stored_raw_value(&self, store: &dyn TableStorage, key: &[u8]) -> Option<Vec<u8>> {
         store
             .get(&Key::from_bytes(key.to_vec()))
             .ok()
@@ -4026,7 +4026,7 @@ impl TableCommon {
     /// insert path chooses record and index duplicate checking together.
     pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -4061,7 +4061,7 @@ impl TableCommon {
     /// (`tidb_syssession::system_row_write`) write through this.
     pub fn add_record_with_record_id(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         record_id: Option<i64>,
         lazy_dup_check: bool,
@@ -4090,7 +4090,7 @@ impl TableCommon {
     /// its indexes are written (and, with the mutation checker on, checked).
     fn insert_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -4122,7 +4122,7 @@ impl TableCommon {
 
     fn add_record_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -4297,7 +4297,7 @@ impl TableCommon {
     /// it is deliberately the crudest possible one: a raw `Delete` against
     /// the storage seam, exactly what a lost region replica or a half-applied
     /// index backfill leaves behind.
-    pub fn delete_raw_key_for_test(&mut self, store: &mut dyn TableStorage, key: &[u8]) -> Result<(), KvTableError> {
+    pub fn delete_raw_key_for_test(&mut self, store: &dyn TableStorage, key: &[u8]) -> Result<(), KvTableError> {
         store
             .delete(Key::from_bytes(key.to_vec()))
             .map_err(KvTableError::from)
@@ -4307,7 +4307,7 @@ impl TableCommon {
     /// single read a point-get plan performs.
     pub fn get_row_by_handle_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
@@ -4334,7 +4334,7 @@ impl TableCommon {
     /// The row stored under `handle`, decoded, or `None` when absent.
     pub fn read_row(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
@@ -4359,7 +4359,7 @@ impl TableCommon {
     /// change).
     pub fn update_row_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4372,7 +4372,7 @@ impl TableCommon {
     /// staged writes and table statistics, as Go's table mutation context does.
     pub fn update_row_with_old_context(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4385,7 +4385,7 @@ impl TableCommon {
     /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
     fn update_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4402,7 +4402,7 @@ impl TableCommon {
 
     fn update_record_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4710,7 +4710,7 @@ impl TableCommon {
     /// Removes the row stored under `handle` using the statement's write policy.
     pub fn delete_row_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
@@ -4720,7 +4720,7 @@ impl TableCommon {
 
     fn delete_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
@@ -4735,7 +4735,7 @@ impl TableCommon {
 
     fn delete_row_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
         sh: tidb_kv::storage::StagingHandle,
@@ -4777,7 +4777,7 @@ impl TableCommon {
     /// no second storage read is needed.
     pub fn delete_row_with_old_context(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4788,7 +4788,7 @@ impl TableCommon {
 
     fn delete_old_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4804,7 +4804,7 @@ impl TableCommon {
 
     fn delete_old_row_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,

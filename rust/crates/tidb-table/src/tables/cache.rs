@@ -95,7 +95,7 @@ impl TableCommon {
     /// `ErrOptOnCacheTable` for a partitioned table or a
     /// table whose encoded keys and values exceed TiDB's 64 MiB limit, and
     /// [`KvTableError::Storage`] when the backend scan fails.
-    pub fn enable_cache(&mut self, store: &mut dyn tidb_kv::storage::TableStorage) -> Result<(), KvTableError> {
+    pub fn enable_cache(&mut self, store: &dyn tidb_kv::storage::TableStorage) -> Result<(), KvTableError> {
         if self.is_cached() {
             return Ok(());
         }
@@ -125,7 +125,7 @@ impl TableCommon {
     /// against `limit`.
     fn cache_storage_size_exceeds(
         &self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         limit: usize,
     ) -> Result<bool, KvTableError> {
         let prefix = Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(self.table_id));
@@ -573,7 +573,7 @@ mod tests {
     impl tidb_kv::storage::KvStorage for FakeStore {
         fn run_in_new_txn(
             &self,
-            f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), tidb_kv::storage::StorageError>,
+            f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), tidb_kv::storage::StorageError>,
         ) -> Result<(), tidb_kv::storage::StorageError> {
             let mut view = self.0.clone();
             f(77, &mut view)

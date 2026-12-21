@@ -2019,9 +2019,9 @@ pub(crate) struct PrivilegeExtras {
     /// databases a trusted internal operation may write while read-only
     /// (`WithInternalSchemaReadOnlyBypass`).
     pub(crate) schema_read_only_bypass: Vec<String>,
-    checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+    checks: tidb_hack::go_plain::GoPlain<Option<CachedPrivilegeChecks>>,
     /// The plan privilege check last built ([`Session::plan_privilege_check_any`]).
-    plan_check: tidb_goruntime::sync::Mutex<Option<CachedPlanPrivilegeCheck>>,
+    plan_check: tidb_hack::go_plain::GoPlain<Option<CachedPlanPrivilegeCheck>>,
     /// The running statement's observation, which the kept plan privilege
     /// check files the tables it checked with.
     pub(crate) statement_phases: Arc<

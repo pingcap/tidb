@@ -148,7 +148,7 @@ impl TableCommon {
     /// history for a temporary key.
     pub(crate) fn fetch_duplicated_handle(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         key: &[u8],
     ) -> Result<Option<TableHandle>, KvTableError> {
         if tidb_tablecodec::table_key::is_temp_index_key(key) {
@@ -164,7 +164,7 @@ impl TableCommon {
 
     /// Go `getKeyInTxn`: the value the transaction sees, `None` for absent
     /// (or deleted).
-    fn get_key_in_txn(&self, store: &mut dyn TableStorage, key: &[u8]) -> Result<Option<Vec<u8>>, KvTableError> {
+    fn get_key_in_txn(&self, store: &dyn TableStorage, key: &[u8]) -> Result<Option<Vec<u8>>, KvTableError> {
         match store.get(&Key::from_bytes(key.to_vec())) {
             Ok(value) if value.is_empty() => Ok(None),
             Ok(value) => Ok(Some(value)),
@@ -178,7 +178,7 @@ impl TableCommon {
     /// element and the original index, plus the temporary key's raw value.
     fn fetch_duplicated_handle_for_temp_index_key(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         temp_key: &[u8],
     ) -> Result<(Option<TableHandle>, Option<Vec<u8>>), KvTableError> {
         let mut origin_key = temp_key.to_vec();
@@ -229,7 +229,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_nonpublic_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &NonPublicIndex,
         row: &[Datum],
         handle: &TableHandle,
@@ -365,7 +365,7 @@ impl TableCommon {
     /// assertion, because a non-public entry need not exist.
     pub(crate) fn remove_nonpublic_index_entries(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index: &NonPublicIndex,
         row: &[Datum],
         handle: &TableHandle,
@@ -454,7 +454,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rebuild_update_record_indices(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         indexes: &[NonPublicIndex],
         old_row: &[Datum],
         new_row: &[Datum],

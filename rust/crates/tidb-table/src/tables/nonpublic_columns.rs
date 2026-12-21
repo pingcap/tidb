@@ -251,7 +251,7 @@ impl TableCommon {
     /// other column's original default.
     fn stored_nonpublic_values(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
@@ -306,7 +306,7 @@ impl TableCommon {
     /// filed under.
     pub(crate) fn update_write_rows(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],
         new: &[Datum],
@@ -357,7 +357,7 @@ impl TableCommon {
     /// record holds for each non-public column (Go `DeletableCols`).
     pub(crate) fn delete_write_row(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,

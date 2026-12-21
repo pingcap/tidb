@@ -2688,7 +2688,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
     /// keys fail (Go injects the same failure into the transaction's reads).
     #[derive(Debug, Clone)]
     struct FailedParentReads {
-        inner: Box<dyn TableStorage>,
+        inner: std::sync::Arc<dyn TableStorage>,
         parent: Vec<u8>,
     }
     fn failure() -> StorageError {
@@ -2712,34 +2712,34 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
             self.inner.set_snapshot_read_options(options);
         }
-        fn point_rpc_counts(&mut self) -> (u64, u64) {
+        fn point_rpc_counts(&self) -> (u64, u64) {
             self.inner.point_rpc_counts()
         }
-        fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+        fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
             self.check(Some(key))?;
             self.inner.get(key)
         }
-        fn get_local(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+        fn get_local(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
             self.check(Some(key))?;
             self.inner.get_local(key)
         }
-        fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
+        fn cache_table_info(&self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
             self.inner.cache_table_info(id, info);
         }
-        fn attach_txn_staging(&mut self, staging: Option<tidb_kv::staged_writes::TxnStaging>) {
+        fn attach_txn_staging(&self, staging: Option<tidb_kv::staged_writes::TxnStaging>) {
             self.inner.attach_txn_staging(staging);
         }
-        fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
+        fn batch_get(&self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
             for key in keys {
                 self.check(Some(key))?;
             }
             self.inner.batch_get(keys)
         }
-        fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+        fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
             self.inner.set(key, value)
         }
         fn set_with_assertion(
-            &mut self,
+            &self,
             key: Key,
             value: Vec<u8>,
             assertion: tidb_kv::AssertionOp,
@@ -2747,7 +2747,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.inner.set_with_assertion(key, value, assertion)
         }
         fn set_with_flags(
-            &mut self,
+            &self,
             key: Key,
             value: Vec<u8>,
             flags: &[tidb_kv::FlagsOp],
@@ -2755,18 +2755,18 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         ) -> Result<(), StorageError> {
             self.inner.set_with_flags(key, value, flags, assertion)
         }
-        fn delete(&mut self, key: Key) -> Result<(), StorageError> {
+        fn delete(&self, key: Key) -> Result<(), StorageError> {
             self.inner.delete(key)
         }
         fn delete_with_assertion(
-            &mut self,
+            &self,
             key: Key,
             assertion: tidb_kv::AssertionOp,
         ) -> Result<(), StorageError> {
             self.inner.delete_with_assertion(key, assertion)
         }
         fn iter(
-            &mut self,
+            &self,
             start: Option<&Key>,
             upper_bound: Option<&Key>,
         ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -2774,7 +2774,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.inner.iter(start, upper_bound)
         }
         fn iter_reverse(
-            &mut self,
+            &self,
             upper_bound: Option<&Key>,
             lower_bound: Option<&Key>,
         ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -2782,7 +2782,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.inner.iter_reverse(upper_bound, lower_bound)
         }
         fn first(
-            &mut self,
+            &self,
             start: Option<&Key>,
             upper_bound: Option<&Key>,
         ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -2790,7 +2790,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.inner.first(start, upper_bound)
         }
         fn snapshot_first(
-            &mut self,
+            &self,
             start: &Key,
             upper_bound: &Key,
         ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -2798,7 +2798,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
             self.inner.snapshot_first(start, upper_bound)
         }
         fn lock_keys(
-            &mut self,
+            &self,
             lock_ctx: &mut tidb_kv::LockCtx,
             keys: &[Key],
         ) -> Result<(), StorageError> {
@@ -2807,7 +2807,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn snapshot_reader(&self) -> Option<Box<dyn TableStorage>> {
             self.inner.snapshot_reader().map(|inner| {
                 Box::new(FailedParentReads {
-                    inner,
+                    inner: std::sync::Arc::from(inner),
                     parent: self.parent.clone(),
                 }) as Box<dyn TableStorage>
             })
@@ -2836,19 +2836,19 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
         fn has_external_statement_rollback(&self) -> bool {
             self.inner.has_external_statement_rollback()
         }
-        fn staging(&mut self) -> StagingHandle {
+        fn staging(&self) -> StagingHandle {
             self.inner.staging()
         }
-        fn cleanup(&mut self, handle: StagingHandle) {
+        fn cleanup(&self, handle: StagingHandle) {
             self.inner.cleanup(handle);
         }
-        fn release(&mut self, handle: StagingHandle) {
+        fn release(&self, handle: StagingHandle) {
             self.inner.release(handle);
         }
         fn filters_untouched_index_values(&self) -> bool {
             self.inner.filters_untouched_index_values()
         }
-        fn clear(&mut self) {
+        fn clear(&self) {
             self.inner.clear();
         }
         fn clone_box(&self) -> Box<dyn TableStorage> {

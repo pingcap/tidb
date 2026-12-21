@@ -462,7 +462,7 @@ impl<PdC: PdClient> Client<PdC> {
         // client-go `KVStore.CurrentTimestamp` (and `Begin`): `getTimestampWithRetry`
         // on `retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil)`.
         let mut bo = crate::retry::RetryBackoffer::new(
-            crate::async_util::Cancellation::default(),
+            crate::async_util::Cancellation::background(),
             super::transaction::TSO_MAX_BACKOFF,
         );
         self.lock_resolver_context

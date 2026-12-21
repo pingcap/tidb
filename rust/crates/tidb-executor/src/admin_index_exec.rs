@@ -468,7 +468,7 @@ impl RecoverIndexExec {
     }
 
     /// Go `batchMarkDup`.
-    fn batch_mark_dup(&self, store: &mut dyn TableStorage, rows: &mut [RecoverRow]) -> Result<(), ExecError> {
+    fn batch_mark_dup(&self, store: &dyn TableStorage, rows: &mut [RecoverRow]) -> Result<(), ExecError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -514,7 +514,7 @@ impl RecoverIndexExec {
     fn backfill_index_in_txn(
         &mut self,
         start_ts: u64,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         current_handle: Option<&TableHandle>,
     ) -> Result<BackfillResult, ExecError> {
         let mut result = BackfillResult::default();
@@ -752,7 +752,7 @@ impl CleanupIndexExec {
     }
 
     /// Go `batchGetRecord`.
-    fn batch_get_record(&self, store: &mut dyn TableStorage) -> Result<(Vec<Key>, HashMap<Key, Vec<u8>>), ExecError> {
+    fn batch_get_record(&self, store: &dyn TableStorage) -> Result<(Vec<Key>, HashMap<Key, Vec<u8>>), ExecError> {
         let keys: Vec<Key> = self
             .idx_values
             .iter()
@@ -765,7 +765,7 @@ impl CleanupIndexExec {
     /// Go `deleteDanglingIdx`.
     fn delete_dangling_idx(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keys: &[Key],
         values: &HashMap<Key, Vec<u8>>,
     ) -> Result<(), ExecError> {

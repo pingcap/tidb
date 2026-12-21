@@ -77,7 +77,7 @@ fn table_with(c_state: tidb_model::SchemaState) -> TableCommon {
 
 fn stored(
     table: &mut TableCommon,
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     handle: &TableHandle,
 ) -> BTreeMap<i64, Datum> {
     let (_, entry) = table.stored_record(store, handle).unwrap().unwrap();

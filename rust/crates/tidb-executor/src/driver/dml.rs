@@ -1827,7 +1827,7 @@ fn run_insert_rows(
                             let handle = &conflict.handle;
                             let table = target(catalog, &database, &table_name);
                             let existing = table
-                                .get_row_by_handle(&mut *crate::statement_store(ctx), handle, &ctx.session_zone())
+                                .get_row_by_handle(crate::statement_store_ref(ctx), handle, &ctx.session_zone())
                                 .map_err(|e| kv_read_error("row read failed", e))?;
                             if existing.as_deref() == Some(row) {
                                 // Go `removeRow`: the identical row stays, its keys
@@ -1973,9 +1973,9 @@ fn run_insert_rows(
             // Go `mlogTable.AddRecord`: the added row's MV log row.
             let insert_result = match (insert_result, mlog) {
                 (Ok(handle), Some(mlog)) => {
-                    let mut store = crate::statement_store(ctx);
+                    let store = crate::statement_store(ctx);
                     mlog.borrow_mut()
-                        .add_record(&mut *store, row, false, had_removed_conflict, lazy_dup_check, ctx)
+                        .add_record(&*store, row, false, had_removed_conflict, lazy_dup_check, ctx)
                         .map(|()| handle)
                 }
                 (result, _) => result,
@@ -2547,9 +2547,9 @@ fn apply_on_duplicate(
         unreachable!("ODKU targets a byte-backed table")
     };
     let auto_increment_offset = table.auto_increment_column_offset();
-    let mut store = crate::statement_store(ctx);
+    let store = crate::statement_store(ctx);
     let Some(existing) = table
-        .get_row_by_handle(&mut *store, handle, &ctx.session_zone())
+        .get_row_by_handle(&*store, handle, &ctx.session_zone())
         .map_err(|e| kv_read_error("row read failed", e))?
     else {
         return Ok(OnDuplicateApplied::default());

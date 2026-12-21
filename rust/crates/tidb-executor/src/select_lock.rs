@@ -87,7 +87,7 @@ pub type SelectedRecordKey = Box<dyn Fn(Row<'_>) -> Result<Option<Vec<u8>>, Exec
 pub struct StatementLocker {
     /// The statement's snapshot, which owns the transaction the keys lock
     /// in.
-    store: Box<dyn tidb_kv::storage::TableStorage>,
+    store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     /// The logical table ids of Go's `tblID2Handle`, temporary tables removed.
     table_ids: Vec<i64>,
     ctx: crate::StmtContext,
@@ -97,7 +97,7 @@ pub struct StatementLocker {
 impl StatementLocker {
     /// A locker over the statement's `store` for the tables `table_ids`.
     pub(crate) fn new(
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         table_ids: Vec<i64>,
         ctx: crate::StmtContext,
         lock_state: Option<LockStateObserver>,

@@ -1030,7 +1030,7 @@ impl MemBufferStorage {
 }
 
 impl TableStorage for MemBufferStorage {
-    fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
         match self.0.get(key) {
             Some(value) if !value.is_empty() => Ok(value),
             _ => Err(StorageError::NotFound),
@@ -1038,7 +1038,7 @@ impl TableStorage for MemBufferStorage {
     }
 
     fn with_value(
-        &mut self,
+        &self,
         key: Cow<'_, [u8]>,
         consume: &mut dyn FnMut(Cow<'_, [u8]>),
     ) -> Result<(), StorageError> {
@@ -1052,16 +1052,16 @@ impl TableStorage for MemBufferStorage {
         Ok(())
     }
 
-    fn set(&mut self, _key: Key, _value: Vec<u8>) -> Result<(), StorageError> {
+    fn set(&self, _key: Key, _value: Vec<u8>) -> Result<(), StorageError> {
         Err(Self::read_only())
     }
 
-    fn delete(&mut self, _key: Key) -> Result<(), StorageError> {
+    fn delete(&self, _key: Key) -> Result<(), StorageError> {
         Err(Self::read_only())
     }
 
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -1071,7 +1071,7 @@ impl TableStorage for MemBufferStorage {
     }
 
     fn iter_reverse(
-        &mut self,
+        &self,
         upper_bound: Option<&Key>,
         lower_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -1090,7 +1090,7 @@ impl TableStorage for MemBufferStorage {
         self.0.entries.len()
     }
 
-    fn clear(&mut self) {}
+    fn clear(&self) {}
 
     fn clone_box(&self) -> Box<dyn TableStorage> {
         Box::new(self.clone())
@@ -1503,7 +1503,7 @@ pub struct ClusterTableStorage {
     /// refuse every subsequent statement on every other table of the
     /// connection, which Go never does -- it swaps the truncated table for a
     /// fresh one with a new id and the session carries on.
-    truncated: bool,
+    truncated: tidb_hack::go_plain::GoPlain<bool>,
 }
 
 impl ClusterTableStorage {
@@ -1519,7 +1519,7 @@ impl ClusterTableStorage {
                 kv_storage: None,
                 read_view_slot: None,
             }),
-            truncated: false,
+            truncated: tidb_hack::go_plain::GoPlain::new(false),
         }
     }
 
@@ -1540,7 +1540,7 @@ impl ClusterTableStorage {
         next.snapshot = Arc::new(CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)));
         Self {
             shared: Arc::new(next),
-            truncated: self.truncated,
+            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
         }
     }
 
@@ -1555,7 +1555,7 @@ impl ClusterTableStorage {
         });
         Self {
             shared: Arc::new(next),
-            truncated: self.truncated,
+            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
         }
     }
 
@@ -1595,7 +1595,7 @@ impl ClusterTableStorage {
     }
 
     fn check_usable(&self) -> Result<(), StorageError> {
-        if self.truncated {
+        if self.truncated.get() {
             return Err(StorageError::Backend(
                 "TRUNCATE is not a cluster storage operation; this table handle is no longer usable"
                     .to_owned(),
@@ -1618,7 +1618,7 @@ impl TableStorage for ClusterTableStorage {
         self.shared.buffer.is_pipelined()
     }
 
-    fn lock_keys_optimistically(&mut self, keys: &[Key]) -> Result<(), StorageError> {
+    fn lock_keys_optimistically(&self, keys: &[Key]) -> Result<(), StorageError> {
         let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         self.shared.buffer.lock_keys_optimistically(&keys);
         Ok(())
@@ -1656,17 +1656,17 @@ impl TableStorage for ClusterTableStorage {
         true
     }
 
-    fn staging(&mut self) -> StagingHandle {
+    fn staging(&self) -> StagingHandle {
         StagingHandle(self.shared.buffer.staging())
     }
 
-    fn cleanup(&mut self, handle: StagingHandle) {
+    fn cleanup(&self, handle: StagingHandle) {
         if handle.0 != 0 {
             self.shared.buffer.cleanup(handle.0);
         }
     }
 
-    fn release(&mut self, handle: StagingHandle) {
+    fn release(&self, handle: StagingHandle) {
         if handle.0 != 0 {
             self.shared.buffer.release_staging(handle.0);
         }
@@ -1682,11 +1682,11 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
-    fn remove_from_buffer(&mut self, key: &Key) {
+    fn remove_from_buffer(&self, key: &Key) {
         self.shared.buffer.remove_from_buffer(key);
     }
 
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         self.shared.snapshot
             .point_rpc_counts()
     }
@@ -1697,7 +1697,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn lock_keys(
-        &mut self,
+        &self,
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
     ) -> Result<(), StorageError> {
@@ -1705,7 +1705,7 @@ impl TableStorage for ClusterTableStorage {
         self.shared.snapshot.lock_keys(lock_ctx, keys)
     }
 
-    fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
         self.check_usable()?;
         // Counted at the SEAM, as the in-process backend counts it, so the
         // two backends report the same request shape for the same plan and a
@@ -1724,7 +1724,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn with_value(
-        &mut self,
+        &self,
         key: Cow<'_, [u8]>,
         consume: &mut dyn FnMut(Cow<'_, [u8]>),
     ) -> Result<(), StorageError> {
@@ -1744,7 +1744,7 @@ impl TableStorage for ClusterTableStorage {
         Ok(())
     }
 
-    fn get_local(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get_local(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
         self.check_usable()?;
         // Strictly the staged writes -- never the snapshot. An empty answer
         // is a tombstone, the same shape Go's `GetLocal` hands back.
@@ -1755,11 +1755,11 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
-    fn cache_table_info(&mut self, id: i64, info: &GoShared<TableInfo>) {
+    fn cache_table_info(&self, id: i64, info: &GoShared<TableInfo>) {
         self.shared.buffer.cache_table_info(id, info);
     }
 
-    fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
         self.check_usable()?;
         if keys.is_empty() {
             return Ok(HashMap::new());
@@ -1787,18 +1787,18 @@ impl TableStorage for ClusterTableStorage {
         Ok(values)
     }
 
-    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+    fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         self.check_usable()?;
         self.shared.buffer.set(key, value)
     }
 
-    fn delete(&mut self, key: Key) -> Result<(), StorageError> {
+    fn delete(&self, key: Key) -> Result<(), StorageError> {
         self.check_usable()?;
         self.shared.buffer.delete(key)
     }
 
     fn set_with_assertion(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         assertion: tidb_kv::AssertionOp,
@@ -1809,7 +1809,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn set_with_flags(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         flags: &[tidb_kv::FlagsOp],
@@ -1821,7 +1821,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn delete_with_assertion(
-        &mut self,
+        &self,
         key: Key,
         assertion: tidb_kv::AssertionOp,
     ) -> Result<(), StorageError> {
@@ -1831,7 +1831,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn delete_with_flags(
-        &mut self,
+        &self,
         key: Key,
         flags: &[tidb_kv::FlagsOp],
         assertion: tidb_kv::AssertionOp,
@@ -1842,7 +1842,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -1863,7 +1863,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn first(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -1899,7 +1899,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn snapshot_first(
-        &mut self,
+        &self,
         start: &Key,
         upper_bound: &Key,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -1942,7 +1942,7 @@ impl TableStorage for ClusterTableStorage {
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
     fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.shared.client.clone().filter(|_| !self.truncated)
+        self.shared.client.clone().filter(|_| !self.truncated.get())
     }
 
     fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
@@ -1953,8 +1953,8 @@ impl TableStorage for ClusterTableStorage {
         self.shared.buffer.len()
     }
 
-    fn clear(&mut self) {
-        self.truncated = true;
+    fn clear(&self) {
+        self.truncated.set(true);
     }
 
     fn clone_box(&self) -> Box<dyn TableStorage> {
@@ -1970,7 +1970,7 @@ impl TableStorage for ClusterTableStorage {
         next.read_view_slot = None;
         Some(Box::new(Self {
             shared: Arc::new(next),
-            truncated: self.truncated,
+            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
         }))
     }
 
@@ -1984,7 +1984,7 @@ impl TableStorage for ClusterTableStorage {
         next.read_view_slot = None;
         Some(Box::new(Self {
             shared: Arc::new(next),
-            truncated: self.truncated,
+            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
         }))
     }
 }
@@ -2220,7 +2220,7 @@ mod tests {
         let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot);
         let readers = (0..2u8)
             .map(|reader| {
-                let mut storage = storage.clone();
+                let storage = storage.clone();
                 std::thread::spawn(move || storage.get(&key(&[reader])))
             })
             .collect::<Vec<_>>();
@@ -2268,7 +2268,7 @@ mod tests {
         use tidb_kv::FlagsOp;
         let buffer = MutationBuffer::new();
         let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(SharedMockSnapshot::default());
-        let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
+        let storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let uk_key = tidb_tablecodec::table_key::encode_index_seek_key(1, 2, b"unique-val");
         let non_uk_key = tidb_tablecodec::table_key::encode_index_seek_key(1, 3, b"non-unique-val");
         let checkpoint = buffer.checkpoint();
@@ -2504,7 +2504,7 @@ mod tests {
 
     #[test]
     fn get_local_reads_only_the_staged_writes() {
-        let (mut store, snapshot, _buffer) = storage(&[(b"a", b"snap")]);
+        let (store, snapshot, _buffer) = storage(&[(b"a", b"snap")]);
         // A key only the SNAPSHOT holds is not local: Go `GetLocal` answers
         // `ErrNotExist` without touching the cluster.
         assert_eq!(store.get_local(&key(b"a")), Err(StorageError::NotFound));
@@ -2574,7 +2574,7 @@ mod tests {
 
     #[test]
     fn get_reads_the_buffer_before_the_snapshot() {
-        let (mut store, snapshot, buffer) = storage(&[(b"a", b"snap")]);
+        let (store, snapshot, buffer) = storage(&[(b"a", b"snap")]);
         // A key the transaction never touched falls through to the snapshot.
         assert_eq!(store.get(&key(b"a")).unwrap(), b"snap".to_vec());
         assert_eq!(snapshot.lock().unwrap().gets, vec![b"a".to_vec()]);
@@ -2596,7 +2596,7 @@ mod tests {
     fn with_value_borrows_staged_bytes_and_preserves_snapshot_fallback() {
         use tidb_kv::storage::capture_storage_ops;
 
-        let (mut store, snapshot, _) = storage(&[(b"a", b"snap")]);
+        let (store, snapshot, _) = storage(&[(b"a", b"snap")]);
         let key = key(b"a");
         store
             .with_value(Cow::Borrowed(key.as_bytes()), &mut |value| {
@@ -2625,7 +2625,7 @@ mod tests {
 
     #[test]
     fn iter_merges_staged_writes_into_the_snapshot_order() {
-        let (mut store, snapshot, _) = storage(&[(b"a", b"1"), (b"c", b"3"), (b"e", b"5")]);
+        let (store, snapshot, _) = storage(&[(b"a", b"1"), (b"c", b"3"), (b"e", b"5")]);
         store.set(key(b"b"), b"2".to_vec()).unwrap();
         store.set(key(b"c"), b"3-new".to_vec()).unwrap();
         store.delete(key(b"e")).unwrap();
@@ -2660,8 +2660,8 @@ mod tests {
 
     #[test]
     fn clones_share_the_session_buffer_and_snapshot() {
-        let (mut store, _, buffer) = storage(&[(b"a", b"1")]);
-        let mut other = store.clone_box();
+        let (store, _, buffer) = storage(&[(b"a", b"1")]);
+        let other = store.clone_box();
         other.set(key(b"b"), b"2".to_vec()).unwrap();
         // One session, one buffer: a write through one table handle is visible
         // through another, exactly as two `table.Table` handles of one Go
@@ -2731,7 +2731,7 @@ mod tests {
 
     #[test]
     fn snapshot_failures_reach_the_caller() {
-        let (mut store, snapshot, _) = storage(&[(b"a", b"1")]);
+        let (store, snapshot, _) = storage(&[(b"a", b"1")]);
         snapshot.lock().unwrap().fail_with = Some(StorageError::Backend("region epoch is stale".to_owned()));
         assert_eq!(
             store.get(&key(b"a")),
@@ -2762,7 +2762,7 @@ mod tests {
     fn a_rebound_slot_serves_the_new_statements_snapshot() {
         let slot = Arc::new(SwappableSnapshot::new());
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
-        let mut store = ClusterTableStorage::new(MutationBuffer::new(), handle);
+        let store = ClusterTableStorage::new(MutationBuffer::new(), handle);
         // An unbound slot is a loud error, never an empty table.
         assert!(matches!(
             store.get(&key(b"a")),
@@ -2797,7 +2797,7 @@ mod tests {
 
     #[test]
     fn unbounded_and_truncating_operations_are_refused() {
-        let (mut store, _, _) = storage(&[(b"a", b"1")]);
+        let (store, _, _) = storage(&[(b"a", b"1")]);
         assert!(matches!(
             store.iter(Some(&key(b"a")), None),
             Err(StorageError::Backend(_))
@@ -2825,9 +2825,9 @@ mod tests {
     /// on a different table right after `TRUNCATE TABLE ai` answers normally.
     #[test]
     fn truncating_one_table_leaves_the_sessions_other_tables_usable() {
-        let (mut truncated, _snapshot, buffer) = storage(&[(b"a", b"1")]);
+        let (truncated, _snapshot, buffer) = storage(&[(b"a", b"1")]);
         // The second table of the same session: same buffer, same snapshot.
-        let mut other = truncated.clone();
+        let other = truncated.clone();
         truncated.clear();
         assert!(
             matches!(truncated.get(&key(b"a")), Err(StorageError::Backend(_))),
@@ -2891,7 +2891,7 @@ mod tests {
     #[test]
     fn a_cursor_dropped_after_one_row_reads_one_batch_not_the_range() {
         let rows = 10_000;
-        let (mut store, snapshot, _buffer) = large_storage(rows);
+        let (store, snapshot, _buffer) = large_storage(rows);
         let start = key(b"row");
         let end = key(b"rox");
         {
@@ -2915,7 +2915,7 @@ mod tests {
     /// snapshot row instead of recursing through the trait override.
     #[test]
     fn first_row_with_staged_prefix_uses_the_merged_iterator() {
-        let (mut store, _snapshot, _buffer) = large_storage(100);
+        let (store, _snapshot, _buffer) = large_storage(100);
         let start = key(b"row");
         let end = key(b"rox");
 
@@ -2931,7 +2931,7 @@ mod tests {
     #[test]
     fn batched_reading_yields_the_same_rows_as_one_shot_reading() {
         let rows = 1_000;
-        let (mut store, snapshot, _buffer) = large_storage(rows);
+        let (store, snapshot, _buffer) = large_storage(rows);
         store
             .set(key(b"row000255a"), b"inserted-at-the-seam".to_vec())
             .unwrap();

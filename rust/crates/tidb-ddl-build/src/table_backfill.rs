@@ -65,7 +65,7 @@ fn key_next(key: &[u8]) -> Vec<u8> {
 /// this storage's snapshot, `start.Next()` when there is none, so a backfill
 /// task does not chase rows written after it was cut.
 pub fn get_range_end_key(
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     start: &[u8],
     end: &[u8],
 ) -> Result<Vec<u8>, KvTableError> {
@@ -82,7 +82,7 @@ pub trait KvTableBackfill {
     /// empty physical table.
     fn physical_record_range(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         physical_id: i64,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError>;
 
@@ -92,7 +92,7 @@ pub trait KvTableBackfill {
     #[allow(clippy::type_complexity)]
     fn fetch_reorg_rows(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         start: &[u8],
         end: &[u8],
         batch_count: usize,
@@ -114,7 +114,7 @@ pub trait KvTableBackfill {
     /// writer of it just the same.
     fn clean_up_global_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_ids: &[i64],
         physical_id: i64,
         start: &[u8],
@@ -130,7 +130,7 @@ pub trait KvTableBackfill {
     /// skipped, another row's is a duplicate), and every other entry written.
     fn backfill_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_id: i64,
         physical_id: i64,
         start: &[u8],
@@ -145,7 +145,7 @@ pub trait KvTableBackfill {
     /// on the index key and the temporary key removed.
     fn merge_temp_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_id: i64,
         physical_id: i64,
         start: &[u8],
@@ -173,7 +173,7 @@ pub trait KvTableBackfill {
     #[allow(clippy::too_many_arguments)]
     fn update_column_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         old_offset: usize,
         changing: usize,
         start: &[u8],
@@ -225,7 +225,7 @@ fn mock_get_index_record_err(index: &Index, handle: &TableHandle) -> Option<KvTa
 impl KvTableBackfill for TableCommon {
     fn physical_record_range(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         physical_id: i64,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, KvTableError> {
         let prefix = tidb_tablecodec::table_key::gen_table_record_prefix(physical_id);
@@ -254,7 +254,7 @@ impl KvTableBackfill for TableCommon {
     #[allow(clippy::type_complexity)]
     fn fetch_reorg_rows(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         start: &[u8],
         end: &[u8],
         batch_count: usize,
@@ -314,7 +314,7 @@ impl KvTableBackfill for TableCommon {
 
     fn clean_up_global_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_ids: &[i64],
         physical_id: i64,
         start: &[u8],
@@ -376,7 +376,7 @@ impl KvTableBackfill for TableCommon {
 
     fn backfill_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_id: i64,
         physical_id: i64,
         start: &[u8],
@@ -495,7 +495,7 @@ impl KvTableBackfill for TableCommon {
 
     fn merge_temp_index_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         index_id: i64,
         physical_id: i64,
         start: &[u8],
@@ -710,7 +710,7 @@ impl KvTableBackfill for TableCommon {
     #[allow(clippy::too_many_arguments)]
     fn update_column_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         old_offset: usize,
         changing: usize,
         start: &[u8],
@@ -939,7 +939,7 @@ impl IngestRows {
 /// as table writes. Callers hold one read snapshot per task.
 pub fn fetch_ingest_rows(
     table:&mut TableCommon,
-    store:&mut dyn tidb_kv::storage::TableStorage,
+    store:&dyn tidb_kv::storage::TableStorage,
     start:&[u8],end:&[u8],batch_count:usize,
     decode_context:&RowDecodeContext,
 )->Result<IngestRows,KvTableError>{

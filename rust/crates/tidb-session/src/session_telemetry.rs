@@ -237,7 +237,7 @@ impl Session {
 /// `updateTelemetryMetric` reads: Go's `s.isInternal()` and
 /// `StoreBatchSize`.
 pub(crate) struct StatementTelemetry {
-    info: std::sync::Arc<tidb_goruntime::sync::Mutex<TelemetryInfo>>,
+    info: std::sync::Arc<tidb_hack::go_plain::GoPlain<TelemetryInfo>>,
     internal: bool,
     store_batch_size: i64,
 }

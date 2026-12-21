@@ -1690,7 +1690,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         let pd = self.inner.pd_client();
         let mut region_ids = Vec::with_capacity(pending.len());
         let retry_budget = (pending.len() as u64).saturating_mul(20_000).min(120_000);
-        let mut retry = Backoffer::new(Cancellation::default(), retry_budget);
+        let mut retry = Backoffer::new(Cancellation::background(), retry_budget);
         while !pending.is_empty() {
             pending.sort();
             pending.dedup();
@@ -1902,7 +1902,7 @@ impl<PdC: PdClient> KvStore<PdC> {
     }
 
     pub async fn check_region_in_scattering(&self, region_id: u64) -> Result<bool> {
-        let mut retry = Backoffer::new(Cancellation::default(), 20_000);
+        let mut retry = Backoffer::new(Cancellation::background(), 20_000);
         loop {
             match self.inner.pd_client().get_operator(region_id).await {
                 Ok(response) => {

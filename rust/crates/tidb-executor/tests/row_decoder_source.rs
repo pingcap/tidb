@@ -102,7 +102,7 @@ fn assert_point_chunks(
 ) {
     use tidb_executor_internal_exec::Executor;
     use tidb_kv::storage::TableStorage;
-    let mut storage = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
+    let storage = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     for (handle, bytes, _) in rows {
         let handle = match handle {
             TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
@@ -135,7 +135,7 @@ fn assert_point_chunks(
     let mut source = tidb_executor::batch_point_get::BatchPointGetExec::new_by_handles(
         tidb_executor_internal_exec::ExecutorMeta::new(schema, 0, 8, 8),
         std::sync::Arc::new(table.clone()),
-        storage.clone_box(),
+        std::sync::Arc::from(storage.clone_box()),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),
         (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
         query_context(zone),
@@ -454,7 +454,7 @@ fn restored_common_handle_value_wins_over_its_lossy_sort_key_even_when_fast_path
         .insert_row(&mut store, &[Datum::new_string_datum("abc"), Datum::Int(9)], &statement)
         .unwrap();
     let (_, stored) = table
-        .row_cursor_with_context(&mut *store.clone_box(), &RowDecodeContext::for_query(&statement))
+        .row_cursor_with_context(&*store.clone_box(), &RowDecodeContext::for_query(&statement))
         .unwrap()
         .next_row()
         .unwrap()
@@ -527,7 +527,7 @@ fn projected_row_decoder_keeps_common_handle_component_positions() {
         )
         .unwrap();
     let mut cursor = table
-        .row_cursor_projected_with_context(&mut *store.clone_box(), 
+        .row_cursor_projected_with_context(&*store.clone_box(), 
             Some(&[1]),
             None,
             &RowDecodeContext::for_query(&statement),
@@ -925,13 +925,13 @@ fn legacy_generated_enum_set_cursor_preserves_members_and_declared_collation() {
                 .unwrap();
             let context = RowDecodeContext::for_query(&statement);
             let (_, row) = table
-                .row_cursor_with_context(&mut *store.clone_box(), &context)
+                .row_cursor_with_context(&*store.clone_box(), &context)
                 .unwrap()
                 .next_row()
                 .unwrap()
                 .unwrap();
             let (_, projected) = table
-                .row_cursor_projected_with_context(&mut *store.clone_box(), Some(&[1]), None, &context)
+                .row_cursor_projected_with_context(&*store.clone_box(), Some(&[1]), None, &context)
                 .unwrap()
                 .next_row()
                 .unwrap()

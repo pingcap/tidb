@@ -2792,7 +2792,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
     {
         if enable_preload {
             let mut backoffer =
-                RetryBackoffer::new(crate::async_util::Cancellation::default(), 20_000);
+                RetryBackoffer::new(crate::async_util::Cancellation::background(), 20_000);
             log::info!("preload region index start");
             if let Err(error) = self.region_cache.refresh_region_index(&mut backoffer).await {
                 log::error!(error:% = error; "refresh region index failed");

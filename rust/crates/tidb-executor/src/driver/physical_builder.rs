@@ -4919,10 +4919,10 @@ fn point_lock(
 fn point_store(
     table: &tidb_table::tables::TableCommon,
     ctx: &crate::StmtContext,
-) -> Box<dyn tidb_kv::storage::TableStorage> {
+) -> std::sync::Arc<dyn tidb_kv::storage::TableStorage> {
     let store = crate::statement_store(ctx);
     match cached_table_data(table, ctx, false) {
-        Some(cache) => store.with_cache_table_snapshot(cache).unwrap_or(store),
+        Some(cache) => store.with_cache_table_snapshot(cache).map_or(store, std::sync::Arc::from),
         None => store,
     }
 }

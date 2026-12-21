@@ -178,7 +178,7 @@ pub struct PointSnapshotStats {
 /// `Init` set its stats on).
 pub struct PointIndexUsageRecreate {
     /// The statement's store the point read goes through.
-    pub store: Box<dyn tidb_kv::storage::TableStorage>,
+    pub store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     /// The statement's index-usage collector.
     pub collector: Option<Arc<StmtIndexUsageCollector>>,
     /// The reader's own snapshot statistics, when the statement collects them.
@@ -191,7 +191,7 @@ pub struct PointIndexUsageExec {
     table: std::sync::Arc<TableCommon>,
     /// The statement's store the point read went through (Go's snapshot);
     /// `None` while the executor is kept between executions.
-    store: Option<Box<dyn tidb_kv::storage::TableStorage>>,
+    store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     stats: Option<UsedStatsInfoForTable>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
     index_id: Option<i64>,
@@ -210,7 +210,7 @@ impl PointIndexUsageExec {
     pub fn new(
         child: Box<dyn Executor>,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         stats: Option<UsedStatsInfoForTable>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
         index_id: Option<i64>,

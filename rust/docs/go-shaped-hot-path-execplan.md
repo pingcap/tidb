@@ -164,33 +164,41 @@ profile. Expected: the client's share drops from ~44 to ~30 us/q or below.
 
 ### Part B: single-owner session and statement state
 
-B0 (inventory, decides the order). On the Mac, count per point select:
-lock acquisitions by call site (temporary counter), atomics, allocations by
-site, and `Arc` clone/drop pairs on `StmtContextData`. Compare with Go's
-numbers for the same statement (Go `StatementContext` fields that are atomic
-or mutex-guarded are the only ones Go shares). Write the list into
-Surprises & Discoveries, largest first.
+B0 (done 2026-12-21, testbed g34, write_only, us per transaction of 1,570
+user): lines that are atomic operations cost 230 us (15%): Arc reference
+counts 108, locks 90, other atomics 47, arc_swap loads 10; drop glue 154.
+Go pays none of the reference counts or locks: it hands out plain pointers
+and keeps plain fields. A count on an object every session shares (config,
+store client, region cache entries, table metadata) moves its cache line
+between cores. The atomics are spread over ~100 files, none above 6 us, so
+Part B is a rewrite of shapes, worked down a ranked ledger
+(`scratchpad cen34/atomic-ledger.txt`, rebuilt from a line-level profile
+with `chain.py`).
 
-B1. The goroutine runtime's `Mutex::lock` takes its uncontended path inline,
-as Go's `sync.Mutex.Lock` does (a CAS, then the out-of-line slow path). This
-is a runtime parity fix that every remaining lock benefits from.
+B1. `tidb_hack::go_plain::GoPlain<T>`: Go's plain field on an object
+several goroutines reach (a statement context its workers read). Plain
+load/store; debug builds mark every access and panic on an overlapping
+write ("Go data race"), so the gate's tests check the contract Go's race
+detector checks. Fields Go keeps under `stmtCtxMu`, `WarnHandler` or an
+atomic keep their lock or atomic.
 
-B2. StmtContext owned by the session. `StmtContextData` becomes plain fields
-reset in place per statement (Go `StmtCtx.Reset`); the session holds it by
-value and code reaches it through `&mut Session`. The few values other
-goroutines read (the kill signal, the process-list snapshot, the memory
-tracker, top-SQL tags) move to explicit shared handles, exactly where Go
-uses atomics or its `mu`.
+B2. The statement context in Go's shape. B2.1: the session lends its
+statement-lifetime handles by reference (`StmtContextSessionState<'_>`);
+the pooled context keeps a handle that did not change (a pointer
+comparison), so a steady session pays no reference counts for the ~25
+handles each statement used to clone and drop (Go `InitStatementContext`
+reuses the cached `StmtCtx`). B2.2: StmtCells fields Go keeps plain become
+`GoPlain`. B2.3: the context's handles collapse into the session-owned
+data they mirror.
 
-B3. Session state the same way: per-session values guarded by locks today
-that only the connection goroutine touches become plain fields.
+B3. Session state the same way: per-session values behind locks that only
+the connection goroutine touches become plain fields; shared ones keep Go's
+lock.
 
-B4. Go's point-plan short path: a cached point plan reuses its executor
-(`ExecStmt.PointGet`, `IsSafeToReusePointGetExecutor` in Go
-`pkg/executor/adapter.go` and `point_get.go`) instead of building and
-opening one per execution (executor build/open ~15 us/q today).
+B4. Go's point-plan short path (reused PointGet executor).
 
-B5. Measure as in A6 and record per-query counts against Go.
+B5. Measure on the testbed after each of B2.1, B2.2, B3: the atomic ledger
+and CPU per transaction against Go.
 
 ### Part C: what the server measurements of 2026-12-18 add
 
@@ -495,8 +503,8 @@ scheduling applies to every KV wait.
 - [ ] A4 full `KVSnapshot.get` loop.
 - [ ] A5 switch over, delete the Get plan, tests, upstream.
 - [ ] A6 measurements.
-- [ ] B0 per-query inventory.
-- [ ] B1 inline uncontended lock path.
+- [x] B0 per-query inventory (2026-12-21: atomic ledger, 230 us/txn).
+- [ ] B1 `GoPlain` (Go's plain field).
 - [ ] B2 single-owner StmtContext.
 - [ ] B3 single-owner session state.
 - [ ] B4 point-plan short path (reused PointGet executor).

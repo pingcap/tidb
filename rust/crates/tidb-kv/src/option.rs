@@ -428,7 +428,7 @@ impl StatementKvContext {
 /// values as Go derives that statement's ctx, and a call reads the values in
 /// force when it is made, as a Go call reads the ctx it is passed.
 #[derive(Clone, Default)]
-pub struct StatementKvContextCell(std::sync::Arc<tidb_goruntime::sync::Mutex<StatementKvContext>>);
+pub struct StatementKvContextCell(std::sync::Arc<tidb_hack::go_plain::GoPlain<StatementKvContext>>);
 
 impl StatementKvContextCell {
     /// The address of the shared state: equal for two handles on one state.
@@ -452,16 +452,13 @@ impl StatementKvContextCell {
 
     /// Reads the values in force without copying them.
     pub fn with<R>(&self, f: impl FnOnce(&StatementKvContext) -> R) -> R {
-        f(&self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        self.0.with(f)
     }
 
     /// The values of the statement in force.
     #[must_use]
     pub fn get(&self) -> StatementKvContext {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.cloned()
     }
 }
 

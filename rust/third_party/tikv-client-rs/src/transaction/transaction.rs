@@ -1288,7 +1288,7 @@ async fn send_pessimistic_lock_first<PdC: PdClient>(
     let started_at = crate::util::monotonic::Instant::now();
     // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
     let result = crate::async_util::with_rpc_cancellation(
-        crate::async_util::Cancellation::default(),
+        crate::async_util::Cancellation::background(),
         dispatch.execute_attempt(),
     )
     .await;
@@ -1345,7 +1345,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     let started_at = crate::util::monotonic::Instant::now();
     // client-go `sender.SendReq(bo, ...)` on the lock's Backoffer ctx.
     let result = dispatch.execute_attempt_blocking(
-        &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::default()),
+        &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::background()),
     );
     match result {
         Ok(response) if response.region_error.is_none() && response.errors.is_empty() => {
@@ -1513,7 +1513,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
             // Backoffer's ctx.
             let result = dispatch.execute_attempt_blocking(
                 &crate::context::Context::background()
-                    .with_cancellation(crate::async_util::Cancellation::default()),
+                    .with_cancellation(crate::async_util::Cancellation::background()),
             );
             let response = match result {
                 Ok(response) if response.region_error.is_none() && response.error.is_none() => response,
@@ -1899,7 +1899,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             // client-go `s.client.SendRequest(bo.GetCtx(), ...)` on a fresh
             // Backoffer's ctx.
             let result = crate::async_util::with_rpc_cancellation(
-                crate::async_util::Cancellation::default(),
+                crate::async_util::Cancellation::background(),
                 dispatch.execute_attempt(),
             )
             .await;
@@ -3062,7 +3062,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// `txn.store.GetTimestampWithRetry(retry.NewBackofferWithVars(
     /// context.Background(), TsoMaxBackoff, nil), txn.scope)`.
     async fn store_timestamp(&self) -> Result<Timestamp> {
-        let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::default(), TSO_MAX_BACKOFF);
+        let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::background(), TSO_MAX_BACKOFF);
         self.lock_resolver_context
             .store_oracle()
             .get_timestamp_with_retry(&self.rpc, &mut bo)
@@ -7678,7 +7678,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     ) -> Option<Arc<tokio::sync::Mutex<RetryBackoffer>>> {
         self.options.source_retry_owner(|| {
             RetryBackoffer::with_variables(
-                crate::async_util::Cancellation::default(),
+                crate::async_util::Cancellation::background(),
                 max_sleep_ms,
                 self.commit_settings.variables.clone(),
             )
@@ -8984,7 +8984,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .apply_pessimistic_rollback_request(&mut req, MAX_WRITE_EXECUTION_TIME);
         let source_retry_owner = self.options.source_retry_owner(|| {
             new_cleanup_backoffer(
-                crate::async_util::Cancellation::default(),
+                crate::async_util::Cancellation::background(),
                 PESSIMISTIC_LOCK_MAX_BACKOFF,
                 &self.commit_settings.variables,
             )
@@ -9151,7 +9151,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     // `NewBackofferWithVars(context.Background(),
                     // keepAliveMaxBackoff, c.txn.vars)`.
                     let mut bo = RetryBackoffer::with_variables(
-                        crate::async_util::Cancellation::default(),
+                        crate::async_util::Cancellation::background(),
                         KEEP_ALIVE_MAX_BACKOFF,
                         commit_settings.variables.clone(),
                     );
@@ -9474,7 +9474,7 @@ async fn scatter_split_regions<PdC: PdClient>(
     region_ids: &[u64],
     budget_ms: u64,
 ) -> Result<()> {
-    let mut retry = RetryBackoffer::new(crate::async_util::Cancellation::default(), budget_ms);
+    let mut retry = RetryBackoffer::new(crate::async_util::Cancellation::background(), budget_ms);
     for &region_id in region_ids {
         loop {
             match rpc.clone().scatter_regions(vec![region_id], None).await {
@@ -9494,7 +9494,7 @@ async fn scatter_split_regions<PdC: PdClient>(
 
 async fn wait_scatter_region_finish<PdC: PdClient>(rpc: Arc<PdC>, region_id: u64) -> Result<()> {
     let mut retry = RetryBackoffer::new(
-        crate::async_util::Cancellation::default(),
+        crate::async_util::Cancellation::background(),
         WAIT_SCATTER_REGION_BACKOFF_MS,
     );
     loop {
@@ -10307,7 +10307,7 @@ impl<PdC: PdClient> Committer<PdC> {
     /// maxSleep, c.txn.vars)`, with `bo`'s span as its ctx.
     fn new_txn_backoffer(&self, bo: &crate::trace::BoSpanSlot, max_sleep_ms: u64) -> RetryBackoffer {
         let mut backoffer = RetryBackoffer::with_variables(
-            crate::async_util::Cancellation::default(),
+            crate::async_util::Cancellation::background(),
             max_sleep_ms,
             self.settings.variables.clone(),
         );
@@ -12925,7 +12925,7 @@ impl<PdC: PdClient> Committer<PdC> {
 
             // client-go `bo = retry.NewBackoffer(bo.GetCtx(), maxSleep)`.
             let mut backoffer = RetryBackoffer::new(
-                crate::async_util::Cancellation::default(),
+                crate::async_util::Cancellation::background(),
                 timeout.as_millis().try_into().unwrap_or(u64::MAX),
             );
             backoffer.share_client_span_slot(bo.client_span_slot().copied());
@@ -13001,7 +13001,7 @@ impl<PdC: PdClient> Committer<PdC> {
 
             // client-go `bo = retry.NewBackoffer(bo.GetCtx(), maxSleep)`.
             let mut backoffer = RetryBackoffer::new(
-                crate::async_util::Cancellation::default(),
+                crate::async_util::Cancellation::background(),
                 timeout.as_millis().try_into().unwrap_or(u64::MAX),
             );
             backoffer.share_client_span_slot(bo.client_span_slot().copied());

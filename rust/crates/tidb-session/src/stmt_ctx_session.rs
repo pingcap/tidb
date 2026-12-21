@@ -55,7 +55,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(pool)
     }
 
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>> {
         Some(std::sync::Arc::clone(&self.chunk_pool_valid))
     }
 
@@ -68,7 +68,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
+    ) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>> {
         self.connection_writes_results
             .then(|| std::sync::Arc::clone(&self.result_write_chunk))
     }
@@ -198,15 +198,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.phase_durations
     }
 
-    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+    fn planned_apply_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<bool>> {
         &self.planned_apply
     }
 
-    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool> {
+    fn planned_apply_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<bool>> {
         &mut self.planned_apply
     }
 
-    fn telemetry_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
+    fn telemetry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
         &self.telemetry_info
     }
 
@@ -230,11 +230,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.process_plan_info
     }
 
-    fn published_last_insert_id_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>> {
         &self.published_last_insert_id
     }
 
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<Option<u64>>> {
         &mut self.published_last_insert_id
     }
 
@@ -262,19 +262,19 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.vars.rng
     }
 
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
         &self.retry_auto_ids
     }
 
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
         &mut self.retry_auto_ids
     }
 
-    fn row_id_shards_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>> {
         &self.row_id_shards
     }
 
-    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>> {
         &mut self.row_id_shards
     }
 
@@ -326,7 +326,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.sql_cpu_usages
     }
 
-    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>> {
+    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<String>> {
         &self.statement_plan_cache_unqualified
     }
 
@@ -342,7 +342,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.txn_cached_tables
     }
 
-    fn txn_store(&self) -> Option<Box<dyn tidb_kv::storage::TableStorage>> {
+    fn txn_store(&self) -> Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>> {
         self.transaction_store()
     }
 
@@ -400,6 +400,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         }
     }
 
+    fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>>> {
+        &self.statement_handles.sequence_snapshot_cache
+    }
+
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>> {
         &self.statement_var_cache
     }
@@ -437,6 +441,8 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.stats_handle),
             addr(&self.sequence_last_values),
             addr(&self.regions),
+            addr(&self.mpp_query_info),
+            addr(&self.stmt_ctx_shared),
         ];
         let mut cached = self.statement_handles.session_handles.borrow_mut();
         if let Some((built_from, handles)) = &*cached {
@@ -705,7 +711,9 @@ fn differing_session_handles(
             .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
             .map(std::sync::Arc::as_ptr)
     };
-    let checks: [(&'static str, bool); 21] = [
+    let checks: [(&'static str, bool); 23] = [
+        ("mpp_query_info", std::sync::Arc::ptr_eq(&kept.mpp_query_info, &fresh.mpp_query_info)),
+        ("shared", std::sync::Arc::ptr_eq(&kept.shared, &fresh.shared)),
         ("sql_executor", same(&kept.sql_executor, &fresh.sql_executor)),
         ("ddl_owner_info", same(&kept.ddl_owner_info, &fresh.ddl_owner_info)),
         ("min_safe_ts_provider", same(&kept.min_safe_ts_provider, &fresh.min_safe_ts_provider)),
