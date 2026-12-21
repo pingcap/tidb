@@ -120,7 +120,7 @@ func (b *builtinGeometryToBareSig) evalString(ctx EvalContext, row chunk.Row) (s
 	if err != nil {
 		return "", false, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 	}
-	return string(hack.String(bare)), false, nil
+	return s[len(s)-len(bare):], false, nil
 }
 
 func (b *builtinGeometryToBareSig) vectorized() bool {
