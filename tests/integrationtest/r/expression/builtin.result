@@ -3576,3 +3576,16 @@ select mask_date(cast('2012-01-02' as date), 'Y-13-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
 select mask_date('2012-01-02', '2020-01-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
+SELECT INET_ATON('');
+INET_ATON('')
+NULL
+SELECT INET_ATON('') OR c0 FROM (SELECT 'Y' AS c0) t;
+INET_ATON('') OR c0
+NULL
+SELECT INET_ATON('') FROM (SELECT 'Y' AS c0) t;
+INET_ATON('')
+NULL
+SELECT INET_ATON('') OR c0 FROM (SELECT 'Y' AS c0 UNION ALL SELECT 'N') t;
+INET_ATON('') OR c0
+NULL
+NULL

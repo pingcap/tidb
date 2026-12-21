@@ -1737,3 +1737,7 @@ select mask_date(cast('2012-01-02' as date), '2020-1-2');
 select mask_date(cast('2012-01-02' as date), 'Y-13-01');
 -- error 1210
 select mask_date('2012-01-02', '2020-01-01');
+SELECT INET_ATON('');
+SELECT INET_ATON('') OR c0 FROM (SELECT 'Y' AS c0) t;
+SELECT INET_ATON('') FROM (SELECT 'Y' AS c0) t;
+SELECT INET_ATON('') OR c0 FROM (SELECT 'Y' AS c0 UNION ALL SELECT 'N') t;
