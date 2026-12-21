@@ -1121,6 +1121,7 @@ func getTableInfoReferredForeignKeys(t *testing.T, dom *domain.Domain, db, tb st
 }
 
 func TestRenameColumnWithForeignKeyMetaInfo(t *testing.T) {
+	
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
