@@ -153,6 +153,7 @@ const (
 // jsonPathLeg is only used by JSONPathExpression.
 type jsonPathLeg struct {
 	typ            jsonPathLegType
+	keyWildcard    bool                   // Only an unquoted .* matches all members. A quoted "*" is a literal key.
 	arraySelection jsonPathArraySelection // if typ is jsonPathLegArraySelection, the value should be parsed into here.
 	dotKey         string                 // if typ is jsonPathLegKey, the key should be parsed into here.
 }
@@ -218,7 +219,7 @@ func (pe JSONPathExpression) popOneLeg() (jsonPathLeg, JSONPathExpression) {
 			case jsonPathArraySelectionRange:
 				newPe.flags |= jsonPathExpressionContainsRange
 			}
-		} else if leg.typ == jsonPathLegKey && leg.dotKey == "*" {
+		} else if leg.keyWildcard {
 			newPe.flags |= jsonPathExpressionContainsAsterisk
 		} else if leg.typ == jsonPathLegDoubleAsterisk {
 			newPe.flags |= jsonPathExpressionContainsDoubleAsterisk
@@ -250,16 +251,12 @@ func (pe JSONPathExpression) pushBackOneArraySelectionLeg(arraySelection jsonPat
 	return newPe
 }
 
-// pushBackOneKeyLeg pushback one leg of KEY type
+// pushBackOneKeyLeg appends a concrete object key to a matched path.
 func (pe JSONPathExpression) pushBackOneKeyLeg(key string) JSONPathExpression {
-	newPe := JSONPathExpression{
+	return JSONPathExpression{
 		legs:  append(pe.legs, jsonPathLeg{typ: jsonPathLegKey, dotKey: key}),
 		flags: pe.flags,
 	}
-	if key == "*" {
-		newPe.flags |= jsonPathExpressionContainsAsterisk
-	}
-	return newPe
 }
 
 // CouldMatchMultipleValues returns true if pe contains any asterisk or range selection.
@@ -523,7 +520,7 @@ func parseJSONPathMember(s *jsonPathStream, p *JSONPathExpression) bool {
 	if s.peek() == '*' {
 		s.skip(1)
 		p.flags |= jsonPathExpressionContainsAsterisk
-		p.legs = append(p.legs, jsonPathLeg{typ: jsonPathLegKey, dotKey: "*"})
+		p.legs = append(p.legs, jsonPathLeg{typ: jsonPathLegKey, keyWildcard: true})
 	} else {
 		var dotKey string
 		var wasQuoted bool
@@ -688,8 +685,8 @@ func (pe JSONPathExpression) String() string {
 			}
 		case jsonPathLegKey:
 			s.WriteString(".")
-			if leg.dotKey == "*" {
-				s.WriteString(leg.dotKey)
+			if leg.keyWildcard {
+				s.WriteString("*")
 			} else {
 				s.WriteString(quoteJSONString(leg.dotKey))
 			}
