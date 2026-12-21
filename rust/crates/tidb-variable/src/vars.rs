@@ -598,17 +598,6 @@ pub struct SessionVars {
     /// `tidb_query_cop_store_limit` SetSession hook. Zero disables the
     /// per-store query limiter.
     query_cop_store_limit: i64,
-    /// Go `SessionVars.TxnMode`, kept by `tidb_txn_mode`'s `SetSession` (Go
-    /// stores the upper-cased text; every reader compares it with
-    /// `ast.Pessimistic`, so the empty value is optimistic).
-    txn_mode: tidb_vardef::txn_mode::SessionTxnMode,
-    /// Go `SessionVars.RetryLimit`, kept by `tidb_retry_limit`'s `SetSession`.
-    retry_limit: i64,
-    /// Go `SessionVars.BatchInsert`, kept by `tidb_batch_insert`'s `SetSession`.
-    batch_insert: bool,
-    /// Go `SessionVars.lowResolutionTSO`, kept by `tidb_low_resolution_tso`'s
-    /// `SetSession`.
-    low_resolution_tso: bool,
     /// Bumped by every mutation of `systems`, so a caller can cache what it
     /// PARSES out of the raw text -- chiefly the optimizer's cost environment
     /// -- and re-derive only when a `SET`
@@ -918,6 +907,18 @@ pub struct SessionVars {
     pub(crate) limit_push_down_threshold: u64,
     /// Go `SessionVars.ReadStaleness`, maintained by `tidb_read_staleness`'s `SetSession`.
     pub(crate) read_staleness: i64,
+    /// Go `SessionVars.TxnMode`, maintained by `tidb_txn_mode`'s `SetSession`.
+    pub(crate) txn_mode: tidb_vardef::txn_mode::SessionTxnMode,
+    /// Go `SessionVars.RetryLimit`, maintained by `tidb_retry_limit`'s `SetSession`.
+    pub(crate) retry_limit: i64,
+    /// Go `SessionVars.BatchInsert`, maintained by `tidb_batch_insert`'s `SetSession`.
+    pub(crate) batch_insert: bool,
+    /// Go `SessionVars.lowResolutionTSO`, maintained by `tidb_low_resolution_tso`'s `SetSession`.
+    pub(crate) low_resolution_tso: bool,
+    /// Go `SessionVars.ReadConsistency == ReadConsistencyWeak`, maintained by `tidb_read_consistency`'s `SetSession`.
+    pub(crate) read_consistency_weak: bool,
+    /// Go `SessionVars.PlanCacheStrategy == TiDBPlanCacheStrategyHintOnly`, maintained by `tidb_plan_cache_strategy`'s `SetSession`.
+    pub(crate) plan_cache_strategy_hint_only: bool,
     /// Go `SessionVars.IndexLookUpPushDownPolicy`, maintained by `tidb_index_lookup_pushdown_policy`'s `SetSession`.
     pub(crate) index_lookup_push_down_policy: String,
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`, maintained by `tidb_opt_join_reorder_through_proj`'s `SetSession`.
@@ -1275,11 +1276,12 @@ impl Default for SessionVars {
             replica_read: tidb_kv::ReplicaReadType::Leader,
             analyze_store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             query_cop_store_limit: tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT,
-            // The registry values a session reads before it holds its own.
-            txn_mode: tidb_vardef::txn_mode::SessionTxnMode::Pessimistic,
-            retry_limit: tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT,
-            batch_insert: tidb_vardef::defaults::DEF_BATCH_INSERT,
-            low_resolution_tso: false,
+            txn_mode: crate::vars_typed::registry_txn_mode(),
+            retry_limit: crate::vars_typed::registry_retry_limit(),
+            batch_insert: crate::vars_typed::registry_batch_insert(),
+            low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
+            read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
+            plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
             generation: 0,
             optimizer_fix_control: OptimizerFixControl::default(),
             session_resolved: ResolvedGlobals::default(),
@@ -1946,18 +1948,6 @@ impl SessionVars {
     #[must_use]
     pub const fn batch_insert(&self) -> bool {
         self.batch_insert
-    }
-
-    /// Go `SessionVars.TxnMode`, set by `tidb_txn_mode`.
-    #[must_use]
-    pub const fn txn_mode(&self) -> tidb_vardef::txn_mode::SessionTxnMode {
-        self.txn_mode
-    }
-
-    /// Go `SessionVars.RetryLimit`, set by `tidb_retry_limit`.
-    #[must_use]
-    pub const fn retry_limit(&self) -> i64 {
-        self.retry_limit
     }
 
     /// Go `SessionVars.EnableLazyCursorFetch`, set by
@@ -3270,34 +3260,6 @@ impl SessionVars {
         Ok(())
     }
 
-    /// Go `tidb_txn_mode`'s `SetSession`: `s.TxnMode = strings.ToUpper(val)`.
-    pub(crate) fn set_session_tidb_txn_mode(&mut self, value: &str) -> Result<(), VarError> {
-        self.txn_mode = if value.eq_ignore_ascii_case(tidb_vardef::txn_mode::PESSIMISTIC_TXN_MODE) {
-            tidb_vardef::txn_mode::SessionTxnMode::Pessimistic
-        } else {
-            tidb_vardef::txn_mode::SessionTxnMode::Optimistic
-        };
-        Ok(())
-    }
-
-    /// Go `tidb_retry_limit`'s `SetSession`: `TidbOptInt64(val, DefTiDBRetryLimit)`.
-    pub(crate) fn set_session_tidb_retry_limit(&mut self, value: &str) -> Result<(), VarError> {
-        self.retry_limit = value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT);
-        Ok(())
-    }
-
-    /// Go `tidb_batch_insert`'s `SetSession`: `TiDBOptOn(val)`.
-    pub(crate) fn set_session_tidb_batch_insert(&mut self, value: &str) -> Result<(), VarError> {
-        self.batch_insert = tidb_vardef::option_values::tidb_opt_on(value);
-        Ok(())
-    }
-
-    /// Go `tidb_low_resolution_tso`'s `SetSession`: `TiDBOptOn(val)`.
-    pub(crate) fn set_session_tidb_low_resolution_tso(&mut self, value: &str) -> Result<(), VarError> {
-        self.low_resolution_tso = tidb_vardef::option_values::tidb_opt_on(value);
-        Ok(())
-    }
-
     /// Go `tidb_query_cop_store_limit`'s `SetSession`.
     pub(crate) fn set_session_tidb_query_cop_store_limit(&mut self, value: &str) -> Result<(), VarError> {
         self.query_cop_store_limit = value.parse::<i64>().expect("query cop store limit validation stores an integer");
@@ -3450,8 +3412,9 @@ mod typed_session_field_tests {
     use super::SessionVars;
     use tidb_vardef::txn_mode::SessionTxnMode;
 
-    /// Go keeps `TxnMode`, `RetryLimit`, `BatchInsert` and `lowResolutionTSO`
-    /// as typed fields their `SetSession` hooks write: a `SET` changes them,
+    /// Go keeps `TxnMode`, `RetryLimit`, `BatchInsert`, `lowResolutionTSO`,
+    /// `ReadConsistency` and `PlanCacheStrategy` as typed fields their
+    /// `SetSession` hooks write: a `SET` changes them,
     /// and a statement-scoped value restored afterwards brings them back.
     #[test]
     fn typed_fields_follow_set_and_restore() {
@@ -3461,8 +3424,12 @@ mod typed_session_field_tests {
         assert_eq!(vars.retry_limit(), 10);
         assert!(!vars.batch_insert());
         assert!(!vars.use_low_resolution_tso());
+        assert!(!vars.read_consistency_is_weak());
+        assert!(!vars.plan_cache_strategy_is_hint_only());
 
         let saved = [
+            vars.snapshot_system("tidb_read_consistency"),
+            vars.snapshot_system("tidb_plan_cache_strategy"),
             vars.snapshot_system("tidb_txn_mode"),
             vars.snapshot_system("tidb_retry_limit"),
             vars.snapshot_system("tidb_batch_insert"),
@@ -3472,6 +3439,10 @@ mod typed_session_field_tests {
         vars.set_system("tidb_retry_limit", "3".to_owned()).unwrap();
         vars.set_system("tidb_batch_insert", "1".to_owned()).unwrap();
         vars.set_system("tidb_low_resolution_tso", "ON".to_owned()).unwrap();
+        vars.set_system("tidb_read_consistency", "weak".to_owned()).unwrap();
+        vars.set_system("tidb_plan_cache_strategy", "hint_only".to_owned()).unwrap();
+        assert!(vars.read_consistency_is_weak());
+        assert!(vars.plan_cache_strategy_is_hint_only());
         assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
         assert_eq!(vars.retry_limit(), 3);
         assert!(vars.batch_insert());
@@ -3489,6 +3460,8 @@ mod typed_session_field_tests {
         assert_eq!(vars.retry_limit(), 10);
         assert!(!vars.batch_insert());
         assert!(!vars.use_low_resolution_tso());
+        assert!(!vars.read_consistency_is_weak());
+        assert!(!vars.plan_cache_strategy_is_hint_only());
     }
 }
 

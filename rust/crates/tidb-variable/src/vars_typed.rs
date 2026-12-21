@@ -429,6 +429,55 @@ fn parse_read_staleness(value: &str) -> i64 {
     value.trim().parse::<i64>().unwrap_or(0)
 }
 
+pub(crate) fn registry_txn_mode() -> tidb_vardef::txn_mode::SessionTxnMode {
+    parse_txn_mode(&registry_default("tidb_txn_mode"))
+}
+
+/// Go `s.TxnMode = strings.ToUpper(val)`, which every reader compares with
+/// `ast.Pessimistic`: anything else, the empty value included, is optimistic.
+fn parse_txn_mode(value: &str) -> tidb_vardef::txn_mode::SessionTxnMode {
+    if value.eq_ignore_ascii_case(tidb_vardef::txn_mode::PESSIMISTIC_TXN_MODE) {
+        tidb_vardef::txn_mode::SessionTxnMode::Pessimistic
+    } else {
+        tidb_vardef::txn_mode::SessionTxnMode::Optimistic
+    }
+}
+
+pub(crate) fn registry_retry_limit() -> i64 {
+    parse_retry_limit(&registry_default("tidb_retry_limit"))
+}
+
+/// Go `TidbOptInt64(val, DefTiDBRetryLimit)`.
+fn parse_retry_limit(value: &str) -> i64 {
+    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+}
+
+pub(crate) fn registry_batch_insert() -> bool {
+    tidb_vardef::option_values::tidb_opt_on(&registry_default("tidb_batch_insert"))
+}
+
+pub(crate) fn registry_low_resolution_tso() -> bool {
+    tidb_vardef::option_values::tidb_opt_on(&registry_default("tidb_low_resolution_tso"))
+}
+
+pub(crate) fn registry_read_consistency_weak() -> bool {
+    parse_read_consistency_weak(&registry_default("tidb_read_consistency"))
+}
+
+/// Go `ReadConsistencyLevel(val).IsWeak()`.
+fn parse_read_consistency_weak(value: &str) -> bool {
+    value.eq_ignore_ascii_case("weak")
+}
+
+pub(crate) fn registry_plan_cache_strategy_hint_only() -> bool {
+    parse_plan_cache_strategy_hint_only(&registry_default(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY))
+}
+
+/// Go `PlanCacheStrategy == vardef.TiDBPlanCacheStrategyHintOnly`.
+fn parse_plan_cache_strategy_hint_only(value: &str) -> bool {
+    value.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY)
+}
+
 pub(crate) fn registry_index_lookup_push_down_policy() -> String {
     parse_index_lookup_push_down_policy(&registry_default("tidb_index_lookup_pushdown_policy"))
 }
@@ -1389,6 +1438,66 @@ impl SessionVars {
     #[must_use]
     pub const fn limit_push_down_threshold(&self) -> u64 {
         self.limit_push_down_threshold
+    }
+
+    /// Go `tidb_txn_mode`'s `SetSession`.
+    pub(crate) fn set_session_tidb_txn_mode(&mut self, value: &str) -> Result<(), VarError> {
+        self.txn_mode = parse_txn_mode(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.TxnMode` (`tidb_txn_mode`).
+    #[must_use]
+    pub const fn txn_mode(&self) -> tidb_vardef::txn_mode::SessionTxnMode {
+        self.txn_mode
+    }
+
+    /// Go `tidb_retry_limit`'s `SetSession`.
+    pub(crate) fn set_session_tidb_retry_limit(&mut self, value: &str) -> Result<(), VarError> {
+        self.retry_limit = parse_retry_limit(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.RetryLimit` (`tidb_retry_limit`).
+    #[must_use]
+    pub const fn retry_limit(&self) -> i64 {
+        self.retry_limit
+    }
+
+    /// Go `tidb_batch_insert`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_tidb_batch_insert(&mut self, value: &str) -> Result<(), VarError> {
+        self.batch_insert = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_low_resolution_tso`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_tidb_low_resolution_tso(&mut self, value: &str) -> Result<(), VarError> {
+        self.low_resolution_tso = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_read_consistency`'s `SetSession`.
+    pub(crate) fn set_session_read_consistency(&mut self, value: &str) -> Result<(), VarError> {
+        self.read_consistency_weak = parse_read_consistency_weak(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.ReadConsistency.IsWeak()` (`tidb_read_consistency`).
+    #[must_use]
+    pub const fn read_consistency_is_weak(&self) -> bool {
+        self.read_consistency_weak
+    }
+
+    /// Go `tidb_plan_cache_strategy`'s `SetSession`.
+    pub(crate) fn set_session_plan_cache_strategy(&mut self, value: &str) -> Result<(), VarError> {
+        self.plan_cache_strategy_hint_only = parse_plan_cache_strategy_hint_only(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.PlanCacheStrategy == TiDBPlanCacheStrategyHintOnly`.
+    #[must_use]
+    pub const fn plan_cache_strategy_is_hint_only(&self) -> bool {
+        self.plan_cache_strategy_hint_only
     }
 
     /// Go `tidb_read_staleness`'s `SetSession`.

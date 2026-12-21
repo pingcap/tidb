@@ -1373,17 +1373,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if hints.ignore_plan_cache {
             return false;
         }
-        // Compared, not kept: `get_system` would copy the value into a
-        // `String` for every statement that consults the plan cache.
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
-        !hint_only || hints.use_plan_cache
+        !self.get_session_vars().plan_cache_strategy_is_hint_only() || hints.use_plan_cache
     }
 
     /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
@@ -1403,14 +1393,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             effective,
             self.get_session_vars().current_db.as_str(),
         );
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         if hint_only && !hints.use_plan_cache {
             return Some("plan cache strategy is hint_only and use_plan_cache hint is absent");
         }
@@ -1935,14 +1918,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go `getPlanFromNonPreparedPlanCache`'s strategy gate: `hint_only`
     /// admits only a statement carrying `use_plan_cache()`.
     fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         hint_only && !tidb_hint::contain_table_hint_in_stmt_node(statement, "use_plan_cache")
     }
 
@@ -1968,14 +1944,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if hints.ignore_plan_cache {
             return false;
         }
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         !hint_only || hints.use_plan_cache
     }
 }

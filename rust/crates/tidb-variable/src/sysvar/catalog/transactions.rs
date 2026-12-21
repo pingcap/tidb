@@ -571,7 +571,7 @@ pub(super) static ENTRIES: [SysVarDef; 48] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: Some(super::super::validation::tidb_read_consistency),
-        set_session: None,
+        set_session: Some(crate::vars::SessionVars::set_session_read_consistency),
         set_global: None,
         get_session: None,
         get_global: None,

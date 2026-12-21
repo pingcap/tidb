@@ -3220,10 +3220,7 @@ impl Session {
     /// `tidb_read_consistency = 'weak'`.
     fn is_weak_consistency_read(&self, stmt: &Stmt) -> bool {
         self.vars.connection_id.is_some_and(|id| id > 0)
-            && self
-                .vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
+            && self.vars.read_consistency_is_weak()
             && self.is_autocommit()
             && !self.in_transaction()
             && stmt.is_read_only(true)

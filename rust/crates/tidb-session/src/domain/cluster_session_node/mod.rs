@@ -913,11 +913,7 @@ impl<'s> ClusterServerSession<'s> {
         self.rebuild_catalog_if_stale();
         if read_only && self.node.txn.explicit().is_none() && !self.session.in_transaction() {
             let vars = self.session.vars();
-            if vars.snapshot_ts() != 0
-                || vars
-                    .system_value("tidb_read_staleness")
-                    .is_ok_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
-            {
+            if vars.snapshot_ts() != 0 || vars.read_staleness() != 0 {
                 return Ok(());
             }
         }
