@@ -74,13 +74,18 @@ type truncateAffinityPDClient struct {
 	notFoundCreates   atomic.Int64
 	deleteCalls       atomic.Int64
 	failAffinityAPI   atomic.Bool
-	getAllTimeouts    atomic.Int64
-	failPolicy        atomic.Bool
-	policyChunkSize   atomic.Int64 // Commit this many groups before injecting a policy failure.
-	policyCalls       atomic.Int64
-	nilDeleteContext  atomic.Bool
-	deleteHasDeadline atomic.Bool
-	afterCreate       func(context.Context) error
+	// unsupportedAffinityAPI makes the affinity API answer like a PD without it.
+	unsupportedAffinityAPI atomic.Bool
+	fail503Reads           atomic.Int64
+	getCalls               atomic.Int64
+	getPrefixCalls         atomic.Int64
+	getAllTimeouts         atomic.Int64
+	failPolicy             atomic.Bool
+	policyChunkSize        atomic.Int64 // Commit this many groups before injecting a policy failure.
+	policyCalls            atomic.Int64
+	nilDeleteContext       atomic.Bool
+	deleteHasDeadline      atomic.Bool
+	afterCreate            func(context.Context) error
 	// labelRules maps a group ID to its key ranges. PD stores them in a label
 	// rule that is created and force-deleted together with the group.
 	labelRules sync.Map
@@ -203,6 +208,9 @@ func (c *truncateAffinityPDClient) createPartially(ctx context.Context, groups m
 }
 
 func (c *truncateAffinityPDClient) affinityAPIError() error {
+	if c.unsupportedAffinityAPI.Load() {
+		return fmt.Errorf("request pd http api failed with status: '404 Not Found', body: 'route not found'")
+	}
 	if !c.failAffinityAPI.Load() {
 		return nil
 	}
@@ -236,8 +244,22 @@ func (c *truncateAffinityPDClient) BatchDeleteAffinityGroups(ctx context.Context
 	return nil
 }
 
+func (c *truncateAffinityPDClient) readAPIError() error {
+	for {
+		rem := c.fail503Reads.Load()
+		if rem <= 0 {
+			break
+		}
+		if c.fail503Reads.CompareAndSwap(rem, rem-1) {
+			return fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'injected transient read failure'")
+		}
+	}
+	return c.affinityAPIError()
+}
+
 func (c *truncateAffinityPDClient) GetAffinityGroups(ctx context.Context, ids []string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if err := c.affinityAPIError(); err != nil {
+	c.getCalls.Add(1)
+	if err := c.readAPIError(); err != nil {
 		return nil, err
 	}
 	return c.manager.GetAffinityGroups(ctx, ids)
@@ -260,7 +282,8 @@ func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Conte
 }
 
 func (c *truncateAffinityPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
-	if err := c.affinityAPIError(); err != nil {
+	c.getPrefixCalls.Add(1)
+	if err := c.readAPIError(); err != nil {
 		c.getAllTimeouts.Add(1)
 		return nil, err
 	}
