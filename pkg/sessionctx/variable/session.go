@@ -3979,6 +3979,7 @@ func (s *SessionVars) HasReadOnlySkippedMDL() bool {
 
 // EnableForceInlineCTE returns the session variable enableForceInlineCTE
 func (s *SessionVars) EnableForceInlineCTE() bool {
+	s.RecordRelevantOptVar(vardef.TiDBOptForceInlineCTE)
 	return s.enableForceInlineCTE
 }
 
@@ -4144,6 +4145,7 @@ func RuntimeFilterModeStringToMode(name string) (RuntimeFilterMode, bool) {
 // GetOptObjective return the session variable "tidb_opt_objective".
 // Please see comments of SessionVars.OptObjective for details.
 func (s *SessionVars) GetOptObjective() string {
+	s.RecordRelevantOptVar(vardef.TiDBOptObjective)
 	return s.OptObjective
 }
 
