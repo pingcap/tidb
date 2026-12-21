@@ -1970,8 +1970,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             handles: self.statement_session_handles(),
             kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
-            breakpoint_notify_func: self.breakpoint_notify_func(),
-            current_tso: self.current_tso(),
             staged_writes: if self.has_statement_snapshot() {
                 std::sync::Arc::default()
             } else {
@@ -1979,7 +1977,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             txn_temporary_tables: Arc::clone(self.txn_temporary_tables_ref()),
             txn_cached_tables: Arc::clone(self.txn_cached_tables_ref()),
-            temporary_table_data: self.temporary_table_data_ref().cloned(),
             txn_store: self.txn_store(),
             sequences: Some(self.sequence_snapshot()),
             scope,
@@ -1992,7 +1989,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mdl_related_table: self.mdl_related_table_recorder(),
             session_txn_future: self.session_txn_future(),
             locked_tables: self.locked_tables(),
-            point_plan_val: self.point_plan_val(),
             ddl_sql_mode: sql_mode.0,
         };
         if !is_dml {
@@ -3088,6 +3084,10 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         regions: tidb_kv::region_map::StoreRegions(session.region_store()),
         mpp_query_info: Arc::clone(session.mpp_query_info_ref()),
         shared: Arc::clone(session.stmt_ctx_shared()),
+        current_tso: session.current_tso(),
+        breakpoint_notify_func: session.breakpoint_notify_func(),
+        point_plan_val: session.point_plan_val(),
+        temporary_table_data: session.temporary_table_data_ref().cloned(),
     }
 }
 

@@ -4548,7 +4548,7 @@ pub(crate) struct StatementHandles {
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 23], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 27], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.

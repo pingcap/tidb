@@ -2619,9 +2619,12 @@ impl<PdC: PdClient> Transaction<PdC> {
             None,
             None,
             false,
+            None,
         )
     }
 
+    /// `snapshot_store` is the creating client's store, which the
+    /// transaction's snapshot shares; `None` builds one from the arguments.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_store_state(
         timestamp: Timestamp,
@@ -2634,6 +2637,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
         enable_async_batch_get: bool,
+        snapshot_store: Option<Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>>,
     ) -> Transaction<PdC> {
         let status = if options.read_only {
             TransactionStatus::ReadOnly
@@ -2646,17 +2650,22 @@ impl<PdC: PdClient> Transaction<PdC> {
         let pipelined = options.pipelined.enable;
         let start_version = timestamp.version();
         let read_lock_context = ReadLockContext::default();
+        let snapshot_store = snapshot_store.unwrap_or_else(|| {
+            Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
+                rpc: Arc::clone(&rpc),
+                keyspace,
+                keyspace_name: keyspace_name.clone(),
+                lock_resolver_context: lock_resolver_context.clone(),
+                read_timestamp_validator,
+            })
+        });
         let snapshot = Arc::new(KvSnapshot::new_for_transaction(
             timestamp.clone(),
-            Arc::clone(&rpc),
-            keyspace,
-            keyspace_name.clone(),
+            snapshot_store,
             options.retry_options.lock_backoff.clone(),
             options.retry_options.region_backoff.clone(),
             options.priority,
             read_lock_context.clone(),
-            lock_resolver_context.clone(),
-            read_timestamp_validator,
             visibility_validator,
             enable_async_batch_get,
         ));

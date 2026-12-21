@@ -37,13 +37,25 @@ use crate::{Key, Result, Value, ValueEntry};
 /// this instead. Its settings and their setters are the snapshot half of
 /// [`crate::Transaction`]'s, and its [`Self::get`] sends the same request.
 pub struct KvSnapshot<PdC: PdClient = PdRpcClient> {
-    rpc: Arc<PdC>,
-    pub(crate) keyspace: Keyspace,
-    keyspace_name: Option<String>,
+    /// client-go `KVSnapshot.store`: the store every snapshot of one client
+    /// shares, one count per snapshot.
+    store: Arc<SnapshotStore<PdC>>,
     /// client-go `KVSnapshot.mu`: the settings its setters change and the
     /// read cache. A read copies what it needs under the read lock and runs
     /// its RPC without it.
     mu: RwLock<KvSnapshotMu>,
+}
+
+/// client-go `KVStore` as a snapshot reads it: the PD/KV client, the
+/// keyspace, the lock resolver and the read-timestamp validator. A client
+/// builds it once ([`crate::TransactionClient`]); its snapshots share it, as
+/// client-go's snapshots share their `*KVStore`.
+pub(crate) struct SnapshotStore<PdC: PdClient> {
+    pub(crate) rpc: Arc<PdC>,
+    pub(crate) keyspace: Keyspace,
+    pub(crate) keyspace_name: Option<String>,
+    pub(crate) lock_resolver_context: ResolveLocksContext,
+    pub(crate) read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
 }
 
 /// client-go `KVSnapshot.mu` (and the settings Go's setters write beside
@@ -52,9 +64,11 @@ struct KvSnapshotMu {
     timestamp: Timestamp,
     lock_backoff: Backoff,
     region_backoff: Backoff,
+    /// A validator set on this snapshot over the store's.
     read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
     visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
-    lock_resolver_context: ResolveLocksContext,
+    /// A lock resolver context set on this snapshot over the store's.
+    lock_resolver_context: Option<ResolveLocksContext>,
     priority: Priority,
     rpc_interceptor: Option<RpcInterceptorChain>,
     runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -222,6 +236,24 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
     ) -> Self {
+        let store = Arc::new(SnapshotStore {
+            rpc,
+            keyspace,
+            keyspace_name,
+            lock_resolver_context,
+            read_timestamp_validator,
+        });
+        Self::over_store(timestamp, store, visibility_validator)
+    }
+
+    /// client-go `KVStore.GetSnapshot(ts)`: a snapshot at `timestamp` over
+    /// `store`, every setting at the default an optimistic
+    /// [`crate::Transaction`] starts with.
+    pub(crate) fn over_store(
+        timestamp: Timestamp,
+        store: Arc<SnapshotStore<PdC>>,
+        visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
+    ) -> Self {
         // client-go `NewTiKVSnapshot`'s sanity check.
         let version = timestamp.version();
         assert!(
@@ -229,17 +261,15 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             "try to get snapshot with a large ts {version}"
         );
         KvSnapshot {
-            rpc,
-            keyspace,
-            keyspace_name,
+            store,
             mu: RwLock::new(KvSnapshotMu {
                 timestamp,
                 // An optimistic transaction's (`TransactionOptions::new_optimistic`).
                 lock_backoff: crate::request::RetryOptions::default_optimistic().lock_backoff,
                 region_backoff: crate::request::RetryOptions::default_optimistic().region_backoff,
-                read_timestamp_validator,
+                read_timestamp_validator: None,
                 visibility_validator,
-                lock_resolver_context,
+                lock_resolver_context: None,
                 priority: Priority::Normal,
                 rpc_interceptor: None,
                 runtime_stats: None,
@@ -273,18 +303,29 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         }
     }
 
+    /// The keyspace the snapshot's store reads.
+    pub(crate) fn keyspace(&self) -> Keyspace {
+        self.store.keyspace
+    }
+
+    /// The snapshot's read-timestamp validator: its own, else the store's.
+    fn read_timestamp_validator<'a>(&'a self, mu: &'a KvSnapshotMu) -> Option<&'a Arc<dyn ReadTimestampValidator>> {
+        mu.read_timestamp_validator.as_ref().or(self.store.read_timestamp_validator.as_ref())
+    }
+
+    /// The snapshot's lock resolver context: its own, else the store's.
+    fn lock_resolver_context<'a>(&'a self, mu: &'a KvSnapshotMu) -> &'a ResolveLocksContext {
+        mu.lock_resolver_context.as_ref().unwrap_or(&self.store.lock_resolver_context)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_for_transaction(
         timestamp: Timestamp,
-        rpc: Arc<PdC>,
-        keyspace: Keyspace,
-        keyspace_name: Option<String>,
+        store: Arc<SnapshotStore<PdC>>,
         lock_backoff: Backoff,
         region_backoff: Backoff,
         priority: Priority,
         read_lock_context: ReadLockContext,
-        lock_resolver_context: ResolveLocksContext,
-        read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
         enable_async_batch_get: bool,
     ) -> Self {
@@ -294,16 +335,14 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             "try to get snapshot with a large ts {version}"
         );
         KvSnapshot {
-            rpc,
-            keyspace,
-            keyspace_name,
+            store,
             mu: RwLock::new(KvSnapshotMu {
                 timestamp,
                 lock_backoff,
                 region_backoff,
-                read_timestamp_validator,
+                read_timestamp_validator: None,
                 visibility_validator,
-                lock_resolver_context,
+                lock_resolver_context: None,
                 priority,
                 rpc_interceptor: None,
                 runtime_stats: None,
@@ -382,7 +421,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let mut get_options = crate::kv::GetOptions::default();
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
-        let mut key = key.encode_keyspace(self.keyspace, KeyMode::Txn);
+        let mut key = key.encode_keyspace(self.store.keyspace, KeyMode::Txn);
         // client-go `KVSnapshot.get`'s loop, first pass: the request sent on
         // the key's region with no retry machinery around it. Anything but an
         // answer hands the key to the request plan below.
@@ -412,9 +451,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 let request_key = std::mem::take(&mut key);
                 let build = || {
                     PointGet::run_entry_direct_blocking(
-                        self.rpc.clone(),
-                        self.keyspace,
-                        self.keyspace_name.as_deref(),
+                        self.store.rpc.clone(),
+                        self.store.keyspace,
+                        self.store.keyspace_name.as_deref(),
                         &mu.timestamp,
                         mu.effective_rpc_interceptor.as_ref(),
                         mu.runtime_stats.as_ref(),
@@ -430,7 +469,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         mu.resource_group_tagger.as_ref(),
                         mu.transaction_resource_group_tagger.as_ref(),
                         mu.read_timeout,
-                        mu.read_timestamp_validator.as_ref(),
+                        self.read_timestamp_validator(&mu),
                         mu.visibility_validator.clone(),
                         &mu.read_replica_scope,
                         mu.replica_read_config.clone(),
@@ -495,13 +534,13 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             );
             let build = || {
                 resume.run(
-                    self.keyspace,
+                    self.store.keyspace,
                     &mu.timestamp,
                     &mu.lock_backoff,
                     mu.runtime_stats.as_ref(),
                     &mu.variables,
                     &mu.read_lock_context,
-                    &mu.lock_resolver_context,
+                    self.lock_resolver_context(&mu),
                 )
             };
             let read = match &trace {
@@ -561,9 +600,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     .or(mu.resource_group_name.as_deref());
                 let build_run_entry = || {
                     PointGet::run_entry_borrowed(
-                        self.rpc.clone(),
-                        self.keyspace,
-                        self.keyspace_name.as_deref(),
+                        self.store.rpc.clone(),
+                        self.store.keyspace,
+                        self.store.keyspace_name.as_deref(),
                         &mu.timestamp,
                         &mu.lock_backoff,
                         mu.effective_rpc_interceptor.as_ref(),
@@ -580,12 +619,12 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         None,
                         None,
                         mu.read_timeout,
-                        mu.read_timestamp_validator.as_ref(),
+                        self.read_timestamp_validator(&mu),
                         mu.visibility_validator.clone(),
                         &mu.read_replica_scope,
                         replica_read_config,
                         &mu.read_lock_context,
-                        &mu.lock_resolver_context,
+                        self.lock_resolver_context(&mu),
                         mu.request_source_value(),
                         key,
                         return_commit_ts,
@@ -712,7 +751,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let mut get_options = crate::kv::GetOptions::default();
         get_options.apply(options);
         let return_commit_ts = get_options.return_commit_ts();
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         let keys = keys
             .into_iter()
             .map(|key| key.into().encode_keyspace(keyspace, KeyMode::Txn));
@@ -768,7 +807,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         limit: u32,
         reverse: bool,
     ) -> Result<Vec<crate::KvPair>> {
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
         Ok(self
             .scan_physical(range, limit, false, reverse)
@@ -816,7 +855,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
 
     /// See [`crate::Transaction::set_lock_resolver_context`].
     pub fn set_lock_resolver_context(&self, context: ResolveLocksContext) {
-        self.write_mu().lock_resolver_context = context;
+        self.write_mu().lock_resolver_context = Some(context);
     }
 
     /// See [`crate::Transaction::set_read_timestamp_validator`].
@@ -914,9 +953,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     fn read_settings(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
         PointGet {
             timestamp: mu.timestamp.clone(),
-            rpc: self.rpc.clone(),
-            keyspace: self.keyspace,
-            keyspace_name: self.keyspace_name.clone(),
+            rpc: self.store.rpc.clone(),
+            keyspace: self.store.keyspace,
+            keyspace_name: self.store.keyspace_name.clone(),
             lock_backoff: mu.lock_backoff.clone(),
             rpc_interceptor: mu.effective_rpc_interceptor.clone(),
             runtime_stats: mu.runtime_stats.clone(),
@@ -936,12 +975,12 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             resource_group_tagger: mu.resource_group_tagger.clone(),
             transaction_resource_group_tagger: mu.transaction_resource_group_tagger.clone(),
             read_timeout: mu.read_timeout,
-            read_timestamp_validator: mu.read_timestamp_validator.clone(),
+            read_timestamp_validator: self.read_timestamp_validator(mu).cloned(),
             visibility_validator: mu.visibility_validator.clone(),
             read_replica_scope: mu.read_replica_scope.clone(),
             replica_read_config: mu.replica_read_config.clone(),
             read_lock_context: mu.read_lock_context.clone(),
-            lock_resolver_context: mu.lock_resolver_context.clone(),
+            lock_resolver_context: self.lock_resolver_context(mu).clone(),
             request_source: mu.request_source_value().to_owned(),
         }
     }
@@ -1015,7 +1054,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         if mu.timestamp.version() == u64::MAX {
             return;
         }
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         let keys = keys
             .into_iter()
             .map(|key| key.encode_keyspace(keyspace, KeyMode::Txn))
@@ -1029,7 +1068,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
 
     /// client-go `KVSnapshot.CleanCache`, logical keys.
     pub fn clean_cache(&self, keys: impl IntoIterator<Item = Key>) {
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         self.write_mu()
             .cache
             .clean(keys.into_iter().map(|key| key.encode_keyspace(keyspace, KeyMode::Txn)));
@@ -1038,7 +1077,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// client-go `KVSnapshot.SnapCache`: a copy, logical keys, a cached miss
     /// as an empty entry.
     pub fn snap_cache(&self) -> BTreeMap<Key, ValueEntry> {
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         self.read_mu()
             .cache
             .cached

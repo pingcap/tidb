@@ -97,6 +97,25 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
     enable_async_batch_get: bool,
     enable_async_commit: bool,
     enable_one_pc: bool,
+    /// The store this client's snapshots share (client-go `KVSnapshot.store`).
+    snapshot_store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
+}
+
+/// The store a client's snapshots share, built once with the client.
+fn snapshot_store<PdC: PdClient>(
+    pd: &Arc<PdC>,
+    keyspace: Keyspace,
+    keyspace_name: &Option<String>,
+    read_timestamp_validator: &Arc<PdReadTimestampValidator>,
+    lock_resolver_context: &ResolveLocksContext,
+) -> Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>> {
+    Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
+        rpc: Arc::clone(pd),
+        keyspace,
+        keyspace_name: keyspace_name.clone(),
+        lock_resolver_context: lock_resolver_context.clone(),
+        read_timestamp_validator: Some(Arc::clone(read_timestamp_validator) as Arc<dyn ReadTimestampValidator>),
+    })
 }
 
 impl<PdC: PdClient> Clone for Client<PdC> {
@@ -111,6 +130,7 @@ impl<PdC: PdClient> Clone for Client<PdC> {
             enable_async_batch_get: self.enable_async_batch_get,
             enable_async_commit: self.enable_async_commit,
             enable_one_pc: self.enable_one_pc,
+            snapshot_store: Arc::clone(&self.snapshot_store),
         }
     }
 }
@@ -263,6 +283,7 @@ impl Client {
             None => (Keyspace::Disable, None),
         };
         Ok(Client {
+            snapshot_store: snapshot_store(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace,
@@ -294,6 +315,7 @@ impl Client {
         let pd = Arc::new(PdRpcClient::connect(&pd_endpoints, config.clone(), true).await?);
         let (read_timestamp_validator, lock_resolver_context) = store_oracle_parts(&pd).await?;
         Ok(Client {
+            snapshot_store: snapshot_store(&pd, Keyspace::ApiV2NoPrefix, &None, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace: Keyspace::ApiV2NoPrefix,
@@ -324,6 +346,7 @@ impl<PdC: PdClient> Client<PdC> {
             None => (Keyspace::Disable, None),
         };
         Ok(Client {
+            snapshot_store: snapshot_store(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace,
@@ -813,6 +836,7 @@ impl<PdC: PdClient> Client<PdC> {
             Some(self.read_timestamp_validator.clone()),
             self.store_visibility(),
             self.enable_async_batch_get,
+            Some(Arc::clone(&self.snapshot_store)),
         )
     }
 
@@ -820,15 +844,7 @@ impl<PdC: PdClient> Client<PdC> {
     /// with the store's lock resolver, read-timestamp validation and txn
     /// safe point, as [`Self::begin_with_options`] gives a transaction.
     pub fn kv_snapshot(&self, timestamp: Timestamp) -> KvSnapshot<PdC> {
-        KvSnapshot::new(
-            timestamp,
-            self.pd.clone(),
-            self.keyspace,
-            self.keyspace_name.clone(),
-            self.lock_resolver_context.clone(),
-            Some(self.read_timestamp_validator.clone()),
-            self.store_visibility(),
-        )
+        KvSnapshot::over_store(timestamp, Arc::clone(&self.snapshot_store), self.store_visibility())
     }
 
     /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check:

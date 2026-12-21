@@ -443,6 +443,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.regions),
             addr(&self.mpp_query_info),
             addr(&self.stmt_ctx_shared),
+            self.vars.current_tso.identity(),
+            self.context_values
+                .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
+                .and_then(|value| value.downcast_ref::<std::sync::Arc<dyn Fn(String) + Send + Sync + 'static>>())
+                .map_or(0, addr),
+            self.point_plan_val.as_ref().map_or(0, addr),
+            self.temporary_table_data.as_ref().map_or(0, addr),
         ];
         let mut cached = self.statement_handles.session_handles.borrow_mut();
         if let Some((built_from, handles)) = &*cached {
@@ -711,7 +718,11 @@ fn differing_session_handles(
             .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
             .map(std::sync::Arc::as_ptr)
     };
-    let checks: [(&'static str, bool); 23] = [
+    let checks: [(&'static str, bool); 27] = [
+        ("current_tso", kept.current_tso.identity() == fresh.current_tso.identity()),
+        ("breakpoint_notify_func", same(&kept.breakpoint_notify_func, &fresh.breakpoint_notify_func)),
+        ("point_plan_val", same(&kept.point_plan_val, &fresh.point_plan_val)),
+        ("temporary_table_data", same(&kept.temporary_table_data, &fresh.temporary_table_data)),
         ("mpp_query_info", std::sync::Arc::ptr_eq(&kept.mpp_query_info, &fresh.mpp_query_info)),
         ("shared", std::sync::Arc::ptr_eq(&kept.shared, &fresh.shared)),
         ("sql_executor", same(&kept.sql_executor, &fresh.sql_executor)),

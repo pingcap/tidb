@@ -305,7 +305,7 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
     /// with no MemDB, for a reader that buffers no writes (a MaxTS
     /// point read needs no transaction).
     pub fn over_snapshot(snapshot: Arc<crate::transaction::KvSnapshot<PdC>>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
-        let keyspace = snapshot.keyspace;
+        let keyspace = snapshot.keyspace();
         Self {
             store: crate::UnionStore::over_snapshot(snapshot, keyspace),
             runtime,

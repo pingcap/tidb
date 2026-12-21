@@ -224,6 +224,12 @@ fn timestamp_hook_value(override_value: Option<&str>) -> String {
 pub struct CurrentTso(Arc<std::sync::atomic::AtomicU64>);
 
 impl CurrentTso {
+    /// The shared cell's address: equal for clones of one handle.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     /// Publishes the timestamp of the transaction that just opened.
     pub fn publish(&self, tso: u64) {
         self.0.store(tso, std::sync::atomic::Ordering::Release);

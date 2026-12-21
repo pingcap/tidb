@@ -1616,10 +1616,6 @@ pub struct StmtContextSessionState {
     pub allow_tiflash_fallback: bool,
     /// Go `StmtCtx.RunawayChecker`, derived once the statement is planned.
     pub runaway: Arc<StatementRunaway>,
-    /// Session's executor breakpoint callback.
-    pub breakpoint_notify_func: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
-    /// Live transaction timestamp authority.
-    pub current_tso: CurrentTso,
     /// The current transaction's (or, in autocommit, current statement's)
     /// staged-write tracker. See [`StmtContextData::staged_writes`].
     pub staged_writes: Arc<tidb_kv::staged_writes::StagedWrites>,
@@ -1627,8 +1623,6 @@ pub struct StmtContextSessionState {
     pub txn_temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
     /// Go `TxnCtx.CachedTables`.
     pub txn_cached_tables: tidb_tblctx::temporary_table::CachedTables,
-    /// Go `SessionVars.TemporaryTableData`.
-    pub temporary_table_data: Option<tidb_variable::temporary_table_data::SessionData>,
     /// Go `sctx.Txn()`: the store every table of the session reads and
     /// writes through. `None` for a statement no session runs.
     pub txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
@@ -1636,10 +1630,6 @@ pub struct StmtContextSessionState {
     pub sequences: Option<Arc<dyn SequenceSchema>>,
     /// Go `SessionVars.SelectLimit`, used to suppress the fast point-plan path.
     pub select_limit: u64,
-    /// Go `sctx.Value(plannercore.PointPlanKey)`: the point plan a
-    /// multi-statement query's prefetch built for this statement, which the
-    /// planner's `TryFastPlan` step takes instead of trying again.
-    pub point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
     /// property); `None` is an unrestricted session.
     pub dynamic_privilege: Option<DynamicPrivilegeCheck>,
@@ -1733,16 +1723,12 @@ impl Default for StmtContextSessionState {
             mpp_server_id: 0,
             allow_tiflash_fallback: false,
             runaway: Arc::default(),
-            breakpoint_notify_func: None,
-            current_tso: CurrentTso::default(),
             staged_writes: Arc::default(),
             txn_temporary_tables: Arc::default(),
             txn_cached_tables: Arc::default(),
-            temporary_table_data: None,
             txn_store: None,
             sequences: None,
             select_limit: u64::MAX,
-            point_plan_val: None,
             dynamic_privilege: None,
             schema_read_only_write: None,
             sequence_read_only_check: None,
@@ -1848,6 +1834,17 @@ pub struct StmtSessionHandles {
     pub regions: tidb_kv::region_map::StoreRegions,
     /// Go `SessionVars.MPPQueryInfo` (the session's; reset per query).
     pub mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
+    /// Go `SessionVars.TxnCtx.StartTS` as the session publishes it
+    /// ([`CurrentTso`]).
+    pub current_tso: CurrentTso,
+    /// The session's breakpoint hook (Go's
+    /// `sctx.Value(breakpoint.NotifyBreakPointFuncKey)`).
+    pub breakpoint_notify_func: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
+    /// Go `sctx.Value(pointPlanKey)`: the session's cached point plan value.
+    pub point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Go `SessionVars.TemporaryTableData`: the session's local temporary
+    /// tables' rows, once it has any.
+    pub temporary_table_data: Option<tidb_variable::temporary_table_data::SessionData>,
     /// The session-lifetime state every statement context of the session
     /// writes (found rows, redaction, read-from-cache), Go's session fields
     /// the `StmtCtx` reaches through `sctx`.
@@ -1879,6 +1876,10 @@ impl Default for StmtSessionHandles {
             sequence_state: Arc::default(),
             regions: tidb_kv::region_map::StoreRegions(Arc::new(tidb_kv::region_map::LocalRegionStore::default())),
             mpp_query_info: Arc::default(),
+            current_tso: CurrentTso::default(),
+            breakpoint_notify_func: None,
+            point_plan_val: None,
+            temporary_table_data: None,
             shared: Arc::default(),
         }
     }
@@ -2657,8 +2658,6 @@ pub struct StmtContextData {
     /// Go `StmtCtx.RunawayChecker` and the group its `BeforeExecutor`
     /// switched the statement to.
     runaway: Arc<StatementRunaway>,
-    /// The exact Go `func(string)` value copied from the session context.
-    breakpoint_notify_func: Option<Arc<dyn Fn(String) + Send + Sync + 'static>>,
     division_by_zero: ErrorLevel,
     /// Go `ErrGroupBadNull`, used by SLEEP's NULL/negative argument alias and
     /// by the same statement-level policy as column NOT NULL failures.
@@ -2731,10 +2730,6 @@ pub struct StmtContextData {
     tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `SessionVars.SelectLimit`; `u64::MAX` is the unlimited sentinel.
     select_limit: u64,
-    /// Go `sctx.Value(plannercore.PointPlanKey)`: the point plan a
-    /// multi-statement query's prefetch built for this statement, which the
-    /// planner's `TryFastPlan` step takes instead of trying again.
-    point_plan_val: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The session's dynamic-privilege answer (Go's `PrivilegeChecker`
     /// property); `None` is an unrestricted session.
     dynamic_privilege: Option<DynamicPrivilegeCheck>,
@@ -2822,10 +2817,6 @@ pub struct StmtContextData {
     /// Go `SessionVars.ClientCapability & mysql.ClientFoundRows`: UPDATE and
     /// duplicate-key UPDATE count successfully matched unchanged rows.
     client_found_rows: bool,
-    /// The session transaction timestamp. Unlike ordinary statement
-    /// snapshots, this handle may be published after the context is built
-    /// when an autocommit statement performs its first storage read.
-    current_tso: CurrentTso,
     /// Go `txn.GetMemBuffer()`, narrowed to this tier's staged-write tracking
     /// (see [`tidb_kv::staged_writes::StagedWrites`]). Shared by every statement of
     /// the CURRENT transaction (or, in autocommit, just this one statement),
@@ -2838,8 +2829,6 @@ pub struct StmtContextData {
     txn_temporary_tables: tidb_tblctx::temporary_table::TemporaryTables,
     /// Go `TxnCtx.CachedTables`: the cached tables this transaction wrote.
     txn_cached_tables: tidb_tblctx::temporary_table::CachedTables,
-    /// Go `SessionVars.TemporaryTableData`.
-    temporary_table_data: Option<tidb_variable::temporary_table_data::SessionData>,
     /// Go `sctx.Txn()`, see [`StmtContextSessionState::txn_store`].
     txn_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
     /// The statement's for-update store while [`Self::txn_store`] is its
@@ -3210,13 +3199,11 @@ impl StmtContextData {
     fn clear_for_pool(&mut self) {
         self.memory = StatementMemorySlot(None);
         self.runaway = empty_statement_runaway();
-        self.breakpoint_notify_func = None;
         self.connection_info = None;
         self.table_lock_context = None;
         self.active_roles = None;
         self.selected_lock_keys = None;
         self.statement_clock = None;
-        self.point_plan_val = None;
         self.dynamic_privilege = None;
         self.schema_read_only_write = None;
         self.sequence_read_only_check = None;
@@ -3228,7 +3215,6 @@ impl StmtContextData {
         self.protected_table_mode = None;
         self.user_vars = None;
         self.prepared_params = None;
-        self.temporary_table_data = None;
         self.txn_store = None;
         self.for_update_store = None;
         self.txn_plan_advisor = None;
@@ -4877,7 +4863,6 @@ statement_context_fields! {
             explain_format: None,
             explain_table_hints: Vec::new(),
             runaway: session.runaway,
-            breakpoint_notify_func: session.breakpoint_notify_func,
             division_by_zero: division_by_zero,
             bad_null: if strict {
                 ErrorLevel::Error
@@ -4912,7 +4897,6 @@ statement_context_fields! {
             ),
             tiflash_engine_removed_due_to_strict_sql_mode: false,
             select_limit: session.select_limit,
-            point_plan_val: session.point_plan_val,
             dynamic_privilege: session.dynamic_privilege,
             schema_read_only_write: session.schema_read_only_write,
             sequence_read_only_check: session.sequence_read_only_check,
@@ -4931,11 +4915,9 @@ statement_context_fields! {
             prev_row_count: 0,
             last_found_rows: None,
             client_found_rows: false,
-            current_tso: session.current_tso,
             staged_writes: session.staged_writes,
             txn_temporary_tables: session.txn_temporary_tables,
             txn_cached_tables: session.txn_cached_tables,
-            temporary_table_data: session.temporary_table_data,
             txn_store: session.txn_store,
             for_update_store: None,
             auto_increment_step: (1, 1),
@@ -6979,7 +6961,7 @@ impl StmtContext {
 
     /// The session's breakpoint hook (Go's `sctx.Value(breakpoint.NotifyBreakPointFuncKey)`).
     pub fn breakpoint_notify(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        self.breakpoint_notify_func
+        self.handles.breakpoint_notify_func
             .as_ref()
             .map(|notify| notify as &(dyn std::any::Any + Send + Sync))
     }
@@ -7255,7 +7237,7 @@ impl StmtContext {
     /// [`StmtContextSessionState::point_plan_val`].
     #[must_use]
     pub fn point_plan_val(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        self.point_plan_val.as_deref()
+        self.handles.point_plan_val.as_deref()
     }
 
     /// Whether `ONLY_FULL_GROUP_BY` is in effect for this statement.
@@ -8349,7 +8331,7 @@ impl StmtContext {
                 self.statement_class,
                 StatementClass::Insert | StatementClass::Update | StatementClass::Delete
             ),
-            current_tso: self.current_tso.clone(),
+            current_tso: self.handles.current_tso.clone(),
             current_insert_values: Arc::clone(&self.current_insert_values),
             sequence_state: Arc::clone(&self.handles.sequence_state),
             stmt_safe_ts: Arc::clone(&self.stmt_safe_ts),
@@ -8450,7 +8432,7 @@ impl StmtContext {
     /// Attaches the session's live transaction timestamp authority.
     #[must_use]
     pub fn with_current_tso(mut self, current_tso: CurrentTso) -> Self {
-        self.current_tso = current_tso;
+        Arc::make_mut(&mut self.handles).current_tso = current_tso;
         self
     }
 
@@ -8466,7 +8448,7 @@ impl StmtContext {
     /// temporary tables' rows, once it has any.
     #[must_use]
     pub fn temporary_table_data(&self) -> Option<&tidb_variable::temporary_table_data::SessionData> {
-        self.temporary_table_data.as_ref()
+        self.handles.temporary_table_data.as_ref()
     }
 
     /// Go `sctx.Txn()`: a handle on the store the session's tables read and
@@ -8975,7 +8957,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         Some(tidb_tblctx::temporary_table::add_temporary_table_to_txn(
             &self.txn_temporary_tables,
             table,
-            self.temporary_table_data.as_ref(),
+            self.handles.temporary_table_data.as_ref(),
         ))
     }
 
