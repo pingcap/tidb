@@ -26,6 +26,7 @@ go_test(
         "//pkg/parser/terror",
         "//pkg/session",
         "//pkg/session/txninfo",
+        "//pkg/sessionctx/variable",
         "//pkg/sessiontxn",
         "//pkg/sessiontxn/staleread",
         "//pkg/store/driver",

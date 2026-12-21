@@ -215,7 +215,7 @@ func (e *InsertExec) updateDupRow(
 	dupKeyCheck table.DupKeyCheckMode,
 	autoColIdx int,
 ) error {
-	oldRow, err := getOldRow(ctx, e.Ctx(), txn, row.t, handle, e.GenExprs)
+	oldRow, err := e.getOldRow(ctx, txn, row.t, handle, nil)
 	if err != nil {
 		return err
 	}

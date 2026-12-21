@@ -23,7 +23,9 @@ import (
 	"github.com/tikv/client-go/v2/util"
 )
 
-// EnableExpectedRowVersion opts a homogeneous classic cluster into this local prototype.
+// EnableExpectedRowVersion enables row version validation for this Classic
+// TiDB instance at startup. Enable it only after every TiKV supports the
+// protocol: a successful lock request may stand in for a prewrite check.
 var EnableExpectedRowVersion = kerneltype.IsClassic() && os.Getenv("TIDB_EXPECTED_ROW_VERSION") == "1"
 
 // Transaction options

@@ -412,37 +412,16 @@ func (tc *TransactionContext) UpdateDeltaForTable(
 	tc.TableDeltaMap[physicalTableID] = item
 }
 
-// GetKeyInPessimisticLockCache gets a key in pessimistic lock cache.
-func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val []byte, ok bool) {
-	entry, ok := tc.PessimisticLockEntry(key)
-	return entry.Value, ok
-}
-
 // PessimisticLockEntry returns the cached lock value and its commit timestamp, checking the current statement first.
 func (tc *TransactionContext) PessimisticLockEntry(key kv.Key) (val kv.ValueEntry, ok bool) {
-	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
-		return val, false
-	}
-	if tc.CurrentStmtPessimisticLockCache != nil {
-		val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
-		if ok {
-			tc.PessimisticCacheHit++
-			return
-		}
-	}
-	if tc.pessimisticLockCache != nil {
+	val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
+	if !ok {
 		val, ok = tc.pessimisticLockCache[string(key)]
-		if ok {
-			tc.PessimisticCacheHit++
-		}
+	}
+	if ok {
+		tc.PessimisticCacheHit++
 	}
 	return
-}
-
-// SetPessimisticLockCache sets a key value pair in pessimistic lock cache.
-// The value is buffered in the statement cache until the current statement finishes.
-func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val []byte) {
-	tc.SetPessimisticLockEntry(key, kv.NewValueEntry(val, 0))
 }
 
 // SetPessimisticLockEntry buffers a lock value and its commit timestamp in the current statement.

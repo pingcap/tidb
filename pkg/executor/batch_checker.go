@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/errno"
-	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -306,17 +305,20 @@ func observeDMLRow(sctx sessionctx.Context, t table.Table, h kv.Handle, oldRow [
 	return sctx.GetSessionVars().TxnCtx.RowVersions.Observe(tablecodec.EncodeRowKeyWithHandle(id, h), ts)
 }
 
-// getOldRow gets the table record row from storage for batch check.
-// t could be a normal table or a partition, but it must not be a PartitionedTable.
-func getOldRow(ctx context.Context, sctx sessionctx.Context, txn kv.Transaction, t table.Table, handle kv.Handle,
-	genExprs []expression.Expression) ([]types.Datum, error) {
-	key := tablecodec.EncodeRecordKey(t.RecordPrefix(), handle)
-	entry, err := tables.GetInputRow(ctx, txn, t, key)
-	if err != nil {
-		return nil, err
+// A primary key probe already read and recorded the old row. Only a handle
+// obtained from a unique index still needs a lookup.
+func (e *InsertValues) getOldRow(ctx context.Context, txn kv.Transaction, t table.Table, handle kv.Handle, raw []byte) ([]types.Datum, error) {
+	if raw == nil {
+		key := tablecodec.EncodeRecordKey(t.RecordPrefix(), handle)
+		entry, err := tables.GetInputRow(ctx, txn, t, key)
+		if err != nil {
+			return nil, err
+		}
+		raw = entry.Value
 	}
+	sctx := e.Ctx()
 	cols := t.WritableCols()
-	oldRow, oldRowMap, err := tables.DecodeRawRowData(sctx.GetExprCtx(), t, handle, cols, entry.Value)
+	oldRow, oldRowMap, err := tables.DecodeRawRowData(sctx.GetExprCtx(), t, handle, cols, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +339,7 @@ func getOldRow(ctx context.Context, sctx sessionctx.Context, txn kv.Transaction,
 			// only the virtual column needs fill back.
 			// Insert doesn't fill the generated columns at non-public state.
 			if !col.GeneratedStored {
-				val, err := genExprs[gIdx].Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.MutRowFromDatums(oldRow).ToRow())
+				val, err := e.GenExprs[gIdx].Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.MutRowFromDatums(oldRow).ToRow())
 				if err != nil {
 					return nil, err
 				}

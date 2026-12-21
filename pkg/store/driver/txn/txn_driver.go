@@ -488,6 +488,9 @@ func (txn *tikvTxn) assertCommitterNotWorking() {
 // TiDBKVFilter is the filter specific to TiDB to filter out KV pairs that needn't be committed.
 type TiDBKVFilter struct{}
 
+// IsRowKey limits lock history to table records, including absent rows.
+func (TiDBKVFilter) IsRowKey(key []byte) bool { return tablecodec.IsRecordKey(key) }
+
 // IsUnnecessaryKeyValue defines which kinds of KV pairs from TiDB needn't be committed.
 func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.KeyFlags) (bool, error) {
 	isUntouchedValue := tablecodec.IsUntouchedIndexKValue(key, value)

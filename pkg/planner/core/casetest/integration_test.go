@@ -381,8 +381,9 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 			"select /*+ use_index_merge(x, idx_b, idx_c) */ y._tidb_commit_ts " +
 				"from t_commit_ts x join t_commit_ts y on x.a = y.a where x.b = 1 or x.c = 1 for update",
 		} {
-			tk.MustHavePlan(sql, "IndexMerge")
-			tk.MustHavePlan(sql, "TableRowIDScan")
+			plan := tk.MustQuery("explain " + sql).String()
+			require.Contains(t, plan, "IndexMerge", sql)
+			require.Contains(t, plan, "TableRowIDScan", sql)
 		}
 		for _, sql := range []string{
 			"select " + hint + "_tidb_commit_ts " + from,

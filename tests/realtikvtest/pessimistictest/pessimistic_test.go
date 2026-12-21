@@ -2950,7 +2950,7 @@ func TestRCPointWriteLockIfExists(t *testing.T) {
 	tk2.MustExec("begin pessimistic")
 	tk.MustQuery("select * from t1 where id1 = 1 for update").Check(testkit.Rows("1 1 1"))
 	txnCtx := tk.Session().GetSessionVars().TxnCtx
-	_, ok := txnCtx.GetKeyInPessimisticLockCache(key1)
+	_, ok := txnCtx.PessimisticLockEntry(key1)
 	require.True(t, ok)
 	_, err = tk2.Exec("update t1 set id3 = 100 where id1 = 1")
 	require.Equal(t, storeerr.ErrLockWaitTimeout.Error(), err.Error())
@@ -2967,9 +2967,9 @@ func TestRCPointWriteLockIfExists(t *testing.T) {
 	// cluster index, need projection, lock wait
 	tk.MustExec("begin pessimistic")
 	tk2.MustExec("begin pessimistic")
-	tk.MustQuery("select id1+id2, id3*id3 from t1 where id1 = 1 for update")
+	tk.MustQuery("select id1+id2, id3*id3 from t1 where id1 = 1 for update").Check(testkit.Rows("2 40000"))
 	txnCtx = tk.Session().GetSessionVars().TxnCtx
-	_, ok = txnCtx.GetKeyInPessimisticLockCache(key1)
+	_, ok = txnCtx.PessimisticLockEntry(key1)
 	require.True(t, ok)
 	_, err = tk2.Exec("update t1 set id3 = 1000 where id1 = 1")
 	require.Equal(t, storeerr.ErrLockWaitTimeout.Error(), err.Error())
@@ -3021,12 +3021,12 @@ func TestRCPointWriteLockIfExists(t *testing.T) {
 	tk2.MustExec("begin pessimistic")
 	tk.MustQuery("select * from t1 where id2 = 1 for update").Check(testkit.Rows("1 1 1"))
 	txnCtx = tk.Session().GetSessionVars().TxnCtx
-	val, ok := txnCtx.GetKeyInPessimisticLockCache(secIdxKey1)
+	val, ok := txnCtx.PessimisticLockEntry(secIdxKey1)
 	require.Equal(t, true, ok)
-	handle, err := tablecodec.DecodeHandleInIndexValue(val)
+	handle, err := tablecodec.DecodeHandleInIndexValue(val.Value)
 	require.NoError(t, err)
 	require.Equal(t, kv.IntHandle(1), handle)
-	_, ok = txnCtx.GetKeyInPessimisticLockCache(key1)
+	_, ok = txnCtx.PessimisticLockEntry(key1)
 	require.Equal(t, true, ok)
 	_, err = tk2.Exec("update t1 set id3 = 100 where id2 = 1")
 	require.Equal(t, storeerr.ErrLockWaitTimeout.Error(), err.Error())

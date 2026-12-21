@@ -535,7 +535,7 @@ func TestTransactionContextSavepoint(t *testing.T) {
 			},
 		},
 	}
-	tc.SetPessimisticLockCache([]byte{'a'}, []byte{'a'})
+	tc.SetPessimisticLockEntry([]byte{'a'}, kv.NewValueEntry([]byte{'a'}, 1))
 	tc.FlushStmtPessimisticLockCache()
 
 	tc.AddSavepoint("S1", nil)
@@ -552,7 +552,7 @@ func TestTransactionContextSavepoint(t *testing.T) {
 		Count:    7,
 		InitTime: time.Now(),
 	}
-	tc.SetPessimisticLockCache([]byte{'b'}, []byte{'b'})
+	tc.SetPessimisticLockEntry([]byte{'b'}, kv.NewValueEntry([]byte{'b'}, 2))
 	tc.FlushStmtPessimisticLockCache()
 
 	tc.AddSavepoint("S2", nil)
@@ -567,7 +567,7 @@ func TestTransactionContextSavepoint(t *testing.T) {
 		Count:    11,
 		InitTime: time.Now(),
 	}
-	tc.SetPessimisticLockCache([]byte{'c'}, []byte{'c'})
+	tc.SetPessimisticLockEntry([]byte{'c'}, kv.NewValueEntry([]byte{'c'}, 3))
 	tc.FlushStmtPessimisticLockCache()
 
 	tc.AddSavepoint("s2", nil)
@@ -579,12 +579,12 @@ func TestTransactionContextSavepoint(t *testing.T) {
 	require.Equal(t, 1, len(tc.Savepoints))
 	require.Equal(t, 1, len(tc.Savepoints[0].TxnCtxSavepoint.TableDeltaMap))
 	require.Equal(t, "s1", tc.Savepoints[0].Name)
-	val, ok := tc.GetKeyInPessimisticLockCache([]byte{'a'})
+	val, ok := tc.PessimisticLockEntry([]byte{'a'})
 	require.True(t, ok)
-	require.Equal(t, []byte{'a'}, val)
-	val, ok = tc.GetKeyInPessimisticLockCache([]byte{'b'})
+	require.Equal(t, kv.NewValueEntry([]byte{'a'}, 1), val)
+	val, ok = tc.PessimisticLockEntry([]byte{'b'})
 	require.False(t, ok)
-	require.Nil(t, val)
+	require.Empty(t, val)
 
 	succ = tc.DeleteSavepoint("s1")
 	require.True(t, succ)

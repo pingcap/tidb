@@ -384,4 +384,4 @@ replace (
 
 replace github.com/pingcap/kvproto v0.0.0-20261216041004-03e1fddda784 => github.com/exit-code-1/kvproto v0.0.0-20261216041004-03e1fddda784
 
-replace github.com/tikv/client-go/v2 v2.0.8-0.20261118060352-2e737721f509 => github.com/exit-code-1/client-go/v2 v2.0.0-20261216041146-292303c3097c
+replace github.com/tikv/client-go/v2 v2.0.8-0.20261118060352-2e737721f509 => github.com/exit-code-1/client-go/v2 v2.0.0-20261221083250-97563bfdc2ab

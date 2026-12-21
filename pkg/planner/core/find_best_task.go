@@ -2347,9 +2347,9 @@ func isPointGetConvertableSchema(ds *logicalop.DataSource, singlePoint bool) boo
 		if col.Name.L == model.ExtraHandleName.L {
 			continue
 		}
-		// PointGet supplies the physical partition ID needed by UnionScan and
-		// SelectLock. This synthetic column has no public schema state.
-		if singlePoint && col.ID == model.ExtraPhysTblID {
+		// PointGet supplies these synthetic columns from the key and the
+		// value read. Neither column has a public schema state.
+		if singlePoint && (col.ID == model.ExtraPhysTblID || (col.ID == model.ExtraCommitTSID && ds.InternalRowVersion)) {
 			continue
 		}
 
@@ -2546,8 +2546,9 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 			return t, nil
 		}
 
-		canConvertPointGet := !skipScanRequired && !accessesCommitTS && len(path.Ranges) > 0 && path.StoreType == kv.TiKV &&
-			isPointGetConvertableSchema(ds, len(path.Ranges) == 1)
+		singlePoint := len(path.Ranges) == 1
+		canConvertPointGet := !skipScanRequired && path.StoreType == kv.TiKV &&
+			(!accessesCommitTS || (singlePoint && ds.InternalRowVersion)) && isPointGetConvertableSchema(ds, singlePoint)
 		if fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 			canConvertPointGet = false
 		}

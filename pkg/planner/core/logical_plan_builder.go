@@ -6106,6 +6106,20 @@ func buildColumns2HandleWithWrtiableColumns(
 	return cols2Handles, nil
 }
 
+// buildDMLSelectLock lets a single-table pessimistic DML lock rows as it
+// reads them. The lock executor records their versions before sending the
+// lock request. Only the remaining handles need observation by UPDATE/DELETE.
+func (b *PlanBuilder) buildDMLSelectLock(p base.LogicalPlan, singleTable bool) (base.LogicalPlan, map[int64]logicalop.LockRowSource, error) {
+	if !singleTable || !b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
+		return p, nil, nil
+	}
+	lock, err := b.buildSelectLock(p, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+	if err != nil {
+		return nil, nil, err
+	}
+	return lock, lock.RowVersionCols, nil
+}
+
 // rowVersionColumn locates the table-row version for this occurrence of the
 // table. Self joins can have several versions and handles in the same chunk.
 func rowVersionColumn(names types.NameSlice, handle int) int {
@@ -6375,18 +6389,9 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 			return nil, err
 		}
 	}
-	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
-		if update.TableRefs.TableRefs.Right == nil {
-			// buildSelectLock is an optimization that can reduce RPC call.
-			// We only need do this optimization for single table update which is the most common case.
-			// When TableRefs.Right is nil, it is single table update.
-			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
-				LockType: ast.SelectLockForUpdate,
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
+	p, lockVersions, err := b.buildDMLSelectLock(p, update.TableRefs.TableRefs.Right == nil)
+	if err != nil {
+		return nil, err
 	}
 
 	if update.Order != nil {
@@ -6514,6 +6519,9 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	if kv.EnableExpectedRowVersion {
 		for i := range updt.TblColPosInfos {
 			info := &updt.TblColPosInfos[i]
+			if _, observed := lockVersions[info.HandleCols.GetCol(0).UniqueID]; observed {
+				continue
+			}
 			info.RowVersionOrdinal = rowVersionColumn(updt.OutputNames(), info.HandleCols.GetCol(0).Index) + 1
 		}
 	}
@@ -6827,15 +6835,9 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			return nil, err
 		}
 	}
-	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
-		if !ds.IsMultiTable {
-			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
-				LockType: ast.SelectLockForUpdate,
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
+	p, lockVersions, err := b.buildDMLSelectLock(p, !ds.IsMultiTable)
+	if err != nil {
+		return nil, err
 	}
 
 	if ds.Order != nil {
@@ -6994,6 +6996,9 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		// layouts keep their existing offsets.
 		for i := range del.TblColPosInfos {
 			info := &del.TblColPosInfos[i]
+			if _, observed := lockVersions[info.HandleCols.GetCol(0).UniqueID]; observed {
+				continue
+			}
 			if pos := rowVersionColumn(preProjNames, p.Schema().ColumnIndex(info.HandleCols.GetCol(0))); pos >= 0 {
 				b.markInternalRowVersion(p.Schema().Columns[pos])
 				finalProjCols = append(finalProjCols, p.Schema().Columns[pos])

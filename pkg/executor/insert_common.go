@@ -1451,7 +1451,7 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 	if handle == nil {
 		return false, nil
 	}
-	return e.removeRow(ctx, txn, handle, r, true)
+	return e.removeRow(ctx, txn, handle, r, nil, true)
 }
 
 // batchCheckAndInsert checks rows with duplicate errors.
@@ -1501,7 +1501,7 @@ func (e *InsertValues) batchCheckAndInsert(
 			continue
 		}
 		if r.handleKey != nil {
-			_, err := tables.GetInputRow(ctx, txn, r.t, r.handleKey.newKey)
+			entry, err := tables.GetInputRow(ctx, txn, r.t, r.handleKey.newKey)
 			if err == nil {
 				if !replace {
 					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(r.handleKey.dupErr)
@@ -1516,7 +1516,7 @@ func (e *InsertValues) batchCheckAndInsert(
 				if err != nil {
 					return err
 				}
-				unchanged, err2 := e.removeRow(ctx, txn, handle, r, false)
+				unchanged, err2 := e.removeRow(ctx, txn, handle, r, entry.Value, false)
 				if err2 != nil {
 					return err2
 				}
@@ -1600,10 +1600,11 @@ func (e *InsertValues) removeRow(
 	txn kv.Transaction,
 	handle kv.Handle,
 	r toBeCheckedRow,
+	raw []byte,
 	inReplace bool,
 ) (bool, error) {
 	newRow := r.row
-	oldRow, err := getOldRow(ctx, e.Ctx(), txn, r.t, handle, e.GenExprs)
+	oldRow, err := e.getOldRow(ctx, txn, r.t, handle, raw)
 	if err != nil {
 		logutil.BgLogger().Error(
 			"get old row failed when replace",
