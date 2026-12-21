@@ -732,6 +732,36 @@ func (store *MVCCStore) buildPessimisticLock(m *kvrpcpb.Mutation, item *badger.I
 	return lock, lockedWithConflictTS, nil
 }
 
+// findConflictingExtraTxnStatus returns the startTS and commitTS of a committed Op_Lock
+// record for key whose commitTS is greater than startTS (ignoring rollbacks with commitTS == 0
+// and entries belonging to startTS itself).
+// Because EncodeExtraTxnStatusKey orders entries by startTS descending rather than commitTS,
+// it scans the full key range instead of inspecting only the first entry.
+func (store *MVCCStore) findConflictingExtraTxnStatus(reqCtx *requestCtx, key []byte, startTS uint64) (uint64, uint64, bool) {
+	it := reqCtx.getDBReader().GetExtraIter()
+	rbStartKey := mvcc.EncodeExtraTxnStatusKey(key, math.MaxUint64)
+	rbEndKey := mvcc.EncodeExtraTxnStatusKey(key, 0)
+
+	for it.Seek(rbStartKey); it.Valid(); it.Next() {
+		item := it.Item()
+		if len(rbEndKey) != 0 && bytes.Compare(item.Key(), rbEndKey) > 0 {
+			break
+		}
+		extraKey := item.Key()
+		if len(extraKey) == 0 || (extraKey[0] != tableExtraPrefix && extraKey[0] != metaExtraPrefix) {
+			continue
+		}
+		meta := mvcc.DBUserMeta(item.UserMeta())
+		if len(meta) == 0 || meta.CommitTS() == 0 {
+			continue
+		}
+		if meta.CommitTS() > startTS && meta.StartTS() != startTS {
+			return meta.StartTS(), meta.CommitTS(), true
+		}
+	}
+	return 0, 0, false
+}
+
 // getLatestExtraMetaForKey returns the userMeta of the extra txn status key with the biggest commit ts.
 // It's used to assert whether a key has been written / locked by another transaction in the fair locking mechanism.
 // Theoretically, the rollback record should be ignored. But we have no way to check the rollback record in the
@@ -827,6 +857,15 @@ func (store *MVCCStore) prewriteOptimistic(reqCtx *requestCtx, mutations []*kvrp
 					Key:              item.KeyCopy(nil),
 					Reason:           kvrpcpb.WriteConflict_Optimistic,
 				}
+			}
+		}
+		if conflictStartTS, conflictCommitTS, ok := store.findConflictingExtraTxnStatus(reqCtx, m.Key, startTS); ok {
+			return &kverrors.ErrConflict{
+				StartTS:          startTS,
+				ConflictTS:       conflictStartTS,
+				ConflictCommitTS: conflictCommitTS,
+				Key:              slices.Clone(m.Key),
+				Reason:           kvrpcpb.WriteConflict_Optimistic,
 			}
 		}
 		// Op_CheckNotExists type requests should not add lock
