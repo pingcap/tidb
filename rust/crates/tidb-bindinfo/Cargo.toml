@@ -40,7 +40,6 @@ tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
-prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }

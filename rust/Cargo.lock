@@ -4788,7 +4788,6 @@ dependencies = [
 name = "tidb-aws-sdk"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "aws-config",
  "aws-credential-types",
  "aws-types",
@@ -4844,7 +4843,6 @@ name = "tidb-bindinfo"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "prometheus",
  "rand",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -4943,7 +4941,6 @@ dependencies = [
  "memchr",
  "prost",
  "regex",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -5583,7 +5580,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hex",
- "reqwest",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -5595,7 +5591,6 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
- "tidb-codec",
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-context",
@@ -6859,7 +6854,6 @@ dependencies = [
  "chrono-tz",
  "getrandom 0.4.3",
  "prometheus",
- "reqwest",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -8501,8 +8495,6 @@ dependencies = [
  "tidb-tracing",
  "tidb-txninfo",
  "tidb-unistore",
- "tidb-unistore-cophandler",
- "tidb-unistore-tikv",
  "tidb-util",
  "tidb-util-config",
  "tidb-util-regionsplit",
@@ -9054,7 +9046,6 @@ name = "tidb-executor-sortexec"
 version = "0.0.0"
 dependencies = [
  "tidb-allocator-stats",
- "tidb-ast",
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
@@ -10224,7 +10215,6 @@ dependencies = [
 name = "tidb-infoschema-perfschema"
 version = "0.0.0"
 dependencies = [
- "reqwest",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -10620,7 +10610,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "prost",
- "reqwest",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -11570,7 +11559,6 @@ dependencies = [
 name = "tidb-objstore"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64",
  "chrono",
@@ -11584,7 +11572,6 @@ dependencies = [
  "prost",
  "quick-xml",
  "reqsign-aws-v4",
- "reqsign-azure-storage",
  "reqsign-core",
  "reqsign-google",
  "reqwest",
@@ -13387,7 +13374,6 @@ name = "tidb-resourcemanager"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.4.3",
- "prometheus",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -14105,7 +14091,6 @@ dependencies = [
  "prometheus",
  "prost",
  "rand",
- "rustix",
  "serde",
  "serde_json",
  "sha1",
@@ -14332,7 +14317,6 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
- "x509-parser",
 ]
 
 [[package]]

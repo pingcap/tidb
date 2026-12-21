@@ -2468,18 +2468,6 @@ pub fn extractor_of(scan: &tidb_planner_core_operator_physicalop::PhysicalMemTab
         .downcast_ref::<MemTableExtractor>()
 }
 
-/// What one memory-table scan hands its retriever: Go's
-/// `PhysicalMemTable.Extractor` and `QueryTimeRange`.
-#[derive(Clone, Debug)]
-pub struct MemTableScanRead {
-    /// The scanned table's name, upper-cased.
-    pub table: String,
-    /// The scan's extractor, `None` for a table that has none.
-    pub extractor: Option<MemTableExtractor>,
-    /// The summary tables' time window (empty for the others).
-    pub query_time_range: tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange,
-}
-
 /// Each `table` scan's routing needs, from its `ClusterTableExtractor`. A
 /// shared materialization must satisfy their union, self joins included.
 #[must_use]

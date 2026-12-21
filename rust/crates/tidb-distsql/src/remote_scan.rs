@@ -186,20 +186,6 @@ impl PushdownPartialAggregate {
     }
 }
 
-/// Index-scan identity for a partial aggregation request. `None` on
-/// [`PushdownScanRequest`] means the existing table-scan path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PushdownIndexScan {
-    /// Stable schema index id.
-    pub index_id: i64,
-    /// Whether the schema declares the index unique.
-    pub declared_unique: bool,
-    /// Number of indexed key columns.
-    pub index_column_count: usize,
-    /// Whether the index keys are scanned from high to low.
-    pub desc: bool,
-}
-
 /// One order item in a coprocessor TopN (Go `tipb.ByItem`): any expression
 /// over [`PushdownScanRequest::columns`], as `PhysicalTopN.ToPB` lowers it.
 #[derive(Clone, Debug)]
@@ -227,15 +213,6 @@ pub struct PushdownTopN {
     pub order_by: Vec<PushdownTopNOrder>,
     /// Rows retained from offset zero. The root TopN applies the SQL offset.
     pub limit: u64,
-}
-
-/// Go's coprocessor Limit over an already-truncated index column.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PushdownPrefixLimit {
-    /// Read at least this many rows and retain the final row's entire prefix group.
-    pub count: u64,
-    /// Position of the prefix column in the index scan's input schema.
-    pub column_offset: usize,
 }
 
 /// The executor kind of a pushed plan node, which decides the DAG executor

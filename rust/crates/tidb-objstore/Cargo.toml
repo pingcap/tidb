@@ -30,13 +30,11 @@ percent-encoding = "2"
 flate2 = { workspace = true }
 opendal = { version = "0.60", features = ["services-s3", "services-azblob", "services-gcs", "services-oss"] }
 opendal-http-transport-reqwest = "0.60"
-anyhow = "1"
 async-trait.workspace = true
 http = "1"
 reqsign-core = "4"
 reqsign-aws-v4 = "4"
 reqsign-google = "4"
-reqsign-azure-storage = "4"
 reqwest = { workspace = true, features = ["form"] }
 rustix = { workspace = true, features = ["fs", "process", "system"] }
 serde = { workspace = true, features = ["derive"] }

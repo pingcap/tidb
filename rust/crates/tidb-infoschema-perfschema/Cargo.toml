@@ -23,7 +23,6 @@ tidb-table = { path = "../tidb-table" }
 tidb-util = { path = "../tidb-util" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-hack = { path = "../tidb-hack" }
-reqwest = { workspace = true, features = ["blocking"] }
 tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-domain = { path = "../tidb-domain" }

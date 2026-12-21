@@ -22,7 +22,6 @@ tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-cpu = { path = "../tidb-cpu" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 getrandom.workspace = true
-prometheus = { version = "0.14", default-features = false }
 tracing = "0.1"
 
 [dev-dependencies]

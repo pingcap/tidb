@@ -23,17 +23,6 @@ pub use tidb_planner::stats::stats_table::{get_stats_table, load_table_stats, re
 pub use tidb_planner::plan_cache_utils::get_latest_version_from_stats_table;
 
 
-/// The estimate one committed access path carries into `EXPLAIN`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScanEstimate {
-    /// Go's `estRows`: the rows the READ itself produces, before any filter
-    /// above it.
-    pub rows: f64,
-    /// Whether these numbers came from `statistics.PseudoTable` rather than
-    /// from loaded statistics -- what makes `EXPLAIN` print `stats:pseudo`.
-    pub pseudo: bool,
-}
-
 
 #[cfg(test)]
 mod tests {

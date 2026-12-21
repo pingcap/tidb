@@ -36,7 +36,6 @@ tidb-paging = { path = "../tidb-paging" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-tiflashcompute = { path = "../tidb-tiflashcompute" }
 tidb-tracing = { path = "../tidb-tracing" }
-reqwest = { workspace = true, features = ["blocking"] }
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true

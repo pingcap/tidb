@@ -20,9 +20,6 @@
 
 
 
-/// One persisted `mysql.analyze_jobs` identifier.
-pub type AnalyzeJobId = u64;
-
 /// Pinned Go `BatchUpdateAnalyzeJobSQL`'s failure reason.
 pub const CORRUPTED_ANALYZE_JOB_FAILURE: &str =
     "The TiDB Server has either shut down or the analyze query was terminated during the analyze job execution";

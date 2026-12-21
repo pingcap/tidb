@@ -12,6 +12,8 @@ autotests = false
 workspace = true
 
 [dependencies]
+tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
+tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-go-http = { path = "../tidb-go-http" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-intest = { path = "../tidb-intest" }
@@ -180,14 +182,12 @@ tidb-protocol = { path = "../tidb-protocol" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-session = { path = "../tidb-session" }
 tidb-sysutil = { path = "../tidb-sysutil" }
-tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-initstats = { path = "../tidb-stats-handle-initstats" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tikv-client.workspace = true
 async-trait.workspace = true
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-resourcemanager = { path = "../tidb-resourcemanager" }
-tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 serde_json = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
