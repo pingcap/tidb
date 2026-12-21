@@ -3641,3 +3641,29 @@ fn cached_executions_bind_without_walking_the_statement() {
     }
     assert_eq!(tidb_planner::plan_cache::marker_walks(), walks, "a cached execution walked its statement");
 }
+
+/// Go `PlanCacheStmt.tbls` are kept between EXECUTEs and resolved again when
+/// the schema moves: a table dropped and created again under its name (a new
+/// table id) is the one the next execution reads, and an added column too.
+#[test]
+fn a_prepared_statement_resolves_its_tables_again_after_ddl() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE resolved_again (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    session.run("INSERT INTO resolved_again VALUES (1, 10)").unwrap();
+    let prepared = crate::tests_support::prepare_binary(&mut session, "SELECT * FROM resolved_again WHERE id=?");
+    let rows = |session: &mut Session| {
+        let crate::StmtOutput::Rows { rows, .. } = crate::tests_support::execute_binary(session, &prepared, &[1]) else {
+            panic!("expected rows");
+        };
+        rows
+    };
+    assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(10)]]);
+    assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(10)]]);
+    assert_eq!(cache_flag(&mut session), "1");
+    session.run("DROP TABLE resolved_again").unwrap();
+    session.run("CREATE TABLE resolved_again (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    session.run("INSERT INTO resolved_again VALUES (1, 99)").unwrap();
+    assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(99)]]);
+    session.run("ALTER TABLE resolved_again ADD COLUMN w BIGINT DEFAULT 7").unwrap();
+    assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(99), Datum::Int(7)]]);
+}

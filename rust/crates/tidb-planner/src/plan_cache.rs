@@ -1496,6 +1496,12 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
     /// DECIMAL precision and scale a cached plan requires exactly.
     pub exact_decimal_param_offsets: Vec<usize>,
+    /// Go `PlanCacheStmt.tbls`: [`Self::table_keys`] resolved, kept for the
+    /// catalog image they were resolved in (Go re-resolves them only when the
+    /// schema version moves).
+    pub resolved_tables: tidb_goruntime::sync::Mutex<
+        Option<(tidb_infoschema::CatalogImage, Vec<Option<std::sync::Arc<tidb_infoschema::TableEntry>>>)>,
+    >,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1619,8 +1625,24 @@ impl PlanCacheStmt {
             environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
         let mut all_kv_tables = !self.table_keys.is_empty();
 
-        for key in &self.table_keys {
-            match catalog.get_by_key(key) {
+        let mut resolved = self.resolved_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let image = catalog.name_resolution_image();
+        let current = matches!(
+            (&*resolved, image),
+            (Some((kept, entries)), Some(image)) if std::sync::Arc::ptr_eq(kept, image) && entries.len() == self.table_keys.len()
+        );
+        if !current {
+            *resolved = image.map(|image| {
+                (std::sync::Arc::clone(image), self.table_keys.iter().map(|key| catalog.table_handle_by_key(key)).collect())
+            });
+        }
+        let entries = resolved.as_ref().map(|(_, entries)| entries);
+        for (position, key) in self.table_keys.iter().enumerate() {
+            let entry = match entries {
+                Some(entries) => entries[position].as_deref(),
+                None => catalog.get_by_key(key),
+            };
+            match entry {
                 Some(tidb_infoschema::TableEntry::Kv(table)) => {
                     if table.temp_table_type() != tidb_model::TempTableType::NONE {
                         return Ok(None);

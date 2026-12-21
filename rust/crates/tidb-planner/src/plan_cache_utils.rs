@@ -1213,6 +1213,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         stmt_info: PlanCacheStmtInfo::of(stmt),
         statement: stmt.clone(),
         last_limit_values: tidb_goruntime::sync::Mutex::default(),
+        resolved_tables: tidb_goruntime::sync::Mutex::default(),
         cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()),
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
