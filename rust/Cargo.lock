@@ -14747,7 +14747,6 @@ dependencies = [
 name = "tidb-sqlkiller"
 version = "0.0.0"
 dependencies = [
- "arc-swap",
  "tidb-dev-unify",
  "tidb-exeerrors",
  "tidb-failpoint",

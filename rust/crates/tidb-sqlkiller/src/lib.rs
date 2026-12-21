@@ -119,8 +119,14 @@ pub struct SqlKiller {
     pub in_write_result_set: AtomicBool,
     kill_event: Arc<KillEventShared>,
     finish: Mutex<Option<FinishFn>>,
-    /// Go `IsConnectionAlive atomic.Pointer[func() bool]`.
-    is_connection_alive: arc_swap::ArcSwapOption<AliveProbe>,
+    /// Whether [`Self::is_connection_alive`] holds a probe: a statement with
+    /// none reads no lock.
+    has_alive_probe: AtomicBool,
+    /// Go `IsConnectionAlive atomic.Pointer[func() bool]`. A mutex, not an
+    /// `ArcSwap`: an `ArcSwap` store scans the process-wide debt list every
+    /// connection's loads write, and two stores a statement cost ~9 us at 256
+    /// connections (g41's point select).
+    is_connection_alive: Mutex<Option<AliveProbe>>,
     next_alive_registration: AtomicU64,
     /// Go `lastCheckTime atomic.Pointer[time.Time]`: nanoseconds past
     /// [`check_time_base`] plus one, `0` for Go's nil.
@@ -315,23 +321,31 @@ impl SqlKiller {
             .next_alive_registration
             .fetch_add(1, SeqCst)
             .wrapping_add(1);
-        self.is_connection_alive.store(Some(Arc::new(AliveProbe { registration, callback })));
+        *lock_unpoison(&self.is_connection_alive) = Some(AliveProbe { registration, callback });
+        self.has_alive_probe.store(true, SeqCst);
         ConnectionAliveRegistration(registration)
     }
 
     /// Removes the probe only when `registration` still owns the slot.
     pub fn clear_is_connection_alive(&self, registration: ConnectionAliveRegistration) -> bool {
         // Go `IsConnectionAlive.CompareAndSwap(fn, nil)`.
-        let current = self.is_connection_alive.load_full();
-        if current.as_ref().map(|probe| probe.registration) != Some(registration.0) {
+        let mut probe = lock_unpoison(&self.is_connection_alive);
+        if probe.as_ref().map(|probe| probe.registration) != Some(registration.0) {
             return false;
         }
-        let previous = self.is_connection_alive.compare_and_swap(&current, None);
-        matches!((&*previous, &current), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        *probe = None;
+        self.has_alive_probe.store(false, SeqCst);
+        true
     }
 
     fn alive_probe(&self) -> Option<AliveFn> {
-        self.is_connection_alive.load().as_ref().map(|probe| Arc::clone(&probe.callback))
+        // The flag is set and cleared under the slot's lock.
+        if !self.has_alive_probe.load(SeqCst) {
+            return None;
+        }
+        lock_unpoison(&self.is_connection_alive)
+            .as_ref()
+            .map(|probe| Arc::clone(&probe.callback))
     }
 
     /// Handles the kill signal, returning the pending kill error (Go
