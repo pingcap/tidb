@@ -358,6 +358,72 @@ func updateAddingPartitionInfo(partitionInfo *model.PartitionInfo, tblInfo *mode
 	tblInfo.Partition.AddingDefinitions = append(tblInfo.Partition.AddingDefinitions, newDefs...)
 }
 
+<<<<<<< HEAD
+=======
+// checkAndNormalizePartitionDefinitions returns checked definitions owned by the
+// caller. Validation can fold values in place, so it must not share definition
+// values with either the current table metadata or the requested partitions.
+func checkAndNormalizePartitionDefinitions(
+	ctx expression.BuildContext,
+	tblInfo *model.TableInfo,
+	definitionsOffset, definitionsCount int,
+) ([]model.PartitionDefinition, error) {
+	checkedTblInfo := *tblInfo
+	checkedPartition := *tblInfo.Partition
+	checkedPartition.Definitions = clonePartitionDefinitions(tblInfo.Partition.Definitions)
+	checkedTblInfo.Partition = &checkedPartition
+	if err := checkPartitionDefinitionConstraints(ctx, &checkedTblInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err := rebuildStorageClassForPartitionDefinitions(&checkedTblInfo, checkedPartition.Definitions); err != nil {
+		return nil, err
+	}
+	definitionsEnd := definitionsOffset + definitionsCount
+	if definitionsOffset < 0 || definitionsEnd > len(checkedPartition.Definitions) {
+		return nil, errors.Errorf("invalid partition definition range [%d, %d) for %d final definitions",
+			definitionsOffset, definitionsEnd, len(checkedPartition.Definitions))
+	}
+	return clonePartitionDefinitions(checkedPartition.Definitions[definitionsOffset:definitionsEnd]), nil
+}
+
+// CheckAndUpdateAddedPartitionDefinitions rebuilds added partition definitions
+// from the final checked table metadata.
+func CheckAndUpdateAddedPartitionDefinitions(
+	ctx expression.BuildContext,
+	meta *model.TableInfo,
+	partInfo *model.PartitionInfo,
+	definitionsOffset int,
+) error {
+	clonedMeta := *meta
+	tmp := *partInfo
+	tmp.Definitions = append(slices.Clone(meta.Partition.Definitions), tmp.Definitions...)
+	clonedMeta.Partition = &tmp
+	definitions, err := checkAndNormalizePartitionDefinitions(ctx, &clonedMeta, definitionsOffset, len(partInfo.Definitions))
+	if err != nil {
+		return err
+	}
+	partInfo.Definitions = definitions
+	return nil
+}
+
+// clonePartitionDefinitions also deep-clones InValues, unlike
+// PartitionDefinition.Clone. This DDL path requires an independent copy because
+// partition validation may normalize InValues in place.
+func clonePartitionDefinitions(defs []model.PartitionDefinition) []model.PartitionDefinition {
+	cloned := make([]model.PartitionDefinition, len(defs))
+	for i := range defs {
+		cloned[i] = defs[i].Clone()
+		if defs[i].InValues != nil {
+			cloned[i].InValues = make([][]string, len(defs[i].InValues))
+			for j := range defs[i].InValues {
+				cloned[i].InValues[j] = slices.Clone(defs[i].InValues[j])
+			}
+		}
+	}
+	return cloned
+}
+
+>>>>>>> aa5d79d1e0b (ddl, model: isolate metadata copied by CREATE TABLE LIKE from source InfoSchema (#74564))
 // removePartitionAddingDefinitionsFromTableInfo remove the `addingDefinitions` in the tableInfo.
 func removePartitionAddingDefinitionsFromTableInfo(tblInfo *model.TableInfo) ([]int64, []string) {
 	physicalTableIDs := make([]int64, 0, len(tblInfo.Partition.AddingDefinitions))

@@ -1266,9 +1266,27 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	tblInfo.Columns = newColumns
 	tblInfo.Indices = newIndices
+	// Only copy public constraints and clone them so renaming does not mutate
+	// the source table's cached InfoSchema metadata.
+	var newConstraints []*model.ConstraintInfo
+	for _, cons := range referTblInfo.Constraints {
+		if cons != nil && cons.State == model.StatePublic {
+			newConstraints = append(newConstraints, cons.Clone())
+		}
+	}
+	tblInfo.Constraints = newConstraints
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
 	tblInfo.ForeignKeys = nil
+<<<<<<< HEAD
+=======
+	tblInfo.Lock = nil
+	tblInfo.ExchangePartitionInfo = nil
+	tblInfo.MaterializedViewBase = nil
+	tblInfo.MaterializedView = nil
+	tblInfo.MaterializedViewShadow = nil
+	tblInfo.MaterializedViewLog = nil
+>>>>>>> aa5d79d1e0b (ddl, model: isolate metadata copied by CREATE TABLE LIKE from source InfoSchema (#74564))
 	tblInfo.TableCacheStatusType = model.TableCacheStatusDisable
 	// Ignore TiFlash replicas for temporary tables.
 	if s.TemporaryKeyword != ast.TemporaryNone {
@@ -1282,8 +1300,15 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	if referTblInfo.Partition != nil {
 		pi := *referTblInfo.Partition
-		pi.Definitions = make([]model.PartitionDefinition, len(referTblInfo.Partition.Definitions))
-		copy(pi.Definitions, referTblInfo.Partition.Definitions)
+		pi.Definitions = clonePartitionDefinitions(referTblInfo.Partition.Definitions)
+		// Clear in-flight partition DDL metadata copied from the source table.
+		pi.ClearReorgIntermediateInfo()
+		pi.AddingDefinitions = nil
+		pi.DroppingDefinitions = nil
+		pi.NewPartitionIDs = nil
+		pi.OriginalPartitionIDsOrder = nil
+		pi.DDLUpdateIndexes = nil
+		pi.States = nil
 		tblInfo.Partition = &pi
 	}
 
