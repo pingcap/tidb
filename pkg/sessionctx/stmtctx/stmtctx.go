@@ -513,9 +513,8 @@ type StatementContext struct {
 	// logical build round produced an order-aware join reorder candidate that is
 	// worth exploring in a dedicated alternative round.
 	AlternativeLogicalPlanOrderAwareJoinReorder bool
-	// AlternativeLogicalPlanPreferCorrelate indicates whether the current logical
-	// build round encountered a non-correlated IN subquery eligible for the
-	// correlate-to-Apply alternative.
+	// AlternativeLogicalPlanPreferCorrelate indicates whether an IN or NOT IN
+	// subquery can benefit from the correlate round.
 	AlternativeLogicalPlanPreferCorrelate bool
 	// AlternativeLogicalPlanSemiJoinRewrite indicates whether the current logical
 	// build found a semi join that can try an additional SEMI_JOIN_REWRITE round.
@@ -811,9 +810,7 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanOrderAwareJoinReorder() {
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = true
 }
 
-// MarkAlternativeLogicalPlanPreferCorrelate records that the current logical
-// build round encountered a non-correlated IN subquery that is eligible for
-// the correlate-to-Apply alternative.
+// MarkAlternativeLogicalPlanPreferCorrelate requests the correlate round for this statement.
 func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 	sc.AlternativeLogicalPlanPreferCorrelate = true
 }
