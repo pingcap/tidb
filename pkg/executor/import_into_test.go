@@ -146,6 +146,12 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
 			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
 			require.NotContains(t, err.Error(), "secret-value")
+			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+			t.Run("malformed source query", func(t *testing.T) {
+				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+			})
 			for _, endpoint := range []string{
 				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
 				"https://storage.googleapis.com", "https://account.blob.core.windows.net",
@@ -161,7 +167,7 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 				"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
 				"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
 				"https://s3.amazonaws.com&ENDPOINT=http://localhost",
-				"https://s3.amazonaws.com&endpoint=http://localhost", "https://%zz",
+				"https://s3.amazonaws.com&endpoint=http://localhost", "https://%25zz",
 				"https://user:secret-value@s3.amazonaws.com", "file://s3.amazonaws.com",
 			} {
 				checkSource(t, source+endpoint, false)
@@ -169,6 +175,11 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
 			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
 			if kerneltype.IsClassic() {
+				t.Run("malformed sort query", func(t *testing.T) {
+					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+					require.NotContains(t, err.Error(), "secret-value")
+				})
 				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
 				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
 				require.ErrorContains(t, err, "endpoint")

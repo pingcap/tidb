@@ -58,10 +58,10 @@ func ValidPattern(pattern string) bool {
 
 // Allowed checks every spelling and occurrence of endpoint before the storage
 // parser selects a value. An empty endpoint selects the provider default.
-func Allowed(storage *url.URL, additionalPatterns []string) bool {
-	values, err := url.ParseQuery(storage.RawQuery)
+func Allowed(storage *url.URL, additionalPatterns []string) (bool, error) {
+	values, err := objstore.ParseQuery(storage)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for key, endpoints := range values {
 		if objstore.NormalizeQueryParameterKey(key) != "endpoint" {
@@ -69,11 +69,11 @@ func Allowed(storage *url.URL, additionalPatterns []string) bool {
 		}
 		for _, raw := range endpoints {
 			if raw != "" && !allowedEndpoint(raw, additionalPatterns) {
-				return false
+				return false, nil
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 func allowedEndpoint(raw string, additionalPatterns []string) bool {

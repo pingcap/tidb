@@ -91,9 +91,12 @@ func IsInvisibleStatusVar(varName string) bool {
 }
 
 // IsAllowedCloudStorageEndpoint applies the cloud defaults plus configured domains.
-func IsAllowedCloudStorageEndpoint(storage *url.URL) bool {
+func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
 	sem := globalSem.Load()
-	return sem == nil || endpoint.Allowed(storage, sem.cloudStorageDomains)
+	if sem == nil {
+		return true, nil
+	}
+	return endpoint.Allowed(storage, sem.cloudStorageDomains)
 }
 
 // IsRestrictedSQL checks if a SQL statement is restricted under SEM rules.

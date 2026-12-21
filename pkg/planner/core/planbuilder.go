@@ -5107,8 +5107,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
 			}
 		}
-		if !importFromServer && !sem.IsAllowedCloudStorageEndpoint(u) {
-			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
+		if !importFromServer {
+			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			if err != nil {
+				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+			}
+			if !allowed {
+				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
+			}
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
 		// same AWS role. The external ID restricts access to the intended tenant.

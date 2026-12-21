@@ -33,7 +33,7 @@ func IsEnabled() bool {
 }
 
 // IsAllowedCloudStorageEndpoint checks a statement-supplied storage URI under SEM.
-func IsAllowedCloudStorageEndpoint(storage *url.URL) bool {
+func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
 	if sem.IsEnabled() {
 		return endpoint.Allowed(storage, nil)
 	}
