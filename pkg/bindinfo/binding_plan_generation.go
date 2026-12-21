@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 )
@@ -941,6 +942,118 @@ func extractNoDecorrelateQBs(node ast.StmtNode) []ast.CIStr {
 	return qbNames
 }
 
+// maxIndexHintsPerTable caps the indexes plan generation hints for one table.
+const maxIndexHintsPerTable = 5
+
+// indexHintCandidate is an index that plan generation may force with an index hint.
+type indexHintCandidate struct {
+	name string
+	// matched holds the leading index columns that appear in the predicates of the statement.
+	matched map[string]struct{}
+	// keepsOrder is true if the index can return rows in the ORDER BY order of an ORDER BY ...
+	// LIMIT statement, once the leading columns restricted by predicates are skipped.
+	keepsOrder bool
+}
+
+func newIndexHintCandidate(index *model.IndexInfo, predicateCols map[string]struct{}, orderCols []string) *indexHintCandidate {
+	c := &indexHintCandidate{name: index.Name.O, matched: make(map[string]struct{})}
+	prefix := 0
+	for ; prefix < len(index.Columns); prefix++ {
+		col := index.Columns[prefix].Name.L
+		if _, ok := predicateCols[col]; !ok {
+			break
+		}
+		c.matched[col] = struct{}{}
+	}
+	if len(orderCols) > 0 {
+		// The ORDER BY columns may follow the whole matched prefix or any shorter one: a column
+		// with a predicate can also be the first sort column.
+		for start := 0; start <= prefix && !c.keepsOrder; start++ {
+			if start+len(orderCols) > len(index.Columns) {
+				break
+			}
+			c.keepsOrder = true
+			for i, orderCol := range orderCols {
+				// A prefix column sorts on the prefix only, so it cannot supply the full order.
+				idxCol := index.Columns[start+i]
+				if idxCol.Name.L != orderCol || idxCol.Length != types.UnspecifiedLength {
+					c.keepsOrder = false
+					break
+				}
+			}
+		}
+	}
+	return c
+}
+
+// pruneIndexHintCandidates drops the indexes that are unlikely to give a useful plan, and keeps
+// at most maxIndexHintsPerTable of the rest.
+// An index is dropped if another candidate matches a strict superset of its predicate columns:
+// on a table where every index starts with the same column, an index that matches nothing but
+// that column loses to any index that matches one more. An index that supplies the order of an
+// ORDER BY ... LIMIT statement is kept anyway, since it may stop early without a sort.
+func pruneIndexHintCandidates(candidates []*indexHintCandidate) []*indexHintCandidate {
+	kept := make([]*indexHintCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		dominated := false
+		for _, other := range candidates {
+			if other != c && len(other.matched) > len(c.matched) && isSubset(c.matched, other.matched) {
+				dominated = true
+				break
+			}
+		}
+		if !dominated || c.keepsOrder {
+			kept = append(kept, c)
+		}
+	}
+	// Indexes that keep the order first, then the ones that match more predicate columns. The
+	// sort is stable, so ties stay in the order the table defines its indexes.
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].keepsOrder != kept[j].keepsOrder {
+			return kept[i].keepsOrder
+		}
+		return len(kept[i].matched) > len(kept[j].matched)
+	})
+	if len(kept) > maxIndexHintsPerTable {
+		kept = kept[:maxIndexHintsPerTable]
+	}
+	return kept
+}
+
+func isSubset(a, b map[string]struct{}) bool {
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// orderByLimitColumns returns the ORDER BY columns of an ORDER BY ... LIMIT statement if all of
+// them are plain columns of the target table sorted in the same direction, and nil otherwise.
+func orderByLimitColumns(selStmt *ast.SelectStmt, target *tableName, allowAnyTable bool) []string {
+	if selStmt.Limit == nil || selStmt.OrderBy == nil || len(selStmt.OrderBy.Items) == 0 {
+		return nil
+	}
+	cols := make([]string, 0, len(selStmt.OrderBy.Items))
+	for _, item := range selStmt.OrderBy.Items {
+		colExpr, ok := item.Expr.(*ast.ColumnNameExpr)
+		if !ok || colExpr.Name == nil || item.Desc != selStmt.OrderBy.Items[0].Desc {
+			return nil
+		}
+		name := colExpr.Name
+		if allowAnyTable {
+			if name.Schema.L != "" && name.Schema.L != target.schema {
+				return nil
+			}
+		} else if !matchesColumnTable(target, name) {
+			return nil
+		}
+		cols = append(cols, name.Name.L)
+	}
+	return cols
+}
+
 type predicateColumnExtractor struct {
 	table         *tableName
 	columns       map[string]struct{}
@@ -1085,7 +1198,8 @@ func extractSelectIndexHints(sctx sessionctx.Context, defaultSchema string, node
 			continue
 		}
 		useInvisible := sctx.GetSessionVars().OptimizerUseInvisibleIndexes
-		seen := make(map[string]struct{})
+		orderCols := orderByLimitColumns(selStmt, target, allowAnyTable)
+		candidates := make([]*indexHintCandidate, 0, 8)
 		for _, index := range tblInfo.Indices {
 			if index.State != model.StatePublic {
 				continue
@@ -1102,18 +1216,14 @@ func extractSelectIndexHints(sctx sessionctx.Context, defaultSchema string, node
 			if len(index.Columns) == 0 {
 				continue
 			}
-			if _, ok := extractor.columns[index.Columns[0].Name.L]; !ok {
+			candidate := newIndexHintCandidate(index, extractor.columns, orderCols)
+			if len(candidate.matched) == 0 && !candidate.keepsOrder {
 				continue
 			}
-			hint := &indexHint{
-				table: target,
-				index: index.Name.O,
-			}
-			if _, ok := seen[hint.index]; ok {
-				continue
-			}
-			seen[hint.index] = struct{}{}
-			options = append(options, hint)
+			candidates = append(candidates, candidate)
+		}
+		for _, candidate := range pruneIndexHintCandidates(candidates) {
+			options = append(options, &indexHint{table: target, index: candidate.name})
 		}
 		hintOptions = append(hintOptions, options)
 	}

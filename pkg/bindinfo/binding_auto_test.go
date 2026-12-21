@@ -134,6 +134,36 @@ func TestExplainExploreIndexHints(t *testing.T) {
 	require.True(t, hasIndexB, "expected index b plan in explain explore output")
 }
 
+func TestExplainExploreIndexHintPruning(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t (w int, a int, b int, c int, d int,
+		key w_only(w), key w_b(w, b), key w_d(w, d), key w_a(w, a), key w_c(w, c))`)
+
+	usedIndexes := func(sql string) map[string]bool {
+		used := make(map[string]bool)
+		for _, row := range tk.MustQuery(`explain explore ` + sql).Rows() {
+			for _, name := range []string{"w_only", "w_b", "w_d", "w_a", "w_c"} {
+				if strings.Contains(row[2].(string), "index:"+name+"(") {
+					used[name] = true
+				}
+			}
+		}
+		return used
+	}
+	// Every index matches w. Only w_a matches a second predicate column, so the others are not
+	// hinted, except w_c, which returns the rows in the ORDER BY order.
+	used := usedIndexes(`select * from t where w = 1 and a = 1 order by c limit 10`)
+	require.True(t, used["w_a"], used)
+	require.True(t, used["w_c"], used)
+	require.False(t, used["w_only"] || used["w_b"] || used["w_d"], used)
+	// The hints are per table: with two predicate columns on each of two indexes, both are kept.
+	used = usedIndexes(`select * from t where w = 1 and a = 1 and b = 1`)
+	require.True(t, used["w_a"] && used["w_b"], used)
+	require.False(t, used["w_only"] || used["w_d"] || used["w_c"], used)
+}
+
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

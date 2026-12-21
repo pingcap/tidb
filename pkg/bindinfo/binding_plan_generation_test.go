@@ -18,10 +18,12 @@ import (
 	"math"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -221,4 +223,66 @@ func TestExploreTiers(t *testing.T) {
 		require.Same(t, want, q.pop())
 	}
 	require.Nil(t, q.pop())
+}
+
+func TestPruneIndexHintCandidates(t *testing.T) {
+	newIndex := func(name string, cols ...string) *model.IndexInfo {
+		idx := &model.IndexInfo{Name: ast.NewCIStr(name)}
+		for _, col := range cols {
+			idx.Columns = append(idx.Columns, &model.IndexColumn{Name: ast.NewCIStr(col), Length: types.UnspecifiedLength})
+		}
+		return idx
+	}
+	names := func(predicateCols, orderCols []string, indexes ...*model.IndexInfo) []string {
+		predicates := make(map[string]struct{}, len(predicateCols))
+		for _, col := range predicateCols {
+			predicates[col] = struct{}{}
+		}
+		candidates := make([]*indexHintCandidate, 0, len(indexes))
+		for _, idx := range indexes {
+			c := newIndexHintCandidate(idx, predicates, orderCols)
+			if len(c.matched) > 0 || c.keepsOrder {
+				candidates = append(candidates, c)
+			}
+		}
+		kept := pruneIndexHintCandidates(candidates)
+		res := make([]string, 0, len(kept))
+		for _, c := range kept {
+			res = append(res, c.name)
+		}
+		return res
+	}
+
+	// Every index starts with w. The ones that match nothing else are dropped as soon as one
+	// index matches a second predicate column; the two that match (w, a) are both kept.
+	indexes := []*model.IndexInfo{
+		newIndex("w", "w"), newIndex("w_x", "w", "x"), newIndex("w_a", "w", "a"),
+		newIndex("w_a_y", "w", "a", "y"), newIndex("w_b_a", "w", "b", "a"), newIndex("z_w", "z", "w"),
+	}
+	require.Equal(t, []string{"w_a", "w_a_y"}, names([]string{"w", "a"}, nil, indexes...))
+	// With no better index, all the indexes that match the leading column stay.
+	require.Equal(t, []string{"w", "w_x", "w_a", "w_a_y", "w_b_a"}, names([]string{"w"}, nil, indexes...))
+	// (w, a) and (w, b) match different column sets, so neither is dropped. (w, b, a) matches a
+	// superset of both.
+	require.Equal(t, []string{"w_a", "w_b"}, names([]string{"w", "a", "b"}, nil,
+		newIndex("w_a", "w", "a"), newIndex("w_b", "w", "b")))
+	require.Equal(t, []string{"w_b_a"}, names([]string{"w", "a", "b"}, nil, indexes...))
+
+	// An index that returns the ORDER BY order is kept although another one matches more
+	// predicate columns, and it comes first. The order columns may follow the matched prefix,
+	// and need no predicate on the index at all.
+	require.Equal(t, []string{"w_x", "x", "w_a", "w_a_y"}, names([]string{"w", "a"}, []string{"x"},
+		append(indexes, newIndex("x", "x"), newIndex("y_x", "y", "x"))...))
+	require.Equal(t, []string{"w_a_y", "w_a"}, names([]string{"w", "a"}, []string{"a", "y"}, indexes...))
+	// A prefix column cannot supply the order.
+	prefixIdx := newIndex("w_x_prefix", "w", "x")
+	prefixIdx.Columns[1].Length = 10
+	require.Equal(t, []string{"w_a"}, names([]string{"w", "a"}, []string{"x"}, prefixIdx, newIndex("w_a", "w", "a")))
+
+	// At most maxIndexHintsPerTable indexes are hinted for one table.
+	many := make([]*model.IndexInfo, 0, 20)
+	for i := range 20 {
+		many = append(many, newIndex("w_a_"+string(rune('a'+i)), "w", "a"))
+	}
+	require.Len(t, names([]string{"w", "a"}, nil, many...), maxIndexHintsPerTable)
 }
