@@ -28,6 +28,7 @@ import (
 	mockDispatch "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mock"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/testutil"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -41,6 +42,7 @@ type resourceCtrlCaseContext struct {
 	mu sync.RWMutex
 	// task-id -> subtask-id -> channel
 	channelMap        map[int64]map[int64]chan error
+	runCounts         map[int64]int
 	totalSubtaskCount atomic.Int32
 }
 
@@ -48,6 +50,7 @@ func newResourceCtrlCaseContext(t *testing.T, nodeCnt int, subtaskCntMap map[int
 	c := &resourceCtrlCaseContext{
 		TestDXFContext: testutil.NewTestDXFContext(t, nodeCnt, 16, true),
 		channelMap:     make(map[int64]map[int64]chan error),
+		runCounts:      make(map[int64]int),
 	}
 	c.init(subtaskCntMap)
 	return c
@@ -69,7 +72,7 @@ func (c *resourceCtrlCaseContext) init(subtaskCntMap map[int64]map[proto.Step]in
 		},
 	).AnyTimes()
 	schedulerExt.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, _ storage.TaskHandle, task *proto.Task, _ []string, nextStep proto.Step) (metas [][]byte, err error) {
+		func(_ context.Context, _ storage.TaskHandle, task *proto.Task, _ int, nextStep proto.Step) (metas [][]byte, err error) {
 			cnt := subtaskCntMap[task.ID][nextStep]
 			res := make([][]byte, cnt)
 			for i := range cnt {
@@ -92,17 +95,20 @@ func (c *resourceCtrlCaseContext) init(subtaskCntMap map[int64]map[proto.Step]in
 	})
 }
 
+func (c *resourceCtrlCaseContext) submitTask(taskKey string, slots, maxNodeCnt int, extraParams proto.ExtraParams) {
+	scope := handle.GetTargetScope()
+	_, err := handle.SubmitTaskWithExtraParams(c.Ctx, taskKey, proto.TaskTypeExample, c.Store.GetKeyspace(), slots, scope, maxNodeCnt, extraParams, nil)
+	require.NoError(c.T, err)
+	c.taskWG.RunWithLog(func() {
+		task := testutil.WaitTaskDoneOrPaused(c.Ctx, c.T, taskKey)
+		require.Equal(c.T, proto.TaskStateSucceed, task.State)
+	})
+}
+
 // tasks are created in order, so they have increasing IDs starting from 1.
 func (c *resourceCtrlCaseContext) runTaskAsync(prefix string, slotsArr []int) {
-	scope := handle.GetTargetScope()
 	for i, slots := range slotsArr {
-		taskKey := fmt.Sprintf("%s-%d", prefix, i)
-		_, err := handle.SubmitTask(c.Ctx, taskKey, proto.TaskTypeExample, c.Store.GetKeyspace(), slots, scope, 0, nil)
-		require.NoError(c.T, err)
-		c.taskWG.RunWithLog(func() {
-			task := testutil.WaitTaskDoneOrPaused(c.Ctx, c.T, taskKey)
-			require.Equal(c.T, proto.TaskStateSucceed, task.State)
-		})
+		c.submitTask(fmt.Sprintf("%s-%d", prefix, i), slots, 0, proto.ExtraParams{})
 	}
 }
 
@@ -115,6 +121,7 @@ func (c *resourceCtrlCaseContext) enterSubtask(subtask *proto.Subtask) chan erro
 		c.channelMap[subtask.TaskID] = m
 	}
 	m[subtask.ID] = make(chan error)
+	c.runCounts[subtask.TaskID]++
 	c.totalSubtaskCount.Add(1)
 	return m[subtask.ID]
 }
@@ -327,5 +334,78 @@ func TestResourceControl(t *testing.T) {
 		c.waitSubtaskCntByTask(3, 4)
 		c.continueAllSubtasks()
 		c.waitTasks()
+	})
+
+	t.Run("non-preemptible-task-drains-at-subtask-boundary", func(t *testing.T) {
+		// 2 nodes (16 slots each):
+		// - Task 1 (rank 1, 16 slots): StepOne has 1 subtask, StepTwo has 2 subtasks.
+		// - Task 2 (rank 2, 16 slots, NonPreemptible): StepOne has 2 subtasks on the other node.
+		// When Task 1 enters StepTwo and needs both nodes, Task 2's running subtask is
+		// neither canceled nor moved; once that single subtask finishes, Task 2 drains
+		// and yields the node to Task 1 before running its second pending subtask.
+		c := newResourceCtrlCaseContext(t, 2, map[int64]map[proto.Step]int{
+			1: {proto.StepOne: 1, proto.StepTwo: 2},
+			2: {proto.StepOne: 2},
+		})
+		drained := make(chan struct{}, 1)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDrainTaskExecutor", func(taskID int64) {
+			if taskID == 2 {
+				select {
+				case drained <- struct{}{}:
+				default:
+				}
+			}
+		})
+		// Start Task 1 first so it occupies one node in StepOne before Task 2 (maxNodeCnt=1)
+		// places both of its subtasks onto the other node and stays pinned there across
+		// Task 1's StepOne -> StepTwo transition.
+		c.submitTask("np-1", 16, 0, proto.ExtraParams{})
+		c.waitSubtaskCntByTask(1, 1)
+		c.submitTask("np-2", 16, 1, proto.ExtraParams{NonPreemptible: true})
+		c.waitSubtaskCntByTask(2, 1)
+		require.Eventually(t, func() bool {
+			sts, err := c.TaskMgr.GetActiveSubtasks(c.Ctx, 2)
+			return err == nil && len(sts) == 2 && sts[0].ExecID == sts[1].ExecID
+		}, 10*time.Second, 50*time.Millisecond)
+		step1Subtasks := c.getAllSubtasks()
+
+		// Advance Task 1 to StepTwo: 1 subtask starts on its free node, while the 2nd
+		// waits for Task 2's running subtask to finish on the other node.
+		c.continueSubtasksByTask(1)
+		c.waitNewSubtasksNotIn(1, step1Subtasks[1], 1)
+		// Wait until the balancer places Task 1's 2nd StepTwo subtask onto Task 2's node
+		// and Task 2's executor receives Drain without canceling its running subtask.
+		require.Eventually(t, func() bool {
+			sts, err := c.TaskMgr.GetActiveSubtasks(c.Ctx, 1)
+			return err == nil && len(sts) == 2 && sts[0].ExecID != sts[1].ExecID
+		}, 10*time.Second, 100*time.Millisecond)
+		select {
+		case <-drained:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Task 2 executor to drain")
+		}
+		curTask2Subtasks := c.getSubtasksByTask(2)
+		require.Len(t, curTask2Subtasks, 1)
+		for subtaskID := range step1Subtasks[2] {
+			require.Contains(t, curTask2Subtasks, subtaskID)
+		}
+
+		// Let Task 2's first subtask finish: Task 2 drains instead of starting its 2nd
+		// pending subtask, allowing Task 1's 2nd StepTwo subtask to start immediately.
+		c.continueSubtasksByTask(2)
+		c.waitNewSubtasksNotIn(1, step1Subtasks[1], 2)
+		c.waitSubtaskCntByTask(2, 0)
+
+		// Finish Task 1; Task 2 then runs its remaining subtask without re-running the first.
+		c.continueSubtasksByTask(1)
+		c.waitSubtaskCntByTask(1, 0)
+		c.waitNewSubtasksNotIn(2, step1Subtasks[2], 1)
+		c.continueAllSubtasks()
+		c.waitTasks()
+
+		c.mu.RLock()
+		task2Runs := c.runCounts[2]
+		c.mu.RUnlock()
+		require.Equal(t, 2, task2Runs)
 	})
 }

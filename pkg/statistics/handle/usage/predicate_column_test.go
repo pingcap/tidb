@@ -36,7 +36,7 @@ func TestCleanupPredicateColumns(t *testing.T) {
 
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Check the statistics usage.
@@ -49,9 +49,21 @@ func TestCleanupPredicateColumns(t *testing.T) {
 	is := dom.InfoSchema()
 	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
-	columns, err := h.GetPredicateColumns(tbl.Meta().ID)
+	columns, err := h.Usage().GetPredicateColumns(tbl.Meta())
 	require.NoError(t, err)
 	require.Len(t, columns, 1)
+
+	// The cleanup keeps the usage of a column added after the table info was read, as by an
+	// ANALYZE that started before the DDL. That table info does not have the column, so the
+	// column is not returned.
+	staleTblInfo := tbl.Meta()
+	tk.MustExec("alter table t add column c int")
+	tk.MustQuery("select * from t where c > 1").Check(testkit.Rows())
+	require.NoError(t, h.Usage().DumpColStatsUsageToKV())
+	columns, err = h.Usage().GetPredicateColumns(staleTblInfo)
+	require.NoError(t, err)
+	require.Equal(t, []int64{staleTblInfo.Columns[0].ID}, columns)
+	tk.MustQuery("select count(*) from mysql.column_stats_usage where table_id = ?", staleTblInfo.ID).Check(testkit.Rows("2"))
 }
 
 func TestAnalyzeTableWithPredicateColumns(t *testing.T) {
@@ -66,7 +78,7 @@ func TestAnalyzeTableWithPredicateColumns(t *testing.T) {
 
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Set tidb_analyze_column_options to PREDICATE.
@@ -82,7 +94,7 @@ func TestAnalyzeTableWithPredicateColumns(t *testing.T) {
 	tk.MustQuery("select * from t where b > 1").Check(testkit.Rows("2 2 2", "3 3 3"))
 
 	// Dump the statistics usage.
-	err = h.DumpColStatsUsageToKV()
+	err = h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Analyze again.
@@ -116,7 +128,7 @@ func TestAnalyzeTableWithTiDBPersistAnalyzeOptionsEnabled(t *testing.T) {
 
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Analyze table with specified columns.
@@ -164,7 +176,7 @@ func TestAnalyzeTableWithTiDBPersistAnalyzeOptionsDisabled(t *testing.T) {
 
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Analyze table with specified columns.
@@ -193,7 +205,7 @@ func TestAnalyzeNoPredicateColumnsWithIndexes(t *testing.T) {
 	tk.MustExec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)")
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Analyze table.
@@ -222,7 +234,7 @@ func TestAnalyzeWithNoPredicateColumnsAndNoIndexes(t *testing.T) {
 	tk.MustExec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)")
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Check stats_meta first.
@@ -252,7 +264,7 @@ func TestAnalyzeNoPredicateColumnsWithPrimaryKey(t *testing.T) {
 	tk.MustExec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)")
 	// Dump the statistics usage.
 	h := dom.StatsHandle()
-	err := h.DumpColStatsUsageToKV()
+	err := h.Usage().DumpColStatsUsageToKV()
 	require.NoError(t, err)
 
 	// Analyze table.

@@ -16,18 +16,129 @@ package ddl
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
+	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
+	contextutil "github.com/pingcap/tidb/pkg/util/context"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
+
+// normalizeGeneratedColumnWeekMode captures the DDL session's default for WEEK
+// calls without an explicit mode, so later evaluation and index maintenance do
+// not depend on the executing session. The caller may reuse expr for another DDL.
+func normalizeGeneratedColumnWeekMode(ctx exprctx.EvalContext, expr ast.ExprNode) (ast.ExprNode, error) {
+	if expr == nil {
+		return nil, nil
+	}
+	visitor := &generatedColumnWeekModeVisitor{}
+	ast.Walk(expr, visitor)
+	if !visitor.found {
+		return expr, nil
+	}
+
+	mode := 0
+	if modeText := ctx.GetDefaultWeekFormatMode(); modeText != "" {
+		var err error
+		mode, err = strconv.Atoi(modeText)
+		if err != nil {
+			return nil, types.ErrInvalidWeekModeFormat.GenWithStackByArgs(modeText)
+		}
+	}
+
+	// Restore and parse a private tree before rewriting. Preserve qualifications
+	// here because the caller's name validation must still see them.
+	var sb strings.Builder
+	flags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase |
+		format.RestoreNameBackQuotes | format.RestoreSpacesAroundBinaryOperation
+	if err := expr.Restore(format.NewRestoreCtx(flags, &sb)); err != nil {
+		return nil, errors.Trace(err)
+	}
+	normalized, err := generatedexpr.ParseExpression(sb.String())
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	visitor.mode = &mode
+	if !ast.Walk(normalized, visitor) || visitor.nextLiteral != len(visitor.literals) || visitor.nextCast != len(visitor.casts) {
+		return nil, errors.New("generated expression shape changed during WEEK normalization")
+	}
+	return normalized, nil
+}
+
+type generatedColumnWeekModeVisitor struct {
+	// A nil mode scans without modifying the caller's tree.
+	mode        *int
+	found       bool
+	literals    []*driver.ValueExpr
+	nextLiteral int
+	casts       []*ast.FuncCastExpr
+	nextCast    int
+}
+
+func (v *generatedColumnWeekModeVisitor) Enter(n ast.Node) bool {
+	if cast, ok := n.(*ast.FuncCastExpr); ok {
+		if v.mode == nil {
+			v.casts = append(v.casts, cast)
+		} else {
+			v.nextCast++
+			if v.nextCast > len(v.casts) {
+				return true
+			}
+			// An implicit CHAR cast inherits the statement's charset and collation,
+			// which Restore omits. Keep its type independent of the caller's tree.
+			original := v.casts[v.nextCast-1]
+			cast.Tp = original.Tp.Clone()
+			cast.ExplicitCharSet = original.ExplicitCharSet
+		}
+	}
+	if literal, ok := n.(*driver.ValueExpr); ok {
+		if v.mode == nil {
+			v.literals = append(v.literals, literal)
+		} else {
+			v.nextLiteral++
+			if v.nextLiteral > len(v.literals) {
+				return true
+			}
+			// Restore/reparse preserves literal AST order, but loses per-literal
+			// collations and can replace TRIM's omitted NULL with a space. Copy
+			// each original value and type without sharing mutable datum storage.
+			original := v.literals[v.nextLiteral-1]
+			original.Datum.Copy(&literal.Datum)
+			literal.SetType(original.GetType().Clone())
+		}
+	}
+	if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
+		v.found = true
+	}
+	return false
+}
+
+func (v *generatedColumnWeekModeVisitor) Leave(n ast.Node) bool {
+	if v.mode != nil {
+		if v.nextLiteral > len(v.literals) || v.nextCast > len(v.casts) {
+			return false
+		}
+		// Append after visiting the original arguments so the new mode is not
+		// mistaken for another literal from the caller's tree.
+		if fn, ok := n.(*ast.FuncCallExpr); ok && fn.FnName.L == ast.Week && len(fn.Args) == 1 {
+			fn.Args = append(fn.Args, ast.NewValueExpr(int64(*v.mode), "", ""))
+		}
+	}
+	return true
+}
 
 // columnGenerationInDDL is a struct for validating generated columns in DDL.
 type columnGenerationInDDL struct {
@@ -141,6 +252,38 @@ func findDependedColumnNames(schemaName ast.CIStr, tableName ast.CIStr, colDef *
 		}
 	}
 	return
+}
+
+// checkGeneratedColumnExprs builds new generated expressions against the table's
+// column types before DDL persists them. For non-partitioned tables, TableFromMeta
+// only resolves generated ASTs, so invalid argument types can otherwise persist.
+func checkGeneratedColumnExprs(ctx expression.BuildContext, schemaName ast.CIStr, tblInfo *model.TableInfo, exprs ...ast.ExprNode) error {
+	if len(exprs) == 0 {
+		return nil
+	}
+	if expression.BuildSimpleExpr == nil {
+		// Standalone metadata parsers may not initialize the planner.
+		return nil
+	}
+	if schemaName.L == "" {
+		schemaName = ast.NewCIStr(ctx.GetEvalCtx().CurrentDB())
+	}
+	// Use a flat schema so an older invalid virtual expression does not block
+	// ALTER TABLE from replacing it with a valid definition.
+	exprCols, names := expression.ColumnInfos2ColumnsNoExpr(ctx, schemaName, tblInfo.Name, tblInfo.Cols())
+	options := []expression.BuildOption{
+		expression.WithInputSchemaAndNames(expression.NewSchema(exprCols...), names, tblInfo),
+		expression.WithAllowCastArray(true),
+	}
+	// Constant and implicit-cast folding can produce speculative warnings.
+	// Record them separately without changing the statement's error policies.
+	ctx = exprctx.CtxWithWarnHandler(ctx, contextutil.NewStaticWarnHandler(0))
+	for _, expr := range exprs {
+		if _, err := expression.BuildSimpleExpr(ctx, expr, options...); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 // FindColumnNamesInExpr returns a slice of ast.ColumnName which is referred in expr.
@@ -280,12 +423,16 @@ func checkModifyGeneratedColumn(sctx sessionctx.Context, schemaName ast.CIStr, t
 		if err := checkIndexOrStored(tbl, oldCol, newCol); err != nil {
 			return errors.Trace(err)
 		}
+		if err := checkGeneratedColumnExprs(sctx.GetExprCtx(), schemaName, tbl.Meta(), newCol.GeneratedExpr.Internal()); err != nil {
+			return errors.Trace(err)
+		}
 	}
 	return nil
 }
 
 type illegalFunctionChecker struct {
 	hasIllegalFunc        bool
+	hasMatchAgainst       bool
 	hasAggFunc            bool
 	hasRowVal             bool // hasRowVal checks whether the functional index refers to a row value
 	hasWindowFunc         bool
@@ -322,6 +469,9 @@ func (c *illegalFunctionChecker) Enter(inNode ast.Node) (skipChildren bool) {
 	case *ast.SubqueryExpr, *ast.ValuesExpr, *ast.VariableExpr:
 		// Subquery & `values(x)` & variable is not allowed
 		c.hasIllegalFunc = true
+		return true
+	case *ast.MatchAgainst:
+		c.hasMatchAgainst = true
 		return true
 	case *ast.AggregateFuncExpr:
 		// Aggregate function is not allowed
@@ -364,9 +514,12 @@ func checkIllegalFn4Generated(name string, genType int, expr ast.ExprNode) error
 	// indexes keep EMBED_TEXT blocked by the general illegal-function list.
 	c := illegalFunctionChecker{allowEmbedText: genType == typeColumn}
 	ast.Walk(expr, &c)
-	if c.hasIllegalFunc {
+	if c.hasIllegalFunc || c.hasMatchAgainst {
 		switch genType {
 		case typeColumn:
+			if c.hasMatchAgainst && !c.hasIllegalFunc {
+				return dbterror.ErrGeneratedColumnNamedFunctionIsNotAllowed.GenWithStackByArgs(name, "match")
+			}
 			return dbterror.ErrGeneratedColumnFunctionIsNotAllowed.GenWithStackByArgs(name)
 		case typeIndex:
 			return dbterror.ErrFunctionalIndexFunctionIsNotAllowed.GenWithStackByArgs(name)

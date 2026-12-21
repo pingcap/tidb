@@ -14,12 +14,47 @@
 package ast_test
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser"
 	. "github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 )
+
+func TestIndexOptionLegacyFullTextParserWireCompatibility(t *testing.T) {
+	newOption := &IndexOption{FullTextParser: &FullTextParserSpec{
+		ParserType: FullTextParserTypeMultilingualV1,
+	}}
+	newOption.FillLegacyFullTextParserName()
+
+	encoded, err := json.Marshal(newOption)
+	require.NoError(t, err)
+	var oldOption struct {
+		ParserName CIStr
+	}
+	require.NoError(t, json.Unmarshal(encoded, &oldOption))
+	require.Equal(t, NewCIStr("MULTILINGUAL"), oldOption.ParserName)
+
+	legacyEncoded, err := json.Marshal(oldOption)
+	require.NoError(t, err)
+	var decoded IndexOption
+	require.NoError(t, json.Unmarshal(legacyEncoded, &decoded))
+	require.Nil(t, decoded.FullTextParser)
+	decoded.NormalizeLegacyFullTextParserName()
+	require.Equal(t, newOption.FullTextParser, decoded.FullTextParser)
+
+	ngramOption := &IndexOption{FullTextParser: &FullTextParserSpec{ParserType: FullTextParserTypeNgramV1}}
+	ngramOption.FillLegacyFullTextParserName()
+	require.Equal(t, CIStr{}, ngramOption.ParserName)
+
+	standardOption := &IndexOption{FullTextParser: &FullTextParserSpec{ParserType: FullTextParserTypeStandardV1}}
+	standardOption.FillLegacyFullTextParserName()
+	require.Equal(t, NewCIStr("STANDARD"), standardOption.ParserName)
+}
 
 func TestDDLVisitorCover(t *testing.T) {
 	ce := &checkExpr{}
@@ -63,6 +98,50 @@ func TestDDLVisitorCover(t *testing.T) {
 		require.Equal(t, v.expectedLeaveCnt, ce.leaveCnt)
 		Walk(v.node, visitor1{})
 	}
+
+	// FULLTEXT statements expose each column through both the typed parts and the
+	// generic Keys projection, sharing the ColumnName pointer. Accept must visit
+	// each column exactly once even for rewriting visitors.
+	ftColumn := &ColumnName{Name: NewCIStr("title")}
+	ftConstraint := &Constraint{
+		Tp:                              ConstraintFulltext,
+		Keys:                            []*IndexPartSpecification{{Column: ftColumn}},
+		FullTextIndexPartSpecifications: []*FullTextIndexPartSpecification{{Column: ftColumn}},
+	}
+	renamedConstraint, ok := ftConstraint.Accept(renameColumnVisitor{})
+	require.True(t, ok)
+	ftConstraint = renamedConstraint.(*Constraint)
+	require.Equal(t, "title_x", ftConstraint.FullTextIndexPartSpecifications[0].Column.Name.O)
+	require.Equal(t, "title_x", ftConstraint.Keys[0].Column.Name.O)
+	require.Same(t, ftConstraint.FullTextIndexPartSpecifications[0].Column, ftConstraint.Keys[0].Column)
+
+	ftIndexColumn := &ColumnName{Name: NewCIStr("body")}
+	ftIndex := &CreateIndexStmt{
+		Table:                           &TableName{},
+		KeyType:                         IndexKeyTypeFulltext,
+		IndexPartSpecifications:         []*IndexPartSpecification{{Column: ftIndexColumn}},
+		FullTextIndexPartSpecifications: []*FullTextIndexPartSpecification{{Column: ftIndexColumn}},
+	}
+	renamedIndex, ok := ftIndex.Accept(renameColumnVisitor{})
+	require.True(t, ok)
+	ftIndex = renamedIndex.(*CreateIndexStmt)
+	require.Equal(t, "body_x", ftIndex.FullTextIndexPartSpecifications[0].Column.Name.O)
+	require.Equal(t, "body_x", ftIndex.IndexPartSpecifications[0].Column.Name.O)
+}
+
+// renameColumnVisitor appends "_x" to every ColumnName it visits, so a node that
+// is visited twice would be renamed twice.
+type renameColumnVisitor struct{}
+
+func (renameColumnVisitor) Enter(in Node) (Node, bool) {
+	if column, ok := in.(*ColumnName); ok {
+		column.Name = NewCIStr(column.Name.O + "_x")
+	}
+	return in, false
+}
+
+func (renameColumnVisitor) Leave(in Node) (Node, bool) {
+	return in, true
 }
 
 func TestDDLIndexColNameRestore(t *testing.T) {
@@ -136,6 +215,18 @@ func TestDDLIndexOption(t *testing.T) {
 	runNodeRestoreTest(t, testCases, "CREATE INDEX idx ON t (a) %s", extractNodeFunc)
 }
 
+func TestDDLIndexOptionFullTextParserSpec(t *testing.T) {
+	testCases := []NodeRestoreTestCase{
+		{"with parser ngram (min_gram = 2, max_gram = 3)", "WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)"},
+		{"with parser ngram (min_gram = 3, max_gram = 3, granularity = 'char')", "WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, GRANULARITY = 'char')"},
+		{"with parser ngram (min_gram = 3, max_gram = 3, lower_case = false)", "WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = FALSE)"},
+	}
+	extractNodeFunc := func(node Node) Node {
+		return node.(*CreateIndexStmt).IndexOption
+	}
+	runNodeRestoreTestWithFlagsStmtChange(t, testCases, "CREATE INDEX idx ON t (a) %s", extractNodeFunc, format.DefaultRestoreFlags)
+}
+
 func TestTableToTableRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
 		{"t1 to t2", "`t1` TO `t2`"},
@@ -181,7 +272,8 @@ func TestDDLConstraintRestore(t *testing.T) {
 		{"unique index expr_ind ((lower(id)))", "UNIQUE `expr_ind`((LOWER(`id`)))"},
 		{"fulltext key full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"},
 		{"fulltext INDEX full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"},
-		{"fulltext INDEX full_id ((parent_id+1))", "FULLTEXT `full_id`((`parent_id`+1))"},
+		{"fulltext INDEX full_id (parent_id with (multilingual, ngram(min_gram = 3)), id with (exact, path_hierarchy(delimiter = '/')))", "FULLTEXT `full_id`(`parent_id` WITH (MULTILINGUAL, NGRAM(MIN_GRAM = 3)), `id` WITH (EXACT, PATH_HIERARCHY(DELIMITER = '/')))"},
+		{"fulltext INDEX full_id (id with (path_hierarchy(delimiter = '\\\\')))", "FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\\\')))"},
 		{"PRIMARY KEY (id)", "PRIMARY KEY(`id`)"},
 		{"PRIMARY KEY (id) key_block_size = 32 using hash comment 'hello'", "PRIMARY KEY(`id`) KEY_BLOCK_SIZE=32 USING HASH COMMENT 'hello'"},
 		{"PRIMARY KEY ((id+1))", "PRIMARY KEY((`id`+1))"},
@@ -212,6 +304,32 @@ func TestDDLConstraintRestore(t *testing.T) {
 	runNodeRestoreTestWithFlags(t, specialCommentCases,
 		"CREATE TABLE child (id INT, parent_id INT, %s)",
 		extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	// The delimiter is restored in the SQL mode it was parsed in, both for
+	// column-level and index-level parser definitions.
+	for _, testCase := range []struct {
+		source string
+		expect string
+	}{
+		{
+			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT full_id (id WITH (PATH_HIERARCHY(DELIMITER = '\'))))`,
+			"FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\')))",
+		},
+		{
+			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT INDEX full_id (id) WITH PARSER PATH_HIERARCHY(DELIMITER = '\'))`,
+			"FULLTEXT `full_id`(`id`) WITH PARSER PATH_HIERARCHY(DELIMITER = '\\')",
+		},
+	} {
+		p := parser.New()
+		p.SetSQLMode(mysql.ModeNoBackslashEscapes)
+		stmt, err := p.ParseOneStmt(testCase.source, "", "")
+		require.NoError(t, err)
+		var sb strings.Builder
+		require.NoError(t, stmt.(*CreateTableStmt).Constraints[0].Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
+		require.Equal(t, testCase.expect, sb.String())
+		_, err = p.ParseOneStmt("CREATE TABLE child (id INT, parent_id INT, "+sb.String()+")", "", "")
+		require.NoError(t, err)
+	}
 }
 
 func TestDDLColumnOptionRestore(t *testing.T) {
@@ -559,6 +677,7 @@ func TestAlterTableSpecRestore(t *testing.T) {
 
 func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"affinity='table'", "/*T![affinity] AFFINITY = 'table' */"},
 		{"placement policy p1", "/*T![placement] PLACEMENT POLICY = `p1` */"},
 		{"placement policy p1 comment='aaa'", "/*T![placement] PLACEMENT POLICY = `p1` */ COMMENT = 'aaa'"},
 		{"partition p0 placement policy p1", "/*T![placement] PARTITION `p0` PLACEMENT POLICY = `p1` */"},
@@ -568,6 +687,13 @@ func TestAlterTableWithSpecialCommentRestore(t *testing.T) {
 		return node.(*AlterTableStmt).Specs[0]
 	}
 	runNodeRestoreTestWithFlags(t, testCases, "ALTER TABLE t %s", extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	policies := []NodeRestoreTestCase{
+		{"ALTER TABLE t affinity_policy='fixed'", "/*T![affinity_policy] ALTER TABLE `t` AFFINITY_POLICY = 'fixed' */"},
+		{"ALTER TABLE t algorithm=default partition `p 0` affinity_policy='AUTO'", "/*T![affinity_policy] ALTER TABLE `t` ALGORITHM = DEFAULT PARTITION `p 0` AFFINITY_POLICY = 'AUTO' */"},
+	}
+	runNodeRestoreTestWithFlags(t, policies, "%s", func(node Node) Node { return node },
+		format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
 }
 
 func TestAlterTableOptionRestore(t *testing.T) {
