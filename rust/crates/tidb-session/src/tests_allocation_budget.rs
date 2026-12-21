@@ -289,7 +289,9 @@ const LOCK_BUDGETS: [u64; 9] = [185, 480, 534, 339, 353, 399, 1208, 172, 310];
 ///
 /// `TRACE_SQL` is the measured unit, statements separated by `;`;
 /// `TRACE_PREPARED=1` prepares it and executes it over the binary protocol
-/// with the parameter 3.
+/// with `TRACE_PARAMS` (comma-separated integers, default 3).
+/// `TRACE_SITE` (`a|b`) also prints the call chains that took the locks at
+/// the source lines containing it.
 #[test]
 #[ignore = "diagnostic: lists a statement's locks by source line"]
 fn lock_sites_of_a_statement() {
@@ -301,7 +303,11 @@ fn lock_sites_of_a_statement() {
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
     let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
-    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    let values: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
     let run = |session: &mut Session| match &prepared {
         Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
         None => {
@@ -314,7 +320,9 @@ fn lock_sites_of_a_statement() {
         run(&mut session);
     }
     const RUNS: u64 = 10;
-    let ((), sites) = tidb_goruntime::lock_count::sites(|| {
+    let filter = std::env::var("TRACE_SITE").unwrap_or_default();
+    let filter: Vec<&str> = filter.split('|').filter(|part| !part.is_empty()).collect();
+    let ((), sites, chains) = tidb_goruntime::lock_count::sites_with_chains(&filter, || {
         for _ in 0..RUNS {
             run(&mut session);
         }
@@ -323,6 +331,9 @@ fn lock_sites_of_a_statement() {
     eprintln!("{} locks per run at {} sites: {sql}", total / RUNS, sites.len());
     for (site, count) in sites {
         eprintln!("{:>8.1}  {site}", count as f64 / RUNS as f64);
+    }
+    for (chain, count) in chains {
+        eprintln!("CHAIN {:.1}x {chain}", count as f64 / RUNS as f64);
     }
 }
 
