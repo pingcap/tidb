@@ -643,9 +643,7 @@ impl Session {
 
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
-            .is_ok_and(|value| value == "ON")
+        self.vars.foreign_key_check_in_shared_lock()
     }
 
     /// Go `staleread.IsStmtStaleness`.

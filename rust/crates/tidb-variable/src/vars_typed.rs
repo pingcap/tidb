@@ -460,6 +460,27 @@ pub(crate) fn registry_low_resolution_tso() -> bool {
     tidb_vardef::option_values::tidb_opt_on(&registry_default("tidb_low_resolution_tso"))
 }
 
+pub(crate) fn registry_use_plan_baselines() -> bool {
+    tidb_vardef::option_values::tidb_opt_on(&registry_default("tidb_use_plan_baselines"))
+}
+
+pub(crate) fn registry_foreign_key_check_in_shared_lock() -> bool {
+    tidb_vardef::option_values::tidb_opt_on(&registry_default("tidb_foreign_key_check_in_shared_lock"))
+}
+
+pub(crate) fn registry_assertion_level() -> crate::varsutil::AssertionLevel {
+    crate::varsutil::tidb_opt_assertion_level(&registry_default("tidb_txn_assertion_level"))
+}
+
+pub(crate) fn registry_idle_transaction_timeout() -> i64 {
+    parse_idle_transaction_timeout(&registry_default("tidb_idle_transaction_timeout"))
+}
+
+/// Go `tidbOptPositiveInt32(val, DefTiDBIdleTransactionTimeout)`.
+fn parse_idle_transaction_timeout(value: &str) -> i64 {
+    crate::varsutil::tidb_opt_positive_int32(value, tidb_vardef::defaults::DEF_TIDB_IDLE_TRANSACTION_TIMEOUT)
+}
+
 pub(crate) fn registry_read_consistency_weak() -> bool {
     parse_read_consistency_weak(&registry_default("tidb_read_consistency"))
 }
@@ -1474,6 +1495,54 @@ impl SessionVars {
     pub(crate) fn set_session_tidb_low_resolution_tso(&mut self, value: &str) -> Result<(), VarError> {
         self.low_resolution_tso = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
+    }
+
+    /// Go `tidb_use_plan_baselines`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_use_plan_baselines(&mut self, value: &str) -> Result<(), VarError> {
+        self.use_plan_baselines = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.UsePlanBaselines` (`tidb_use_plan_baselines`).
+    #[must_use]
+    pub const fn use_plan_baselines(&self) -> bool {
+        self.use_plan_baselines
+    }
+
+    /// Go `tidb_foreign_key_check_in_shared_lock`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_foreign_key_check_in_shared_lock(&mut self, value: &str) -> Result<(), VarError> {
+        self.foreign_key_check_in_shared_lock = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.ForeignKeyCheckInSharedLock` (`tidb_foreign_key_check_in_shared_lock`).
+    #[must_use]
+    pub const fn foreign_key_check_in_shared_lock(&self) -> bool {
+        self.foreign_key_check_in_shared_lock
+    }
+
+    /// Go `tidb_txn_assertion_level`'s `SetSession`: `tidbOptAssertionLevel(val)`.
+    pub(crate) fn set_session_assertion_level(&mut self, value: &str) -> Result<(), VarError> {
+        self.assertion_level = crate::varsutil::tidb_opt_assertion_level(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.AssertionLevel` (`tidb_txn_assertion_level`).
+    #[must_use]
+    pub const fn assertion_level(&self) -> crate::varsutil::AssertionLevel {
+        self.assertion_level
+    }
+
+    /// Go `tidb_idle_transaction_timeout`'s `SetSession`.
+    pub(crate) fn set_session_idle_transaction_timeout(&mut self, value: &str) -> Result<(), VarError> {
+        self.idle_transaction_timeout = parse_idle_transaction_timeout(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.IdleTransactionTimeout` in seconds (0: unset).
+    #[must_use]
+    pub const fn idle_transaction_timeout(&self) -> i64 {
+        self.idle_transaction_timeout
     }
 
     /// Go `tidb_read_consistency`'s `SetSession`.

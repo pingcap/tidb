@@ -306,7 +306,7 @@ impl binding::BindingMatchContext for Session {
 
 impl tidb_planner::optimize::PlannerBindingContext for Session {
     fn use_plan_baselines(&self) -> bool {
-        self.session_bool("tidb_use_plan_baselines", true)
+        self.vars.use_plan_baselines()
     }
 
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration) {

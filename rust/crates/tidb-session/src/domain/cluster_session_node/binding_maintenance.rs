@@ -208,7 +208,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
     }
 
     fn use_plan_baselines(&self) -> bool {
-        self.0.with_session(|session| session.session_bool(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, true))
+        self.0.with_session(|session| session.vars().use_plan_baselines())
     }
 
     fn set_use_plan_baselines(&mut self, enabled: bool) {

@@ -2557,18 +2557,8 @@ impl Session {
         // Go `getWaitTimeout`: an open transaction may idle only
         // `tidb_idle_transaction_timeout` seconds when that is set
         // (`tidbOptPositiveInt32`: anything but a positive number is unset).
-        if self.in_transaction() {
-            static IDLE: tidb_variable::sysvar::StaticSysVarIndex =
-                tidb_variable::sysvar::StaticSysVarIndex::new("tidb_idle_transaction_timeout");
-            let idle = self
-                .vars
-                .system_value_at(IDLE.get())
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|seconds| *seconds > 0);
-            if let Some(seconds) = idle {
-                return Duration::from_secs(seconds as u64);
-            }
+        if self.in_transaction() && self.vars.idle_transaction_timeout() > 0 {
+            return Duration::from_secs(self.vars.idle_transaction_timeout() as u64);
         }
         // Read once per command (Go `getSessionVarsWaitTimeout`, one
         // `systems[name]` probe). The name-to-index step is resolved once

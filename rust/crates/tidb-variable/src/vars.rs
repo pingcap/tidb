@@ -919,6 +919,14 @@ pub struct SessionVars {
     pub(crate) read_consistency_weak: bool,
     /// Go `SessionVars.PlanCacheStrategy == TiDBPlanCacheStrategyHintOnly`, maintained by `tidb_plan_cache_strategy`'s `SetSession`.
     pub(crate) plan_cache_strategy_hint_only: bool,
+    /// Go `SessionVars.UsePlanBaselines`, maintained by `tidb_use_plan_baselines`'s `SetSession`.
+    pub(crate) use_plan_baselines: bool,
+    /// Go `SessionVars.ForeignKeyCheckInSharedLock`, maintained by `tidb_foreign_key_check_in_shared_lock`'s `SetSession`.
+    pub(crate) foreign_key_check_in_shared_lock: bool,
+    /// Go `SessionVars.AssertionLevel`, maintained by `tidb_txn_assertion_level`'s `SetSession`.
+    pub(crate) assertion_level: crate::varsutil::AssertionLevel,
+    /// Go `SessionVars.IdleTransactionTimeout` (seconds, 0 unset), maintained by `tidb_idle_transaction_timeout`'s `SetSession`.
+    pub(crate) idle_transaction_timeout: i64,
     /// Go `SessionVars.IndexLookUpPushDownPolicy`, maintained by `tidb_index_lookup_pushdown_policy`'s `SetSession`.
     pub(crate) index_lookup_push_down_policy: String,
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`, maintained by `tidb_opt_join_reorder_through_proj`'s `SetSession`.
@@ -1282,6 +1290,10 @@ impl Default for SessionVars {
             low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
             read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
             plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
+            use_plan_baselines: crate::vars_typed::registry_use_plan_baselines(),
+            foreign_key_check_in_shared_lock: crate::vars_typed::registry_foreign_key_check_in_shared_lock(),
+            assertion_level: crate::vars_typed::registry_assertion_level(),
+            idle_transaction_timeout: crate::vars_typed::registry_idle_transaction_timeout(),
             generation: 0,
             optimizer_fix_control: OptimizerFixControl::default(),
             session_resolved: ResolvedGlobals::default(),
@@ -3426,8 +3438,15 @@ mod typed_session_field_tests {
         assert!(!vars.use_low_resolution_tso());
         assert!(!vars.read_consistency_is_weak());
         assert!(!vars.plan_cache_strategy_is_hint_only());
+        assert!(vars.use_plan_baselines());
+        assert!(!vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.idle_transaction_timeout(), 0);
 
         let saved = [
+            vars.snapshot_system("tidb_use_plan_baselines"),
+            vars.snapshot_system("tidb_foreign_key_check_in_shared_lock"),
+            vars.snapshot_system("tidb_txn_assertion_level"),
+            vars.snapshot_system("tidb_idle_transaction_timeout"),
             vars.snapshot_system("tidb_read_consistency"),
             vars.snapshot_system("tidb_plan_cache_strategy"),
             vars.snapshot_system("tidb_txn_mode"),
@@ -3443,6 +3462,15 @@ mod typed_session_field_tests {
         vars.set_system("tidb_plan_cache_strategy", "hint_only".to_owned()).unwrap();
         assert!(vars.read_consistency_is_weak());
         assert!(vars.plan_cache_strategy_is_hint_only());
+        let default_assertion = vars.assertion_level();
+        vars.set_system("tidb_use_plan_baselines", "OFF".to_owned()).unwrap();
+        vars.set_system("tidb_foreign_key_check_in_shared_lock", "1".to_owned()).unwrap();
+        vars.set_system("tidb_txn_assertion_level", "STRICT".to_owned()).unwrap();
+        vars.set_system("tidb_idle_transaction_timeout", "30".to_owned()).unwrap();
+        assert!(!vars.use_plan_baselines());
+        assert!(vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.assertion_level(), crate::varsutil::AssertionLevel::Strict);
+        assert_eq!(vars.idle_transaction_timeout(), 30);
         assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
         assert_eq!(vars.retry_limit(), 3);
         assert!(vars.batch_insert());
@@ -3462,6 +3490,10 @@ mod typed_session_field_tests {
         assert!(!vars.use_low_resolution_tso());
         assert!(!vars.read_consistency_is_weak());
         assert!(!vars.plan_cache_strategy_is_hint_only());
+        assert!(vars.use_plan_baselines());
+        assert!(!vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.assertion_level(), default_assertion);
+        assert_eq!(vars.idle_transaction_timeout(), 0);
     }
 }
 

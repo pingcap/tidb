@@ -2488,7 +2488,7 @@ pub(super) static ENTRIES: [SysVarDef; 131] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: None,
+        set_session: Some(crate::vars::SessionVars::set_session_use_plan_baselines),
         set_global: None,
         get_session: None,
         get_global: None,
