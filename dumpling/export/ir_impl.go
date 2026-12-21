@@ -259,6 +259,7 @@ type tableMeta struct {
 	table            string
 	colTypes         []*sql.ColumnType
 	sourceColTypes   []*sql.ColumnType
+	pkCollations     map[string]string
 	selectedField    string
 	specCmts         []string
 	showCreateTable  string

@@ -774,6 +774,53 @@ func TestBuildTableSampleQueries(t *testing.T) {
 	}
 }
 
+func TestTableSampleCollation(t *testing.T) {
+	for _, tc := range []struct {
+		name, collation, upper string
+		enabled, samePrefix    bool
+	}{
+		{"case insensitive", "utf8mb4_general_ci", "a", true, true},
+		{"accent insensitive", "utf8mb4_unicode_ci", "Á", true, true},
+		{"legacy", "utf8mb4_general_ci", "a", false, false},
+		{"binary", "utf8mb4_bin", "a", true, false},
+		{"pad space", "utf8mb4_bin", "A ", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tctx, mock, conn := newMockDumpConn(t)
+			conf := DefaultConfig()
+			conf.NoSchemas = true
+			conf.ServerInfo = version.ServerInfo{ServerType: version.ServerTypeTiDB, ServerVersion: tableSampleVersion}
+			d := &Dumper{tctx: tctx, conf: conf, metrics: newMetrics(promutil.NewDefaultFactory(), nil)}
+			mock.ExpectQuery("SHOW FULL COLUMNS FROM").WillReturnRows(sqlmock.NewRows([]string{"Field", "Extra", "Collation", "Key"}).
+				AddRow("k", "", tc.collation, "PRI").AddRow("id", "", nil, "PRI"))
+			mock.ExpectQuery("SELECT .* LIMIT 1").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+				sqlmock.NewColumn("k").OfType("VARCHAR", ""), sqlmock.NewColumn("id").OfType("INT", 0)))
+			mock.ExpectExec("SELECT _tidb_rowid").WillReturnError(errors.New("1054 Unknown column"))
+			meta, err := dumpTableMeta(tctx, conf, conn, database, &TableInfo{Name: table, Type: TableTypeBase})
+			require.NoError(t, err)
+
+			mock.ExpectQuery("SHOW INDEX FROM").WillReturnRows(sqlmock.NewRows(showIndexHeaders).
+				AddRow(table, 0, "PRIMARY", 1, "k", "A", 0, nil, nil, "", "BTREE", "", "").
+				AddRow(table, 0, "PRIMARY", 2, "id", "A", 0, nil, nil, "", "BTREE", "", ""))
+			mock.ExpectQuery("SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'").
+				WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(tc.enabled))
+			mock.ExpectQuery("SELECT .* TABLESAMPLE REGIONS").WillReturnRows(sqlmock.NewRows([]string{"k", "id"}).
+				AddRow("A", 1).AddRow(tc.upper, 2))
+			tasks := make(chan Task, 3)
+			require.NoError(t, d.concurrentDumpTiDBTables(tctx, conn, meta, tasks))
+			require.Len(t, tasks, 3)
+			<-tasks
+			middle := (<-tasks).(*TaskTableData).Data.(*tableData).query
+			if tc.samePrefix {
+				require.Contains(t, middle, "`k`='A' and(`id`>=1 and `id`<2)")
+			} else {
+				require.Contains(t, middle, "`k`>'A' and `k`<'a'")
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestBuildPartitionClauses(t *testing.T) {
 	const (
 		dbName        = "test"
