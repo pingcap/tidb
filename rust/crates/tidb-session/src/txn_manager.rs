@@ -34,7 +34,6 @@ use tidb_sessiontxn::isolation::repeatable_read::PessimisticRRTxnContextProvider
 use tidb_sessiontxn::isolation::serializable::PessimisticSerializableTxnContextProvider;
 use tidb_sessiontxn::staleread::provider::StalenessTxnContextProvider;
 use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType, TxnContext, TxnContextProvider, TxnMode};
-use tidb_domain_core::session_transaction::set_options_on_txn_active;
 use std::sync::Arc;
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
@@ -527,7 +526,7 @@ impl TxnManager {
     /// `SetOptionsOnTxnActive`'s inputs for an autocommit statement's
     /// implicit transaction.
     fn implicit_statement_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.txn_options_from_vars()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
@@ -732,7 +731,7 @@ impl TxnManager {
     /// the statement ctx the transaction's requests report through.
     #[must_use]
     pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.txn_options_from_vars()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())

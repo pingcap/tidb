@@ -983,7 +983,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         if let Some(transaction) = self.txn.explicit() {
             transaction
                 .set_statement_assertion_level(
-                    tidb_domain_core::session_transaction::set_options_on_txn_active(self.session.vars()).assertion_level,
+                    tidb_domain_core::session_transaction::assertion_level_on_txn_active(self.session.vars()),
                 )
                 .map_err(SqlQueryError::unknown)?;
         }

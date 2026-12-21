@@ -4467,6 +4467,31 @@ impl Session {
 
     /// Go `session.PrepareTSFuture`'s session half for the statement about to
     /// run (see [`PipelinedDmlDecision`]).
+    /// Go `SetOptionsOnTxnActive` over this session's variables: read again
+    /// only when a `SET` moved them (Go reads typed `SessionVars` fields;
+    /// the variable table here is text).
+    pub(crate) fn txn_options_from_vars(&self) -> tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
+        let generation = self.vars.generation();
+        let restricted = self.vars.restricted_sql;
+        let mut cached = self.statement_handles.txn_options_from_vars.borrow_mut();
+        if let Some((kept_generation, kept_restricted, options)) = cached.as_ref() {
+            if *kept_generation == generation && *kept_restricted == restricted {
+                let mut options = options.clone();
+                // Go `SetTxnOption`'s request source: the session sets its
+                // type per statement, outside the variable table.
+                options.request_source = Some(tidb_kv::RequestSource {
+                    internal: restricted,
+                    source_type: self.vars.request_source_type.clone(),
+                    explicit_source_type: self.vars.explicit_request_source_type().to_owned(),
+                });
+                return options;
+            }
+        }
+        let options = tidb_domain_core::session_transaction::set_options_on_txn_active(&self.vars);
+        *cached = Some((generation, restricted, options.clone()));
+        options
+    }
+
     pub(crate) fn pipelined_dml_decision(&self) -> Arc<dyn tidb_sessionctx::SessionTxnFuture> {
         let decision = PipelinedDmlDecision::from_session(self);
         let mut cached = self.statement_handles.pipelined_dml_decision.borrow_mut();
@@ -4522,6 +4547,10 @@ impl PipelinedDmlDecision {
 /// callbacks over them, built once rather than per statement (Go's
 /// `StmtCtx` reaches them through the session).
 pub(crate) struct StatementHandles {
+    /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
+    /// kept for the variable-table generation (and restricted flag) they
+    /// were read at.
+    txn_options_from_vars: std::cell::RefCell<Option<(u64, bool, tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions)>>,
     /// The last statement's [`PipelinedDmlDecision`], which the next one
     /// with the same facts shares.
     pipelined_dml_decision: std::cell::RefCell<Option<Arc<PipelinedDmlDecision>>>,
@@ -4602,6 +4631,7 @@ impl Default for StatementHandles {
             std::sync::Arc::default();
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
+            txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
