@@ -699,7 +699,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `resolve_session_time_zone_value` parsed with
     /// `tidb_timeutil::parse_time_zone` when `time_zone` was set.
     fn session_time_zone(&self) -> crate::SessionTimeZone {
-        self.statement_var_snapshot().time_zone.clone()
+        self.read_statement_vars(|vars| vars.time_zone.clone())
     }
 
     /// Go `SessionVars.LockWaitTimeout` as a duration: the wait a pessimistic
@@ -707,7 +707,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// than the variable text on every statement.
     #[must_use]
     fn lock_wait_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.statement_var_snapshot().lock_wait_timeout_secs)
+        std::time::Duration::from_secs(self.read_statement_vars(|vars| vars.lock_wait_timeout_secs))
     }
 
     /// The instant every `NOW()` in one statement shares, which Go fixes on
@@ -722,7 +722,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// while the rounding ones report `.654321`.
     fn statement_clock(&self, zone: &crate::SessionTimeZone) -> (i64, u32, i32) {
         use crate::SessionTimeZone;
-        let pinned = self.statement_var_snapshot().timestamp;
+        let pinned = self.read_statement_vars(|vars| vars.timestamp);
         let utc = chrono::Utc::now();
         let (seconds, nanos) = match pinned {
             #[expect(clippy::cast_possible_truncation, reason = "Go's int64(seconds)")]
@@ -1146,6 +1146,18 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// [`Self::statement_context`] for a DML statement that carries the
     /// `IGNORE` modifier, which Go's `ResetContextOfStmt` reads off the AST
     /// and folds into every value-level error level.
+    /// Reads `read` off the cached [`StatementVarSnapshot`] without taking a
+    /// count on it: Go reads `SessionVars` fields in place.
+    fn read_statement_vars<R>(&self, read: impl FnOnce(&StatementVarSnapshot) -> R) -> R {
+        let generation = self.session_vars().generation();
+        if let Some(cached) = self.statement_var_cache_ref().borrow().as_ref() {
+            if cached.generation == generation {
+                return read(cached);
+            }
+        }
+        read(&self.statement_var_snapshot())
+    }
+
     /// The cached [`StatementVarSnapshot`], copied again from the session
     /// variables only when a `SET` moved them; see the struct's own doc for
     /// why the GLOBAL-scope reads are NOT in it.
@@ -1689,7 +1701,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         insert: &tidb_ast::InsertStmt,
         stmt: &tidb_ast::Stmt,
     ) -> crate::StmtContext {
-        let enable_strict_not_null_check = self.statement_var_snapshot().extra.enable_strict_not_null_check;
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
         self.statement_context_ignoring(true, insert.ignore)
             // `sc.Priority = stmt.Priority`.
             .with_statement_priority(crate::sessionctx::statement_priority_of(stmt))
@@ -1743,7 +1755,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement (`SetAlloc` in `conn.handleQuery`): `chunkPool =
         // NewReuseHookAllocator(NewSyncAllocator(alloc), ...)` when
         // `tidb_enable_reuse_chunk` is on, else nil; the planner may clear it.
-        let reuse_chunk = self.statement_var_snapshot().extra.enable_reusechunk;
+        let reuse_chunk = self.read_statement_vars(|vars| vars.extra.enable_reusechunk);
         // An internal statement (`InRestrictedSQL`) runs in Go in a session
         // of its own that no connection installs an allocator into.
         let allocator = (!self.session_vars().restricted_sql)
@@ -1879,7 +1891,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             oom_action,
             tmp_storage_on_oom,
         );
-        let statement_memory = result_authority.statement_memory();
+        let statement_memory = result_authority.statement_memory().clone();
         // Go `ResetContextOfStmt` checks this process-wide instance switch on
         // every statement and clears the statement collector while it is OFF.
         // The session collector may outlive a toggle, so its presence alone
@@ -2396,7 +2408,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// falls back to the ON default rather than silently disabling the
     /// checks.
     fn foreign_key_checks(&self) -> bool {
-        self.statement_var_snapshot().extra.foreign_key_checks
+        self.read_statement_vars(|vars| vars.extra.foreign_key_checks)
     }
 
     /// Go `SessionVars.AllowRemoveAutoInc`, read off
@@ -2615,8 +2627,8 @@ impl ResultMaterializationAuthority {
 
     /// The statement tracker retained by this authority.
     #[must_use]
-    pub fn statement_memory(&self) -> crate::StatementMemory {
-        self.memory.clone()
+    pub fn statement_memory(&self) -> &crate::StatementMemory {
+        &self.memory
     }
 }
 

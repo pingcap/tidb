@@ -608,7 +608,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn current_tso(&self) -> tidb_exprctx::CurrentTso {
-        Session::current_tso(self)
+        Session::current_tso(self).clone()
     }
 
     fn with_txn_catalog<T>(&self, body: impl FnOnce(&SessionExtendedInfoSchema) -> T, ) -> Result<T, DriverError> {

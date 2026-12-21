@@ -681,6 +681,11 @@ impl Session {
         self.statement_kv_context.clone()
     }
 
+    /// [`Self::statement_kv_context_cell`], lent.
+    pub(crate) fn statement_kv_context_ref(&self) -> &tidb_kv::StatementKvContextCell {
+        &self.statement_kv_context
+    }
+
     // SQL-level EXECUTE and the retained body share a result lifecycle. Replace
     // attribution with the retained SQL while keeping the command's clock.
     pub(crate) fn retarget_prepared_statement_observation_with_digest(

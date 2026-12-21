@@ -433,6 +433,16 @@ impl TxnManager {
         self.txn.as_mut().map(|entered| &mut *entered.provider)
     }
 
+    /// The provider of the session's transaction beside the store it opens
+    /// on, which its hooks' `SessionTxnContext` lends (Go reaches both
+    /// through `sctx`).
+    pub(crate) fn provider_and_transactions(
+        &mut self,
+    ) -> Option<(&mut (dyn TxnContextProvider + 'static), &Arc<dyn ClusterTransactions>)> {
+        let transactions = &self.transactions;
+        self.txn.as_mut().map(|entered| (&mut *entered.provider, transactions))
+    }
+
     fn set_explicit(&mut self, txn: Box<dyn OpenClusterTransaction>, pessimistic: bool, isolation: &str) {
         // An autocommit statement ends its implicit transaction before the
         // next statement enters one.
@@ -772,7 +782,7 @@ impl TxnManager {
         // `OnPessimisticStmtStart`.
         let fair_locking = false;
         let transactions = Arc::clone(&self.transactions);
-        let current_tso = session.current_tso();
+        let current_tso = session.current_tso().clone();
         let observer = session.transaction_observer();
         let resource_group = resource_group.to_owned();
         let counters = Arc::clone(session.tso_counters());

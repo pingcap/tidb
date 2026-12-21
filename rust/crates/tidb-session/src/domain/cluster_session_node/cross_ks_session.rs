@@ -93,8 +93,9 @@ pub(crate) fn create_cross_ks_session_over(
                 schema_validator: Some(validator.clone()),
                 schema_pins: target.schema_pins.clone(),
                 connection_id,
+                catalog: std::sync::OnceLock::new(),
             });
-            move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, session.shared_catalog())
+            move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
         }),
         buffer,
         connection_id,

@@ -634,7 +634,6 @@ struct NodeCommitHooks {
     /// session, so building a statement's hooks takes no node-wide count.
     shared: Arc<NodeCommitShared>,
     schema_version: i64,
-    catalog: crate::SharedCatalog,
 }
 
 /// The node's half of a session's [`NodeCommitHooks`].
@@ -646,12 +645,26 @@ pub(crate) struct NodeCommitShared {
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
     pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
     pub(crate) connection_id: u64,
+    /// The session's catalog (Go `GetTxnInfoSchema`'s owner), taken from the
+    /// session at its first statement: a node session keeps one catalog for
+    /// its life, so the statements' hooks share it instead of each cloning
+    /// the session's handles.
+    pub(crate) catalog: std::sync::OnceLock<crate::SharedCatalog>,
 }
 
 impl NodeCommitHooks {
     /// The hooks of one statement over `shared`.
-    pub(crate) fn boxed(shared: &Arc<NodeCommitShared>, schema_version: i64, catalog: crate::SharedCatalog) -> Box<dyn CommitHooks> {
-        Box::new(Self { shared: Arc::clone(shared), schema_version, catalog })
+    pub(crate) fn boxed(
+        shared: &Arc<NodeCommitShared>,
+        schema_version: i64,
+        catalog: impl FnOnce() -> crate::SharedCatalog,
+    ) -> Box<dyn CommitHooks> {
+        shared.catalog.get_or_init(catalog);
+        Box::new(Self { shared: Arc::clone(shared), schema_version })
+    }
+
+    fn catalog(&self) -> &crate::SharedCatalog {
+        self.shared.catalog.get().expect("a statement's commit hooks are built after its session's catalog")
     }
 }
 
@@ -670,7 +683,7 @@ impl CommitHooks for NodeCommitHooks {
         let mut skipped = Vec::new();
         if !skipped_mdl_table_ids.is_empty() {
             let catalog = self
-                .catalog
+                .catalog()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for &table_id in skipped_mdl_table_ids {
@@ -731,7 +744,7 @@ impl CommitHooks for NodeCommitHooks {
             return error;
         }
         let catalog = self
-            .catalog
+            .catalog()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let redaction = tidb_kv::driver::transaction_error::Redaction::current();

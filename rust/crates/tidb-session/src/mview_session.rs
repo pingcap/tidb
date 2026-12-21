@@ -130,7 +130,7 @@ impl tidb_executor::mview::MvSession for Session {
     }
 
     fn current_for_update_ts(&self) -> tidb_exprctx::CurrentTso {
-        Session::current_for_update_ts(self)
+        Session::current_for_update_ts(self).clone()
     }
 
     fn current_identity(&self) -> Option<(&str, &str)> {

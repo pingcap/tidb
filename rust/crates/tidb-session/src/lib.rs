@@ -1666,11 +1666,11 @@ impl Session {
 
     /// The live transaction timestamp authority used by storage integration.
     #[must_use]
-    pub fn current_tso(&self) -> tidb_exprctx::CurrentTso {
+    pub fn current_tso(&self) -> &tidb_exprctx::CurrentTso {
         // Go `SessionVars.TxnCtx.StartTS`, shared with statement contexts so
         // a lazily opened cluster snapshot becomes visible inside the
         // statement that opened it.
-        self.vars.current_tso.clone()
+        &self.vars.current_tso
     }
 
     /// Go `SessionVars`' planning-phase clocks, shared with the transaction
@@ -1682,8 +1682,8 @@ impl Session {
 
     /// Where the cluster tier publishes the open pessimistic transaction's
     /// for-update timestamp (Go `TransactionContext.SetForUpdateTS`).
-    pub fn current_for_update_ts(&self) -> tidb_exprctx::CurrentTso {
-        self.current_for_update_ts.clone()
+    pub fn current_for_update_ts(&self) -> &tidb_exprctx::CurrentTso {
+        &self.current_for_update_ts
     }
 
     /// Records the running autocommit statement's transaction start

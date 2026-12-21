@@ -1318,7 +1318,7 @@ impl Session {
         InTransAfterBuild {
             has_txn,
             begin,
-            current_tso: self.current_tso(),
+            current_tso: self.current_tso().clone(),
         }
     }
 }
