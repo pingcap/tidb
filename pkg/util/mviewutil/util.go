@@ -56,6 +56,11 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 	if sel.SelectIntoOpt != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SELECT INTO")
 	}
+	// DEFAULT(col) can change without generating log rows. FAST refresh also
+	// evaluates the predicate against the log, which has its own column defaults.
+	if _, ok := sel.Accept(defaultExprChecker{}); !ok {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions")
+	}
 	if sel.From == nil || sel.From.TableRefs == nil || sel.From.TableRefs.Right != nil {
 		return nil
 	}
@@ -74,6 +79,15 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support TABLESAMPLE")
 	}
 	return nil
+}
+
+type defaultExprChecker struct{}
+
+func (defaultExprChecker) Enter(n ast.Node) (ast.Node, bool) { return n, false }
+
+func (defaultExprChecker) Leave(n ast.Node) (ast.Node, bool) {
+	_, isDefault := n.(*ast.DefaultExpr)
+	return n, !isDefault
 }
 
 // FindVisibleIndexWithPrefixCoveringColumns returns the first public visible key layout
