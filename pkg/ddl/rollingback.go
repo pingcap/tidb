@@ -634,7 +634,7 @@ func rollingbackTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64, er
 func deleteAffinityGroupsOfCancelledJob(jobCtx *jobContext, job *model.Job) {
 	var err error
 	switch job.Type {
-	case model.ActionCreateTable, model.ActionCreateMaterializedViewShadow:
+	case model.ActionCreateTable:
 		var args *model.CreateTableArgs
 		if args, err = model.GetCreateTableArgs(job); err == nil {
 			err = deleteAffinityGroupsOfTablesNotCreated(jobCtx, job, []*model.TableInfo{args.TableInfo})
