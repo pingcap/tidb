@@ -18,6 +18,22 @@
 // allocation-heavy, so the binary runs on jemalloc like production TiKV.
 use tidb_jemalloc as _;
 
+/// The server's jemalloc options (jemalloc reads `malloc_conf`; the
+/// `_RJEM_MALLOC_CONF` environment variable still overrides them): heap and
+/// allocator metadata on transparent huge pages, which a `madvise`-mode
+/// kernel gives only to ranges that ask. Every statement touches state
+/// spread over the heaps of hundreds of sessions; on the testbed pod (THP
+/// `madvise`, 14 CPUs, sysbench at 256 threads) the same binary did read-only
+/// 4,469 -> 4,579 TPS and write-only 9,375 -> 9,990 TPS. Per-CPU arenas on
+/// top gave read-only 4,686 but write-only only 9,629, so they stay off.
+/// A C `const char *`, as jemalloc declares it.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: Option<&std::ffi::c_char> =
+    // SAFETY: a pointer to the first byte of a static NUL-terminated string.
+    Some(unsafe { &*c"thp:always,metadata_thp:always".as_ptr() });
+
 use std::process::ExitCode;
 
 use tidb_server::{run_configured_node, NodeConfigError};
