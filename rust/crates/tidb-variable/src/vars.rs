@@ -598,6 +598,17 @@ pub struct SessionVars {
     /// `tidb_query_cop_store_limit` SetSession hook. Zero disables the
     /// per-store query limiter.
     query_cop_store_limit: i64,
+    /// Go `SessionVars.TxnMode`, kept by `tidb_txn_mode`'s `SetSession` (Go
+    /// stores the upper-cased text; every reader compares it with
+    /// `ast.Pessimistic`, so the empty value is optimistic).
+    txn_mode: tidb_vardef::txn_mode::SessionTxnMode,
+    /// Go `SessionVars.RetryLimit`, kept by `tidb_retry_limit`'s `SetSession`.
+    retry_limit: i64,
+    /// Go `SessionVars.BatchInsert`, kept by `tidb_batch_insert`'s `SetSession`.
+    batch_insert: bool,
+    /// Go `SessionVars.lowResolutionTSO`, kept by `tidb_low_resolution_tso`'s
+    /// `SetSession`.
+    low_resolution_tso: bool,
     /// Bumped by every mutation of `systems`, so a caller can cache what it
     /// PARSES out of the raw text -- chiefly the optimizer's cost environment
     /// -- and re-derive only when a `SET`
@@ -1264,6 +1275,11 @@ impl Default for SessionVars {
             replica_read: tidb_kv::ReplicaReadType::Leader,
             analyze_store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             query_cop_store_limit: tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT,
+            // The registry values a session reads before it holds its own.
+            txn_mode: tidb_vardef::txn_mode::SessionTxnMode::Pessimistic,
+            retry_limit: tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT,
+            batch_insert: tidb_vardef::defaults::DEF_BATCH_INSERT,
+            low_resolution_tso: false,
             generation: 0,
             optimizer_fix_control: OptimizerFixControl::default(),
             session_resolved: ResolvedGlobals::default(),
@@ -1918,14 +1934,7 @@ impl SessionVars {
     /// `tidb_low_resolution_tso`.
     #[must_use]
     pub fn use_low_resolution_tso(&self) -> bool {
-        !self.restricted_sql
-            && self.connection_id.is_some_and(|id| id > 0)
-            && {
-                static IDX: crate::sysvar::StaticSysVarIndex =
-                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO);
-                self.system_value_at(IDX.get())
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
-            }
+        !self.restricted_sql && self.low_resolution_tso && self.connection_id.is_some_and(|id| id > 0)
     }
 
     #[must_use]
@@ -1933,15 +1942,22 @@ impl SessionVars {
         self.bulk_dml_enabled
     }
 
-    /// Go `SessionVars.BatchInsert`, set by `tidb_batch_insert`. Read from
-    /// the table rather than cached: only a failed autocommit commit asks.
+    /// Go `SessionVars.BatchInsert`, set by `tidb_batch_insert`.
     #[must_use]
-    pub fn batch_insert(&self) -> bool {
-        static IDX: crate::sysvar::StaticSysVarIndex =
-            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT);
-        self.system_value_at(IDX.get())
-            .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
-            .unwrap_or(tidb_vardef::defaults::DEF_BATCH_INSERT)
+    pub const fn batch_insert(&self) -> bool {
+        self.batch_insert
+    }
+
+    /// Go `SessionVars.TxnMode`, set by `tidb_txn_mode`.
+    #[must_use]
+    pub const fn txn_mode(&self) -> tidb_vardef::txn_mode::SessionTxnMode {
+        self.txn_mode
+    }
+
+    /// Go `SessionVars.RetryLimit`, set by `tidb_retry_limit`.
+    #[must_use]
+    pub const fn retry_limit(&self) -> i64 {
+        self.retry_limit
     }
 
     /// Go `SessionVars.EnableLazyCursorFetch`, set by
@@ -3254,6 +3270,34 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_txn_mode`'s `SetSession`: `s.TxnMode = strings.ToUpper(val)`.
+    pub(crate) fn set_session_tidb_txn_mode(&mut self, value: &str) -> Result<(), VarError> {
+        self.txn_mode = if value.eq_ignore_ascii_case(tidb_vardef::txn_mode::PESSIMISTIC_TXN_MODE) {
+            tidb_vardef::txn_mode::SessionTxnMode::Pessimistic
+        } else {
+            tidb_vardef::txn_mode::SessionTxnMode::Optimistic
+        };
+        Ok(())
+    }
+
+    /// Go `tidb_retry_limit`'s `SetSession`: `TidbOptInt64(val, DefTiDBRetryLimit)`.
+    pub(crate) fn set_session_tidb_retry_limit(&mut self, value: &str) -> Result<(), VarError> {
+        self.retry_limit = value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT);
+        Ok(())
+    }
+
+    /// Go `tidb_batch_insert`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_tidb_batch_insert(&mut self, value: &str) -> Result<(), VarError> {
+        self.batch_insert = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_low_resolution_tso`'s `SetSession`: `TiDBOptOn(val)`.
+    pub(crate) fn set_session_tidb_low_resolution_tso(&mut self, value: &str) -> Result<(), VarError> {
+        self.low_resolution_tso = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
     /// Go `tidb_query_cop_store_limit`'s `SetSession`.
     pub(crate) fn set_session_tidb_query_cop_store_limit(&mut self, value: &str) -> Result<(), VarError> {
         self.query_cop_store_limit = value.parse::<i64>().expect("query cop store limit validation stores an integer");
@@ -3398,6 +3442,53 @@ mod global_initial_value_tests {
             assert_eq!(initial("tidb_enable_1pc"), expected, "{store}");
         }
         restore();
+    }
+}
+
+#[cfg(test)]
+mod typed_session_field_tests {
+    use super::SessionVars;
+    use tidb_vardef::txn_mode::SessionTxnMode;
+
+    /// Go keeps `TxnMode`, `RetryLimit`, `BatchInsert` and `lowResolutionTSO`
+    /// as typed fields their `SetSession` hooks write: a `SET` changes them,
+    /// and a statement-scoped value restored afterwards brings them back.
+    #[test]
+    fn typed_fields_follow_set_and_restore() {
+        let mut vars = SessionVars::new();
+        vars.connection_id = Some(1);
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        assert_eq!(vars.retry_limit(), 10);
+        assert!(!vars.batch_insert());
+        assert!(!vars.use_low_resolution_tso());
+
+        let saved = [
+            vars.snapshot_system("tidb_txn_mode"),
+            vars.snapshot_system("tidb_retry_limit"),
+            vars.snapshot_system("tidb_batch_insert"),
+            vars.snapshot_system("tidb_low_resolution_tso"),
+        ];
+        vars.set_system("tidb_txn_mode", "OPTIMISTIC".to_owned()).unwrap();
+        vars.set_system("tidb_retry_limit", "3".to_owned()).unwrap();
+        vars.set_system("tidb_batch_insert", "1".to_owned()).unwrap();
+        vars.set_system("tidb_low_resolution_tso", "ON".to_owned()).unwrap();
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
+        assert_eq!(vars.retry_limit(), 3);
+        assert!(vars.batch_insert());
+        assert!(vars.use_low_resolution_tso());
+        // `AllowEmptyAll`: the empty mode is optimistic.
+        vars.set_system("tidb_txn_mode", "pessimistic".to_owned()).unwrap();
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        vars.set_system("tidb_txn_mode", String::new()).unwrap();
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
+
+        for snapshot in saved {
+            vars.restore_system(snapshot);
+        }
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        assert_eq!(vars.retry_limit(), 10);
+        assert!(!vars.batch_insert());
+        assert!(!vars.use_low_resolution_tso());
     }
 }
 

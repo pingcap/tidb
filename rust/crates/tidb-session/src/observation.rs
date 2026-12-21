@@ -1116,10 +1116,8 @@ impl Session {
     /// when empty.
     #[must_use]
     pub fn get_readable_txn_mode(&self) -> String {
-        match self.vars.get_system("tidb_txn_mode") {
-            Ok(mode) if !mode.is_empty() => mode,
-            _ => "OPTIMISTIC".to_owned(),
-        }
+        // Go `TxnMode` holds the upper-cased value, `ast.Optimistic` when empty.
+        self.vars.txn_mode().as_str().to_ascii_uppercase()
     }
 
     /// The `timestamp` of the dispatch-failure log: `TxnCtx.StartTS`.
@@ -1217,11 +1215,7 @@ impl Session {
             ));
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
-        let txn_mode = self
-            .vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
-            .unwrap_or_default()
-            .to_ascii_uppercase();
+        let txn_mode = self.get_readable_txn_mode();
         let fields = [
             tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
             tidb_log::Field::new(

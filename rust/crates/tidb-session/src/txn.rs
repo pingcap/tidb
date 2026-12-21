@@ -32,7 +32,7 @@ use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use crate::{txn_mode_for_begin, PESSIMISTIC_TXN_MODE};
+use crate::txn_mode_for_begin;
 use crate::{Session, SessionTxnMode};
 
 /// A persisted schema image and the storage authority's retained timestamp guard.
@@ -450,7 +450,7 @@ impl Session {
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.system_value("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: self.vars.txn_mode().as_str(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
@@ -954,11 +954,7 @@ impl Session {
 
     /// Go `newProviderWithRequest`: `BEGIN <mode>` wins over `@@tidb_txn_mode`.
     fn resolve_begin_txn_mode(&self, mode: tidb_ast::TransactionMode) -> SessionTxnMode {
-        let variable = self
-            .vars
-            .get_system("tidb_txn_mode")
-            .unwrap_or_else(|_| PESSIMISTIC_TXN_MODE.to_owned());
-        txn_mode_for_begin(mode, &variable)
+        txn_mode_for_begin(mode, self.vars.txn_mode().as_str())
     }
 
     /// Applies `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK` or a

@@ -47,7 +47,7 @@ use tidb_driver_error::DriverError;
 use tidb_mathutil::MysqlRng;
 pub use load_stats_arm::ClientLocalFileReader;
 use txn_mode::txn_mode_for_begin;
-use tidb_vardef::txn_mode::{SessionTxnMode, PESSIMISTIC_TXN_MODE};
+use tidb_vardef::txn_mode::SessionTxnMode;
 
 /// Go's `privileges` and `expression` package `init`s: they set the
 /// extension package's hooks (`extension.RegisterDynamicPrivilege`,

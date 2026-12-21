@@ -132,10 +132,7 @@ impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
         self.session
             .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+            .retry_limit()
     }
     fn snapshot_ts(&self) -> u64 {
         self.session.vars().snapshot_ts()
@@ -717,13 +714,7 @@ impl TxnManager {
     fn is_pessimistic(session: &Session) -> bool {
         match session.txn_mode() {
             Some(mode) => mode.is_pessimistic(),
-            None => tidb_vardef::txn_mode::txn_mode_variable(
-                &session
-                    .vars()
-                    .get_system("tidb_txn_mode")
-                    .unwrap_or_else(|_| "pessimistic".to_owned()),
-            )
-            .is_pessimistic(),
+            None => session.vars().txn_mode().is_pessimistic(),
         }
     }
 
