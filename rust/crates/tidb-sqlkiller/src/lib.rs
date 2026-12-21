@@ -355,7 +355,10 @@ impl SqlKiller {
         #[cfg(feature = "failpoints")]
         self.inject_random_panic();
 
-        if let Some(fn_alive) = self.alive_probe() {
+        // The probe is fetched (a lock and a count) only when a check is
+        // due, once a second, not at every call: the flag says whether one
+        // is installed.
+        if self.has_alive_probe.load(SeqCst) {
             let check_dur = if intest::in_test() {
                 Duration::from_millis(1)
             } else {
@@ -372,7 +375,7 @@ impl SqlKiller {
             } else {
                 false
             };
-            if should_check && !fn_alive() {
+            if should_check && self.alive_probe().is_some_and(|fn_alive| !fn_alive()) {
                 self.send_kill_signal(KillSignal::QueryInterrupted);
             }
         }
