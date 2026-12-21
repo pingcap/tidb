@@ -578,3 +578,15 @@ explain format='plan_tree' select /*+ use_index_merge(t) */ * from t where
 a = 5 and
 (1 member of (j1) or b = 3 or b = 4 and json_overlaps(j2, '[3,4,5]') or d = 10)
 order by e desc limit 10;
+
+# TestIssue75007
+# An ordered union IndexMerge must keep the handle column in its table scan when a filter stays above the reader.
+drop table if exists t75007, t75007c;
+create table t75007 (a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007 values (1,5,3,'1'),(7,2,1,'2'),(1,2,2,'0'),(4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+select /*+ use_index_merge(t75007, ia, ib) */ * from t75007 where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+create table t75007c (id varchar(10) primary key clustered, a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c));
+insert into t75007c values ('p',1,5,3,'1'),('q',7,2,1,'2'),('r',1,2,2,'0'),('s',4,4,4,'3');
+explain format='plan_tree' select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
+select /*+ use_index_merge(t75007c, ia, ib) */ a, b, c, e from t75007c where (a = 1 or b = 2) and lower(left(e, 9)) order by c;
