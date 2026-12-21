@@ -2682,14 +2682,8 @@ impl PartialHandleSource for PartialIndexWorker {
 
     fn close(&mut self) -> Result<(), ExecError> {
         let mut first_error = Ok(());
-        let scan_id = self.plans.first().map_or(0, |plan| plan.id() as isize);
-        let (mut requests, mut rows) = (0, 0);
+        let scan_id = self.plans.first().map_or(0, |plan| plan.id());
         for (_, mut result) in self.results.drain(..) {
-            for select in result.select_results() {
-                let (more_requests, more_rows) = select.runtime_stats().get_cop_count_and_rows(scan_id);
-                requests += more_requests;
-                rows += more_rows;
-            }
             let closed = result.close();
             if first_error.is_ok() {
                 first_error = closed;
@@ -2699,8 +2693,12 @@ impl PartialHandleSource for PartialIndexWorker {
         self.chunk = None;
         if !self.reported {
             self.reported = true;
-            tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(self.ctx.index_usage_collector())
-                .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), self.index_id, requests, rows);
+            // Go `ReportCopIndexUsageForTable(e.table, p.Index.ID, p.ID())`.
+            tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(
+                self.ctx.index_usage_collector(),
+                self.ctx.executor_runtime_stats_source(),
+            )
+            .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), self.index_id, scan_id as i64);
         }
         first_error
     }
@@ -2741,19 +2739,12 @@ pub(crate) struct PartialTableWorker {
     /// (`ReportCopIndexUsageForHandle`), with the readers' cop counts.
     pub table: TableCommon,
     pub stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
-    pub cop_count_and_rows: (u64, u64),
     pub reported: bool,
 }
 
 impl PartialTableWorker {
-    /// Go `exec.Close(worker.tableReader)`, its cop counts kept for the
-    /// index usage report.
+    /// Go `exec.Close(worker.tableReader)`.
     fn close_reader(&mut self) -> Result<(), ExecError> {
-        use tidb_executor_internal_exec::table_access::TableAccess;
-        if let Some((requests, rows)) = self.reader.cop_count_and_rows() {
-            self.cop_count_and_rows.0 += requests;
-            self.cop_count_and_rows.1 += rows;
-        }
         self.reader.close()
     }
 
@@ -2823,7 +2814,6 @@ impl PartialHandleSource for PartialTableWorker {
         self.cur = 0;
         self.opened = false;
         self.reported = false;
-        self.cop_count_and_rows = (0, 0);
         self.memory = Some(MergeReaderMemory::new(&self.ctx.statement_memory(), self.memory_label));
         // Go `w.tableReader.NewChunkWithCapacity(w.getRetTpsForTableScan(),
         // w.maxChunkSize, w.maxBatchSize)`.
@@ -2884,10 +2874,16 @@ impl PartialHandleSource for PartialTableWorker {
         // Go `IndexMergeReaderExecutor.Close`'s
         // `ReportCopIndexUsageForHandle(e.table, p.ID())`.
         if !std::mem::replace(&mut self.reported, true) {
-            if let Some(index_id) = tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&self.table) {
-                let (requests, rows) = std::mem::take(&mut self.cop_count_and_rows);
-                tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(self.ctx.index_usage_collector())
-                    .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), index_id, requests, rows);
+            use tidb_executor_internal_exec::table_access::TableAccess;
+            if let (Some(index_id), Some(plan_id)) = (
+                tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&self.table),
+                self.reader.index_usage_plan_id(),
+            ) {
+                tidb_executor_internal_exec::index_usage_reporter::IndexUsageReporter::new(
+                    self.ctx.index_usage_collector(),
+                    self.ctx.executor_runtime_stats_source(),
+                )
+                .report_cop_index_usage_for_table(&self.table, self.stats.as_ref(), index_id, plan_id);
             }
         }
         closed

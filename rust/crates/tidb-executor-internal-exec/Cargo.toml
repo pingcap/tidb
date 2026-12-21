@@ -22,6 +22,7 @@ tidb-table = { path = "../tidb-table" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
+tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }

@@ -86,8 +86,10 @@ use tidb_sessionctx::StmtContext;
 /// particular the staged-row rule that applies to all of them -- are the
 /// module doc above.
 pub trait TableAccess {
-    /// Go `RuntimeStatsColl.GetCopCountAndRows` for a live remote reader.
-    fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
+    /// Go `e.plans[0].ID()` of a coprocessor reader: the scan plan whose cop
+    /// tasks and rows its index usage report reads from the statement's
+    /// `RuntimeStatsColl`.
+    fn index_usage_plan_id(&self) -> Option<i64> {
         None
     }
 

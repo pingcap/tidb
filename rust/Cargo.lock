@@ -8757,6 +8757,7 @@ dependencies = [
  "tidb-disk",
  "tidb-driver-error",
  "tidb-encrypt",
+ "tidb-execdetails",
  "tidb-expr",
  "tidb-exprctx",
  "tidb-failpoint",

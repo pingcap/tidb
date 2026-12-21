@@ -1002,7 +1002,6 @@ impl SelectResponseIter {
         callee_address: &str,
         request_rpc_stats_present: bool,
         backoff_sleep_ns: impl IntoIterator<Item = (String, u64)>,
-        execution_summaries: &[ExecutorExecutionSummary],
     ) {
         self.runtime_stats.update(
             metadata,
@@ -1010,7 +1009,6 @@ impl SelectResponseIter {
             callee_address,
             request_rpc_stats_present,
             backoff_sleep_ns,
-            execution_summaries,
         );
     }
 
@@ -1183,7 +1181,6 @@ impl SelectResponseIter {
                     .backoff_sleep_ns
                     .iter()
                     .map(|(kind, nanos)| (kind.clone(), *nanos)),
-                &response.execution_summaries,
             );
         }
 

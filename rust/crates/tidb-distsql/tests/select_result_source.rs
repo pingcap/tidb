@@ -182,7 +182,6 @@ fn update_cop_runtime_stats_preserves_source_gates_and_merge_order() {
         "a",
         false,
         [("RegionMiss".to_owned(), 100)],
-        &[],
     );
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 0);
 
@@ -192,10 +191,8 @@ fn update_cop_runtime_stats_preserves_source_gates_and_merge_order() {
         "callee",
         false,
         [("RegionMiss".to_owned(), 200)],
-        &[complete_summary(1)],
     );
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 200);
-    assert!(iter.runtime_stats().plan_summary(1234).is_none());
 
     metadata.cop_plan_ids = vec![1234];
     iter.update_runtime_stats(
@@ -204,13 +201,8 @@ fn update_cop_runtime_stats_preserves_source_gates_and_merge_order() {
         "callee",
         false,
         [("RegionMiss".to_owned(), 300)],
-        &[complete_summary(1)],
     );
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 500);
-    assert_eq!(
-        iter.runtime_stats().plan_summary(1234),
-        Some(&complete_summary(1))
-    );
 }
 
 #[test]
@@ -928,8 +920,6 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
         .with_runtime_stats(metadata, true);
 
     assert_eq!(iter.next_row().unwrap(), None);
-    let summaries = iter.runtime_stats().plan_summaries(1234);
-    assert_eq!(summaries, [first_summary, second_summary]);
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("RegionMiss"), 10);
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("Ignored"), 0);
 }

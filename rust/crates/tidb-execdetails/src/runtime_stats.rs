@@ -2880,6 +2880,12 @@ pub trait ExecutorRuntimeStatsSource: Send + Sync {
     /// Registers one executor for `plan_id` and returns its shared counters.
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>>;
 
+    /// Go `RuntimeStatsColl.GetCopCountAndRows`: the cop tasks and rows
+    /// recorded for `plan_id` so far.
+    fn get_cop_count_and_rows(&self, _plan_id: i64) -> (i32, i64) {
+        (0, 0)
+    }
+
     /// Go `getRuntimeInfo`'s `GetCopStats(explainID)` arm: the rows and
     /// `String()` of the coprocessor stats recorded for `plan_id`, `None`
     /// when no cop task reported for it.
@@ -2961,6 +2967,10 @@ impl ExecutorRuntimeStats for BasicRuntimeStats {
 }
 
 impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
+    fn get_cop_count_and_rows(&self, plan_id: i64) -> (i32, i64) {
+        RuntimeStatsColl::get_cop_count_and_rows(self, plan_id)
+    }
+
     fn record_one_cop_task(
         &self,
         plan_id: i64,
