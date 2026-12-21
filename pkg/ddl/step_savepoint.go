@@ -326,11 +326,16 @@ func (w *worker) applyStepOutcome(
 	jobW *model.JobW,
 	sp *stepSavepoint,
 	outcome stepOutcome,
-) (int64, error) {
+) (retVer int64, retErr error) {
 	job := jobW.Job
 	if err := w.checkBeforeCommit(); err != nil {
 		return 0, err
 	}
+	defer func() {
+		if retErr != nil && outcome.panicked && !dbterror.ErrNotOwner.Equal(retErr) {
+			w.waitBeforeRetry(jobCtx, job.ID, retErr, true)
+		}
+	}()
 
 	if outcome.discardWrites {
 		if err := sp.discardWrites(w, jobCtx, jobW); err != nil {

@@ -1355,68 +1355,84 @@ func TestRollbackPanicRecovery(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("USE test")
 
-	t.Run("transient panic during ADD INDEX rollback completes cleanup and allows same-name ADD INDEX", func(t *testing.T) {
+	type rollbackPanicHarness struct {
+		mu            sync.Mutex
+		currentJob    *model.Job
+		jobID         int64
+		cancelled     bool
+		panicTimes    []time.Time
+		retriedAfterP bool
+	}
+
+	setupRollbackPanic := func(
+		t *testing.T,
+		action model.ActionType,
+		retryWait time.Duration,
+		errLimit int64,
+		maxPanics int, // <= 0 means panic on every rollback step
+		panicMsg string,
+	) *rollbackPanicHarness {
+		t.Helper()
 		origWait := ddl.GetWaitTimeWhenErrorOccurred()
-		ddl.SetWaitTimeWhenErrorOccurred(10 * time.Millisecond)
+		ddl.SetWaitTimeWhenErrorOccurred(retryWait)
 		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(origWait) })
-		withDDLErrorCountLimit(t, tk, 5)
+		withDDLErrorCountLimit(t, tk, errLimit)
+
+		h := &rollbackPanicHarness{}
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != action {
+				return
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.currentJob = job
+			h.jobID = job.ID
+			if len(h.panicTimes) > 0 && job.IsRollingback() {
+				h.retriedAfterP = true
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+			if job.Type != action {
+				return
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if !h.cancelled && job.State == model.JobStateRunning && job.SchemaState == model.StateWriteOnly {
+				h.cancelled = true
+				job.State = model.JobStateCancelling
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
+			h.mu.Lock()
+			j := h.currentJob
+			shouldPanic := j != nil && j.Type == action && j.IsRollingback() &&
+				(maxPanics <= 0 || len(h.panicTimes) < maxPanics)
+			if shouldPanic {
+				h.panicTimes = append(h.panicTimes, time.Now())
+			}
+			h.mu.Unlock()
+			if shouldPanic {
+				panic(panicMsg)
+			}
+		})
+		return h
+	}
+
+	t.Run("transient panic during ADD INDEX rollback completes cleanup and allows same-name ADD INDEX", func(t *testing.T) {
+		h := setupRollbackPanic(t, model.ActionAddIndex, 10*time.Millisecond, 5, 1, "one transient panic during ADD INDEX rollback")
 
 		tk.MustExec("DROP TABLE IF EXISTS rollback_probe")
 		tk.MustExec("CREATE TABLE rollback_probe(a INT, b INT)")
 		tk.MustExec("INSERT INTO rollback_probe VALUES (1, 10), (2, 20)")
 
-		var (
-			mu            sync.Mutex
-			currentJob    *model.Job
-			jobID         int64
-			cancelled     bool
-			panicked      bool
-			retriedAfterP bool
-		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			currentJob = job
-			jobID = job.ID
-			if panicked && job.IsRollingback() {
-				retriedAfterP = true
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !cancelled && job.State == model.JobStateRunning && job.SchemaState == model.StateWriteOnly {
-				cancelled = true
-				job.State = model.JobStateCancelling
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
-			mu.Lock()
-			j := currentJob
-			shouldPanic := !panicked && j != nil && j.Type == model.ActionAddIndex && j.IsRollingback()
-			if shouldPanic {
-				panicked = true
-			}
-			mu.Unlock()
-			if shouldPanic {
-				panic("one transient panic during ADD INDEX rollback")
-			}
-		})
-
 		err := tk.ExecToErr("ALTER TABLE rollback_probe ADD INDEX idx(a)")
 		require.Error(t, err)
 
-		mu.Lock()
-		gotJobID := jobID
-		gotPanicked := panicked
-		gotRetried := retriedAfterP
-		mu.Unlock()
+		h.mu.Lock()
+		gotJobID := h.jobID
+		gotPanicked := len(h.panicTimes) == 1
+		gotRetried := h.retriedAfterP
+		h.mu.Unlock()
 		require.True(t, gotPanicked)
 		require.True(t, gotRetried)
 
@@ -1448,62 +1464,19 @@ func TestRollbackPanicRecovery(t *testing.T) {
 	})
 
 	t.Run("transient panic during ADD PRIMARY KEY rollback clears residual PRIMARY and PreventNullInsertFlag", func(t *testing.T) {
-		origWait := ddl.GetWaitTimeWhenErrorOccurred()
-		ddl.SetWaitTimeWhenErrorOccurred(10 * time.Millisecond)
-		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(origWait) })
-		withDDLErrorCountLimit(t, tk, 5)
+		h := setupRollbackPanic(t, model.ActionAddPrimaryKey, 10*time.Millisecond, 5, 1, "one transient panic during ADD PRIMARY KEY rollback")
 
 		tk.MustExec("DROP TABLE IF EXISTS pk_rollback_probe")
 		tk.MustExec("CREATE TABLE pk_rollback_probe(id INT, k VARCHAR(36) DEFAULT NULL)")
 		tk.MustExec("INSERT INTO pk_rollback_probe VALUES (1, 'k1'), (2, 'k2')")
 
-		var (
-			mu         sync.Mutex
-			currentJob *model.Job
-			jobID      int64
-			cancelled  bool
-			panicked   bool
-		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddPrimaryKey {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			currentJob = job
-			jobID = job.ID
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddPrimaryKey {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !cancelled && job.State == model.JobStateRunning && job.SchemaState == model.StateWriteOnly {
-				cancelled = true
-				job.State = model.JobStateCancelling
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
-			mu.Lock()
-			j := currentJob
-			shouldPanic := !panicked && j != nil && j.Type == model.ActionAddPrimaryKey && j.IsRollingback()
-			if shouldPanic {
-				panicked = true
-			}
-			mu.Unlock()
-			if shouldPanic {
-				panic("one transient panic during ADD PRIMARY KEY rollback")
-			}
-		})
-
 		err := tk.ExecToErr("ALTER TABLE pk_rollback_probe ADD PRIMARY KEY (k) NONCLUSTERED")
 		require.Error(t, err)
 
-		mu.Lock()
-		gotJobID := jobID
-		gotPanicked := panicked
-		mu.Unlock()
+		h.mu.Lock()
+		gotJobID := h.jobID
+		gotPanicked := len(h.panicTimes) == 1
+		h.mu.Unlock()
 		require.True(t, gotPanicked)
 
 		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), gotJobID)
@@ -1524,64 +1497,21 @@ func TestRollbackPanicRecovery(t *testing.T) {
 	})
 
 	t.Run("repeated rollback panics sleep between retries and terminate at error limit", func(t *testing.T) {
-		origWait := ddl.GetWaitTimeWhenErrorOccurred()
 		const retryWait = 60 * time.Millisecond
-		ddl.SetWaitTimeWhenErrorOccurred(retryWait)
-		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(origWait) })
-		withDDLErrorCountLimit(t, tk, 3)
+		h := setupRollbackPanic(t, model.ActionAddIndex, retryWait, 3, 0, "persistent panic during ADD INDEX rollback")
 
 		tk.MustExec("DROP TABLE IF EXISTS rollback_limit_probe")
 		tk.MustExec("CREATE TABLE rollback_limit_probe(a INT)")
 		tk.MustExec("INSERT INTO rollback_limit_probe VALUES (1), (2)")
 
-		var (
-			mu         sync.Mutex
-			currentJob *model.Job
-			jobID      int64
-			cancelled  bool
-			panicTimes []time.Time
-		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			currentJob = job
-			jobID = job.ID
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !cancelled && job.State == model.JobStateRunning && job.SchemaState == model.StateWriteOnly {
-				cancelled = true
-				job.State = model.JobStateCancelling
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
-			mu.Lock()
-			j := currentJob
-			shouldPanic := j != nil && j.Type == model.ActionAddIndex && j.IsRollingback()
-			if shouldPanic {
-				panicTimes = append(panicTimes, time.Now())
-			}
-			mu.Unlock()
-			if shouldPanic {
-				panic("persistent panic during ADD INDEX rollback")
-			}
-		})
-
 		err := tk.ExecToErr("ALTER TABLE rollback_limit_probe ADD INDEX idx(a)")
 		require.Error(t, err)
 		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 3, cancelled")
 
-		mu.Lock()
-		gotJobID := jobID
-		gotPanicTimes := append([]time.Time(nil), panicTimes...)
-		mu.Unlock()
+		h.mu.Lock()
+		gotJobID := h.jobID
+		gotPanicTimes := append([]time.Time(nil), h.panicTimes...)
+		h.mu.Unlock()
 		// Initial cancel-to-rollback sets ErrorCount=1; 2 retries (ErrorCount=2,3)
 		// each sleep retryWait before the next attempt, and the 3rd panic
 		// (ErrorCount=4 > 3) terminates.
@@ -1597,73 +1527,31 @@ func TestRollbackPanicRecovery(t *testing.T) {
 	})
 
 	t.Run("rollback panic followed by updateDDLJob error still paces retries", func(t *testing.T) {
-		origWait := ddl.GetWaitTimeWhenErrorOccurred()
 		const retryWait = 60 * time.Millisecond
-		ddl.SetWaitTimeWhenErrorOccurred(retryWait)
-		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(origWait) })
-		withDDLErrorCountLimit(t, tk, 5)
+		h := setupRollbackPanic(t, model.ActionAddIndex, retryWait, 5, 3, "rollback panic with failed job update")
 
-		tk.MustExec("DROP TABLE IF EXISTS rollback_update_err_probe")
-		tk.MustExec("CREATE TABLE rollback_update_err_probe(a INT)")
-		tk.MustExec("INSERT INTO rollback_update_err_probe VALUES (1), (2)")
-
-		var (
-			mu          sync.Mutex
-			currentJob  *model.Job
-			jobID       int64
-			cancelled   bool
-			panicTimes  []time.Time
-			updateFails int
-		)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			currentJob = job
-			jobID = job.ID
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
-			if job.Type != model.ActionAddIndex {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !cancelled && job.State == model.JobStateRunning && job.SchemaState == model.StateWriteOnly {
-				cancelled = true
-				job.State = model.JobStateCancelling
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", func() {
-			mu.Lock()
-			j := currentJob
-			shouldPanic := j != nil && j.Type == model.ActionAddIndex && j.IsRollingback() && len(panicTimes) < 3
-			if shouldPanic {
-				panicTimes = append(panicTimes, time.Now())
-			}
-			mu.Unlock()
-			if shouldPanic {
-				panic("rollback panic with failed job update")
-			}
-		})
+		var updateFails int
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable", func(job *model.Job, errP *error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if job.ID == jobID && job.IsRollingback() && len(panicTimes) > 0 && updateFails < 2 && *errP == nil {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if job.ID == h.jobID && job.IsRollingback() && len(h.panicTimes) > 0 && updateFails < 2 && *errP == nil {
 				updateFails++
 				*errP = fmt.Errorf("injected updateDDLJob failure #%d", updateFails)
 			}
 		})
 
+		tk.MustExec("DROP TABLE IF EXISTS rollback_update_err_probe")
+		tk.MustExec("CREATE TABLE rollback_update_err_probe(a INT)")
+		tk.MustExec("INSERT INTO rollback_update_err_probe VALUES (1), (2)")
+
 		err := tk.ExecToErr("ALTER TABLE rollback_update_err_probe ADD INDEX idx(a)")
 		require.Error(t, err)
 
-		mu.Lock()
-		gotJobID := jobID
-		gotPanicTimes := append([]time.Time(nil), panicTimes...)
+		h.mu.Lock()
+		gotJobID := h.jobID
+		gotPanicTimes := append([]time.Time(nil), h.panicTimes...)
 		gotUpdateFails := updateFails
-		mu.Unlock()
+		h.mu.Unlock()
 		require.Equal(t, 2, gotUpdateFails)
 		require.Len(t, gotPanicTimes, 3)
 		// Each of the two failed updateDDLJob attempts after a rollback panic must still sleep retryWait.

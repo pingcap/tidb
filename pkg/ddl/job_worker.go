@@ -741,6 +741,20 @@ func (w *worker) transitOneJobStep(
 	return w.applyStepOutcome(jobCtx, jobW, sp, outcome)
 }
 
+func (w *worker) waitBeforeRetry(jobCtx *jobContext, jobID int64, waitErr error, panicked bool) {
+	// Do not hold the global schema version lock during the retry sleep.
+	jobCtx.unlockSchemaVersion(jobCtx, jobID)
+	waitTime := GetWaitTimeWhenErrorOccurred()
+	jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
+		zap.Duration("waitTime", waitTime), zap.Error(waitErr), zap.Bool("panicked", panicked))
+	// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
+	// which may act like a deadlock.
+	select {
+	case <-time.After(waitTime):
+	case <-w.workCtx.Done():
+	}
+}
+
 func (w *worker) commitActiveJobStep(
 	jobCtx *jobContext,
 	jobW *model.JobW,
@@ -750,31 +764,13 @@ func (w *worker) commitActiveJobStep(
 	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
-	waitBeforeRetry := func(waitErr error) {
-		// Do not hold the global schema version lock during the retry sleep.
-		jobCtx.unlockSchemaVersion(jobCtx, job.ID)
-		jobCtx.logger.Info("run DDL job failed, sleeps a while then retries it.",
-			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(waitErr), zap.Bool("panicked", panicked))
-		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
-		// which may act like a deadlock.
-		select {
-		case <-time.After(GetWaitTimeWhenErrorOccurred()):
-		case <-w.workCtx.Done():
-		}
-	}
 	err := w.registerMDLInfo(job, schemaVer)
 	if err != nil {
 		w.sess.Rollback()
-		if panicked {
-			waitBeforeRetry(err)
-		}
 		return 0, err
 	}
 	if err = w.accountJobRU(job); err != nil {
 		w.sess.Rollback()
-		if panicked {
-			waitBeforeRetry(err)
-		}
 		return 0, err
 	}
 	var rawArgsBeforeUpdate []byte
@@ -786,18 +782,12 @@ func (w *worker) commitActiveJobStep(
 	handledErr, err := w.handleUpdateJobError(jobCtx, jobW, rawArgsBeforeUpdate, err, updateRawArgs)
 	if err != nil {
 		w.sess.Rollback()
-		if panicked {
-			waitBeforeRetry(err)
-		}
 		return 0, err
 	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
 	err = w.sess.Commit(w.workCtx)
 	if err != nil {
-		if panicked {
-			waitBeforeRetry(err)
-		}
 		return 0, err
 	}
 	// Do not hold the global schema version lock during the retry sleep.
@@ -814,7 +804,7 @@ func (w *worker) commitActiveJobStep(
 		metrics.RetryableErrorCount.WithLabelValues(runJobErr.Error()).Inc()
 	}
 	if retryableErr || panicked || (runJobErr != nil && (job.IsRollingback() || (job.State == model.JobStateRunning && !job.IsRollbackable()))) {
-		waitBeforeRetry(runJobErr)
+		w.waitBeforeRetry(jobCtx, job.ID, runJobErr, panicked)
 	}
 
 	return schemaVer, nil
