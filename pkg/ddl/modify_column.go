@@ -50,6 +50,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"go.uber.org/zap"
 )
@@ -765,10 +766,11 @@ func validateDependentMaterializedViewModifyColumn(
 	// A virtual column is recomputed on read. Even with the same expression,
 	// widening its type can expose values that were truncated in the MV.
 	if oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated() {
-		oldType, newType := oldCol.FieldType, newCol.FieldType
-		oldType.DelFlag(mysql.NoDefaultValueFlag)
-		newType.DelFlag(mysql.NoDefaultValueFlag)
-		if oldCol.GeneratedExprString != newCol.GeneratedExprString || !oldType.Equals(&newType) {
+		same, err := sameVirtualColumnDefinitionForMV(oldCol, newCol)
+		if err != nil {
+			return nil, err
+		}
+		if !same {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", op, oldCol.Name.O, mviewTableInfo.Name.O)
 		}
 	}
@@ -792,6 +794,46 @@ func validateDependentMaterializedViewModifyColumn(
 		}
 	}
 	return usage, nil
+}
+
+func sameVirtualColumnDefinitionForMV(oldCol, newCol *model.ColumnInfo) (bool, error) {
+	if !oldCol.IsVirtualGenerated() || !newCol.IsVirtualGenerated() {
+		return false, nil
+	}
+	oldType, newType := oldCol.FieldType, newCol.FieldType
+	oldType.DelFlag(mysql.NoDefaultValueFlag)
+	newType.DelFlag(mysql.NoDefaultValueFlag)
+	if !oldType.Equals(&newType) {
+		return false, nil
+	}
+	if oldCol.GeneratedExprString == newCol.GeneratedExprString {
+		return true, nil
+	}
+
+	// CREATE strips table qualifiers, but MODIFY may have retained them on either
+	// side. Ignore qualifiers only for this comparison, leaving both definitions intact.
+	normalize := func(sql string) (string, error) {
+		expr, err := generatedexpr.ParseExpression(sql)
+		if err != nil {
+			return "", err
+		}
+		const flags = format.DefaultRestoreFlags | format.RestoreSpacesAroundBinaryOperation |
+			format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
+		var sb strings.Builder
+		if err := expr.Restore(format.NewRestoreCtx(flags, &sb)); err != nil {
+			return "", err
+		}
+		return sb.String(), nil
+	}
+	oldExpr, err := normalize(oldCol.GeneratedExprString)
+	if err != nil {
+		return false, err
+	}
+	newExpr, err := normalize(newCol.GeneratedExprString)
+	if err != nil {
+		return false, err
+	}
+	return oldExpr == newExpr, nil
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.

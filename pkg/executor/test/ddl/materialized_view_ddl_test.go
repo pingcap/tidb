@@ -1056,7 +1056,7 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec(`create table t (
-			v int, ts datetime(6), g int as (v + 1) virtual,
+			v int, ts datetime(6), g int as (t.v + 1) virtual,
 			d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,
 			unused int as (v) virtual)`)
 		tk.MustExec("create materialized view log on t (g, d, s, unused)")
@@ -1065,12 +1065,16 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 		tk.MustExec("create materialized view mv1 (g, d, s, cnt) as " + query)
 		tk.MustExec("create materialized view log on mv1 (g, d, s)")
 		tk.MustExec("create materialized view mv2 (g, d, s, cnt) as select g, d, s, count(1) from mv1 group by g, d, s")
+		// CREATE strips the table qualifier and MODIFY retains it. Exercise both directions.
+		tk.MustExec("alter table t modify column g int as (t.v + 1) virtual comment 'qualified'")
 		tk.MustExec("alter table t modify column g int as (v + 1) virtual comment 'same expression'")
+		tk.MustGetErrCode("alter table t modify column g int as (other.v + 1) virtual", mysql.ErrWrongTableName)
 		tk.MustExec("alter table t modify column unused int as (v + 2) virtual")
 		// Widening the stored group key only pads the existing value with zeros.
 		tk.MustExec("alter table t modify column s datetime(6) as (ts) stored")
 		for _, alter := range []string{
 			"modify column g int as (v + 2) virtual",
+			"modify column g int as (t.v + 2) virtual",
 			"change column g g bigint as (v + 1) virtual",
 			// Recomputing the virtual group key would expose the fractional seconds.
 			"modify column d datetime(6) as (ts) virtual",
