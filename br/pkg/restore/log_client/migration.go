@@ -128,25 +128,16 @@ func (builder *WithMigrationsBuilder) updateSkipMap(skipmap metaSkipMap, metas [
 	}
 }
 
-func (builder *WithMigrationsBuilder) coarseGrainedFilter(mig *backuppb.Migration) bool {
-	// Maybe the sst creation by compaction contains the kvs whose ts is larger than shift start ts.
-	// But currently log restore still restores the kvs.
-	// Besides, it indicates that the truncate task and the log restore task cannot be performed simultaneously.
-	//
-	// compaction until ts --+      +-- shift start ts
-	//                       v      v
-	//         log file [ ..  ..  ..  .. ]
-	//
-	for _, compaction := range mig.Compactions {
-		// Some old compaction may not contain input min / max ts.
-		// In that case, we should never filter it out.
-		rangeValid := compaction.InputMinTs != 0 && compaction.InputMaxTs != 0
-		outOfRange := compaction.InputMaxTs < builder.shiftStartTS || compaction.InputMinTs > builder.restoredTS
-		if rangeValid && outOfRange {
-			return true
-		}
+func (builder *WithMigrationsBuilder) compactionInRange(
+	c *backuppb.LogFileCompaction,
+) bool {
+	// Some old compactions may not contain input min / max ts.
+	// In that case, conservatively keep the compaction.
+	if min(c.InputMinTs, c.InputMaxTs) == 0 {
+		return true
 	}
-	return false
+	return c.InputMaxTs >= builder.shiftStartTS &&
+		c.InputMinTs <= builder.restoredTS
 }
 
 type compactLogBackupCommentShard struct {
@@ -334,16 +325,23 @@ func (builder *WithMigrationsBuilder) Build(migs []*backuppb.Migration) WithMigr
 
 	for _, mig := range migs {
 		// TODO: deal with TruncatedTo and DestructPrefix
-		if builder.coarseGrainedFilter(mig) {
+		fullBackups = append(fullBackups, mig.IngestedSstPaths...)
+
+		if len(mig.Compactions) == 0 {
+			builder.updateSkipMap(skipmap, mig.EditMeta)
 			continue
 		}
-		builder.updateSkipMap(skipmap, mig.EditMeta)
 
+		hasInRangeCompaction := false
 		for _, c := range mig.Compactions {
-			compactionDirs = append(compactionDirs, c.Artifacts)
+			if builder.compactionInRange(c) {
+				hasInRangeCompaction = true
+				compactionDirs = append(compactionDirs, c.Artifacts)
+			}
 		}
-
-		fullBackups = append(fullBackups, mig.IngestedSstPaths...)
+		if hasInRangeCompaction {
+			builder.updateSkipMap(skipmap, mig.EditMeta)
+		}
 	}
 	withMigrations := WithMigrations{
 		skipmap:        skipmap,
