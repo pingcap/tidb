@@ -498,6 +498,20 @@ func TestGeometryOrdering(t *testing.T) {
 	// The argument count is checked first.
 	requireSQLError(t, tk, "SELECT GREATEST(g) FROM t", sqlError{code: errno.ErrWrongParamcountToNativeFct, state: "42000"})
 
+	// TiDB only: a geometry does not become JSON yet (1235); MySQL gives its GeoJSON.
+	for _, e := range []string{
+		"CAST(g AS JSON)", "CAST(" + point11 + " AS JSON)", "JSON_ARRAY(g)", "JSON_ARRAY(1, g)", "JSON_OBJECT('a', g)", "JSON_OBJECT('a', 1, 'b', g)",
+		"JSON_ARRAY_APPEND('[1]', '$', g)", "JSON_ARRAY_INSERT('[1]', '$[0]', g)", "JSON_INSERT('{}', '$.a', g)",
+		`JSON_REPLACE('{"a": 1}', '$.a', g)`, "JSON_SET('{}', '$.a', 1, '$.b', g)",
+		"CAST('[1]' AS JSON) = g", "g <=> JSON_ARRAY(1)", "g <> CAST('[1]' AS JSON)", "g IN (JSON_ARRAY(1))",
+	} {
+		requireSQLError(t, tk, "SELECT "+e+" FROM t", sqlError{code: errno.ErrNotSupportedYet, state: "42000"})
+	}
+	// As in MySQL, a geometry is no JSON key.
+	requireSQLError(t, tk, "SELECT JSON_OBJECT(g, 1) FROM t", sqlError{code: errno.ErrInvalidJSONCharset, state: "22032"})
+	tk.MustQuery("SELECT JSON_ARRAY(b), JSON_SET('{}', '$.a', 1), CAST('[1]' AS JSON) = b FROM t WHERE id = 1").Check(testkit.Rows(
+		`["base64:type252:AQ=="] {"a": 1} 0`))
+
 	// Everything else uses the bare value.
 	tk.MustQuery("SELECT id, g = h, g <> h, g != h, g <=> h, g IN (h, g), g NOT IN (h), STRCMP(g, g), NULLIF(g, h) IS NULL, FIELD(g, h, g), " +
 		"INTERVAL(g, 1, 2), g REGEXP 'a', g IS TRUE, NOT g, g AND 1 FROM t ORDER BY id").Check(testkit.Rows(
