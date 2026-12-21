@@ -1379,6 +1379,8 @@ func (e *HashJoinV2Exec) nextOrderedResult() (*hashjoinWorkerResult, bool) {
 					return result, true
 				}
 				errCh = nil
+			case <-e.closeCh:
+				return nil, false
 			}
 			continue
 		}
@@ -1398,6 +1400,10 @@ func (e *HashJoinV2Exec) nextOrderedResult() (*hashjoinWorkerResult, bool) {
 				return result, true
 			}
 			errCh = nil
+		case <-e.closeCh:
+			// Close can run at the same time as Next. A probe worker that sees the close
+			// exits without closing its result channel, so nothing more would arrive here.
+			return nil, false
 		}
 	}
 }

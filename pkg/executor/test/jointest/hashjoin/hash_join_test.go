@@ -1452,3 +1452,98 @@ func TestOrderPreservingHashJoinOuterBuild(t *testing.T) {
 	require.Len(t, rows, 20000)
 	requireOrderedBy(t, rows, 0)
 }
+
+// TestOrderPreservingHashJoinErrorPaths runs the probe panic and kill failpoints against an
+// order-preserving join. A probe worker that fails leaves its ordered result channel open,
+// so the error has to reach Next through the error channel and Close must still finish.
+func TestOrderPreservingHashJoinErrorPaths(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+	tk.MustExec(join.EnableHashJoinV2)
+
+	queries := []string{
+		"select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit 2000",
+		"select /*+ hash_join(probe, build) */ probe.b from probe where probe.a in (select a from build) order by probe.b limit 2000",
+		"select /*+ hash_join(probe, build) */ probe.b from probe where not exists (select 1 from build where build.a = probe.a) order by probe.b limit 2000",
+	}
+	for _, q := range queries {
+		plan := tk.MustQuery("explain " + q).String()
+		require.Containsf(t, plan, "keep probe order:true", "%s:\n%s", q, plan)
+	}
+	// run fails the test instead of hanging it if the statement never returns.
+	run := func(q string) error {
+		done := make(chan error, 1)
+		go func() { done <- tk.QueryToErr(q) }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(time.Minute):
+			require.FailNowf(t, "the statement did not return", "%s", q)
+			return nil
+		}
+	}
+
+	panicFp := "github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic"
+	require.NoError(t, failpoint.Enable(panicFp, "panic(\"processOneProbeChunkPanic\")"))
+	for _, q := range queries {
+		require.EqualErrorf(t, run(q), "failpoint panic: processOneProbeChunkPanic", "%s", q)
+	}
+	require.NoError(t, failpoint.Disable(panicFp))
+
+	killFp := "github.com/pingcap/tidb/pkg/executor/join/killedDuringProbe"
+	require.NoError(t, failpoint.Enable(killFp, "return(true)"))
+	for _, q := range queries {
+		require.Equalf(t, exeerrors.ErrQueryInterrupted, run(q), "%s", q)
+	}
+	require.NoError(t, failpoint.Disable(killFp))
+
+	// The session is still usable and the joins still return ordered rows.
+	for _, q := range queries {
+		rows := tk.MustQuery(q).Rows()
+		require.NotEmpty(t, rows)
+		requireOrderedBy(t, rows, 0)
+	}
+}
+
+// TestOrderPreservingHashJoinMemQuota checks the memory quota behavior of an
+// order-preserving join, which never installs the spill action: with temporary storage
+// enabled and a quota the build side exceeds, CANCEL returns the quota error, and LOG
+// returns the complete ordered result without spilling the join.
+func TestOrderPreservingHashJoinMemQuota(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	orderPreservingHashJoinData(t, tk)
+	tk.MustExec(join.EnableHashJoinV2)
+
+	q := "select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit 2000"
+	plan := tk.MustQuery("explain " + q).String()
+	require.Containsf(t, plan, "keep probe order:true", "%s", plan)
+	want := tk.MustQuery(q).Rows()
+	require.Len(t, want, 2000)
+
+	tmpStorage := tk.MustQuery("select @@global.tidb_enable_tmp_storage_on_oom").Rows()[0][0]
+	tk.MustExec("set global tidb_enable_tmp_storage_on_oom=on")
+	defer tk.MustExec(fmt.Sprintf("set global tidb_enable_tmp_storage_on_oom=%s", tmpStorage))
+	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
+	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
+	tk.MustExec("set tidb_mem_quota_query=1")
+
+	tk.MustExec("set global tidb_mem_oom_action='CANCEL'")
+	err := tk.QueryToErr(q)
+	require.Error(t, err)
+	require.Truef(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), "%v", err)
+
+	tk.MustExec("set global tidb_mem_oom_action='LOG'")
+	found := false
+	for _, row := range tk.MustQuery("explain analyze " + q).Rows() {
+		if strings.Contains(fmt.Sprint(row[0]), "HashJoin") {
+			found = true
+			require.Contains(t, fmt.Sprint(row), "keep probe order:true")
+			disk := fmt.Sprint(row[len(row)-1])
+			require.Truef(t, disk == "0 Bytes" || disk == "N/A", "the join must not spill, disk: %s", disk)
+		}
+	}
+	require.True(t, found)
+	require.Equal(t, want, tk.MustQuery(q).Rows())
+}
