@@ -39,11 +39,12 @@ static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 /// read-only 4,469 -> 4,579 TPS and write-only 9,375 -> 9,990 TPS with it.
 /// Per-CPU arenas on top gave read-only 4,686 but write-only only 9,629, so
 /// they stay off. Larger thread caches (up to 1000 small and 100 large
-/// objects a bin, twice the default fill): statements free on other
-/// threads than allocated, and each refill or flush goes to an arena; on
-/// another binary write-only 9,760 -> 10,029 TPS, read-only 4,692 -> 4,704.
-/// A background purging thread (with or without longer decay) cost both
-/// (write-only 9,308 and 9,182), so purging stays inline.
+/// objects a bin, twice the default fill), as statements free on other
+/// threads than they allocated on: alternating runs against the default
+/// sizes measured them neutral (write-only 9,605 against 9,706 and 9,526,
+/// read-only 4,828 and 4,689 against 4,712 and 4,683). A background purging
+/// thread (with or without longer decay) cost both (write-only 9,308 and
+/// 9,182 against 9,760), so purging stays inline.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod malloc_conf {
