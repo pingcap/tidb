@@ -1839,3 +1839,54 @@ func TestCastAsCharFieldType(t *testing.T) {
 		})
 	}
 }
+
+func TestCastArrayVectorized(t *testing.T) {
+	ctx := createContext(t)
+	src := types.NewFieldType(mysql.TypeJSON)
+	for _, tc := range []struct {
+		tp    byte
+		value any
+	}{
+		{mysql.TypeLonglong, int64(-1)},
+		{mysql.TypeLonglong, uint64(math.MaxUint64)},
+		{mysql.TypeDouble, 1.25},
+		{mysql.TypeVarchar, "你好"},
+		{mysql.TypeDate, types.ZeroDate},
+		{mysql.TypeDatetime, types.ZeroDatetime},
+		{mysql.TypeDuration, types.NewDuration(1, 2, 3, 0, 0)},
+	} {
+		dst := types.NewFieldType(tc.tp)
+		if _, ok := tc.value.(uint64); ok {
+			dst.AddFlag(mysql.UnsignedFlag)
+		}
+		if tc.tp == mysql.TypeVarchar {
+			dst.SetFlen(16)
+		}
+		dst.SetArray(true)
+		arg := &Column{Index: 0, RetType: src}
+		cast, err := BuildCastFunctionWithCheck(ctx, arg, dst, false, false)
+		require.NoError(t, err)
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{src}, 4)
+		input.AppendJSON(0, types.CreateBinaryJSON([]any{tc.value, tc.value}))
+		input.AppendNull(0)
+		input.AppendJSON(0, types.CreateBinaryJSON([]any{}))
+		input.AppendJSON(0, types.CreateBinaryJSON(tc.value))
+		for _, expr := range []Expression{cast, cast.Clone(), cast.(*ScalarFunction).CloneWithArgs([]Expression{arg})} {
+			require.True(t, expr.Vectorized())
+			out := chunk.NewColumn(dst, 4)
+			require.NoError(t, expr.VecEvalJSON(ctx, input, out))
+			for i, want := range [][]any{{tc.value, tc.value}, nil, {}, {tc.value}} {
+				v, null, err := expr.EvalJSON(ctx, input.GetRow(i))
+				require.NoError(t, err)
+				require.Equal(t, want == nil, null)
+				require.Equal(t, null, out.IsNull(i))
+				if !null {
+					require.Equal(t, types.CreateBinaryJSON(want), v)
+					require.Equal(t, v, out.GetJSON(i))
+				}
+			}
+		}
+		input.AppendJSON(0, types.CreateBinaryJSON(map[string]any{}))
+		require.Error(t, cast.VecEvalJSON(ctx, input, chunk.NewColumn(dst, 5)))
+	}
+}

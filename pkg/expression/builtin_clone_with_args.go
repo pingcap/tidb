@@ -157,7 +157,7 @@ func (s *builtinArithmeticMultiplyVectorFloat32Sig) CloneWithArgs(args []Express
 }
 
 func (b *castJSONAsArrayFunctionSig) CloneWithArgs(args []Expression) builtinFunc {
-	newSig := &castJSONAsArrayFunctionSig{}
+	newSig := &castJSONAsArrayFunctionSig{elemTp: b.elemTp}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
 	return newSig
 }

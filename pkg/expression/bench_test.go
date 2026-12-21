@@ -1357,7 +1357,7 @@ func testVectorizedEvalOneVec(t *testing.T, vecExprCases vecExprBenchCases) {
 			}
 			output2 := output.CopyConstruct()
 			require.True(t, expr.Vectorized(), "func %s is not vectorized", funcName)
-			require.NoErrorf(t, evalOneVec(ctx, expr, input, output, 0), "func: %v, case: %+v", funcName, testCase)
+			require.NoErrorf(t, EvalOneVec(ctx, expr, input, output, 0), "func: %v, case: %+v", funcName, testCase)
 			it := chunk.NewIterator4Chunk(input)
 			require.NoErrorf(t, evalOneColumn(ctx, expr, it, output2, 0), "func: %v, case: %+v", funcName, testCase)
 
@@ -1438,7 +1438,7 @@ func benchmarkVectorizedEvalOneVec(b *testing.B, vecExprCases vecExprBenchCases)
 			b.Run(exprName+"-EvalOneVec", func(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if err := evalOneVec(ctx, expr, input, output, 0); err != nil {
+					if err := EvalOneVec(ctx, expr, input, output, 0); err != nil {
 						b.Fatal(err)
 					}
 				}

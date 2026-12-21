@@ -807,22 +807,32 @@ func appendBinaryJSON(buf []byte, in any) (JSONTypeCode, []byte, error) {
 		typeCode = JSONTypeCodeOpaque
 		buf = appendBinaryOpaque(buf, x)
 	case Time:
-		typeCode = JSONTypeCodeDate
-		if x.Type() == mysql.TypeDatetime {
-			typeCode = JSONTypeCodeDatetime
-		} else if x.Type() == mysql.TypeTimestamp {
-			typeCode = JSONTypeCodeTimestamp
-		}
-		buf = appendBinaryUint64(buf, uint64(x.CoreTime()))
+		typeCode, buf = appendBinaryTime(buf, x)
 	case Duration:
 		typeCode = JSONTypeCodeDuration
-		buf = appendBinaryUint64(buf, uint64(x.Duration))
-		buf = appendBinaryUint32(buf, uint32(x.Fsp))
+		buf = appendBinaryDuration(buf, x)
 	default:
 		msg := fmt.Sprintf(unknownTypeErrorMsg, reflect.TypeOf(in))
 		err = errors.New(msg)
 	}
 	return typeCode, buf, err
+}
+
+func appendBinaryTime(buf []byte, x Time) (JSONTypeCode, []byte) {
+	typeCode := JSONTypeCodeDate
+	if x.Type() == mysql.TypeDatetime {
+		typeCode = JSONTypeCodeDatetime
+	} else if x.Type() == mysql.TypeTimestamp {
+		typeCode = JSONTypeCodeTimestamp
+	}
+	buf = appendBinaryUint64(buf, uint64(x.CoreTime()))
+	return typeCode, buf
+}
+
+func appendBinaryDuration(buf []byte, x Duration) []byte {
+	buf = appendBinaryUint64(buf, uint64(x.Duration))
+	buf = appendBinaryUint32(buf, uint32(x.Fsp))
+	return buf
 }
 
 func appendZero(buf []byte, length int) []byte {
@@ -958,6 +968,69 @@ func appendBinaryUint32(buf []byte, v uint32) []byte {
 	buf = appendZero(buf, 4)
 	jsonEndian.PutUint32(buf[off:], v)
 	return buf
+}
+
+// BinaryJSONArrayBuilder encodes scalar SQL values into a BinaryJSON array,
+// reusing its internal buffer across Reset calls.
+type BinaryJSONArrayBuilder struct {
+	buf   []byte
+	count int
+	idx   int
+}
+
+// Reset prepares the builder for an array of n elements, reusing internal storage.
+func (b *BinaryJSONArrayBuilder) Reset(n int) {
+	entries := headerSize + n*valEntrySize
+	if cap(b.buf) < entries+n*8 {
+		b.buf = make([]byte, entries, entries+n*8)
+	} else {
+		b.buf = b.buf[:entries]
+	}
+	jsonEndian.PutUint32(b.buf, uint32(n))
+	b.count = n
+	b.idx = 0
+}
+
+// AppendDatum encodes one scalar datum into the next array slot.
+// Any borrowed string bytes in d are copied into the builder's buffer.
+func (b *BinaryJSONArrayBuilder) AppendDatum(d Datum) error {
+	if b.idx >= b.count {
+		return errors.Errorf("JSON array builder overflow: %d >= %d", b.idx, b.count)
+	}
+	off := headerSize + b.idx*valEntrySize
+	jsonEndian.PutUint32(b.buf[off+1:], uint32(len(b.buf)))
+	switch d.Kind() {
+	case KindInt64:
+		b.buf[off] = JSONTypeCodeInt64
+		b.buf = appendBinaryUint64(b.buf, uint64(d.GetInt64()))
+	case KindUint64:
+		b.buf[off] = JSONTypeCodeUint64
+		b.buf = appendBinaryUint64(b.buf, d.GetUint64())
+	case KindFloat64:
+		b.buf[off] = JSONTypeCodeFloat64
+		b.buf = appendBinaryFloat64(b.buf, d.GetFloat64())
+	case KindString:
+		b.buf[off] = JSONTypeCodeString
+		b.buf = appendBinaryString(b.buf, d.GetString())
+	case KindMysqlTime:
+		var code JSONTypeCode
+		code, b.buf = appendBinaryTime(b.buf, d.GetMysqlTime())
+		b.buf[off] = code
+	case KindMysqlDuration:
+		b.buf[off] = JSONTypeCodeDuration
+		b.buf = appendBinaryDuration(b.buf, d.GetMysqlDuration())
+	default:
+		return errors.Errorf("unsupported JSON array datum kind %d", d.Kind())
+	}
+	b.idx++
+	return nil
+}
+
+// Build finalizes the encoded array. The returned BinaryJSON borrows the
+// builder's internal buffer until the next Reset call.
+func (b *BinaryJSONArrayBuilder) Build() BinaryJSON {
+	jsonEndian.PutUint32(b.buf[dataSizeOff:], uint32(len(b.buf)))
+	return BinaryJSON{TypeCode: JSONTypeCodeArray, Value: b.buf}
 }
 
 func appendBinaryArray(buf []byte, array []any) ([]byte, error) {
