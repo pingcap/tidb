@@ -711,6 +711,72 @@ func TestBuildTableInfoWithLikeIsolation(t *testing.T) {
 		likeInfo.Partition.Definitions[0].LessThan[0] = "20"
 		require.Equal(t, []string{"10"}, src.Partition.Definitions[0].LessThan)
 	})
+
+	t.Run("in-flight partition DDL state cleared without mutating source", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("part_src"),
+			ExchangePartitionInfo: &model.ExchangePartitionInfo{
+				ExchangePartitionTableID: 10,
+				ExchangePartitionDefID:   20,
+			},
+			Partition: &model.PartitionInfo{
+				Type:                      ast.PartitionTypeRange,
+				Expr:                      "`id`",
+				Enable:                    true,
+				Num:                       2,
+				Definitions:               []model.PartitionDefinition{{ID: 1, Name: ast.NewCIStr("p0"), LessThan: []string{"10"}}},
+				AddingDefinitions:         []model.PartitionDefinition{{ID: 2, Name: ast.NewCIStr("p1"), LessThan: []string{"20"}}},
+				DroppingDefinitions:       []model.PartitionDefinition{{ID: 3, Name: ast.NewCIStr("p2"), LessThan: []string{"30"}}},
+				NewPartitionIDs:           []int64{4},
+				OriginalPartitionIDsOrder: []int64{1, 3},
+				States:                    []model.PartitionState{{ID: 2, State: model.StateWriteOnly}},
+				DDLAction:                 model.ActionExchangeTablePartition,
+				DDLState:                  model.StateWriteOnly,
+				NewTableID:                99,
+				DDLType:                   ast.PartitionTypeHash,
+				DDLExpr:                   "`id`",
+				DDLColumns:                []ast.CIStr{ast.NewCIStr("id")},
+				DDLUpdateIndexes:          []model.UpdateIndexInfo{{IndexName: "idx", Global: true}},
+				DDLChangedIndex:           map[int64]bool{1: true},
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("part_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+
+		// Target must not inherit any in-flight partition DDL metadata.
+		require.Nil(t, likeInfo.ExchangePartitionInfo)
+		require.NotNil(t, likeInfo.Partition)
+		require.Equal(t, ast.PartitionTypeRange, likeInfo.Partition.Type)
+		require.Equal(t, "`id`", likeInfo.Partition.Expr)
+		require.True(t, likeInfo.Partition.Enable)
+		require.Equal(t, uint64(2), likeInfo.Partition.Num)
+		require.Len(t, likeInfo.Partition.Definitions, 1)
+		require.Equal(t, model.ActionNone, likeInfo.Partition.DDLAction)
+		require.Equal(t, model.StateNone, likeInfo.Partition.DDLState)
+		require.Equal(t, ast.PartitionTypeNone, likeInfo.Partition.DDLType)
+		require.Empty(t, likeInfo.Partition.DDLExpr)
+		require.Nil(t, likeInfo.Partition.DDLColumns)
+		require.Zero(t, likeInfo.Partition.NewTableID)
+		require.Nil(t, likeInfo.Partition.DDLChangedIndex)
+		require.Nil(t, likeInfo.Partition.AddingDefinitions)
+		require.Nil(t, likeInfo.Partition.DroppingDefinitions)
+		require.Nil(t, likeInfo.Partition.NewPartitionIDs)
+		require.Nil(t, likeInfo.Partition.OriginalPartitionIDsOrder)
+		require.Nil(t, likeInfo.Partition.DDLUpdateIndexes)
+		require.Nil(t, likeInfo.Partition.States)
+
+		// Source partition metadata must remain untouched.
+		require.Equal(t, model.ActionExchangeTablePartition, src.Partition.DDLAction)
+		require.Equal(t, model.StateWriteOnly, src.Partition.DDLState)
+		require.Len(t, src.Partition.AddingDefinitions, 1)
+		require.Len(t, src.Partition.DroppingDefinitions, 1)
+		require.Len(t, src.Partition.States, 1)
+	})
 }
 
 func TestMaterializedViewShadowTableExpiration(t *testing.T) {

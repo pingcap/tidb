@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -982,6 +983,86 @@ func TestCreateConstraintForTable(t *testing.T) {
 		tk.MustExec("insert into test2.base values (3,1,1)")
 		likeCreate := tk.MustQuery("show create table test2.base").Rows()[0][1].(string)
 		require.Contains(t, likeCreate, "NOT ENFORCED")
+	})
+
+	// CREATE TABLE ... LIKE queued while EXCHANGE PARTITION is at StateWriteOnly
+	// must not persist stale ExchangePartitionInfo, DDLState, or DDLAction.
+	t.Run("like during exchange partition resets partition DDL state", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+		tk.MustExec(`create table pt (id int primary key, check (id > 0))
+			partition by range (id) (
+				partition p0 values less than (10),
+				partition p1 values less than (20)
+			)`)
+		tk.MustExec("create table nt (id int primary key, check (id > 0))")
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var pauseOnce, resumeOnce sync.Once
+		resumeExchange := func() {
+			resumeOnce.Do(func() { close(resume) })
+		}
+		t.Cleanup(resumeExchange)
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionExchangeTablePartition && job.SchemaState == model.StateWriteOnly {
+				pauseOnce.Do(func() {
+					close(paused)
+					<-resume
+				})
+			}
+		})
+
+		exchangeDone := make(chan error, 1)
+		go backgroundExec(store, "test", "alter table pt exchange partition p0 with table nt", exchangeDone)
+
+		select {
+		case <-paused:
+		case <-time.After(30 * time.Second):
+			t.Fatal("timed out waiting for EXCHANGE PARTITION to reach StateWriteOnly")
+		}
+
+		// Confirm the source table carries live exchange DDLState and DDLAction at StateWriteOnly.
+		ptWhileExchanging := external.GetTableByName(t, tk, "test", "pt").Meta()
+		require.NotNil(t, ptWhileExchanging.ExchangePartitionInfo)
+		require.Equal(t, model.StateWriteOnly, ptWhileExchanging.Partition.DDLState)
+		require.Equal(t, model.ActionExchangeTablePartition, ptWhileExchanging.Partition.DDLAction)
+
+		likeDone := make(chan error, 1)
+		go backgroundExec(store, "test", "create table pt_like like pt", likeDone)
+
+		// Wait until CREATE TABLE ... LIKE has built its TableInfo and enqueued its DDL job.
+		// Avoid tk.MustQuery inside Eventually because testkit executes queries twice and
+		// asserts identical rows across both executions, which races with concurrent submission.
+		require.Eventually(t, func() bool {
+			rs, err := tk.Exec("select count(*) from information_schema.ddl_jobs where table_name = 'pt_like'")
+			if err != nil {
+				return false
+			}
+			defer func() { _ = rs.Close() }()
+			chk := rs.NewChunk(nil)
+			if err := rs.Next(context.Background(), chk); err != nil || chk.NumRows() == 0 {
+				return false
+			}
+			return chk.GetRow(0).GetInt64(0) > 0
+		}, 30*time.Second, 20*time.Millisecond)
+
+		resumeExchange()
+		require.NoError(t, <-exchangeDone)
+		require.NoError(t, <-likeDone)
+
+		// Reload from latest InfoSchema and verify pt_like persisted clean partition DDL state.
+		ptLikeTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("pt_like"))
+		require.NoError(t, err)
+		require.Nil(t, ptLikeTbl.Meta().ExchangePartitionInfo)
+		require.NotNil(t, ptLikeTbl.Meta().Partition)
+		require.Equal(t, model.StateNone, ptLikeTbl.Meta().Partition.DDLState)
+		require.Equal(t, model.ActionNone, ptLikeTbl.Meta().Partition.DDLAction)
+		tk.MustExec("insert into pt_like values (1), (15)")
+		tk.MustExec("admin check table pt_like")
 	})
 }
 

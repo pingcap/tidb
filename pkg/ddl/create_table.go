@@ -1502,6 +1502,14 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	if referTblInfo.Partition != nil {
 		pi := *referTblInfo.Partition
 		pi.Definitions = clonePartitionDefinitions(referTblInfo.Partition.Definitions)
+		// Clear in-flight partition DDL metadata copied from the source table.
+		pi.ClearReorgIntermediateInfo()
+		pi.AddingDefinitions = nil
+		pi.DroppingDefinitions = nil
+		pi.NewPartitionIDs = nil
+		pi.OriginalPartitionIDsOrder = nil
+		pi.DDLUpdateIndexes = nil
+		pi.States = nil
 		tblInfo.Partition = &pi
 	}
 
