@@ -49,7 +49,7 @@ tidb-encrypt = { path = "../../crates/tidb-encrypt", features = ["testexport"] }
 tidb-executor = { path = "../../crates/tidb-executor", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../../crates/tidb-expression-aggregation", features = ["test-util"] }
 tidb-failpoint = { path = "../../crates/tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../../crates/tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../../crates/tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-infoschema-issyncer = { path = "../../crates/tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../../crates/tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../../crates/tidb-kv", features = ["failpoints"] }

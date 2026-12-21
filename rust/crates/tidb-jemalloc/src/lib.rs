@@ -31,7 +31,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 
 #[cfg(feature = "count-allocations")]
-pub use counting::{thread_allocated_bytes, thread_allocations, trace_sites};
+pub use counting::{exchange_thread_counts, thread_allocated_bytes, thread_allocations, trace_sites};
 
 /// Test builds only: jemalloc behind a per-thread allocation counter, read by
 /// the allocation-budget tests ([`thread_allocations`]).
@@ -57,6 +57,17 @@ mod counting {
     #[must_use]
     pub fn thread_allocated_bytes() -> u64 {
         ALLOCATED_BYTES.with(Cell::get)
+    }
+
+    /// Replaces this thread's counts (allocations, bytes) with `counts` and
+    /// returns the ones it held: a goroutine runtime swaps a goroutine's own
+    /// counts in while it runs, so the counts follow the goroutine and not
+    /// the worker thread other goroutines share.
+    pub fn exchange_thread_counts(counts: (u64, u64)) -> (u64, u64) {
+        (
+            ALLOCATIONS.with(|count| count.replace(counts.0)),
+            ALLOCATED_BYTES.with(|total| total.replace(counts.1)),
+        )
     }
 
     thread_local! {

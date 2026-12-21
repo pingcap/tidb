@@ -64,6 +64,10 @@ struct Running {
     locals: std::cell::RefCell<Vec<Option<Box<dyn Any>>>>,
     /// The worker it runs on ([`preempt_point`] reads its preempt flag).
     shared: Arc<Shared>,
+    /// Test builds: the goroutine's allocation counts, swapped in while it
+    /// runs ([`Task::resume`]).
+    #[cfg(feature = "count-allocations")]
+    allocation_counts: Cell<(u64, u64)>,
     /// Its scheduler entry ([`set_priority`]); set once the entry exists.
     g: Cell<*const G>,
     /// [`yield_now`] asked to run again after the others (Go `Gosched`).
@@ -327,7 +331,11 @@ impl Task {
         shared.schedtick.store(tick + 1, Ordering::Relaxed);
         let previous = current.replace(&*task.running);
         reconcile_entered(&task.running.entered.borrow());
+        #[cfg(feature = "count-allocations")]
+        let worker_counts = tidb_jemalloc::exchange_thread_counts(task.running.allocation_counts.get());
         let resumed = task.coroutine.resume(());
+        #[cfg(feature = "count-allocations")]
+        task.running.allocation_counts.set(tidb_jemalloc::exchange_thread_counts(worker_counts));
         current.set(previous);
         task.running.cx.set(std::ptr::null_mut());
         shared.schedtick.store(tick + 2, Ordering::Relaxed);
@@ -512,6 +520,8 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
             yielder: Cell::new(std::ptr::null()),
             locals: std::cell::RefCell::new(Vec::new()),
             shared: WORKER.with(|worker| Arc::clone(&worker.get().expect("a goroutine starts on its worker").shared)),
+            #[cfg(feature = "count-allocations")]
+            allocation_counts: Cell::new((0, 0)),
             g: Cell::new(std::ptr::null()),
             yielded: Cell::new(false),
             stack: bounds,

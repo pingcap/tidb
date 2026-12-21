@@ -40,6 +40,6 @@ tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-cpu = { path = ".", features = ["failpoints", "intest"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
 # end dev-unify

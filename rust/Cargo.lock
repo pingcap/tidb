@@ -9984,6 +9984,7 @@ dependencies = [
  "rustls-pemfile",
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-jemalloc",
  "tikv-client",
  "tokio",
  "tokio-rustls",

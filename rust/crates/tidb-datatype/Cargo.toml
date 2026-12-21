@@ -49,7 +49,7 @@ tidb-allocator-stats = { path = "../tidb-allocator-stats", features = ["jemalloc
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
