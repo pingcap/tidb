@@ -192,6 +192,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // counted on the runtime's handle, which every connection
             // shares, for each call and again whenever a worker switched
             // between a goroutine inside the runtime and one outside it.
+            // The client's clock is the goroutine runtime's (refused if the
+            // client read its clock already: the server installs it first).
+            tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
                 run: |future| tidb_goruntime::proc::block_on(future),

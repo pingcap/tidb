@@ -843,8 +843,9 @@ scheduling applies to every KV wait.
   (c) the client's per-read and per-request settings copies (an 800-byte
   `PointGet`, a cloned plan per shard) that the drop-glue and memmove
   columns show across the kv send stage.
-  (d) warnings drained on every `Next` (6 locks per statement); Go's
-  executors append to the statement context and nothing drains them.
+  (d) dropped: warnings are drained on every `Next` (6 locks per
+  statement), but a cursor fetch's EOF reports the count so far (Go reads
+  `sc.WarningCount()` live), so draining only at EOF would change it.
   (e) measure oltp_read_only and oltp_read_write (first measured with g46).
 
 ## Surprises & Discoveries
