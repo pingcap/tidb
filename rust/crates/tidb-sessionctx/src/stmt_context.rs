@@ -7962,10 +7962,7 @@ impl StmtContext {
             replica_read: self.replica_read,
             read_replica_scope: self.read_replica_scope_cow(),
             read_timeout_ms: self.vars.coprocessor_read_policy.read_timeout_ms,
-            resource_group_name: Some(match self.resource_group_name() {
-                "default" => std::borrow::Cow::Borrowed("default"),
-                name => std::borrow::Cow::Owned(name.to_owned()),
-            }),
+            resource_group_name: Some(tidb_kv::resource_group_name_cow(self.resource_group_name())),
             busy_threshold_ns: self.vars.coprocessor_read_policy.busy_threshold_ns,
             adaptive: (self.replica_read == ReplicaReadType::ClosestAdaptive).then(|| {
                 (

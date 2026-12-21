@@ -169,7 +169,7 @@ pub use option::{
     TraceContextKey,
 };
 pub use resource_group::{
-    set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
+    resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
     back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,

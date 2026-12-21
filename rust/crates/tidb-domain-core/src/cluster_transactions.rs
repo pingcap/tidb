@@ -668,11 +668,8 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
-        // The default group (nearly every statement's) is not copied.
-        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = match name {
-            "default" => std::borrow::Cow::Borrowed("default"),
-            name => std::borrow::Cow::Owned(name.to_owned()),
-        };
+        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tidb_kv::resource_group_name_cow(name);
         Ok(())
     }
 

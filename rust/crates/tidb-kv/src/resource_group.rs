@@ -25,6 +25,16 @@ use tidb_resourcegrouptag::{
 /// `kv.decodeTableID` returns for a nil function.
 static DECODE_TABLE_ID_FUNC: OnceLock<fn(&[u8]) -> i64> = OnceLock::new();
 
+/// A resource group's name as a setting keeps it: the default group
+/// (nearly every statement's) is static text, not a copy per statement.
+#[must_use]
+pub fn resource_group_name_cow(name: &str) -> std::borrow::Cow<'static, str> {
+    match name {
+        "default" => std::borrow::Cow::Borrowed("default"),
+        name => std::borrow::Cow::Owned(name.to_owned()),
+    }
+}
+
 /// Go's assignment `kv.DecodeTableIDFunc = ...`; the first installation wins.
 pub fn set_decode_table_id_func(decoder: fn(&[u8]) -> i64) {
     let _ = DECODE_TABLE_ID_FUNC.set(decoder);

@@ -888,6 +888,185 @@ impl Collector for ShardedHistogramVec {
     }
 }
 
+/// One shard's count on a cache line of its own.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CounterShard(std::sync::atomic::AtomicU64);
+
+/// A counter's value as per-CPU shards (see `SummaryValue::shard_index`):
+/// an increment writes its CPU's line, never one every thread writes, and
+/// a collection sums the shards.
+#[derive(Debug, Default)]
+struct ShardedCounterValue {
+    shards: [CounterShard; 32],
+}
+
+impl ShardedCounterValue {
+    #[inline]
+    fn inc_by(&self, value: u64) {
+        self.shards[SummaryValue::shard_index()].0.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> u64 {
+        self.shards.iter().map(|shard| shard.0.load(std::sync::atomic::Ordering::Relaxed)).sum()
+    }
+
+    fn to_proto(&self) -> prometheus::proto::Counter {
+        let mut counter = prometheus::proto::Counter::default();
+        counter.set_value(self.get() as f64);
+        counter
+    }
+}
+
+/// Cache-line-sharded Prometheus counter of whole increments (Go's
+/// `Counter.Inc`, whose integer path is one atomic add): it exports as a
+/// plain counter. For counters every statement increments.
+#[derive(Clone, Debug)]
+pub struct ShardedCounter {
+    desc: Option<Arc<Desc>>,
+    state: Arc<ShardedCounterValue>,
+}
+
+impl ShardedCounter {
+    /// Creates a scalar sharded counter from [`Opts`].
+    pub fn with_opts(opts: Opts) -> prometheus::Result<Self> {
+        let desc = Desc::new(opts.fq_name(), opts.help, Vec::new(), opts.const_labels)?;
+        Ok(Self { desc: Some(Arc::new(desc)), state: Arc::default() })
+    }
+
+    /// Adds one.
+    #[inline]
+    pub fn inc(&self) {
+        self.state.inc_by(1);
+    }
+
+    /// Adds `value`.
+    #[inline]
+    pub fn inc_by(&self, value: u64) {
+        self.state.inc_by(value);
+    }
+
+    /// The total across all shards, as Prometheus reports it.
+    pub fn get(&self) -> f64 {
+        self.state.get() as f64
+    }
+}
+
+impl Collector for ShardedCounter {
+    fn desc(&self) -> Vec<&Desc> {
+        self.desc.as_deref().into_iter().collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let Some(desc) = &self.desc else {
+            return Vec::new();
+        };
+        let mut family = MetricFamily::default();
+        family.set_name(desc.fq_name.clone());
+        family.set_help(desc.help.clone());
+        family.set_field_type(MetricType::COUNTER);
+        let mut metric = Metric::default();
+        set_metric_labels(&mut metric, desc.const_label_pairs.clone());
+        metric.set_counter(self.state.to_proto());
+        family.mut_metric().push(metric);
+        vec![family]
+    }
+}
+
+#[derive(Debug)]
+struct ShardedCounterVecInner {
+    desc: Desc,
+    children: Mutex<BTreeMap<Vec<String>, Arc<ShardedCounterValue>>>,
+}
+
+/// Cache-line-sharded Prometheus counter vector (see [`ShardedCounter`]).
+#[derive(Clone)]
+pub struct ShardedCounterVec {
+    inner: Arc<ShardedCounterVecInner>,
+}
+
+impl fmt::Debug for ShardedCounterVec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardedCounterVec")
+            .field("name", &self.inner.desc.fq_name)
+            .field("labels", &self.inner.desc.variable_labels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardedCounterVec {
+    /// Creates a new sharded counter vector.
+    pub fn new(opts: Opts, variable_labels: &[&str]) -> prometheus::Result<Self> {
+        let desc = Desc::new(
+            opts.fq_name(),
+            opts.help,
+            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
+            opts.const_labels,
+        )?;
+        Ok(Self { inner: Arc::new(ShardedCounterVecInner { desc, children: Mutex::new(BTreeMap::new()) }) })
+    }
+
+    /// Returns the child counter for the given label values.
+    pub fn get_metric_with_label_values(&self, values: &[&str]) -> prometheus::Result<ShardedCounter> {
+        if values.len() != self.inner.desc.variable_labels.len() {
+            return Err(prometheus::Error::InconsistentCardinality {
+                expect: self.inner.desc.variable_labels.len(),
+                got: values.len(),
+            });
+        }
+        let key: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        let state = self
+            .inner
+            .children
+            .lock()
+            .expect("counter vector lock poisoned")
+            .entry(key)
+            .or_default()
+            .clone();
+        Ok(ShardedCounter { desc: None, state })
+    }
+
+    /// Panicking convenience wrapper matching `prometheus::CounterVec::with_label_values`.
+    pub fn with_label_values(&self, values: &[&str]) -> ShardedCounter {
+        self.get_metric_with_label_values(values)
+            .expect("counter label cardinality mismatch")
+    }
+}
+
+impl Collector for ShardedCounterVec {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.inner.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let children = self.inner.children.lock().expect("counter vector lock poisoned");
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let mut family = MetricFamily::default();
+        family.set_name(self.inner.desc.fq_name.clone());
+        family.set_help(self.inner.desc.help.clone());
+        family.set_field_type(MetricType::COUNTER);
+        for (values, state) in children.iter() {
+            let mut pairs = self.inner.desc.const_label_pairs.clone();
+            pairs.extend(
+                self.inner
+                    .desc
+                    .variable_labels
+                    .iter()
+                    .zip(values)
+                    .map(|(name, value)| label_pair(name, value)),
+            );
+            pairs.sort();
+            let mut metric = Metric::default();
+            set_metric_labels(&mut metric, pairs);
+            metric.set_counter(state.to_proto());
+            family.mut_metric().push(metric);
+        }
+        vec![family]
+    }
+}
+
 /// One initialized collector in a [`ClientGoMetrics`] registry.
 #[derive(Clone)]
 pub enum ClientGoCollector {
@@ -1606,6 +1785,41 @@ mod tests {
             value.observe(0.5);
             assert_eq!(value.sample_count(), 1);
         }
+    }
+
+    /// A sharded counter vector exports what a plain counter vector does
+    /// after the same increments from many threads: the same family, type,
+    /// labels and totals.
+    #[test]
+    fn a_sharded_counter_vec_exports_as_a_counter_vec() {
+        let sharded = ShardedCounterVec::new(Opts::new("sharded_total", "help"), &["db", "type"]).unwrap();
+        let plain = CounterVec::new(Opts::new("sharded_total", "help"), &["db", "type"]).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (sharded, plain) = (&sharded, &plain);
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        let labels = ["", if (i + thread) % 3 == 0 { "Select" } else { "Update" }];
+                        sharded.with_label_values(&labels).inc();
+                        plain.with_label_values(&labels).inc();
+                    }
+                });
+            }
+        });
+        sharded.with_label_values(&["test", "Insert"]).inc_by(5);
+        plain.with_label_values(&["test", "Insert"]).inc_by(5.0);
+        // The registry sorts a family's series on gather; a plain vector
+        // collects them in hash order.
+        let sorted = |mut families: Vec<MetricFamily>| {
+            for family in &mut families {
+                family.mut_metric().sort_by_key(|metric| {
+                    metric.get_label().iter().map(|pair| pair.value().to_owned()).collect::<Vec<_>>()
+                });
+            }
+            families
+        };
+        assert_eq!(sorted(sharded.collect()), sorted(plain.collect()));
+        assert_eq!(sharded.with_label_values(&["test", "Insert"]).get(), 5.0);
     }
 
     use super::*;

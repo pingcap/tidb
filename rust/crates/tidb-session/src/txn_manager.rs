@@ -587,13 +587,7 @@ impl TxnManager {
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
         internal: bool,
     ) {
-        // The default group (nearly every statement's) is not copied.
-        let owned_group = |group: &str| -> std::borrow::Cow<'static, str> {
-            match group {
-                "default" => std::borrow::Cow::Borrowed("default"),
-                group => std::borrow::Cow::Owned(group.to_owned()),
-            }
-        };
+        let owned_group = tidb_kv::resource_group_name_cow;
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
             let resource_group = owned_group(resource_group);

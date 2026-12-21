@@ -829,6 +829,23 @@ scheduling applies to every KV wait.
   reload, a stack growth, a long goroutine poll without a preemption point)
   with `sysbench --histogram` plus sysmon's blocked-worker reports, then fix
   the cause.
+- [ ] G2 (2026-12-21) write_only stage gap against Go (g45, us/txn Rust/Go):
+  session glue 468/243, kv send 282/224, lock keys 51/12, memmove 114/49,
+  drop glue 154/0. Done in fbb6cdf307: synchronous 2PC key grouping (17 us),
+  slab timer heap (~0.9 us per RPC). Left, in order:
+  (a) the RPC wait in `KvRpcClient::send_batch_blocking`: a `select!` over a
+  timer future, `ctx.done()` and the scoped deadline per RPC (~20 us/txn
+  after the heap); client-go waits once on the entry's channel and a timer.
+  (b) the statement context's session handles: `StmtContextSessionState`
+  clones ~20 `Arc`s per statement and `reset_fields` drops the previous
+  ones (~40 atomics per statement); borrow them and keep a pooled
+  context's handles while unchanged (the `sticky` group, generalized).
+  (c) the client's per-read and per-request settings copies (an 800-byte
+  `PointGet`, a cloned plan per shard) that the drop-glue and memmove
+  columns show across the kv send stage.
+  (d) warnings drained on every `Next` (6 locks per statement); Go's
+  executors append to the statement context and nothing drains them.
+  (e) measure oltp_read_only and oltp_read_write (first measured with g46).
 
 ## Surprises & Discoveries
 

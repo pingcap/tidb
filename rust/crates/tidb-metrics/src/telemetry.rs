@@ -459,7 +459,7 @@ pub fn get_non_transactional_stmt_counter() -> NonTransactionalStmtCounter {
 /// `StmtNodeCounter` with an empty database and the default resource group.
 #[must_use]
 pub fn get_savepoint_stmt_counter() -> i64 {
-    read_counter(&crate::executor::STATEMENT_TOTAL.with_label_values(&["", "default", "Savepoint"]))
+    crate::executor::STATEMENT_TOTAL.with_label_values(&["", "default", "Savepoint"]).get() as i64
 }
 
 /// Go `GetLazyPessimisticUniqueCheckSetCounter`.

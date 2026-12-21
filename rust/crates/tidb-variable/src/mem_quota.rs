@@ -408,9 +408,6 @@ impl SessionMemory {
         self.statement_with_arbitration(Some(false), 0, "")
     }
 
-    /// Starts one statement with its session-local global-memory-arbitration
-    /// policy. `None` is Go's `tidb_mem_arbitrator_wait_averse=nolimit`: the
-    /// statement deliberately bypasses the process arbitrator.
     /// Whether statements register with the process memory arbitrator
     /// (Go: `GlobalMemArbitrator() != nil && mode != disable`).
     pub fn arbitrator_enabled(&self) -> bool {
@@ -424,6 +421,9 @@ impl SessionMemory {
             })
     }
 
+    /// Starts one statement with its session-local global-memory-arbitration
+    /// policy. `None` is Go's `tidb_mem_arbitrator_wait_averse=nolimit`: the
+    /// statement deliberately bypasses the process arbitrator.
     #[must_use]
     pub fn statement_with_arbitration(
         &self,
