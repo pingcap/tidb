@@ -16,7 +16,6 @@ use futures::future::BoxFuture;
 use tokio::runtime::Handle;
 
 use super::{ConnectionInfo, KvClient, KvRpcClient, TikvConnect};
-use crate::proto::kvrpcpb;
 use crate::store::Request;
 use crate::{Error, Result};
 
@@ -200,17 +199,20 @@ pub(super) fn resolve_connection_read<'a>(
     {
         return HomedDispatch::Bypass;
     }
-    let any = request.as_any();
-    if !any.is::<kvrpcpb::GetRequest>()
-        && !any.is::<kvrpcpb::BatchGetRequest>()
-        && !any.is::<kvrpcpb::ScanRequest>()
-        && !any.is::<kvrpcpb::PessimisticLockRequest>()
-        && !any.is::<kvrpcpb::PessimisticRollbackRequest>()
-        && !any.is::<kvrpcpb::PrewriteRequest>()
-        && !any.is::<kvrpcpb::CommitRequest>()
-        && !any.is::<kvrpcpb::BatchRollbackRequest>()
-        && !any.is::<crate::proto::coprocessor::Request>()
-    {
+    // The command, by its label: one call, where a downcast per type was
+    // a dynamic `type_id` call each.
+    if !matches!(
+        request.label(),
+        "kv_get"
+            | "kv_batch_get"
+            | "kv_scan"
+            | "kv_pessimistic_lock"
+            | "kv_pessimistic_rollback"
+            | "kv_prewrite"
+            | "kv_commit"
+            | "kv_batch_rollback"
+            | "coprocessor"
+    ) {
         return HomedDispatch::Bypass;
     }
     let Some(connector) = shared.read_connector.as_deref() else {
