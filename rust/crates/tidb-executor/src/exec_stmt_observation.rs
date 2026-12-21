@@ -1185,6 +1185,11 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         if vars.restricted_sql || !(vars.enable_plan_replayer_capture() || continues) {
             return;
         }
+        // Go `checkPlanReplayerCaptureTask` returns on no tasks: with no
+        // collector holding any, the domain's collector is not reached.
+        if !continues && !tidb_domain::plan_replayer::any_capture_tasks() {
+            return;
+        }
         let Some(tasks) = self.plan_replayer_capture_tasks() else {
             return;
         };
