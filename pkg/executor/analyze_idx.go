@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -191,7 +190,7 @@ func (e *AnalyzeIndexExec) buildStatsFromResult(killerCtx context.Context, resul
 	hist := &statistics.Histogram{}
 	var topn *statistics.TopN
 	if needTopN {
-		topn = statistics.NewTopN(int(e.opts[ast.AnalyzeOptNumTopN]))
+		topn = statistics.NewTopN(int(e.opts.Histogram.NumTopN))
 	}
 	fms := statistics.NewFMSketch(statistics.MaxSketchSize)
 	statsVer := statistics.Version2
@@ -234,7 +233,7 @@ func (e *AnalyzeIndexExec) buildStatsFromResult(killerCtx context.Context, resul
 			return nil, nil, nil, err
 		}
 		hist, fms, topn, err = updateIndexResult(e.ctx, resp, e.job, hist, fms, topn,
-			e.idxInfo, int(e.opts[ast.AnalyzeOptNumBuckets]), int(e.opts[ast.AnalyzeOptNumTopN]), statsVer)
+			e.idxInfo, int(e.opts.Histogram.NumBuckets), int(e.opts.Histogram.NumTopN), statsVer)
 		if err != nil {
 			return nil, nil, nil, err
 		}

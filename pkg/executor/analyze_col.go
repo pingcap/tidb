@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/util"
@@ -192,11 +191,6 @@ func prepareAnalyzeColumnsJobInfo(e *AnalyzeColumnsExec) {
 		return
 	}
 
-	opts := e.opts
-	if e.V2Options != nil {
-		opts = e.V2Options.FilledOpts
-	}
-	sampleRate := *e.analyzePB.ColReq.SampleRate
 	var b strings.Builder
 	// If it is an internal SQL, it means it is triggered by the system itself(auto-analyze).
 	if e.ctx.GetSessionVars().InRestrictedSQL {
@@ -210,29 +204,11 @@ func prepareAnalyzeColumnsJobInfo(e *AnalyzeColumnsExec) {
 	}
 	prepareColumns(e, &b)
 
-	var needComma bool
-	b.WriteString(" with ")
-	printOption := func(optType ast.AnalyzeOptionType) {
-		if val, ok := opts[optType]; ok {
-			if needComma {
-				b.WriteString(", ")
-			} else {
-				needComma = true
-			}
-			b.WriteString(fmt.Sprintf("%v %s", val, strings.ToLower(ast.AnalyzeOptionString[optType])))
-		}
-	}
-	printOption(ast.AnalyzeOptNumBuckets)
-	printOption(ast.AnalyzeOptNumTopN)
-	if opts[ast.AnalyzeOptNumSamples] != 0 {
-		printOption(ast.AnalyzeOptNumSamples)
+	fmt.Fprintf(&b, " with %d buckets, %d topn, ", e.opts.Histogram.NumBuckets, e.opts.Histogram.NumTopN)
+	if e.opts.NumSamples != 0 {
+		fmt.Fprintf(&b, "%d samples", e.opts.NumSamples)
 	} else {
-		if needComma {
-			b.WriteString(", ")
-		} else {
-			needComma = true
-		}
-		b.WriteString(fmt.Sprintf("%v samplerate", sampleRate))
+		fmt.Fprintf(&b, "%v samplerate", *e.analyzePB.ColReq.SampleRate)
 	}
 	if rate := e.analyzePB.ColReq.NdvRate; rate != nil {
 		fmt.Fprintf(&b, ", %g ndvrate", *rate)
