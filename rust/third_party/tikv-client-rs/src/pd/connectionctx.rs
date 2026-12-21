@@ -210,6 +210,7 @@ impl<T> Manager<T> {
             .len()
     }
 
+    #[cfg(test)]
     /// The registered URLs.
     pub fn urls(&self) -> Vec<String> {
         self.connections

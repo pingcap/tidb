@@ -5,7 +5,7 @@
 // tables, and compatibility probes. Nightly Clippy changes frequently add
 // style-only diagnostics for those stable interfaces; keep this explicit
 // baseline so `-D warnings` still rejects every unclassified lint category.
-#![allow(dead_code)]
+
 #![allow(
     clippy::almost_complete_range,
     clippy::await_holding_lock,

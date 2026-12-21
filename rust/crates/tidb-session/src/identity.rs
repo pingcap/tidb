@@ -203,7 +203,7 @@ impl Session {
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
         let identity = self.vars.current_user.as_deref();
         let roles = self.active_roles();
-        let mut cached = self.privilege_extras.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = self.privilege_extras.checks.write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_deref() == identity
                 && cached.bypassed == self.privilege_bypassed
@@ -1115,8 +1115,7 @@ impl Session {
         let mut cached = self
             .privilege_extras
             .plan_check
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_deref() == identity
                 && cached.bypassed == self.privilege_bypassed
@@ -2034,14 +2033,14 @@ pub(crate) struct PrivilegeExtras {
 impl PrivilegeExtras {
     pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
         self.access_checks = checks;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
 
     pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
         self.auth_plugin = plugin;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
 }
 

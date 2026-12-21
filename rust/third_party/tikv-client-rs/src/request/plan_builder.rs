@@ -597,10 +597,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 backoff,
                 pd_client: self.pd_client,
                 keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
                 resolve_locks_context: {
                     resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
                     resolve_locks_context.trace_context = crate::trace::current_trace_context();
@@ -690,10 +686,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 backoff,
                 pd_client: self.pd_client,
                 keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
                 resolve_locks_context: {
                     resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
                     resolve_locks_context.resource_group_name = self.resource_group_name.clone();
@@ -752,10 +744,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 backoff,
                 pd_client: self.pd_client,
                 keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
                 resolve_locks_context,
                 snapshot_runtime_stats: None,
                 pessimistic_lock_wait: None,
@@ -1594,7 +1582,7 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(
-            builder.plan.env.ru_details.as_ref().unwrap(),
+            builder.plan.env.resolve_locks_context.ru_details.as_ref().unwrap(),
             &details
         ));
     }

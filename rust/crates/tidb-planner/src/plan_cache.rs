@@ -284,7 +284,7 @@ impl PlanCacheParams {
             debug_assert!(std::sync::Arc::strong_count(cell) > 1, "a marker table outlived its statement");
             match values.get(*order) {
                 Some(parameter) => {
-                    set_marker_value(&mut cell.lock().expect("parameter cell lock is never poisoned"), parameter);
+                    set_marker_value(&mut cell.write(), parameter);
                     bound += 1;
                 }
                 None => {

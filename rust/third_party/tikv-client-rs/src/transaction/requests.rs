@@ -505,9 +505,11 @@ impl HasRegionError for ScannerBatchResponse {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct CollectScannerPairs;
 
+#[cfg(test)]
 impl Merge<ScannerBatchResponse> for CollectScannerPairs {
     type Out = Vec<kvrpcpb::KvPair>;
 

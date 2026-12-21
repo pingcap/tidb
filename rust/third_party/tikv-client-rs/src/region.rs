@@ -14,6 +14,7 @@ pub type RegionId = u64;
 /// The ID of a store
 pub type StoreId = u64;
 
+#[cfg(test)]
 /// A single bucket range inside a region.
 ///
 /// Bucket end keys follow TiKV range conventions: an empty end is positive
@@ -24,7 +25,9 @@ pub(crate) struct Bucket {
     pub end_key: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Bucket {
+    #[cfg(test)]
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
         self.start_key.as_slice() <= key
             && (self.end_key.is_empty() || key < self.end_key.as_slice())
@@ -173,6 +176,7 @@ impl RegionWithLeader {
         self.buckets.as_ref().map_or(0, |buckets| buckets.version)
     }
 
+    #[cfg(test)]
     /// Returns the precise bucket that contains `key`, if the cached bucket
     /// boundaries cover it. Stale bucket metadata deliberately returns `None`;
     /// callers that only need a region-contained fallback should use
@@ -200,6 +204,7 @@ impl RegionWithLeader {
         })
     }
 
+    #[cfg(test)]
     /// Returns the bucket containing `key`, including client-go's defensive
     /// fallback for holes at either end of stale bucket metadata. A key outside
     /// this region is never assigned a bucket.
@@ -234,6 +239,7 @@ impl RegionWithLeader {
         None
     }
 
+    #[cfg(test)]
     fn clamp_bucket_to_region(&self, bucket: Bucket) -> Bucket {
         let mut start_key = bucket.start_key;
         let mut end_key = bucket.end_key;

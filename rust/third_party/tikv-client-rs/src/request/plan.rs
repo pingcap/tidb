@@ -2151,29 +2151,34 @@ enum ShardFirst<T> {
     NotSent,
 }
 
+/// A multi-region fan-out's results while its shards complete.
+struct ShardResults<T, R> {
+    results: Vec<Option<Result<T>>>,
+    snapshot_waits_for_all_shards: bool,
+    selected_error_index: Option<usize>,
+    selected_error_is_assertion: bool,
+    last_forked: Option<R>,
+}
+
 #[allow(private_bounds)]
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
 {
-    // A plan may involve multiple shards. client-go's sender borrows the
-    // request and Backoffer its caller owns (`SendReqCtx(bo, req, ...)`), so
-    // this handler and the senders below work on the caller's plan and
-    // backoff instead of moving them through every layer.
-    #[allow(clippy::too_many_arguments)]
-    async fn single_plan_handler(
-        pd_client: &Arc<PdC>,
+    /// client-go `doActionOnGroupMutations` over the request's grouping,
+    /// shared by [`Self::single_plan_handler`] and its synchronous twin:
+    /// the grouping observed, a lookup error returned, `one_region`
+    /// applied. Returns the shards, their count, and whether the async
+    /// BatchGet metric is recorded.
+    #[allow(clippy::type_complexity)]
+    fn grouped_shards(
         current_plan: &mut P,
-        backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
-        preserve_region_results: bool,
+        mut shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated_from: Option<crate::region::RegionVerId>,
-    ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        relocated_from: &Option<crate::region::RegionVerId>,
+    ) -> Result<(Vec<Result<(P::Shard, RegionWithLeader)>>, usize, bool)> {
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -2242,6 +2247,150 @@ where
         let shards_len = shards.len();
         let record_async_batch_get_metric =
             snapshot_region_scope.is_some() && snapshot_async_batch_get && shards_len > 1;
+        Ok((shards, shards_len, record_async_batch_get_metric))
+    }
+
+    /// The fan-out's result state before its first shard completes.
+    fn shard_results(shards_len: usize, snapshot_region_scope: Option<bool>) -> ShardResults<<Self as Plan>::Result, R> {
+        ShardResults {
+            results: std::iter::repeat_with(|| None).take(shards_len).collect(),
+            snapshot_waits_for_all_shards: snapshot_region_scope.is_some(),
+            selected_error_index: None,
+            selected_error_is_assertion: false,
+            last_forked: None,
+        }
+    }
+
+    /// One shard's completion: the error it selects and the backoff it
+    /// spent.
+    fn record_shard_result(
+        state: &mut ShardResults<<Self as Plan>::Result, R>,
+        current_plan: &mut P,
+        cancel: &crate::async_util::Cancellation,
+        index: usize,
+        result: Result<<Self as Plan>::Result>,
+        forked: R,
+    ) {
+        let ShardResults {
+            results,
+            snapshot_waits_for_all_shards,
+            selected_error_index,
+            selected_error_is_assertion,
+            last_forked,
+        } = state;
+        let snapshot_waits_for_all_shards = *snapshot_waits_for_all_shards;
+        if let Some(error) = multi_region_shard_error(&result) {
+            if snapshot_waits_for_all_shards {
+                // client-go's synchronous and callback BatchGet fanout
+                // both wait for every region and overwrite the returned
+                // error in completion order.
+                *selected_error_index = Some(index);
+                *selected_error_is_assertion = assertion_only_error(error);
+            } else {
+                let assertion_only = assertion_only_error(error);
+                // Prewrite keeps the first assertion failure while it
+                // waits for a stronger error from another batch. Any
+                // non-assertion failure cancels sibling retries now.
+                if selected_error_index.is_none()
+                    || (*selected_error_is_assertion && !assertion_only)
+                {
+                    *selected_error_index = Some(index);
+                    *selected_error_is_assertion = assertion_only;
+                }
+                if !assertion_only {
+                    cancel.cancel();
+                }
+            }
+        }
+        if let Some((sleep_ms, types)) = forked.sleep_and_types() {
+            current_plan.observe_batch_backoff(sleep_ms, &types);
+        }
+        *last_forked = Some(forked);
+        results[index] = Some(result);
+    }
+
+    /// The fan-out's answer once every shard completed.
+    fn finish_shard_results(
+        state: ShardResults<<Self as Plan>::Result, R>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        cancel: &crate::async_util::Cancellation,
+        preserve_region_results: bool,
+    ) -> Result<<Self as Plan>::Result> {
+        let ShardResults {
+            results,
+            selected_error_index,
+            last_forked,
+            ..
+        } = state;
+        // client-go's 2PC batch executor never merges a batch's forked
+        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
+        // resolver fan-outs).
+        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
+            backoff.update_using_forked(forked);
+        }
+
+        // client-go defers the fork cancellation: snapshot errors must not
+        // cancel in-flight siblings, but the fork is always released after
+        // every region callback or goroutine has completed.
+        cancel.cancel();
+        if preserve_region_results {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            Ok(results
+                .into_iter()
+                .flat_map_ok(|results| results)
+                .map(|result| result.and_then(|result| result))
+                .collect())
+        } else if let Some(error_index) = selected_error_index {
+            let error = into_multi_region_shard_error(
+                results
+                    .into_iter()
+                    .nth(error_index)
+                    .expect("selected shard index must exist")
+                    .expect("completed failing shard must produce a result"),
+            );
+            Err(error)
+        } else {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            results
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .map(|results| results.into_iter().flatten().collect())
+        }
+    }
+
+    // A plan may involve multiple shards. client-go's sender borrows the
+    // request and Backoffer its caller owns (`SendReqCtx(bo, req, ...)`), so
+    // this handler and the senders below work on the caller's plan and
+    // backoff instead of moving them through every layer.
+    #[allow(clippy::too_many_arguments)]
+    async fn single_plan_handler(
+        pd_client: &Arc<PdC>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        permits: Option<&Arc<Semaphore>>,
+        concurrency: usize,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        snapshot_async_batch_get: bool,
+        relocated_from: Option<crate::region::RegionVerId>,
+    ) -> Result<<Self as Plan>::Result> {
+        let shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
+            current_plan,
+            shards,
+            one_region,
+            snapshot_region_scope,
+            snapshot_async_batch_get,
+            &relocated_from,
+        )?;
         if shards_len == 0 {
             return Ok(Vec::new());
         }
@@ -2353,84 +2502,12 @@ where
             ));
         }
 
-        let mut results = std::iter::repeat_with(|| None)
-            .take(shards_len)
-            .collect::<Vec<Option<Result<<Self as Plan>::Result>>>>();
-        let snapshot_waits_for_all_shards = snapshot_region_scope.is_some();
-        let mut selected_error_index = None;
-        let mut selected_error_is_assertion = false;
-        let mut last_forked = None;
+        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
         while let Some(joined) = join_set.join_next().await {
             let (index, (result, forked)) = joined?;
-            if let Some(error) = multi_region_shard_error(&result) {
-                if snapshot_waits_for_all_shards {
-                    // client-go's synchronous and callback BatchGet fanout
-                    // both wait for every region and overwrite the returned
-                    // error in completion order.
-                    selected_error_index = Some(index);
-                    selected_error_is_assertion = assertion_only_error(error);
-                } else {
-                    let assertion_only = assertion_only_error(error);
-                    // Prewrite keeps the first assertion failure while it
-                    // waits for a stronger error from another batch. Any
-                    // non-assertion failure cancels sibling retries now.
-                    if selected_error_index.is_none()
-                        || (selected_error_is_assertion && !assertion_only)
-                    {
-                        selected_error_index = Some(index);
-                        selected_error_is_assertion = assertion_only;
-                    }
-                    if !assertion_only {
-                        cancel.cancel();
-                    }
-                }
-            }
-            if let Some((sleep_ms, types)) = forked.sleep_and_types() {
-                current_plan.observe_batch_backoff(sleep_ms, &types);
-            }
-            last_forked = Some(forked);
-            results[index] = Some(result);
+            Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
-        // client-go's 2PC batch executor never merges a batch's forked
-        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
-        // resolver fan-outs).
-        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
-            backoff.update_using_forked(forked);
-        }
-
-        // client-go defers the fork cancellation: snapshot errors must not
-        // cancel in-flight siblings, but the fork is always released after
-        // every region callback or goroutine has completed.
-        cancel.cancel();
-        if preserve_region_results {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            Ok(results
-                .into_iter()
-                .flat_map_ok(|results| results)
-                .map(|result| result.and_then(|result| result))
-                .collect())
-        } else if let Some(error_index) = selected_error_index {
-            let error = into_multi_region_shard_error(
-                results
-                    .into_iter()
-                    .nth(error_index)
-                    .expect("selected shard index must exist")
-                    .expect("completed failing shard must produce a result"),
-            );
-            Err(error)
-        } else {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            results
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
-                .map(|results| results.into_iter().flatten().collect())
-        }
+        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
     }
 
     /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
@@ -2449,75 +2526,15 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let mut shards = crate::go::block_on(current_plan.take_shards(pd_client).collect::<Vec<_>>());
-        // client-go `doActionOnGroupMutations` on the request's grouping. A
-        // region error's `batch.relocate` retries a batch whose first key
-        // stays in the same region in place, and otherwise runs the action on
-        // the batch's keys again, regrouping them.
-        if shards.len() == 1 {
-            if let Ok((_, region)) = &shards[0] {
-                if relocated_from
-                    .as_ref()
-                    .is_none_or(|previous| region.ver_id() != *previous)
-                {
-                    current_plan.observe_grouping(1, 1, relocated_from.is_some());
-                }
-                if let Some(internal) = snapshot_region_scope {
-                    crate::stats::observe_snapshot_regions(internal, 1);
-                }
-            }
-        } else {
-            if shards.iter().all(Result::is_ok)
-                && relocated_from.as_ref().is_none_or(|previous| {
-                    shards
-                        .first()
-                        .and_then(|shard| shard.as_ref().ok())
-                        .map(|(_, region)| region.ver_id())
-                        .as_ref()
-                        != Some(previous)
-                })
-            {
-                let mut regions = shards
-                    .iter()
-                    .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.id()))
-                    .collect::<Vec<_>>();
-                regions.dedup();
-                current_plan.observe_grouping(regions.len(), shards.len(), relocated_from.is_some());
-            }
-            if let Some(internal) = snapshot_region_scope {
-                if shards.iter().all(Result::is_ok) {
-                    let regions = shards
-                        .iter()
-                        .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.ver_id()))
-                        .collect::<std::collections::HashSet<_>>()
-                        .len();
-                    crate::stats::observe_snapshot_regions(internal, regions);
-                }
-            }
-        }
-        if let Some(error_index) = shards.iter().position(Result::is_err) {
-            let error = match shards.remove(error_index) {
-                Err(error) => error,
-                Ok(_) => unreachable!("selected shard entry must be an error"),
-            };
-            // client-go finishes GroupKeysByRegion/LocateKey before spawning
-            // any physical request. A later grouping failure therefore must
-            // not race already-started shards.
-            return Err(error);
-        }
-        if let Some(reverse) = one_region {
-            let selected = if reverse {
-                shards.pop()
-            } else if shards.is_empty() {
-                None
-            } else {
-                Some(shards.remove(0))
-            };
-            shards = selected.into_iter().collect();
-        }
-        let shards_len = shards.len();
-        let record_async_batch_get_metric =
-            snapshot_region_scope.is_some() && snapshot_async_batch_get && shards_len > 1;
+        let shards = crate::go::block_on(current_plan.take_shards(pd_client).collect::<Vec<_>>());
+        let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
+            current_plan,
+            shards,
+            one_region,
+            snapshot_region_scope,
+            snapshot_async_batch_get,
+            &relocated_from,
+        )?;
         if shards_len == 0 {
             return Ok(Vec::new());
         }
@@ -2627,84 +2644,12 @@ where
             ));
         }
 
-        let mut results = std::iter::repeat_with(|| None)
-            .take(shards_len)
-            .collect::<Vec<Option<Result<<Self as Plan>::Result>>>>();
-        let snapshot_waits_for_all_shards = snapshot_region_scope.is_some();
-        let mut selected_error_index = None;
-        let mut selected_error_is_assertion = false;
-        let mut last_forked = None;
+        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
         while let Some(joined) = crate::go::block_on(join_set.join_next()) {
             let (index, (result, forked)) = joined?;
-            if let Some(error) = multi_region_shard_error(&result) {
-                if snapshot_waits_for_all_shards {
-                    // client-go's synchronous and callback BatchGet fanout
-                    // both wait for every region and overwrite the returned
-                    // error in completion order.
-                    selected_error_index = Some(index);
-                    selected_error_is_assertion = assertion_only_error(error);
-                } else {
-                    let assertion_only = assertion_only_error(error);
-                    // Prewrite keeps the first assertion failure while it
-                    // waits for a stronger error from another batch. Any
-                    // non-assertion failure cancels sibling retries now.
-                    if selected_error_index.is_none()
-                        || (selected_error_is_assertion && !assertion_only)
-                    {
-                        selected_error_index = Some(index);
-                        selected_error_is_assertion = assertion_only;
-                    }
-                    if !assertion_only {
-                        cancel.cancel();
-                    }
-                }
-            }
-            if let Some((sleep_ms, types)) = forked.sleep_and_types() {
-                current_plan.observe_batch_backoff(sleep_ms, &types);
-            }
-            last_forked = Some(forked);
-            results[index] = Some(result);
+            Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
-        // client-go's 2PC batch executor never merges a batch's forked
-        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
-        // resolver fan-outs).
-        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
-            backoff.update_using_forked(forked);
-        }
-
-        // client-go defers the fork cancellation: snapshot errors must not
-        // cancel in-flight siblings, but the fork is always released after
-        // every region callback or goroutine has completed.
-        cancel.cancel();
-        if preserve_region_results {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            Ok(results
-                .into_iter()
-                .flat_map_ok(|results| results)
-                .map(|result| result.and_then(|result| result))
-                .collect())
-        } else if let Some(error_index) = selected_error_index {
-            let error = into_multi_region_shard_error(
-                results
-                    .into_iter()
-                    .nth(error_index)
-                    .expect("selected shard index must exist")
-                    .expect("completed failing shard must produce a result"),
-            );
-            Err(error)
-        } else {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            results
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
-                .map(|results| results.into_iter().flatten().collect())
-        }
+        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
     }
 
     /// client-go's `bo` ctx for this request: the retry state's own
@@ -4626,10 +4571,6 @@ pub(crate) struct ResolveLockEnv<PdC: PdClient> {
     pub(crate) pd_client: Arc<PdC>,
     pub(crate) backoff: Backoff,
     pub(crate) keyspace_name: Option<String>,
-    pub(crate) rpc_interceptor: Option<RpcInterceptorChain>,
-    pub(crate) resource_group_name: Option<String>,
-    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
-    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
     pub(crate) resolve_locks_context: ResolveLocksContext,
     /// Present only for snapshot reads that enabled runtime statistics.
     pub(crate) snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
@@ -4643,10 +4584,6 @@ impl<PdC: PdClient> Clone for ResolveLockEnv<PdC> {
             pd_client: self.pd_client.clone(),
             backoff: self.backoff.clone(),
             keyspace_name: self.keyspace_name.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            resource_group_name: self.resource_group_name.clone(),
-            resource_control: self.resource_control.clone(),
-            ru_details: self.ru_details.clone(),
             resolve_locks_context: self.resolve_locks_context.clone(),
             snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             pessimistic_lock_wait: self.pessimistic_lock_wait.clone(),
@@ -8338,10 +8275,6 @@ mod test {
                 backoff: Backoff::no_backoff(),
                 pd_client: Arc::new(MockPdClient::default()),
                 keyspace_name: None,
-                rpc_interceptor: None,
-                resource_group_name: None,
-                resource_control: None,
-                ru_details: None,
                 resolve_locks_context: ResolveLocksContext::default(),
                 snapshot_runtime_stats: None,
                 pessimistic_lock_wait: None,
@@ -8543,10 +8476,6 @@ mod test {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
             keyspace_name: None,
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
             resolve_locks_context: ResolveLocksContext::default(),
             snapshot_runtime_stats: None,
             pessimistic_lock_wait: None,
@@ -8961,10 +8890,6 @@ mod test {
             backoff: Backoff::no_backoff(),
             pd_client: Arc::new(MockPdClient::default()),
             keyspace_name: None,
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
             resolve_locks_context: ResolveLocksContext::default(),
             snapshot_runtime_stats: None,
             pessimistic_lock_wait: None,

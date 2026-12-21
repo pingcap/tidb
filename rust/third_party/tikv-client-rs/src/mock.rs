@@ -140,6 +140,7 @@ impl KvConnect for MockKvConnect {
 }
 
 impl MockPdClient {
+    #[cfg(test)]
     pub(crate) fn set_timestamp(&self, timestamp: Timestamp) {
         *self.timestamp.lock().unwrap() = timestamp;
     }
@@ -174,12 +175,14 @@ impl MockPdClient {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_regions(regions: Vec<RegionWithLeader>) -> MockPdClient {
         let client = Self::default();
         *client.regions.write().unwrap() = Some(regions);
         client
     }
 
+    #[cfg(test)]
     pub(crate) fn with_client_and_regions(
         kv_client: MockKvClient,
         regions: Vec<RegionWithLeader>,
@@ -251,23 +254,28 @@ impl MockPdClient {
         region
     }
 
+    #[cfg(test)]
     pub(crate) fn epoch_not_match_regions(&self) -> Vec<RegionWithLeader> {
         self.epoch_not_match_regions.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn invalidated_regions(&self) -> Vec<RegionVerId> {
         self.invalidated_regions.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     /// The reason of each invalidation, in order.
     pub(crate) fn invalidation_reasons(&self) -> Vec<crate::region_cache::InvalidReason> {
         self.invalidation_reasons.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_client_addresses(&self) -> Vec<String> {
         self.closed_client_addresses.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn bucket_updates(&self) -> Vec<(RegionVerId, u64, Vec<Vec<u8>>)> {
         self.bucket_updates.lock().unwrap().clone()
     }
@@ -277,22 +285,27 @@ impl MockPdClient {
         *self.keyspace_meta.lock().unwrap() = Some(meta);
     }
 
+    #[cfg(test)]
     pub(crate) fn loaded_keyspaces(&self) -> Vec<String> {
         self.loaded_keyspaces.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn split_region_keys(&self) -> Vec<Vec<Vec<u8>>> {
         self.split_region_keys.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_split_region_ids(&self, region_ids: Vec<u64>) {
         *self.split_region_ids.lock().unwrap() = region_ids;
     }
 
+    #[cfg(test)]
     pub(crate) fn scattered_region_ids(&self) -> Vec<Vec<u64>> {
         self.scattered_region_ids.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn operator_region_ids(&self) -> Vec<u64> {
         self.operator_region_ids.lock().unwrap().clone()
     }

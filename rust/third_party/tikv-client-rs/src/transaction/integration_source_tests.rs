@@ -57,7 +57,7 @@ async fn source_delete_range_data(
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_delete_range_test_TestDeleteRange() {
@@ -823,7 +823,7 @@ fn source_go_integration_tests_1pc_test_Test1PC() {
         .name("client-go-Test1PC".to_owned())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -947,7 +947,7 @@ fn source_go_integration_tests_1pc_test_Test1PC() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_Test1PCIsolation() {
@@ -982,7 +982,7 @@ async fn source_go_integration_tests_1pc_test_Test1PCIsolation() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_Test1PCDisallowMultiRegion() {
@@ -1054,7 +1054,7 @@ async fn source_go_integration_tests_1pc_test_Test1PCDisallowMultiRegion() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_Test1PCLinearizability() {
@@ -1076,7 +1076,7 @@ async fn source_go_integration_tests_1pc_test_Test1PCLinearizability() {
     assert_eq!(first.commit_timestamp().unwrap().version(), first_commit);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_Test1PCWithMultiDC() {
@@ -1118,7 +1118,7 @@ async fn source_go_integration_tests_1pc_test_Test1PCWithMultiDC() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_TestTxnCommitCounter() {
@@ -1169,7 +1169,7 @@ async fn source_go_integration_tests_1pc_test_TestTxnCommitCounter() {
     assert_eq!(after_one_pc.one_pc, 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_1pc_test_TestFailWithUndeterminedResult() {
@@ -1197,7 +1197,7 @@ fn source_go_integration_tests_assertion_test_TestPrewriteAssertion() {
         .name("client-go-TestPrewriteAssertion".to_owned())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1327,7 +1327,7 @@ fn source_go_integration_tests_assertion_test_TestPrewriteAssertion() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_assertion_test_TestPrewriteAssertionWithTxnFileEnabled() {
@@ -1376,7 +1376,7 @@ fn source_go_integration_tests_assertion_test_TestFastAssertion() {
         .name("client-go-TestFastAssertion".to_owned())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1473,7 +1473,7 @@ fn source_go_integration_tests_assertion_test_TestAssertionErrorLessPriorToOther
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_ticlient_test_TestSingleKey() {
@@ -1500,7 +1500,7 @@ async fn source_go_integration_tests_ticlient_test_TestSingleKey() {
     after_delete.rollback().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_ticlient_test_TestMultiKeys() {
@@ -1553,7 +1553,7 @@ async fn source_go_integration_tests_ticlient_test_TestMultiKeys() {
     after_delete.rollback().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_ticlient_test_TestNotExist() {
@@ -1569,7 +1569,7 @@ async fn source_go_integration_tests_ticlient_test_TestNotExist() {
     transaction.rollback().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_ticlient_test_TestLargeRequest() {
@@ -1600,7 +1600,7 @@ fn source_go_integration_tests_ticlient_test_TestSplitRegionIn2PC() {
         .name("client-go-TestSplitRegionIn2PC".to_owned())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1883,7 +1883,7 @@ async fn source_go_integration_tests_shared_lock_test_TestResolveSharedLock() {
     assert!(source_shared_locks(&cluster, &key, u64::MAX).is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_shared_lock_test_TestScanSharedLock() {
@@ -2190,7 +2190,7 @@ async fn source_go_integration_tests_async_commit_test_TestRepeatableRead() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_async_commit_test_TestAsyncCommitLinearizability() {
@@ -2212,7 +2212,7 @@ async fn source_go_integration_tests_async_commit_test_TestAsyncCommitLinearizab
     assert!(second_commit < first_commit);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_async_commit_test_TestAsyncCommitWithMultiDC() {

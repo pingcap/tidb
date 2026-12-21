@@ -35,6 +35,7 @@ const TIKV_SLOW_SCORE_ACTIVE_UPDATE_INTERVAL: Duration = Duration::from_secs(15)
 pub(crate) enum AccessMode {
     TiKvOnly = 0,
     TiFlashOnly = 1,
+    #[cfg(test)]
     NumAccessMode = 2,
 }
 
@@ -43,6 +44,7 @@ impl fmt::Display for AccessMode {
         match self {
             Self::TiKvOnly => formatter.write_str("TiKvOnly"),
             Self::TiFlashOnly => formatter.write_str("TiFlashOnly"),
+            #[cfg(test)]
             Self::NumAccessMode => write!(formatter, "{}", *self as u8),
         }
     }
@@ -81,6 +83,7 @@ impl CountSlidingWindow {
         self.average
     }
 
+    #[cfg(test)]
     pub(crate) const fn sum(&self) -> u64 {
         self.sum
     }

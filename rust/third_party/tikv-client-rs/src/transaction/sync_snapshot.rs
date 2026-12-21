@@ -470,7 +470,7 @@ mod tests {
             Keyspace::Disable,
         );
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -529,7 +529,7 @@ mod tests {
         );
         transaction.set_snapshot_scan_batch_size(3);
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap(),

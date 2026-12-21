@@ -636,17 +636,6 @@ impl<PdC: PdClient> Client<PdC> {
             .await
     }
 
-    /// Source split-region and transaction-file callers request one
-    /// pessimistic rollback per affected region instead of one per key.
-    pub(crate) async fn resolve_locks_with_pessimistic_region(
-        &self,
-        locks: Vec<ProtoLockInfo>,
-        timestamp: Timestamp,
-        backoff: Backoff,
-    ) -> Result<Vec<ProtoLockInfo>> {
-        self.resolve_locks_inner(locks, timestamp, backoff, true)
-            .await
-    }
 
     /// Runs one source `ResolveLocksWithOpts` pass for root split-region
     /// callers. The caller owns the cumulative retry budget and uses the
@@ -1001,7 +990,7 @@ fn close_transaction_latches(latches: &Option<Arc<LatchesScheduler>>) {
 mod latch_config_tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_client_over_any_pd_client_runs_transactions() {
         // client-go builds a KVStore over any pd.Client and tikv.Client; the
         // transaction client here runs over client-go's mock PD and store.
@@ -1033,7 +1022,7 @@ mod latch_config_tests {
     /// lock resolver (an abandoned transaction's expired lock is rolled back
     /// and the committed value read) and checks the store's txn safe point
     /// after the read (`KVSnapshot.Get` -> `KVStore.CheckVisibility`).
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_kv_snapshot_reads_through_the_stores_lock_resolver_and_safe_point() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -1077,7 +1066,7 @@ mod latch_config_tests {
     /// client-go binds a transaction's RPC interceptor to the caller's context
     /// (`KVTxn.Commit`), and commits the secondaries on `store.Ctx()`: the
     /// interceptor sees the primary's commit, not the detached secondaries'.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn detached_secondary_commits_run_without_the_transactions_interceptor() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -1117,7 +1106,7 @@ mod latch_config_tests {
     /// validation (`ValidateReadTS`) and low-resolution reads use. A store
     /// timestamp that bypassed it made the next read at that timestamp fetch
     /// another TSO to validate.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_stores_timestamps_pass_through_its_pd_oracle() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -1151,7 +1140,7 @@ mod latch_config_tests {
         txn.rollback().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn set_oracle_supplies_the_stores_timestamps() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -1187,7 +1176,7 @@ mod latch_config_tests {
     /// client-go's lock resolver judges a lock's TTL by `store.GetOracle()`:
     /// a lock alive by PD's clock has expired by an oracle ten minutes ahead,
     /// so a reader rolls it back at once instead of waiting it out.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn lock_resolution_judges_ttl_by_the_stores_oracle() {
         use crate::store::KvClient as _;
         let (rpc, cluster, pd) = crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();

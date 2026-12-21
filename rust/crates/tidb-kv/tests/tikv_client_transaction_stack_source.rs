@@ -55,10 +55,10 @@ fn on_worker_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("current-thread runtime builds")
+        .expect("runtime builds")
 }
 
 fn mock_store() -> Arc<MockPdClient> {

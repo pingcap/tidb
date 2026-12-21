@@ -2523,8 +2523,7 @@ impl TableCommon {
                     if let Some(reserved) = reserved {
                         let (base, max) = self.alloc_handle_ids(ctx, reserve_auto_id)?;
                         reserved
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .write()
                             .reset(base, max);
                     }
                 }
@@ -2532,8 +2531,7 @@ impl TableCommon {
                 // reserved auto ID."
                 if let Some(reserved) = reserved {
                     let consumed = reserved
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .write()
                         .consume();
                     if let Some(row_id) = consumed {
                         return Ok(TableHandle::Int(row_id));

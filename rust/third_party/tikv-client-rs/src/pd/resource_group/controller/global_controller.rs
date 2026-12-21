@@ -24,7 +24,7 @@ use super::context::{CancelFunc, Context, ContextError};
 use super::group_controller::{new_group_cost_controller, GroupCostController};
 use super::limiter::NotifyMsg;
 use super::model::{
-    equal_ru, new_kv_calculator, new_sql_calculator, RequestInfo, ResourceCalculator, ResponseInfo,
+    equal_ru, RequestInfo, ResponseInfo,
 };
 use super::util::{duration_nanos, go_duration_string};
 use crate::pd::errs::{self, ClientGetResourceGroupError};
@@ -219,7 +219,6 @@ pub struct ResourceGroupsController {
 
     loop_ctx: Mutex<Option<(Context, CancelFunc)>>,
 
-    pub(crate) calculators: Vec<Box<dyn ResourceCalculator>>,
 
     /// Signals that a resource group is low on tokens.
     pub(crate) low_token_notify_chan: mpsc::Sender<NotifyMsg>,
@@ -371,10 +370,6 @@ impl ResourceGroupsController {
                 NEXT_CONTROLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             groups_generation: std::sync::atomic::AtomicU64::new(1),
-            calculators: vec![
-                Box::new(new_kv_calculator(ru_config.clone())),
-                Box::new(new_sql_calculator(ru_config.clone())),
-            ],
             ru_config: ArcSwap::new(ru_config),
             keyspace_id,
             loop_ctx: Mutex::new(None),

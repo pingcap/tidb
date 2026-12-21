@@ -219,6 +219,7 @@ impl RegionStore {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_resource_control_access_location(
         mut self,
         self_zone_label: &str,
@@ -327,6 +328,7 @@ fn source_replica_number(region: &RegionWithLeader) -> i64 {
         .count() as i64
 }
 
+#[cfg(test)]
 fn source_access_location(
     self_zone_label: &str,
     target_store: &metapb::Store,

@@ -124,6 +124,7 @@ thread_local! {
 struct ClientCounter(&'static str);
 
 impl ClientCounter {
+    #[cfg(test)]
     fn metric(&self) -> Counter {
         RESOLVED_COUNTERS.with(|series| {
             series.borrow_mut().with_or_resolve(
@@ -229,6 +230,7 @@ impl ClientGaugeVec {
 struct ClientHistogram(&'static str);
 
 impl ClientHistogram {
+    #[cfg(test)]
     fn metric(&self) -> crate::metrics::ShardedHistogram {
         RESOLVED_HISTOGRAMS.with(|series| {
             series.borrow_mut().with_or_resolve(
@@ -470,6 +472,7 @@ fn hot_tikv_cmd_metrics(cmd: &'static str) -> Option<&'static ResolvedTikvCmdMet
 }
 
 pub struct RequestStats {
+    #[cfg(test)]
     start: Instant,
     cmd: &'static str,
     resolved: Option<&'static ResolvedTikvCmdMetrics>,
@@ -479,6 +482,7 @@ pub struct RequestStats {
 }
 
 impl RequestStats {
+    #[cfg(test)]
     pub fn new(
         cmd: &'static str,
         duration: &'static crate::metrics::ShardedHistogramVec,
@@ -498,7 +502,8 @@ impl RequestStats {
 
     pub fn new_with_start(
         cmd: &'static str,
-        start: Instant,
+        // Kept for [`Self::done`], which only tests call.
+        #[cfg_attr(not(test), allow(unused_variables))] start: Instant,
         duration: &'static crate::metrics::ShardedHistogramVec,
         counter: &'static IntCounterVec,
         failed_duration: &'static crate::metrics::ShardedHistogramVec,
@@ -513,6 +518,7 @@ impl RequestStats {
                 .inc();
         });
         RequestStats {
+            #[cfg(test)]
             start,
             cmd,
             resolved: None,
@@ -522,6 +528,7 @@ impl RequestStats {
         }
     }
 
+    #[cfg(test)]
     pub fn done<R>(&self, r: Result<R>) -> Result<R> {
         self.done_with_elapsed(r, self.start.elapsed())
     }
@@ -574,14 +581,12 @@ impl RequestStats {
     }
 }
 
-pub fn tikv_stats(cmd: &'static str) -> RequestStats {
-    tikv_stats_with_start(cmd, Instant::now())
-}
 
 pub fn tikv_stats_with_start(cmd: &'static str, start: Instant) -> RequestStats {
     if let Some(resolved) = hot_tikv_cmd_metrics(cmd) {
         resolved.counter.inc();
         return RequestStats {
+            #[cfg(test)]
             start,
             cmd,
             resolved: Some(resolved),
@@ -818,16 +823,6 @@ pub(crate) fn snapshot_command_timer(
     }
 }
 
-pub(crate) fn observe_snapshot_command(
-    command: &'static str,
-    internal: bool,
-    elapsed: Duration,
-) {
-    TIKV_TXN_CMD_DURATION.observe_with_label_values(
-        &[command, if internal { "internal" } else { "general" }],
-        duration_to_sec(elapsed),
-    );
-}
 
 pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
     TIKV_TXN_REGIONS_NUM.observe_with_label_values(

@@ -179,6 +179,11 @@ where
     EXECUTION_DETAILS_TRACE_HANDLER.scope(handler, future)
 }
 
+/// [`with_trace_exec_details`] for the synchronous client-go stack.
+pub fn with_trace_exec_details_blocking<R>(handler: ExecutionDetailsTraceHandler, run: impl FnOnce() -> R) -> R {
+    EXECUTION_DETAILS_TRACE_HANDLER.sync_scope(handler, run)
+}
+
 pub(crate) fn current_execution_details_trace_handler() -> Option<ExecutionDetailsTraceHandler> {
     EXECUTION_DETAILS_TRACE_HANDLER
         .try_with(ExecutionDetailsTraceHandler::clone)
@@ -388,6 +393,17 @@ where
     )
 }
 
+/// [`with_client_spans`] for the synchronous client-go stack.
+pub fn with_client_spans_blocking<R>(handler: ClientSpanHandler, run: impl FnOnce() -> R) -> R {
+    CLIENT_SPAN_SCOPE.sync_scope(
+        ClientSpanScope::Ctx(ClientSpanContext {
+            handler,
+            parent: None,
+        }),
+        run,
+    )
+}
+
 /// The context the current task's client-go code reports under, if any.
 pub fn current_client_span_context() -> Option<ClientSpanContext> {
     CLIENT_SPAN_SCOPE
@@ -454,6 +470,17 @@ pub(crate) fn with_bo_span_slot<F: Future>(
     )
 }
 
+/// [`with_bo_span_slot`] for the synchronous client-go stack: `run` and
+/// everything it calls report under the Backoffer's ctx, also while the
+/// goroutine parks.
+pub(crate) fn with_bo_span_slot_blocking<R>(slot: BoSpanSlot, run: impl FnOnce() -> R) -> R {
+    if slot.is_traced() || client_span_scope_present() {
+        CLIENT_SPAN_SCOPE.sync_scope(ClientSpanScope::Bo(slot), run)
+    } else {
+        run()
+    }
+}
+
 /// Capture the current scope for a future about to be spawned. A Backoffer
 /// ctx is copied, as client-go forks its Backoffer for a goroutine.
 pub(crate) fn inherit_client_spans<F>(future: F) -> impl Future<Output = F::Output>
@@ -507,6 +534,7 @@ impl ClientSpan {
         }
     }
 
+    #[cfg(test)]
     /// Run `future` with this span as its ctx span.
     pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
         CLIENT_SPAN_SCOPE.scope(ClientSpanScope::Ctx(self.context()), future)
@@ -533,6 +561,7 @@ pub(crate) fn start_bo_client_span(name: &'static str) -> Option<ClientSpan> {
     }
 }
 
+#[cfg(test)]
 /// A client-go span that becomes the ctx span of the work it encloses:
 /// `span1 := StartSpan(name, ChildOf(ctx span)); ctx = ContextWithSpan(ctx, span1)`.
 pub(crate) fn client_span<F: Future>(
@@ -540,6 +569,21 @@ pub(crate) fn client_span<F: Future>(
     future: F,
 ) -> impl Future<Output = F::Output> {
     client_span_named(move || Cow::Borrowed(name), future)
+}
+
+/// [`client_span`] for the synchronous client-go stack: the span is the ctx
+/// span of `run` and finishes when `run` returns (client-go's
+/// `defer span1.Finish()`).
+pub(crate) fn client_span_blocking<R>(name: &'static str, run: impl FnOnce() -> R) -> R {
+    match current_client_span_context() {
+        None => run(),
+        Some(context) => {
+            let span = ClientSpan::start(&context, Cow::Borrowed(name));
+            let result = CLIENT_SPAN_SCOPE.sync_scope(ClientSpanScope::Ctx(span.context()), run);
+            drop(span);
+            result
+        }
+    }
 }
 
 /// [`client_span`] with a name built only when spans are reported.
@@ -713,6 +757,7 @@ where
         }
         poll
     }
+
 }
 
 /// Polls `future`, dropping it in place once it completes, as
@@ -1233,6 +1278,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[pin_project::pin_project(project = InheritedShardProj)]
 pub(crate) enum InheritedShardFuture<F: Future> {
     Direct(#[pin] F),
@@ -1240,6 +1286,7 @@ pub(crate) enum InheritedShardFuture<F: Future> {
     Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
 }
 
+#[cfg(test)]
 impl<F: Future> Future for InheritedShardFuture<F> {
     type Output = F::Output;
 
@@ -1256,59 +1303,61 @@ impl<F: Future> Future for InheritedShardFuture<F> {
     }
 }
 
+#[cfg(test)]
 /// Scope a spawned shard future to the caller's active trace context,
 /// background RPC cancellation, and client span scope without nested `Either`
 /// copies or an extra `Box::pin` heap allocation on the common path.
 pub(crate) fn inherit_shard_context<F>(future: F) -> InheritedShardFuture<F>
 where
-    F: Future + Send + 'static,
+F: Future + Send + 'static,
 {
-    let trace_ctx = current_active_trace_context();
-    let bg_cancel = crate::async_util::background_rpc_cancellation();
-    let client_span = CLIENT_SPAN_SCOPE
-        .try_with(|scope| match scope {
-            ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
-            ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
-        })
-        .ok();
-    match (trace_ctx, bg_cancel, client_span) {
-        (None, None, None) => InheritedShardFuture::Direct(future),
-        (Some(ctx), None, None) => {
-            InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
-        }
-        (trace_ctx, bg_cancel, client_span) => {
-            let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
-                match (trace_ctx, bg_cancel, client_span) {
-                    (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                        ctx,
-                        crate::async_util::with_background_rpc_context(
-                            owner,
-                            CLIENT_SPAN_SCOPE.scope(span, future),
-                        ),
-                    )),
-                    (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                        ctx,
-                        crate::async_util::with_background_rpc_context(owner, future),
-                    )),
-                    (Some(ctx), None, Some(span)) => Box::pin(
-                        ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
+let trace_ctx = current_active_trace_context();
+let bg_cancel = crate::async_util::background_rpc_cancellation();
+let client_span = CLIENT_SPAN_SCOPE
+    .try_with(|scope| match scope {
+        ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
+        ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
+    })
+    .ok();
+match (trace_ctx, bg_cancel, client_span) {
+    (None, None, None) => InheritedShardFuture::Direct(future),
+    (Some(ctx), None, None) => {
+        InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
+    }
+    (trace_ctx, bg_cancel, client_span) => {
+        let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
+            match (trace_ctx, bg_cancel, client_span) {
+                (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                    ctx,
+                    crate::async_util::with_background_rpc_context(
+                        owner,
+                        CLIENT_SPAN_SCOPE.scope(span, future),
                     ),
-                    (None, Some(owner), Some(span)) => Box::pin(
-                        crate::async_util::with_background_rpc_context(
-                            owner,
-                            CLIENT_SPAN_SCOPE.scope(span, future),
-                        ),
+                )),
+                (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                    ctx,
+                    crate::async_util::with_background_rpc_context(owner, future),
+                )),
+                (Some(ctx), None, Some(span)) => Box::pin(
+                    ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
+                ),
+                (None, Some(owner), Some(span)) => Box::pin(
+                    crate::async_util::with_background_rpc_context(
+                        owner,
+                        CLIENT_SPAN_SCOPE.scope(span, future),
                     ),
-                    (None, Some(owner), None) => {
-                        Box::pin(crate::async_util::with_background_rpc_context(owner, future))
-                    }
-                    (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
-                    (None, None, None) | (Some(_), None, None) => unreachable!(),
-                };
-            InheritedShardFuture::Full(scoped)
-        }
+                ),
+                (None, Some(owner), None) => {
+                    Box::pin(crate::async_util::with_background_rpc_context(owner, future))
+                }
+                (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
+                (None, None, None) | (Some(_), None, None) => unreachable!(),
+            };
+        InheritedShardFuture::Full(scoped)
     }
 }
+}
+
 
 /// Look at the active trace context without cloning it.
 pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
@@ -2191,7 +2240,7 @@ mod client_span_tests {
         panic!("unexpected request");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn point_get_reports_a_snapshot_get_beside_its_region_request() {
         let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
@@ -2220,7 +2269,7 @@ mod client_span_tests {
         assert!(recorded.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn batch_get_reports_one_region_request_per_region_task() {
         let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
@@ -2239,7 +2288,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn two_phase_commit_reports_client_go_committer_spans() {
         let mut transaction = mock_transaction(mock_pd(default_response));
         transaction.put(vec![5_u8], b"a".to_vec()).await.unwrap();
@@ -2323,7 +2372,7 @@ mod client_span_tests {
         client_span_testing::render_without_addresses(&recorded)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_region_error_retry_reports_under_the_finished_on_region_error_span() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = attempts.clone();
@@ -2359,7 +2408,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn lock_resolution_runs_after_send_req_ctx_on_its_backoffer() {
         let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = gets.clone();
@@ -2418,7 +2467,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn callback_batch_get_first_attempts_open_no_sender_span() {
         let mut transaction = mock_transaction(mock_pd(default_response));
         transaction.set_enable_async_batch_get(true);
@@ -2432,7 +2481,7 @@ mod client_span_tests {
         assert!(render(&recorded).is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn one_pc_prewrite_reports_under_the_linearizability_timestamp_fetch() {
         let rpc = mock_pd(|request| {
             if request.downcast_ref::<kvrpcpb::PrewriteRequest>().is_some() {

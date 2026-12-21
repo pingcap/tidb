@@ -2467,8 +2467,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // fails and still moves the id (captured).
         let published = *self
             .published_last_insert_id_ref()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .read();
         if let Some(published) = published {
             self.session_vars_mut().last_insert_id = published;
             // Go `session.LastInsertID()` returns `StmtCtx.LastInsertID` when

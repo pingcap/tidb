@@ -52,6 +52,46 @@ pub fn set_blocking_bridge(bridge: BlockingBridge) {
     let _ = BLOCKING_BRIDGE.set(bridge);
 }
 
+/// Whether the caller is an embedder's goroutine, whose waits go through the
+/// [`BlockingBridge`] (and which may park, so it holds no thread-local
+/// runtime guard across a call).
+pub(crate) fn on_bridged_goroutine() -> bool {
+    BLOCKING_BRIDGE.get().is_some_and(|bridge| (bridge.applies)())
+}
+
+/// Runs `run` inside `runtime`'s context unless the caller is a goroutine:
+/// its waits park through the bridge and need no tokio context, and a
+/// runtime guard held across a park would be dropped out of order once
+/// another goroutine on the same thread entered its own.
+pub(crate) fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
+    if on_bridged_goroutine() {
+        return run();
+    }
+    let _runtime = runtime.enter();
+    run()
+}
+
+/// The client's async transaction API over the synchronous client-go stack
+/// (Go has only the synchronous one): on an embedder's goroutine `run` is
+/// the call itself, whose waits park the goroutine; elsewhere it runs in
+/// place on a multi-threaded tokio runtime, the worker handing its other
+/// tasks off while it blocks.
+///
+/// On a current-thread tokio runtime, which cannot block in place, `run`
+/// runs as is: a call that never waits completes, and one that waits fails
+/// at its wait.
+pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
+    if BLOCKING_BRIDGE.get().is_some_and(|bridge| (bridge.applies)()) {
+        return run();
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => run(),
+    }
+}
+
 /// Go's blocking wait, for the synchronous client-go stack (Part F of the
 /// go-shaped hot path plan): parks the calling goroutine until `future`
 /// completes, through the embedder's [`BlockingBridge`]. Outside a goroutine

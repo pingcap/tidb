@@ -282,7 +282,7 @@ impl MLogTable {
         // range for the caller."
         let reserved = ctx.get_reserved_row_id_alloc();
         let saved = reserved.map(|alloc| {
-            let mut alloc = alloc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut alloc = alloc.write();
             let current = alloc.current();
             alloc.reset(0, 0);
             current
@@ -293,8 +293,7 @@ impl MLogTable {
             .map(|_| ());
         if let (Some(alloc), Some((base, max))) = (reserved, saved) {
             alloc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write()
                 .reset(base, max);
         }
         added

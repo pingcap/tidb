@@ -165,15 +165,10 @@ impl<T> GoPlain<T> {
         self.replace(T::default())
     }
 
-    /// The field through a unique reference (no other holder exists), in
-    /// `std::sync::Mutex::get_mut`'s shape (never poisoned).
-    ///
-    /// # Errors
-    ///
-    /// Never.
+    /// The field through a unique reference (no other holder exists).
     #[inline]
-    pub fn get_mut(&mut self) -> std::sync::LockResult<&mut T> {
-        Ok(self.value.get_mut())
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
     }
 
     /// The value, consuming the field.
@@ -221,44 +216,6 @@ impl<T> GoPlain<T> {
         #[cfg(debug_assertions)]
         self.begin_write();
         GoMut { field: self }
-    }
-}
-
-impl<T> GoPlain<T> {
-    /// [`Self::write`] in `std::sync::Mutex::lock`'s shape, so a field that
-    /// Go keeps plain changes its type and nothing else: never poisoned
-    /// (Go has no poisoning) and never waits.
-    ///
-    /// # Errors
-    ///
-    /// Never.
-    #[inline]
-    pub fn lock(&self) -> std::sync::LockResult<GoMut<'_, T>> {
-        Ok(self.write())
-    }
-
-    /// `std::sync::Mutex::try_lock`'s shape: the write, or `WouldBlock`
-    /// while a debug build sees another access.
-    ///
-    /// # Errors
-    ///
-    /// `WouldBlock` only in a debug build that sees an overlapping access.
-    #[inline]
-    pub fn try_lock(&self) -> std::sync::TryLockResult<GoMut<'_, T>> {
-        #[cfg(debug_assertions)]
-        {
-            use std::sync::atomic::Ordering;
-            if self.state.compare_exchange(0, WRITING, Ordering::Acquire, Ordering::Acquire).is_err() {
-                return Err(std::sync::TryLockError::WouldBlock);
-            }
-        }
-        Ok(GoMut { field: self })
-    }
-
-    /// `std::sync::Mutex::is_poisoned`: never.
-    #[inline]
-    pub fn is_poisoned(&self) -> bool {
-        false
     }
 }
 
@@ -336,66 +293,6 @@ impl<T: Copy> GoPlain<T> {
     }
 }
 
-/// The atomic types' shape for a field Go keeps plain (an `int64` or a
-/// `bool` the statement's goroutine owns): the type changes, its readers and
-/// writers do not, and the ordering argument has nothing to order.
-impl<T: Copy> GoPlain<T> {
-    /// `Atomic*::load`: a plain load.
-    #[inline]
-    pub fn load(&self, _: std::sync::atomic::Ordering) -> T {
-        self.get()
-    }
-
-    /// `Atomic*::store`: a plain store.
-    #[inline]
-    pub fn store(&self, value: T, _: std::sync::atomic::Ordering) {
-        self.set(value);
-    }
-
-    /// `Atomic*::swap`: a plain exchange.
-    #[inline]
-    pub fn swap(&self, value: T, _: std::sync::atomic::Ordering) -> T {
-        self.replace(value)
-    }
-}
-
-macro_rules! go_plain_integer {
-    ($($int:ty),*) => {$(
-        impl GoPlain<$int> {
-            /// `Atomic*::fetch_add` (wrapping, as the atomics are).
-            #[inline]
-            pub fn fetch_add(&self, delta: $int, _: std::sync::atomic::Ordering) -> $int {
-                self.with_mut(|value| {
-                    let old = *value;
-                    *value = old.wrapping_add(delta);
-                    old
-                })
-            }
-
-            /// `Atomic*::fetch_sub` (wrapping, as the atomics are).
-            #[inline]
-            pub fn fetch_sub(&self, delta: $int, _: std::sync::atomic::Ordering) -> $int {
-                self.with_mut(|value| {
-                    let old = *value;
-                    *value = old.wrapping_sub(delta);
-                    old
-                })
-            }
-
-            /// `Atomic*::fetch_max`.
-            #[inline]
-            pub fn fetch_max(&self, other: $int, _: std::sync::atomic::Ordering) -> $int {
-                self.with_mut(|value| {
-                    let old = *value;
-                    *value = old.max(other);
-                    old
-                })
-            }
-        }
-    )*};
-}
-
-go_plain_integer!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 impl<T: Clone> GoPlain<T> {
     /// A copy of the value (Go reading a value-typed field).

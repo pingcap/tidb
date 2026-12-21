@@ -3236,7 +3236,7 @@ mod tests {
     /// client-go's coprocessor resolves a lock it meets with
     /// `store.GetLockResolver().ResolveLocksWithOpts`: an abandoned lock past
     /// its TTL is rolled back, and the read then sees no value.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_stores_lock_resolver_rolls_back_an_expired_lock() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3371,7 +3371,7 @@ mod tests {
     /// client-go checks the store's txn safe point after a snapshot read
     /// returns (`KVSnapshot.Get`: `s.get(...)`, then `s.store.CheckVisibility`),
     /// so a read below the safe point is sent and then aborted by GC.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_transaction_checks_visibility_after_its_read() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3401,7 +3401,7 @@ mod tests {
         transaction.rollback().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_over_any_pd_client_runs_transactions_and_store_requests() {
         // client-go `NewTestTiKVStore` builds a KVStore over a mock PD client,
         // a mock TiKV client and a mock safe-point KV; this is the same store

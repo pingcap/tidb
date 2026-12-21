@@ -3,12 +3,17 @@
 //! Go `testutil.go`: helpers that are only for tests, including the mock
 //! service discovery of PD's `servicediscovery.NewMockServiceDiscovery`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
 
-use super::client::{Client, ClientOption, HttpClient, HttpRequest, HttpResponse, RoundTripper};
+use super::client::{HttpClient, HttpRequest, HttpResponse, RoundTripper};
+#[cfg(test)]
+use super::client::{Client, ClientOption};
+#[cfg(test)]
 use super::service_discovery::{ServiceClient, ServiceDiscovery};
 use crate::Result;
 
@@ -43,13 +48,16 @@ pub fn new_http_client_with_request_checker(
     }))
 }
 
+#[cfg(test)]
 /// Go `servicediscovery.mockServiceDiscovery`: every URL is a client, none of
 /// them connected to the leader, and membership checks do nothing.
 pub(crate) struct MockServiceDiscovery {
     clients: Mutex<Vec<ServiceClient>>,
 }
 
+#[cfg(test)]
 impl MockServiceDiscovery {
+    #[cfg(test)]
     /// Go `NewMockServiceDiscovery` followed by `Init`.
     pub(crate) fn new(urls: &[String]) -> MockServiceDiscovery {
         MockServiceDiscovery {
@@ -62,6 +70,7 @@ impl MockServiceDiscovery {
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl ServiceDiscovery for MockServiceDiscovery {
     async fn get_all_service_clients(&self) -> Vec<ServiceClient> {
@@ -82,6 +91,7 @@ impl ServiceDiscovery for MockServiceDiscovery {
     }
 }
 
+#[cfg(test)]
 /// Go `newClientWithMockServiceDiscovery`: a PD HTTP client over a mock
 /// service discovery, which the client does not own.
 pub(crate) fn new_client_with_mock_service_discovery(

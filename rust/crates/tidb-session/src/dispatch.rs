@@ -810,8 +810,7 @@ impl Session {
         {
             let mut unqualified = self
                 .statement_plan_cache_unqualified
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .write();
             if unqualified.is_empty() {
                 reason.clone_into(&mut unqualified);
             }
@@ -1353,9 +1352,7 @@ impl Session {
         }
         // The statement's first table record: the previous statement's
         // tables are not this one's (the funnel clears them again later).
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         let schema_version = self.lock_catalog()?.schema_version();
         if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
             return self.record_mdl_related_tables(template, &names);
@@ -1375,9 +1372,7 @@ impl Session {
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
     fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         self.mdl_statement_locks = if self.in_transaction() {
             crate::MdlStatementLocks::locking(
                 self.vars.restricted_sql,
@@ -1440,8 +1435,8 @@ impl Session {
                     }
                     if !self
                         .mdl_statement_tables
-                        .lock()
-                        .is_ok_and(|mut locked| locked.insert(table_id))
+                        .write()
+                        .insert(table_id)
                     {
                         continue;
                     }
@@ -1798,9 +1793,7 @@ impl Session {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
         self.mdl_statement_locks = crate::MdlStatementLocks::Off;
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
@@ -2593,7 +2586,7 @@ impl Session {
         self.vars.statement_insert_id = 0;
         // The Apply channel describes THIS statement's plan.
         self.planned_apply
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .set(false);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.stmt_ctx_shared.set_read_from_table_cache(false);
@@ -2606,8 +2599,7 @@ impl Session {
         // than statements.
         if !self.in_transaction() {
             self.row_id_shards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write()
                 .end_run();
         }
         // With autocommit OFF a read or a write joins a transaction rather

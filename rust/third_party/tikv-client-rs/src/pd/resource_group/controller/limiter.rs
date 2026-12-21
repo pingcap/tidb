@@ -137,6 +137,7 @@ impl Limiter {
         }
     }
 
+    #[cfg(test)]
     /// Go `notify`, taking the limiter lock.
     pub(crate) fn notify(&self) {
         let mut state = self.lock();
@@ -347,6 +348,7 @@ impl Limiter {
         self.lock().get_tokens(now).1
     }
 
+    #[cfg(test)]
     /// Go `reserveN` with a non-negative maximum reservation wait.
     pub(crate) fn reserve_n(
         self: &Arc<Self>,
@@ -436,11 +438,13 @@ impl Limiter {
         self.lock().remaining_notify_times = 3;
     }
 
+    #[cfg(test)]
     /// Go's unexported `getTokens`, for tests.
     pub(crate) fn get_tokens(&self, now: Instant) -> (Instant, f64) {
         self.lock().get_tokens(now)
     }
 
+    #[cfg(test)]
     /// Go's unexported `last`, for tests.
     pub(crate) fn last(&self) -> Instant {
         self.lock().last

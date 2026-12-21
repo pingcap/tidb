@@ -1706,6 +1706,7 @@ impl KvRpcClient {
 }
 
 impl KvRpcClient {
+    #[cfg(test)]
     pub(crate) fn new(rpc_clients: Vec<TikvClient<Channel>>, timeout: Duration) -> Self {
         Self::new_inner(rpc_clients, None, timeout)
     }

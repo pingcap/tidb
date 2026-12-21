@@ -36,10 +36,10 @@ use tidb_kv::{FlagsOp, Key};
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("current-thread runtime builds"),
+            .expect("runtime builds"),
     )
 }
 

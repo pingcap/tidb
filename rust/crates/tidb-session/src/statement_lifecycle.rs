@@ -225,8 +225,7 @@ impl StatementLifecycle<'_> {
                     // rewinds a list and touches nothing about the snapshot.
                     self.session
                         .retry_auto_ids()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .write()
                         .begin_attempt();
                     // Go's replay calls `RebuildPlan` per attempt
                     // (`pkg/session/session.go:1207`), so a schema that moved
@@ -259,8 +258,7 @@ impl StatementLifecycle<'_> {
         // twice.
         self.session
             .retry_auto_ids()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .clean();
         self.session.publish_transaction_buffer_metrics(
             self.txn.buffer().len(),
@@ -766,8 +764,7 @@ impl StatementLifecycle<'_> {
         self.session.set_selected_lock_keys(None);
         self.session
             .retry_auto_ids()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .clean();
         self.session.publish_transaction_buffer_metrics(
             self.txn.buffer().len(),

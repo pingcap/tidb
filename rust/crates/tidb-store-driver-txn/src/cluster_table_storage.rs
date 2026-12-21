@@ -1546,7 +1546,7 @@ fn scan_committed<S: StoreClient>(
         if end.is_empty() { Unbounded } else { Excluded(end.to_vec()) },
     );
     Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| {
-            transaction.scan(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
+            transaction.scan_blocking(range, limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32)
         })
         .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
         .map(|pair| (Vec::from(pair.0), pair.1))
@@ -1821,7 +1821,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
-        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get(key.as_bytes().to_vec()))
+        crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.get_blocking(key.as_bytes().to_vec()))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))
     }
 
@@ -1830,7 +1830,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let read_ts = self.statement_read_ts()?;
         let call = self.cancellation.clone();
         let mut committed = self.committed_reader(read_ts, &call)?;
-        Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options(keys.iter().cloned(), &[]))
+        Ok(crate::driver::tikv_transaction::run_kv_txn(&mut committed, |transaction| transaction.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
             .map_err(|error| classify(TikvTxn::<S>::client_read_error(error)))?
             .into_iter()
             .map(|(key, entry)| (Vec::from(key), entry.value))

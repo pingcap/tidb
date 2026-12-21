@@ -527,6 +527,7 @@ pub(crate) struct BatchRequestTelemetry {
 }
 
 impl BatchRequestTelemetry {
+    #[cfg(test)]
     pub(crate) fn new(store_id: u64, arrived_at: Instant) -> Self {
         Self::with_stage_metrics(
             Arc::new(BatchRequestStageMetrics::new(store_id)),
@@ -610,6 +611,7 @@ impl BatchRequestTelemetry {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_sent(&self, now: Instant) {
         if let Some(published) = self.published.get() {
             published.send_state.mark_sent(now);
@@ -641,6 +643,7 @@ impl BatchRequestTelemetry {
             .then(|| Duration::from_nanos(received.saturating_sub(selected).max(1)))
     }
 
+    #[cfg(test)]
     fn observations(
         &self,
         terminal: BatchRequestOutcome,
@@ -956,6 +959,7 @@ impl BatchRequestCollector {
         }
     }
 
+    #[cfg(test)]
     /// Blocks for one head entry, drains immediately available work, then—if
     /// requested—waits only until the source wait-size/deadline boundary.
     /// Returns the head-arrival interval used by `turboBatchTrigger`, or
@@ -1022,6 +1026,7 @@ impl BatchRequestCollector {
         Self::drain_ready(receiver, builder, max_batch_size);
     }
 
+    #[cfg(test)]
     async fn collect_with_policy(
         &mut self,
         receiver: &mut mpsc::Receiver<Box<BatchCommandEntry>>,
@@ -1183,6 +1188,7 @@ impl BatchCommandGroup {
         self.entries.len()
     }
 
+    #[cfg(test)]
     /// Publishes every entry before attempting the stream send. If the stream
     /// channel is already closed, only this group's IDs are retired, leaving a
     /// potential server response from an ambiguous earlier send classified as
@@ -1426,6 +1432,7 @@ impl BatchCommandsWorker {
         Ok(submission)
     }
 
+    #[cfg(test)]
     pub(crate) async fn submit_until(
         &self,
         request: impl Into<EncodedBatchCommand>,
@@ -1440,6 +1447,7 @@ impl BatchCommandsWorker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         request: impl Into<EncodedBatchCommand>,
@@ -1550,6 +1558,7 @@ fn claim_batch_recovery_epoch(epoch: &AtomicU64, observed_epoch: &mut u64) -> bo
     }
 }
 
+#[cfg(test)]
 /// Correlates all IDs in one received protobuf batch. Extra responses without
 /// IDs are ignored. For a malformed short response, the valid prefix is
 /// retired before the missing index is reported, preserving client-go's
@@ -1696,6 +1705,7 @@ fn receive_batch_response_logged(
     Ok(summary)
 }
 
+#[cfg(test)]
 /// Runs the response half of one direct or forwarded batch stream. A stream
 /// failure is deliberately isolated to its forwarding host: client-go keeps
 /// sibling forwarding streams alive on the same pooled connection.

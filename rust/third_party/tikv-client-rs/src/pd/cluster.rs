@@ -1833,6 +1833,7 @@ impl Connection {
         self.security_mgr.tls_configured()
     }
 
+    #[cfg(test)]
     pub async fn connect_cluster(
         &self,
         endpoints: &[String],
@@ -1953,6 +1954,7 @@ impl Connection {
     }
 
     // Re-establish connection with PD leader in asynchronous fashion.
+    #[cfg(test)]
     pub async fn reconnect(&self, cluster: &mut Cluster, timeout: Duration) -> Result<()> {
         let leader = self.prepare_reconnect(cluster, timeout).await?;
         cluster.install_leader(leader)?;

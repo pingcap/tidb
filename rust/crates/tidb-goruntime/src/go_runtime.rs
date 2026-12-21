@@ -409,7 +409,7 @@ impl<T> GoSharedSlice<T> {
         if let Some(lock) = Arc::get_mut(backing) {
             let slots = lock
                 .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ;
             write(&mut slots[range])
         } else {
             let mut slots = backing
@@ -645,7 +645,7 @@ impl<T> GoSharedSlice<T> {
             if let Some(lock) = self.backing.as_mut().and_then(Arc::get_mut) {
                 let values = lock
                     .get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ;
                 values.resize_with(capacity, T::default);
                 self.capacity = capacity;
                 return;

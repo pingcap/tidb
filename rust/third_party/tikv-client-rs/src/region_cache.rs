@@ -26,8 +26,10 @@ use crate::async_util::Cancellation;
 use crate::common::Error;
 #[cfg(test)]
 use crate::kv::ReplicaReadType;
+#[cfg(test)]
+use crate::locate::HealthStatusDetail;
 use crate::locate::{
-    HealthStatusDetail, ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
+    ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
 };
 // Embedding clients supply store snapshots to the same native selector.
 #[doc(hidden)]
@@ -3511,6 +3513,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health(&self, store_id: StoreId) -> Option<HealthStatusDetail> {
         self.store_cache
             .read()
@@ -3519,6 +3522,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .map(|store| store.health_status.detail())
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health_status(&self, store_id: StoreId) -> Option<Arc<StoreHealthStatus>> {
         self.store_cache
             .read()
@@ -3863,6 +3867,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         *self.health_feedback_callback.write().unwrap() = Some(callback);
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_store_health(&self, now: Instant) {
         let health_statuses = self
             .store_cache

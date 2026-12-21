@@ -97,9 +97,6 @@ pub trait RpcInterceptor: Send + Sync + RpcInterceptorAny {
 /// Shared interceptor handle accepted by transaction configuration methods.
 pub type RpcInterceptorHandle = Arc<dyn RpcInterceptor>;
 
-type RpcInterceptorFn = dyn for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
-    + Send
-    + Sync;
 
 /// One allocation: the name is borrowed when static and the function is
 /// held inline (the handle's `Arc` already shares it).

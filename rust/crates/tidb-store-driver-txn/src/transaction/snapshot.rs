@@ -170,16 +170,13 @@ impl<S: PdClient> TikvSnapshot<S> {
     /// Runs one read of the union store with Go's `ctx`: the calling
     /// thread's span, under which a traced statement's client spans
     /// (`tikvSnapshot.get`, `regionRequest.SendReqCtx`) report.
-    fn read<'a, F, T>(
-        &'a self,
-        operation: impl FnOnce(&'a tikv_client::UnionStore<S>) -> F,
-    ) -> tikv_client::Result<T>
-    where
-        F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
-    {
+    fn read<T>(
+        &self,
+        operation: impl FnOnce(&tikv_client::UnionStore<S>) -> tikv_client::Result<T>,
+    ) -> tikv_client::Result<T> {
         let span = tidb_tracing::current_span();
         self.union
-            .block_on(move |store| tidb_kv::rpc::trace::with_span_ctx(span, operation(store)))
+            .run_blocking(move |store| tidb_kv::rpc::trace::with_span_ctx_blocking(span, || operation(store)))
     }
 
     /// Prepares one read: Go passes the read the statement ctx (its deadline
@@ -234,15 +231,11 @@ impl<S: PdClient> TikvSnapshot<S> {
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.prepare_read(call);
         let before = self.snapshot_point_rpc_counts().0;
-        // client-go's `KVSnapshot.Get` runs on the statement's goroutine:
-        // without a trace span to carry into the client, the synchronous Get
-        // parks the goroutine on the reply with no future around it.
-        let value = if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
-            self.union.inner().get_blocking(key.to_vec())
-        } else {
-            self.read(|store| store.get(key.to_vec()))
-        }
-        .map_err(TikvTxn::<S>::client_read_error)?;
+        // client-go's `KVSnapshot.Get` runs on the statement's goroutine and
+        // parks it on the reply.
+        let value = self
+            .read(|store| store.get_blocking(key.to_vec()))
+            .map_err(TikvTxn::<S>::client_read_error)?;
         // The store checks the read against its txn safe point after it
         // returns (client-go `KVSnapshot.Get`'s `CheckVisibility`).
         Ok(SnapshotGetResult {
@@ -259,23 +252,12 @@ impl<S: PdClient> TikvSnapshot<S> {
         call: &tidb_gocontext::Context,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
         self.prepare_read(call);
-        // client-go's `BatchGet` on the statement's goroutine: without a
-        // trace span to carry into the client, the BatchGet runs synchronously.
-        if tidb_tracing::current_span().is_none() && tidb_goruntime::proc::is_goroutine() {
-            return Ok(self
-                .union
-                .inner()
-                .batch_get_with_options_blocking(keys.iter().cloned(), &[])
-                .map_err(TikvTxn::<S>::client_read_error)?
-                .into_iter()
-                .map(|(key, entry)| (Vec::from(key), entry.value))
-                .collect());
-        }
+        // client-go's `BatchGet` on the statement's goroutine.
         Ok(self
-            .read(|store| store.batch_get(keys.iter().cloned()))
+            .read(|store| store.batch_get_with_options_blocking(keys.iter().cloned(), &[]))
             .map_err(TikvTxn::<S>::client_read_error)?
             .into_iter()
-            .map(|pair| (Vec::from(pair.0), pair.1))
+            .map(|(key, entry)| (Vec::from(key), entry.value))
             .collect())
     }
 
@@ -303,7 +285,7 @@ impl<S: PdClient> TikvSnapshot<S> {
         );
         let limit = limit.unwrap_or(u32::MAX as usize).min(u32::MAX as usize) as u32;
         Ok(self
-            .read(|store| store.scan(range, limit, false))
+            .read(|store| store.scan_blocking(range, limit, false))
             .map_err(TikvTxn::<S>::client_read_error)?
             .into_iter()
             .map(|pair| (Vec::from(pair.0), pair.1))

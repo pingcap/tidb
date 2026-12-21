@@ -209,8 +209,8 @@ fn statements_stay_within_their_lock_budgets() {
 
 /// client-go reads a key on the statement's goroutine with no request plan
 /// or future around it (Part F of the go-shaped hot path plan): a prepared
-/// point select a connection's goroutine runs allocates less than the same
-/// statement on a plain thread, which still goes through the async Get.
+/// point select on a connection's goroutine allocates no more than the same
+/// statement on a plain thread, which runs the same synchronous Get.
 #[test]
 fn a_point_select_on_a_goroutine_reads_through_the_synchronous_get() {
     tidb_logutil::set_level("info").unwrap();
@@ -227,10 +227,8 @@ fn a_point_select_on_a_goroutine_reads_through_the_synchronous_get() {
     }
     let on_thread = allocations_per_point_select();
     let on_goroutine = tidb_goruntime::go::spawn(allocations_per_point_select).join().unwrap();
-    // The async Get's future, task-local scopes and boxed attempt (three
-    // allocations a read) are what the goroutine's read does without.
     assert!(
-        on_goroutine < on_thread,
+        on_goroutine <= on_thread,
         "a goroutine's point select allocates {on_goroutine} times, a thread's {on_thread}"
     );
 }
@@ -238,8 +236,8 @@ fn a_point_select_on_a_goroutine_reads_through_the_synchronous_get() {
 /// client-go's `LockKeys` runs on the statement's goroutine (Part F of the
 /// go-shaped hot path plan): a pessimistic transaction's UPDATE a
 /// connection's goroutine runs takes its row lock through the synchronous
-/// lock chain, allocating less than the same statement on a plain thread,
-/// which still goes through the async lock call.
+/// lock chain, allocating no more than the same statement on a plain
+/// thread, which runs the same synchronous chain.
 #[test]
 fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
     tidb_logutil::set_level("info").unwrap();
@@ -269,7 +267,7 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
     let on_thread = allocations_per_locking_update();
     let on_goroutine = tidb_goruntime::go::spawn(allocations_per_locking_update).join().unwrap();
     assert!(
-        on_goroutine < on_thread,
+        on_goroutine <= on_thread,
         "a goroutine's locking update allocates {on_goroutine} times, a thread's {on_thread}"
     );
 }
@@ -636,4 +634,30 @@ fn statement_cpu_loop() {
         "{count} statements in {elapsed:?}: {:.1} us per statement: {sql}",
         elapsed.as_secs_f64() * 1e6 / count as f64
     );
+}
+
+/// Goroutines that park inside a KV read share their workers with other
+/// goroutines: a read holds no thread-local runtime guard across the park
+/// (tokio panics when guards from interleaved goroutines drop out of
+/// order, which once killed the DDL job submitter's goroutine).
+#[test]
+fn goroutines_parking_in_reads_hold_no_runtime_guard() {
+    tidb_logutil::set_level("info").unwrap();
+    let readers = (0..32)
+        .map(|_| {
+            tidb_goruntime::go::spawn(|| {
+                let mut session = Session::new();
+                session.run("create table t (id int primary key, c1 int)").unwrap();
+                session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+                let prepared = session.prepare_stmt("select c1 from t where id = ?").unwrap();
+                for id in 0..20 {
+                    let values = [tidb_param::PreparedValue::SignedLongLong(id % 3 + 1)];
+                    drop(session.execute_prepared_stmt(&prepared, &values).unwrap());
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for reader in readers {
+        reader.join().unwrap();
+    }
 }

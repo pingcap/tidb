@@ -3,6 +3,8 @@
 //! Go `group_controller.go`: per-resource-group cost accounting, the token
 //! counter and its limiter, and per-group metrics.
 
+#[cfg(test)]
+use super::model::KVCalculator;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,7 +35,7 @@ use super::limiter::{
 use super::model::{
     add, get_ru_value_from_consumption, get_sql_process_cpu_time, new_kv_calculator,
     new_sql_calculator, paging_read_estimate, reported_request_consumption,
-    reported_response_consumption, sub, update_delta_consumption, KVCalculator,
+    reported_response_consumption, sub, update_delta_consumption,
     RequestInfo, ResourceCalculator, ResponseInfo,
 };
 use crate::async_util::Cancellation;
@@ -51,6 +53,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct GroupCostController {
     // Invariant attributes.
     pub(crate) name: String,
+    #[cfg(test)]
     pub(crate) mode: i32,
     pub(crate) main_cfg: Arc<RUConfig>,
     // Meta info.
@@ -296,9 +299,11 @@ pub(crate) fn new_group_cost_controller(
     let (run, request_unit_tokens, burstable) =
         init_run_state(&group, &main_cfg, now, &low_ru_notify_chan);
     let name = group.name.clone();
+    #[cfg(test)]
     let mode = group.mode;
     Ok(Arc::new_cyclic(|self_ref| GroupCostController {
         name,
+        #[cfg(test)]
         mode,
         calculators: vec![
             Box::new(new_kv_calculator(main_cfg.clone())),
@@ -1057,6 +1062,7 @@ impl GroupCostController {
         mu.consumption.tiflash_r_u_v2 += tiflash_ruv2;
     }
 
+    #[cfg(test)]
     /// Test-only lookup of the KV calculator.
     pub(crate) fn get_kv_calculator(&self) -> Option<&KVCalculator> {
         self.calculators

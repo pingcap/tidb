@@ -277,7 +277,7 @@ impl ParamSlot {
     pub fn read<R>(&self, read: impl FnOnce(&ParamState) -> R) -> R {
         match self {
             Self::Owned(state) => read(state),
-            Self::Shared(cell) => read(&cell.lock().expect("parameter cell lock is never poisoned")),
+            Self::Shared(cell) => read(&cell.read()),
         }
     }
 
@@ -291,7 +291,7 @@ impl ParamSlot {
     pub fn write<R>(&mut self, write: impl FnOnce(&mut ParamState) -> R) -> R {
         match self {
             Self::Owned(state) => write(state),
-            Self::Shared(cell) => write(&mut cell.lock().expect("parameter cell lock is never poisoned")),
+            Self::Shared(cell) => write(&mut cell.write()),
         }
     }
 

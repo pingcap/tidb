@@ -1920,7 +1920,7 @@ impl Session {
             }) {
                 return;
             }
-            if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {
+            if !locked.write().insert(table_id) {
                 return;
             }
             sink.record_table(table_id, version.as_ref().map_or(0, |source| source()));
@@ -3323,8 +3323,7 @@ impl Session {
     /// writer, if any.
     pub(crate) fn take_result_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
         self.result_write_chunk
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .take()
     }
 
@@ -3355,8 +3354,8 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some((valid, allocator)) = pool {
-            if valid.load(std::sync::atomic::Ordering::Relaxed) && allocator.check_reuse_alloc_size() {
-                self.use_chunk_alloc.store(true, std::sync::atomic::Ordering::Relaxed);
+            if valid.get() && allocator.check_reuse_alloc_size() {
+                self.use_chunk_alloc.set(true);
             }
         }
     }
@@ -3374,7 +3373,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let (valid, allocator) = pool?;
-        if !valid.load(std::sync::atomic::Ordering::Relaxed) {
+        if !valid.get() {
             return None;
         }
         // Go `SessionVars.InitChunkSize` and `MaxChunkSize`.
@@ -3389,10 +3388,7 @@ impl Session {
             return;
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
-        self.chunk_pool_valid.store(
-            self.vars.enable_reuse_chunk(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.chunk_pool_valid.set(self.vars.enable_reuse_chunk());
         // Go `clientConn.dispatch`'s tail for the previous statement:
         // `ClearAlloc(&cc.chunkAlloc, err != nil)` (a failed statement's
         // allocator is replaced) then `cc.chunkAlloc.Reset()`, which hands
@@ -3451,7 +3447,7 @@ impl Session {
         self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
         self.vars.pre_use_chunk_alloc =
-            self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
+            self.use_chunk_alloc.replace(false);
         self.reset_chunk_allocator();
         // Go promotes `FoundInBinding` at the same boundary, which is why
         // `select @@last_plan_from_binding` reports the statement BEFORE it
@@ -3507,8 +3503,7 @@ impl Session {
         self.statement_affected_rows = 0;
         *self
             .published_last_insert_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .write() = None;
     }
 
     /// Go `ExecStmt.Exec`'s `SetProcessInfo`: the statement a peer's
@@ -3568,8 +3563,7 @@ impl Session {
     /// Go `SessionVars.MemDBFootprint`: the transaction buffer's memory tracker.
     pub fn mem_db_footprint(&self) -> Option<Arc<tidb_memory::Tracker>> {
         self.mem_db_footprint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -3578,8 +3572,7 @@ impl Session {
     pub(crate) fn detach_mem_db_footprint(&self) {
         if let Some(tracker) = self
             .mem_db_footprint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .take()
         {
             tracker.detach();
@@ -3604,7 +3597,7 @@ impl Session {
         let footprint = Arc::clone(&self.mem_db_footprint);
         let session = Arc::clone(self.session_memory.session_tracker());
         Some(Arc::new(move |memory: u64| {
-            let mut footprint = footprint.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut footprint = footprint.write();
             let tracker = footprint.get_or_insert_with(|| {
                 let tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_MEM_DB, -1);
                 tracker.attach_to(&session);
@@ -4528,6 +4521,9 @@ pub(crate) struct StatementHandles {
     /// version and resource group.
     pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
     pub(crate) statement_taggers: std::cell::RefCell<[Option<Arc<crate::observation::SessionStatementTagger>>; 2]>,
+    /// The last statement's observation hooks, reset in place for the next
+    /// statement once nothing holds them ([`Session::statement_hooks`]).
+    pub(crate) statement_hooks: std::cell::RefCell<Option<Arc<crate::observation::SessionStatementHooks>>>,
     /// The statement contexts' callbacks over session-lifetime cells, built
     /// on a statement's first use and dropped when the session replaces an
     /// input: Go's statement reaches the same cells through the session, so
@@ -4580,6 +4576,7 @@ impl Default for StatementHandles {
             deferred_plans: Default::default(),
             goroutine_priority: Default::default(),
             statement_taggers: Default::default(),
+            statement_hooks: Default::default(),
             builtin_function_usage_inc: std::sync::OnceLock::new(),
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),

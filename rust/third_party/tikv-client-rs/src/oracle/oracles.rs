@@ -1149,15 +1149,6 @@ impl Oracle for MockOracle {
     }
 }
 
-fn add_signed_millis(time: SystemTime, milliseconds: i64) -> SystemTime {
-    let duration = Duration::from_millis(milliseconds.unsigned_abs());
-    if milliseconds >= 0 {
-        time.checked_add(duration)
-    } else {
-        time.checked_sub(duration)
-    }
-    .expect("mock timestamp is outside the range supported by SystemTime")
-}
 
 fn add_wrapping_millis(time: SystemTime, milliseconds: u64) -> SystemTime {
     add_wrapping_nanoseconds(time, (milliseconds as i64).wrapping_mul(1_000_000))

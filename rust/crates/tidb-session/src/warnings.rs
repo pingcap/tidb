@@ -524,8 +524,7 @@ impl Session {
     /// they keep its warnings.
     pub(crate) fn reset_plan_cache_tracker(&mut self) {
         self.statement_plan_cache_unqualified
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .clear();
     }
 

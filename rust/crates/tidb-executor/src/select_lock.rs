@@ -45,18 +45,10 @@ pub fn new_lock_ctx(
     lock_wait: LockWaitTime,
     in_shared_mode: bool,
 ) -> tidb_kv::LockCtx {
-    let mut kv = kv_context.map(tidb_kv::StatementKvContextCell::get).unwrap_or_default();
-    let wait_start = match kv.lock_wait_start {
-        Some(start) => start,
-        None => {
-            let start = std::time::SystemTime::now();
-            if let Some(cell) = kv_context {
-                kv.lock_wait_start = Some(start);
-                cell.publish(kv.clone());
-            }
-            start
-        }
-    };
+    let kv = kv_context.map(tidb_kv::StatementKvContextCell::get).unwrap_or_default();
+    // Go `StmtCtx.GetLockWaitStartTime()`; a lock with no statement context
+    // starts waiting now.
+    let wait_start = kv_context.map_or_else(std::time::SystemTime::now, tidb_kv::StatementKvContextCell::lock_wait_start_time);
     let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, lock_wait.lock_wait_time(), wait_start);
     lock_ctx.killed = kv.killed.clone();
     lock_ctx.lock_expired = kv.lock_expired.clone();
@@ -245,6 +237,22 @@ mod tests {
     use crate::{ExecutorMeta, LimitExec};
 
     /// Go master `TestNewLockCtxPropagatesSharedLockUpgrade` (94eb995357f).
+    /// Go `StatementContext.GetLockWaitStartTime` is atomic: a UNION's
+    /// lockers build their lock contexts while their siblings read the
+    /// statement's KV context, so building one writes nothing of it, and all
+    /// share the first caller's start.
+    #[test]
+    fn a_lock_ctx_built_beside_a_sibling_reader_shares_the_first_start() {
+        let cell = tidb_kv::StatementKvContextCell::default();
+        let (first, second) = cell.with(|_| {
+            let first = new_lock_ctx(1, Some(&cell), tidb_kv::transaction::LockWaitTime::default(), false);
+            let second = new_lock_ctx(1, Some(&cell), tidb_kv::transaction::LockWaitTime::default(), false);
+            (first, second)
+        });
+        assert!(first.wait_start_time.is_some());
+        assert_eq!(first.wait_start_time, second.wait_start_time);
+    }
+
     #[test]
     fn new_lock_ctx_propagates_shared_lock_upgrade() {
         let cell = tidb_kv::StatementKvContextCell::default();

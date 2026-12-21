@@ -160,6 +160,7 @@ impl Cli {
         self.core.schedule_update_tso_connection_ctxs();
     }
 
+    #[cfg(test)]
     /// Go `getLeaderURL`.
     pub(crate) fn leader_url(&self) -> String {
         self.core.leader_url()

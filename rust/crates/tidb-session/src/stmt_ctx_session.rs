@@ -46,7 +46,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
                 let flag = std::sync::Arc::clone(&self.use_chunk_alloc);
                 let pool = std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
                     tidb_chunk::alloc::new_sync_allocator(self.chunk_alloc.clone()),
-                    move || flag.store(true, std::sync::atomic::Ordering::Relaxed),
+                    move || flag.set(true),
                 ));
                 *kept = Some((identity, std::sync::Arc::clone(&pool)));
                 pool

@@ -3000,6 +3000,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         Ok((client, shared))
     }
 
+    #[cfg(test)]
     async fn invalidate_kv_client_cache(&self, address: &str) {
         self.close_cached_kv_client_addr_ver(address, u64::MAX)
             .await;

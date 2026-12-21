@@ -78,14 +78,14 @@ impl tidb_telemetry::Session for Session {
 impl Session {
     /// Go `Compile`'s `Ti: &TelemetryInfo{}`: a statement starts with none.
     pub(crate) fn reset_telemetry_info(&self) {
-        *self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner) = TelemetryInfo::default();
+        *self.telemetry_info.write() = TelemetryInfo::default();
     }
 
     /// The statement-level half of Go's executor build: `setTelemetryInfo`
     /// for a DDL and the account-lock count of CREATE/ALTER USER.
     pub(crate) fn set_statement_telemetry_info(&self, stmt: &tidb_ast::Stmt) {
         tidb_executor::builder_telemetry::set_telemetry_info(
-            &mut self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self.telemetry_info.write(),
             stmt,
         );
     }
@@ -248,7 +248,7 @@ impl StatementTelemetry {
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
+        let ti = self.info.read();
         if ti.use_recursive {
             m::TELEMETRY_CTE_USAGE_RECUR_CTE.inc();
         } else if ti.use_non_recursive {
@@ -339,7 +339,7 @@ impl StatementTelemetry {
             return;
         }
         tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
+        let ti = self.info.read();
         if ti.tiflash_push_down {
             tidb_telemetry::CURRENT_TIFLASH_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
         }

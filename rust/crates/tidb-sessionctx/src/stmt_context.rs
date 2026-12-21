@@ -1022,11 +1022,11 @@ fn reset_mutex_vec<T>(slot: &mut Arc<Mutex<Vec<T>>>) {
 }
 
 fn reset_plain_bool(slot: &mut Arc<tidb_hack::go_plain::GoPlain<bool>>) {
-    reset_arc(slot, |b| *b.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = false);
+    reset_arc(slot, |b| *b.get_mut() = false);
 }
 
 fn reset_plain_option<T>(slot: &mut Arc<tidb_hack::go_plain::GoPlain<Option<T>>>) {
-    reset_arc(slot, |m| *m.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None);
+    reset_arc(slot, |m| *m.get_mut() = None);
 }
 
 struct ReusableStmtCells {
@@ -1235,7 +1235,7 @@ impl StmtCells {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         });
-        self.block_as_names.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.block_as_names.get_mut().clear();
         reset_in(&mut self.mem_table_retrieval, |lock| {
             let _ = lock.take();
         });
@@ -1250,9 +1250,7 @@ impl StmtCells {
         });
         self.given_insert_id.set(0);
         reset_in(&mut self.reserved_row_id_alloc, |m| {
-            m.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .reset(0, 0);
+            m.get_mut().reset(0, 0);
         });
         self.fk_cascades.set(false);
         self.in_handle_foreign_key_trigger.set(false);
@@ -1261,10 +1259,10 @@ impl StmtCells {
         *self.affected_rows.get_mut() = 0;
         *self.is_tiflash.get_mut() = false;
         self.dynamic_prune_disabled.set(false);
-        *self.ddl_query_rewrite.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.hypo_tiflash_replica_writes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        *self.hypo_index_writes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.allocator_runtime_stats.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.ddl_query_rewrite.get_mut() = None;
+        self.hypo_tiflash_replica_writes.get_mut().clear();
+        *self.hypo_index_writes.get_mut() = None;
+        *self.allocator_runtime_stats.get_mut() = None;
         reset_in(
             &mut self.alternative_logical_plan_signals,
             |signals| *signals = tidb_exprctx::context::AlternativeLogicalPlanSignals::default(),
@@ -1272,11 +1270,9 @@ impl StmtCells {
         self.sync_stats_failed.set(false);
         self.operator_num.set(0);
         reset_in(&mut self.table_runtime_statistics, |m| {
-            m.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            m.get_mut().clear();
         });
-        *self.skip_plan_cache_reason.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.skip_plan_cache_reason.get_mut() = None;
         reset_in(&mut self.range_fallback, |lock| {
             let _ = lock.take();
         });
@@ -1289,10 +1285,10 @@ impl StmtCells {
     fn release(&mut self) {
         let _ = self.mem_table_retrieval.take();
         self.show_retrieval.clear();
-        self.table_runtime_statistics.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.table_runtime_statistics.get_mut().clear();
         *self.pending_statistics_load.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.allocator_runtime_stats.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.hypo_index_writes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.allocator_runtime_stats.get_mut() = None;
+        *self.hypo_index_writes.get_mut() = None;
         let _ = self.range_fallback.take();
     }
 }
@@ -2030,7 +2026,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
     /// unconditionally: the last such call of a statement wins, unlike the
     /// INSERT's first-wins publication.
     fn set_last_insert_id(&self, id: u64) {
-        *self.last_insert_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
+        *self.last_insert_id.write() = Some(id);
     }
 
     fn hint_resource_group_name(&self) -> String {
@@ -2064,7 +2060,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
     }
 
     fn curr_insert_values_at(&self, offset: usize) -> Option<(usize, Option<Datum>)> {
-        let values = self.current_insert_values.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let values = self.current_insert_values.read();
         let values = values.as_ref().filter(|values| !values.is_empty())?;
         Some((values.len(), values.get(offset).cloned()))
     }
@@ -2082,7 +2078,7 @@ impl tidb_expropt::SessionVars for StmtSessionVars {
     }
 
     fn set_stmt_fts_function_is_used(&self) {
-        self.fts_function_is_used.store(true, Ordering::Relaxed);
+        self.fts_function_is_used.set(true);
     }
 
     fn connection_info(&self) -> Option<Arc<tidb_variable::connection_info::ConnectionInfo>> {
@@ -3270,8 +3266,7 @@ impl StmtContextData {
                 .clear();
         }
         if let Some(m) = tidb_hack::shared::unique_mut(&mut self.current_insert_values) {
-            *m.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *m.get_mut() = None;
         }
         if let Some(cells) = tidb_hack::shared::unique_mut(&mut self.cells) {
             cells.release();
@@ -5157,8 +5152,7 @@ impl StmtContext {
         *self
             .cells
             .block_as_names
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = names;
+            .write() = names;
     }
 
     /// The slot of the statement's memory-table retrievals (Go
@@ -5180,8 +5174,7 @@ impl StmtContext {
     #[must_use]
     pub fn block_as_names(&self) -> Vec<(String, String)> {
         self.cells.block_as_names
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -5264,13 +5257,13 @@ impl StmtContext {
 
     /// Go `SessionVars.SetAlloc` / `ClearAlloc` for this statement.
     pub fn set_alloc(&self, valid: bool) {
-        self.chunk_alloc_valid.store(valid, Ordering::Relaxed);
+        self.chunk_alloc_valid.set(valid);
     }
 
     /// Go `SessionVars.IsAllocValid`.
     #[must_use]
     pub fn is_alloc_valid(&self) -> bool {
-        self.chunk_alloc_valid.load(Ordering::Relaxed)
+        self.chunk_alloc_valid.get()
     }
 
     /// Go `SessionVars.SetAlloc(alloc)` at the start of a statement: this
@@ -5337,7 +5330,7 @@ impl StmtContext {
         };
         let (init_cap, max_chunk_size) = self.executor_chunk_sizes();
         let chunk = allocator.alloc(fields, init_cap, max_chunk_size).into_pooled_chunk();
-        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chunk);
+        *slot.write() = Some(chunk);
     }
 
     /// Go `SessionVars.GetChunkAllocator()` as an executor reads it when it
@@ -5354,7 +5347,7 @@ impl StmtContext {
     /// `StmtCtx.TableIDs` in `executorBuilder`.
     pub fn mark_physical_table_reader(&self) {
         self.cells.has_physical_table_reader
-            .store(true, Ordering::Relaxed);
+            .set(true);
     }
 
     /// The sink a coprocessor request must be given so the warnings TiKV
@@ -5550,16 +5543,14 @@ impl StmtContext {
         *self
             .cells
             .ddl_query_rewrite
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            .write() =
             Some((original, replacement));
     }
 
     /// Records Go `setHypoTiFlashReplica` for the session to apply.
     pub fn set_hypo_tiflash_replica(&self, schema: &str, table: &str, add: bool) {
         self.cells.hypo_tiflash_replica_writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .push((schema.to_owned(), table.to_owned(), add));
     }
 
@@ -5592,8 +5583,7 @@ impl StmtContext {
         let mut writes = self
             .cells
             .hypo_index_writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         let indexes = writes.get_or_insert_with(|| {
             self.hypo_indexes
                 .as_deref()
@@ -5607,8 +5597,7 @@ impl StmtContext {
     /// statement wrote it.
     pub fn take_hypo_indexes(&self) -> Option<tidb_variable::hypo_index::HypoIndexes> {
         self.cells.hypo_index_writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .take()
     }
 
@@ -5618,8 +5607,7 @@ impl StmtContext {
             &mut *self
                 .cells
                 .hypo_tiflash_replica_writes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                .write(),
         )
     }
 
@@ -5629,16 +5617,14 @@ impl StmtContext {
         *self
             .cells
             .allocator_runtime_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = stats;
+            .write() = stats;
     }
 
     /// The query rewrite this statement's DDL recorded, if any.
     #[must_use]
     pub fn ddl_query_rewrite(&self) -> Option<(String, String)> {
         self.cells.ddl_query_rewrite
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -5902,7 +5888,7 @@ impl StmtContext {
     /// Records Go `StmtCtx.IsSyncStatsFailed`.
     pub fn report_sync_stats_failed(&self) {
         self.cells.sync_stats_failed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .set(true);
     }
 
     /// The session's planning-phase clocks (Go `SessionVars`'
@@ -5927,18 +5913,18 @@ impl StmtContext {
     #[must_use]
     pub fn sync_stats_failed(&self) -> bool {
         self.cells.sync_stats_failed
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .get()
     }
 
     /// Records Go `StmtCtx.OperatorNum`.
     pub fn set_operator_num(&self, count: u64) {
-        self.cells.operator_num.store(count, Ordering::Relaxed);
+        self.cells.operator_num.set(count);
     }
 
     /// Go `StmtCtx.OperatorNum`.
     #[must_use]
     pub fn operator_num(&self) -> u64 {
-        self.cells.operator_num.load(Ordering::Relaxed)
+        self.cells.operator_num.get()
     }
 
     /// Returns the statement-local index-usage collector, when enabled.
@@ -6089,8 +6075,7 @@ impl StmtContext {
         let mut captured = self
             .cells
             .table_runtime_statistics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         captured.extend(
             table_ids
                 .into_iter()
@@ -6104,8 +6089,7 @@ impl StmtContext {
         &self,
     ) -> HashMap<i64, Option<RuntimeTableStats>> {
         self.cells.table_runtime_statistics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -6209,7 +6193,7 @@ impl StmtContext {
                 // Go `warnSkipPlanCache` records the tracker's reason.
                 let unqualified = state.tracker.plan_cache_unqualified();
                 if let (Some(cell), false) = (&self.handles.plan_cache_unqualified, unqualified.is_empty()) {
-                    let mut cell = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut cell = cell.write();
                     if cell.is_empty() {
                         *cell = unqualified;
                     }
@@ -6223,8 +6207,7 @@ impl StmtContext {
         let mut current = self
             .cells
             .skip_plan_cache_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         if current.is_none() {
             *current = Some(reason);
         }
@@ -6283,12 +6266,10 @@ impl StmtContext {
             skip_plan_cache_reason: self
                 .cells
                 .skip_plan_cache_reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .read()
                 .clone(),
             plan_cache_unqualified: self.handles.plan_cache_unqualified.as_ref().map(|cell| {
-                cell.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                cell.read()
                     .clone()
             }),
             ignore_calc_found_rows: self.ignore_calc_found_rows(),
@@ -6312,13 +6293,11 @@ impl StmtContext {
         *self
             .cells
             .skip_plan_cache_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = saved.skip_plan_cache_reason.clone();
+            .write() = saved.skip_plan_cache_reason.clone();
         if let (Some(cell), Some(unqualified)) =
             (&self.handles.plan_cache_unqualified, &saved.plan_cache_unqualified)
         {
-            cell.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            cell.write()
                 .clone_from(unqualified);
         }
     }
@@ -6332,8 +6311,7 @@ impl StmtContext {
             return true;
         }
         self.cells.skip_plan_cache_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .is_some()
     }
 
@@ -6923,7 +6901,7 @@ impl StmtContext {
     /// Go `StatementContext.SetIndexForce` (`stmtctx.go:1034`): the statement
     /// carries a hint-forced access path somewhere.
     pub fn set_index_force(&self) {
-        self.0.cells.index_force.store(true, Ordering::Release);
+        self.0.cells.index_force.set(true);
     }
 
     /// Go `StmtCtx.ReadFromTableCache = true`.
@@ -6976,14 +6954,13 @@ impl StmtContext {
     pub fn telemetry_info(&self) -> tidb_hack::go_plain::GoMut<'_, crate::telemetry_info::TelemetryInfo> {
         self.0
             .handles.telemetry_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
     }
 
     /// Go `StatementContext.GetIndexForce` (`stmtctx.go:1011`).
     #[must_use]
     pub fn get_index_force(&self) -> bool {
-        self.0.cells.index_force.load(Ordering::Acquire)
+        self.0.cells.index_force.get()
     }
 
     /// The statement side of Go `ExecStmt.Exec` between `buildExecutor` and
@@ -7247,7 +7224,7 @@ impl StmtContext {
     /// table has no global statistics ([`Self::disable_dynamic_prune`]).
     #[must_use]
     pub fn static_partition_prune(&self) -> bool {
-        self.vars.static_partition_prune || self.cells.dynamic_prune_disabled.load(Ordering::Acquire)
+        self.vars.static_partition_prune || self.cells.dynamic_prune_disabled.get()
     }
     /// The statement's snapshot of Go `SessionVars.SkipMissingPartitionStats`.
     #[must_use]
@@ -7265,7 +7242,7 @@ impl StmtContext {
     /// Go `StmtCtx.UseDynamicPruneMode = false`: the statement falls back to
     /// static pruning (a partitioned table without global statistics).
     pub fn disable_dynamic_prune(&self) {
-        self.cells.dynamic_prune_disabled.store(true, Ordering::Release);
+        self.cells.dynamic_prune_disabled.set(true);
     }
 
     /// The statement's snapshot of Go `SessionVars.SelectLimit`; `u64::MAX` means no session-level cap.
@@ -7455,14 +7432,14 @@ impl StmtContext {
     /// `ForeignKeyTriggerCtx.HasFKCascades`).
     pub fn mark_fk_cascades(&self) {
         self.cells.fk_cascades
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .set(true);
     }
 
     /// Go `StmtCtx.InHandleForeignKeyTrigger`, set while
     /// `handleForeignKeyCascade` runs the cascade statements.
     pub fn set_in_handle_foreign_key_trigger(&self, handling: bool) {
         self.cells.in_handle_foreign_key_trigger
-            .store(handling, std::sync::atomic::Ordering::Relaxed);
+            .set(handling);
     }
 
     /// Go `updateRecord`'s choice against `table.SkipWriteUntouchedIndices`:
@@ -7475,8 +7452,8 @@ impl StmtContext {
             || self
                 .cells
                 .in_handle_foreign_key_trigger
-                .load(std::sync::atomic::Ordering::Relaxed)
-            || self.cells.fk_cascades.load(std::sync::atomic::Ordering::Relaxed)
+                .get()
+            || self.cells.fk_cascades.get()
     }
 
     /// Whether this statement is part of an optimistic transaction.
@@ -7593,16 +7570,14 @@ impl StmtContext {
     pub fn set_current_insert_values(&self, values: Vec<Datum>) {
         *self
             .current_insert_values
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(values);
+            .write() = Some(values);
     }
 
     /// Clears the current insert row after an insert candidate finishes.
     pub fn clear_current_insert_values(&self) {
         *self
             .current_insert_values
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .write() = None;
     }
 
     /// Fixes the statement's clock for tests and callers that already own an
@@ -8369,7 +8344,7 @@ impl StmtContext {
             stmt_mem_tracker: Arc::clone(self.memory.get().stmt_tracker()),
             // Go's `StmtCtx.TableIDs` lists the tables the statement reads;
             // the statement's physical table reader is that here.
-            has_table_ids: self.cells.has_physical_table_reader.load(Ordering::Relaxed),
+            has_table_ids: self.cells.has_physical_table_reader.get(),
             in_insert_update_or_delete: matches!(
                 self.statement_class,
                 StatementClass::Insert | StatementClass::Update | StatementClass::Delete
@@ -8390,8 +8365,7 @@ impl StmtContext {
     pub fn publish_last_insert_id(&self, id: u64) {
         let mut published = self
             .handles.last_insert_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         if published.is_none() {
             *published = Some(id);
         }
@@ -8402,8 +8376,7 @@ impl StmtContext {
     pub fn published_last_insert_id(&self) -> Option<u64> {
         *self
             .handles.last_insert_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
     }
 
     /// The id a previous attempt at this statement gave the next
@@ -8412,16 +8385,14 @@ impl StmtContext {
     /// See [`RetryAutoIds::pending`].
     pub fn auto_increment_retry_pending(&self) -> bool {
         self.handles.retry_auto_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .pending()
     }
 
     /// An auto-increment ID a retried statement allocated before, to reuse.
     pub fn reuse_auto_increment_id(&self) -> Option<u64> {
         self.handles.retry_auto_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .reuse()
     }
 
@@ -8429,8 +8400,7 @@ impl StmtContext {
     /// replay of this statement writes the same one.
     pub fn record_auto_increment_id(&self, id: u64) {
         self.handles.retry_auto_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .record(id);
     }
 
@@ -8438,16 +8408,14 @@ impl StmtContext {
     /// retry attempt, if that attempt reached the row.
     pub fn reuse_auto_random_id(&self) -> Option<u64> {
         self.handles.retry_auto_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .get_curr_auto_random_id()
     }
 
     /// Records one complete AUTO_RANDOM id for a possible statement replay.
     pub fn record_auto_random_id(&self, id: u64) {
         self.handles.retry_auto_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .add_auto_random_id(id);
     }
 
@@ -8463,8 +8431,7 @@ impl StmtContext {
     /// Go `TxnCtx.GetCurrentShard(count)`.
     pub fn next_row_id_shard(&self, count: u64) -> u64 {
         self.handles.row_id_shards
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .next(self.vars.shard_allocate_step, count)
     }
 
@@ -8562,7 +8529,7 @@ impl StmtContext {
     /// `AUTO_INCREMENT` column. Go overwrites it per row, so the LAST such
     /// value of the statement is the one that survives.
     pub fn record_given_insert_id(&self, id: u64) {
-        self.cells.given_insert_id.store(id, Ordering::Relaxed);
+        self.cells.given_insert_id.set(id);
     }
 
     /// The explicit auto-increment value this statement last saw, or 0.
@@ -8575,7 +8542,7 @@ impl StmtContext {
     /// move (captured).
     #[must_use]
     pub fn given_insert_id(&self) -> u64 {
-        self.cells.given_insert_id.load(Ordering::Relaxed)
+        self.cells.given_insert_id.get()
     }
 
     /// Whether an explicit `0` written to an AUTO_INCREMENT column must be
@@ -8662,7 +8629,7 @@ impl StmtContext {
     /// `StmtCommit` put its writes in the transaction's membuffer.
     pub fn set_plans_fk_cascade(&self, planning: bool) {
         self.cells.plans_fk_cascade
-            .store(planning, std::sync::atomic::Ordering::Relaxed);
+            .set(planning);
     }
 
     /// Whether a foreign-key cascade statement is being planned: Go's
@@ -8670,7 +8637,7 @@ impl StmtContext {
     /// autocommit statement's included.
     #[must_use]
     pub fn plans_fk_cascade(&self) -> bool {
-        self.cells.plans_fk_cascade.load(std::sync::atomic::Ordering::Relaxed)
+        self.cells.plans_fk_cascade.get()
     }
 
     /// Go `StatementContext.AddUpdatedRows`.
@@ -8691,7 +8658,7 @@ impl StmtContext {
         if self
             .cells
             .in_handle_foreign_key_trigger
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .get()
         {
             return;
         }
@@ -8921,8 +8888,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
 
     fn allocator_runtime_stats(&self) -> Option<Arc<tidb_autoid::AllocatorRuntimeStats>> {
         self.cells.allocator_runtime_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -9222,7 +9188,7 @@ impl Columns for StmtContext {
     }
 
     fn fts_function_is_used(&self) -> bool {
-        self.fts_function_is_used.load(Ordering::Relaxed)
+        self.fts_function_is_used.get()
     }
 
     fn alternative_logical_plan_signals(

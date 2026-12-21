@@ -39,6 +39,7 @@ pub(crate) type RemoveConn = Arc<dyn Fn(&str) + Send + Sync>;
 /// One router node: Go `serviceClient` (never the leader), whose
 /// availability is its network health.
 pub(crate) struct RouterNode {
+    #[cfg(test)]
     pub(crate) url: String,
     pub(crate) channel: Channel,
     network_failure: AtomicBool,
@@ -164,6 +165,7 @@ impl RouterServiceDiscovery {
         workers.push(crate::go::spawn_background(Arc::clone(self).node_health_check_loop()));
     }
 
+    #[cfg(test)]
     /// Go `GetServiceURLs`.
     pub(crate) fn get_service_urls(&self) -> Vec<String> {
         self.sorted_urls.read().unwrap().clone().unwrap_or_default()
@@ -315,6 +317,7 @@ impl RouterServiceDiscovery {
                         .entry(new_url.clone())
                         .or_insert_with(|| {
                             Arc::new(RouterNode {
+                                #[cfg(test)]
                                 url: new_url,
                                 channel,
                                 network_failure: AtomicBool::new(false),

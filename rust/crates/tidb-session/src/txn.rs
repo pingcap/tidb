@@ -1310,13 +1310,31 @@ impl Session {
     /// Go `ServerStatusInTrans` as it will read once the statement's executor
     /// is built: a `BEGIN` transaction, or the pending one once the build
     /// activated it (published to `CurrentTso`).
-    pub(crate) fn server_status_in_trans_after_build(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+    pub(crate) fn server_status_in_trans_after_build(&self) -> InTransAfterBuild {
         let (has_txn, begin) = self
             .txn_ctx
             .as_ref()
             .map_or((false, false), |txn| (true, txn.begin_stmt.is_some()));
-        let current_tso = self.current_tso();
-        move || has_txn && (begin || current_tso.value() != 0)
+        InTransAfterBuild {
+            has_txn,
+            begin,
+            current_tso: self.current_tso(),
+        }
+    }
+}
+
+/// [`Session::server_status_in_trans_after_build`]: whether the session is
+/// in a transaction once the statement's executor is built (a lazily opened
+/// snapshot sets the shared TSO).
+pub(crate) struct InTransAfterBuild {
+    has_txn: bool,
+    begin: bool,
+    current_tso: tidb_exprctx::CurrentTso,
+}
+
+impl InTransAfterBuild {
+    pub(crate) fn get(&self) -> bool {
+        self.has_txn && (self.begin || self.current_tso.value() != 0)
     }
 }
 

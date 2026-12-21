@@ -62,6 +62,11 @@ pub fn with_background_rpc_context<T>(
     BACKGROUND_RPC_CANCELLATION.scope(cancellation, future)
 }
 
+/// [`with_background_rpc_context`] for synchronous client-go work.
+pub(crate) fn with_background_rpc_context_blocking<T>(cancellation: Cancellation, run: impl FnOnce() -> T) -> T {
+    BACKGROUND_RPC_CANCELLATION.sync_scope(cancellation, run)
+}
+
 // Capture before spawning: Tokio task locals are not inherited by child tasks.
 pub(crate) fn inherit_background_rpc_context<T>(
     future: impl std::future::Future<Output = T>,

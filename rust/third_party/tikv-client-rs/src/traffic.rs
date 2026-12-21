@@ -112,6 +112,7 @@ impl NetworkCollector {
         self.stale_read || self.exec_details.is_some() || self.details.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn on_request(&self, request: &dyn crate::store::Request) -> Option<u64> {
         self.on_request_with_size(request, None)
     }

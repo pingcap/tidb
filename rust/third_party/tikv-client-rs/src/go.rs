@@ -346,6 +346,12 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     crate::transaction::block_on_bridged(future)
 }
 
+/// The client's async transaction API running Go's synchronous call
+/// ([`crate::transaction::run_sync`]).
+pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
+    crate::transaction::run_sync(run)
+}
+
 /// Go `go f()` for a task the client may stop or wait for: a goroutine of
 /// the embedder's when the caller is one (work a statement starts), else a
 /// tokio task on the caller's runtime or the task runtime
@@ -621,6 +627,7 @@ impl Interval {
         self.missed = missed;
     }
 
+    #[cfg(test)]
     /// Restarts the schedule a period from now.
     pub(crate) fn reset(&mut self) {
         self.next = tokio::time::Instant::now() + self.period;
@@ -698,6 +705,31 @@ where
     }
 }
 
+/// Go `go f()` for synchronous client-go work started in the background (a
+/// cleanup, a lock resolution): a goroutine of the embedder's, or, without
+/// its goroutines, a detached thread in the caller's runtime context. A
+/// runtime shutdown does not wait for that thread, as a Go goroutine left
+/// running ends with its process.
+pub(crate) fn go_sync<F>(run: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    match spawner() {
+        Some(spawner) => (spawner.spawn)(boxed_in_place(async move { run() })),
+        None => {
+            let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| task_runtime().clone());
+            std::thread::Builder::new()
+                .name("client-go".to_owned())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let _runtime = handle.enter();
+                    run();
+                })
+                .expect("start a client-go background goroutine");
+        }
+    }
+}
+
 /// Go `go f()` kept on the caller's thread ([`Spawner::spawn_local`]): the
 /// returned handle aborts it and reports whether it ended. Without an
 /// embedder's goroutines the future comes back, for a tokio task instead.
@@ -732,7 +764,11 @@ where
         let _ = Abortable::new(future, registration).await;
         done.store(true, std::sync::atomic::Ordering::Release);
     }));
-    Ok(LocalGoroutine { abort, finished })
+    Ok(LocalGoroutine {
+        abort,
+        #[cfg(test)]
+        finished,
+    })
 }
 
 /// Go `runtime.Gosched`: the embedder's goroutine yield for a caller on one
@@ -783,6 +819,7 @@ impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExec
 /// A goroutine started by [`go_local`].
 pub(crate) struct LocalGoroutine {
     abort: AbortHandle,
+    #[cfg(test)]
     finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -791,6 +828,7 @@ impl LocalGoroutine {
         self.abort.abort();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(std::sync::atomic::Ordering::Acquire)
     }
