@@ -129,6 +129,75 @@ func TestCorrelateNotIn(t *testing.T) {
 	tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2", "3"))
 }
 
+func TestCorrelateNotInOuterAggregation(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table u (a bigint(21) not null, key(a))")
+	tk.MustExec("insert into u values (0)")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// A global COUNT produces a real probe key even when its input is empty.
+	const query = `select c from (select count(*) as c from u where a = 42) d
+		where c not in (select a from u)`
+
+	// An IndexJoin exposes only its outer executor to aggExecutorTreeInputEmpty.
+	// The COUNT below the join can therefore still cause Apply to skip the probe.
+	tk.MustExec("create table v (k bigint(21) primary key)")
+	const joined = `select c from (select count(*) as c from u where a = 42) d
+		left join v on d.c = v.k where c not in (select a from u)`
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+		tk.MustQuery(query).Check(testkit.Rows())
+		tk.MustQuery(joined).Check(testkit.Rows())
+		tk.MustQuery(`select c from (select count(*) as c from u where a = 42) d
+			where c not in (select a from u where a > 0)`).Check(testkit.Rows("0"))
+		tk.MustQuery(`select c from (select count(*) as c from u) d
+			where c not in (select a from u)`).Check(testkit.Rows("1"))
+	}
+	tk.MustNotHavePlan(query, "Apply")
+	tk.MustNotHavePlan(joined, "Apply")
+
+	// GROUP BY does not produce a row on empty input.
+	tk.MustQuery(`select c from (select count(*) as c from u group by a) d
+		where c not in (select a from u)`).Check(testkit.Rows("1"))
+	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+}
+
+func TestCorrelateInVolatileSubquery(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int primary key)")
+	tk.MustExec("create table s (a int primary key)")
+	tk.MustExec("insert into t values (1),(2),(3)")
+	tk.MustExec("insert into s values (2)")
+	tk.MustExec("analyze table t, s")
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = off")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// Only the sibling NOT IN requests the correlate round. The one-row IN
+	// must still advance the sequence just once, even below LIMIT.
+	for _, tc := range []struct {
+		inner string
+		want  string
+	}{
+		{"select ifnull(nextval(seq), 0) from s limit 1", "1"},
+		{"select x from (select ifnull(nextval(seq), 0) as x from s limit 1) d", "1"},
+		{"select a from s where nextval(seq) > 0 limit 1", "2"},
+	} {
+		sql := "select a from t where a in (" + tc.inner + ") and a not in (select a from t where a > 2) and a <= 3"
+		for _, mode := range []string{"off", "on"} {
+			tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+			tk.MustExec("create sequence seq start with 1")
+			tk.MustQuery(sql).Check(testkit.Rows(tc.want))
+			if mode == "on" {
+				require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, sql)
+			}
+			tk.MustQuery("select lastval(seq)").Check(testkit.Rows("1"))
+			tk.MustExec("drop sequence seq")
+		}
+	}
+}
+
 func TestCorrelateNotInEligibility(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
@@ -448,6 +517,7 @@ func TestCorrelateLimitedSubqueryKeepsRows(t *testing.T) {
 	// derived; the clone's access paths must still get their ranges, or the
 	// probe side becomes a TableDual and the semi join returns no rows.
 	plan := tk.MustQuery("explain format = 'brief' select * from t1 where a in (select a from t2 limit 5)").Rows()
+	require.True(t, explainContains(plan, "Apply"), joinExplainRows(plan))
 	for _, row := range plan {
 		require.NotContains(t, fmt.Sprint(row), "TableDual")
 	}
