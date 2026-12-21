@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,7 +37,10 @@ func TestNextOrderedResultUnblockedByClose(t *testing.T) {
 		{"waiting for the next probe chunk", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := &HashJoinV2Exec{HashJoinCtxV2: &HashJoinCtxV2{}}
+			e := &HashJoinV2Exec{
+				BaseExecutor:  exec.NewBaseExecutor(mock.NewContext(), nil, 1),
+				HashJoinCtxV2: &HashJoinCtxV2{},
+			}
 			e.KeepProbeOrder = true
 			e.closeCh = make(chan struct{})
 			e.joinResultCh = make(chan *hashjoinWorkerResult)
