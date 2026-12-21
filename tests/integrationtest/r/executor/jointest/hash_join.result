@@ -252,13 +252,13 @@ count(*)
 desc format = 'brief' select /*+ INL_MERGE_JOIN(s) */ count(*) from t join s use index(idx) on s.a = t.a and s.b < t.b;
 id	estRows	task	access object	operator info
 HashAgg	1.00	root		funcs:count(1)->Column#6
-└─MergeJoin	64.00	root		inner join, left key:executor__jointest__hash_join.t.a, right key:executor__jointest__hash_join.s.a, other cond:lt(executor__jointest__hash_join.s.b, executor__jointest__hash_join.t.b)
+└─HashJoin	64.00	root		inner join, equal:[eq(executor__jointest__hash_join.t.a, executor__jointest__hash_join.s.a)], other cond:lt(executor__jointest__hash_join.s.b, executor__jointest__hash_join.t.b)
   ├─IndexReader(Build)	64.00	root		index:Selection
   │ └─Selection	64.00	cop[tikv]		not(isnull(executor__jointest__hash_join.s.b))
-  │   └─IndexFullScan	64.00	cop[tikv]	table:s, index:idx(a, b)	keep order:true
+  │   └─IndexFullScan	64.00	cop[tikv]	table:s, index:idx(a, b)	keep order:false
   └─TableReader(Probe)	64.00	root		data:Selection
     └─Selection	64.00	cop[tikv]		not(isnull(executor__jointest__hash_join.t.b))
-      └─TableFullScan	64.00	cop[tikv]	table:t	keep order:true
+      └─TableFullScan	64.00	cop[tikv]	table:t	keep order:false
 select /*+ INL_MERGE_JOIN(s) */ count(*) from t join s use index(idx) on s.a = t.a and s.b < t.b;
 count(*)
 64
