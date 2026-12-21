@@ -46,6 +46,28 @@ use tidb_spill_storage::SpillStorage;
 
 static NEXT_STATEMENT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh statement context ID. IDs only need to be unique (they key the
+/// expression caches), so each thread takes them from a block of its own:
+/// one write to the process-wide counter per block, not one per statement
+/// from every worker.
+fn next_statement_context_id() -> u64 {
+    const BLOCK: u64 = 1024;
+    thread_local! {
+        /// The next ID of this thread's block and the block's end.
+        static BLOCK_IDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    BLOCK_IDS.with(|ids| {
+        let (next, end) = ids.get();
+        if next < end {
+            ids.set((next + 1, end));
+            return next;
+        }
+        let start = NEXT_STATEMENT_CONTEXT_ID.fetch_add(BLOCK, Ordering::Relaxed);
+        ids.set((start + 1, start + BLOCK));
+        start
+    })
+}
+
 use tidb_variable::session_vars::DdlReorgVars;
 
 /// Go `privilege.Manager.RequestVerificationWithUser`, as the planner asks it
@@ -4913,7 +4935,7 @@ statement_context_fields! {
             allow_tiflash_fallback: session.allow_tiflash_fallback,
             client_error_count: 0,
             client_warning_count: 0,
-            context_id: NEXT_STATEMENT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            context_id: next_statement_context_id(),
             in_explain_stmt: false,
             in_explain_analyze_stmt: false,
             explain_format: None,
@@ -10514,4 +10536,22 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })
+}
+
+#[cfg(test)]
+mod context_id_tests {
+    /// IDs taken from per-thread blocks are unique across threads, also
+    /// past a block's end.
+    #[test]
+    fn statement_context_ids_are_unique_across_threads() {
+        let ids: Vec<Vec<u64>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..3000).map(|_| super::next_statement_context_id()).collect::<Vec<_>>()))
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+        });
+        let all: std::collections::HashSet<u64> = ids.iter().flatten().copied().collect();
+        assert_eq!(all.len(), 8 * 3000);
+        assert!(!all.contains(&0));
+    }
 }
