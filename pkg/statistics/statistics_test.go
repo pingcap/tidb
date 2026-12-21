@@ -550,7 +550,8 @@ func SubTestBuild() func(*testing.T) {
 		count = col.LessRowCount(nil, types.NewIntDatum(1))
 		require.Equal(t, 5, int(count))
 
-		colv2, topnv2, err := BuildHistAndTopN(ctx, int(bucketCount), topNCount, 2, collector, types.NewFieldType(mysql.TypeLonglong), true, nil)
+		opts := HistogramOptions{NumBuckets: uint64(bucketCount), NumTopN: uint64(topNCount), AllowTopNPruning: true, AllowBucketReduction: true}
+		colv2, topnv2, err := BuildHistAndTopN(ctx, opts, 2, collector, types.NewFieldType(mysql.TypeLonglong), true, nil)
 		require.NoError(t, err)
 		require.NotNil(t, topnv2.TopN)
 		// The most common one's occurrence is 9990, the second most common one's occurrence is 30.

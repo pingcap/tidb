@@ -27,7 +27,6 @@ func TestRand(t *testing.T) {
 	y := Uint64N(1 << 63)
 	require.Less(t, y, uint64(1<<63))
 
-	_ = Buf(20)
 	var arr [256]bool
 	for range 1024 {
 		idx := Uint32N(256)
@@ -40,14 +39,6 @@ func TestRand(t *testing.T) {
 		}
 	}
 	require.Less(t, sum, 24)
-}
-
-func BenchmarkFastRandBuf(b *testing.B) {
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			Buf(20)
-		}
-	})
 }
 
 func BenchmarkFastRandUint32N(b *testing.B) {

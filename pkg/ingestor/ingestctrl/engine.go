@@ -139,6 +139,15 @@ func (e *Engine) setError(err error) {
 	}
 }
 
+func (e *Engine) newDBSSTIngester() dbSSTIngester {
+	return dbSSTIngester{
+		db:                 &e.db,
+		logger:             e.logger,
+		pendingFileSize:    &e.pendingFileSize,
+		skipMergeOnLowDisk: e.config.SkipMergeOnLowDisk,
+	}
+}
+
 func (e *Engine) getDB() *pebble.DB {
 	return e.db.Load()
 }
@@ -352,13 +361,8 @@ func (e *Engine) getRegionSplitKeys(regionSplitSize, regionSplitKeyCnt int64) ([
 }
 
 func (e *Engine) getEngineFileSize() backend.EngineFileSize {
-	db := e.getDB()
-
-	var total pebble.LevelMetrics
-	if db != nil {
-		metrics := db.Metrics()
-		total = metrics.Total()
-	}
+	// Sample in transfer order. A direct ingest publishes the SST to Pebble before
+	// subtracting its pending bytes, so a concurrent sample can count it twice but cannot miss it.
 	var memSize int64
 	e.localWriters.Range(func(k, _ any) bool {
 		w := k.(*Writer)
@@ -366,11 +370,15 @@ func (e *Engine) getEngineFileSize() backend.EngineFileSize {
 		return true
 	})
 
-	pendingSize := e.pendingFileSize.Load()
+	diskSize := e.pendingFileSize.Load()
+	if db := e.getDB(); db != nil {
+		diskSize += db.Metrics().Total().Size
+		failpoint.InjectCall("afterEnginePebbleMetrics")
+	}
 	// TODO: should also add the in-processing compaction sst writer size into MemSize
 	return backend.EngineFileSize{
 		UUID:        e.UUID,
-		DiskSize:    total.Size + pendingSize,
+		DiskSize:    diskSize,
 		MemSize:     memSize,
 		IsImporting: e.isLocked(),
 	}
@@ -415,18 +423,22 @@ func (e *Engine) ingestSSTLoop() {
 						return
 					}
 					ingestMetas := batch.metas
+					merged := false
 					if e.config.Compact {
 						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
 						}
-						ingestMetas = []*sstMeta{newMeta}
+						if newMeta != nil {
+							ingestMetas = []*sstMeta{newMeta}
+							merged = len(batch.metas) > 1
+						}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
 					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
-					if err := e.batchIngestSSTs(ingestMetas); err != nil {
+					if err := e.batchIngestSSTs(ingestMetas, merged); err != nil {
 						e.setError(err)
 						return
 					}
@@ -523,9 +535,8 @@ readMetaLoop:
 	}
 }
 
-func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
-	// set pending size after SST file is generated
-	e.pendingFileSize.Add(m.fileSize)
+// enqueueSST submits an SST after the caller accounts for its file size.
+func (e *Engine) enqueueSST(ctx context.Context, m *sstMeta) (int32, error) {
 	// make sure sstMeta is sent into the chan in order
 	e.seqLock.Lock()
 	defer e.seqLock.Unlock()
@@ -541,7 +552,7 @@ func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
 	return seq, e.ingestErr.Get()
 }
 
-func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
+func (e *Engine) batchIngestSSTs(metas []*sstMeta, merged bool) error {
 	if len(metas) == 0 {
 		return nil
 	}
@@ -569,6 +580,12 @@ func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
 	for _, l := range metaLevels {
 		if err := e.ingestSSTs(l); err != nil {
 			return err
+		}
+		// For a merge, the cleanup of the source files accounts for their size.
+		if !merged {
+			for _, meta := range l {
+				e.pendingFileSize.Sub(meta.fileSize)
+			}
 		}
 	}
 	return nil

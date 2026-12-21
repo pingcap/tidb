@@ -1736,30 +1736,27 @@ func TestAnalyzeBucketAndTopNDefaultsFromGlobalVars(t *testing.T) {
 
 	vardef.AnalyzeDefaultNumBuckets.Store(512)
 	vardef.AnalyzeDefaultNumTopN.Store(150)
+	settings := loadAnalyzeSettings()
 
-	optMap, resetOpts, err := handleAnalyzeOptions(nil)
-	require.NoError(t, err)
-	require.Empty(t, optMap)
-	require.Empty(t, resetOpts)
+	// A later change must not affect a statement that already read its defaults.
+	vardef.AnalyzeDefaultNumTopN.Store(100)
+	hist := settings.resolve(nil).Histogram
+	require.Equal(t, uint64(512), hist.NumBuckets)
+	require.Equal(t, uint64(150), hist.NumTopN)
+	require.True(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	filledMap := fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(512), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{
+		ast.AnalyzeOptNumBuckets: 1024,
+		ast.AnalyzeOptNumTopN:    150,
+	}).Histogram
+	require.Equal(t, uint64(1024), hist.NumBuckets)
+	require.False(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	testDefaults := AnalyzeOptionDefault()
-	require.Equal(t, uint64(512), testDefaults[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), testDefaults[ast.AnalyzeOptNumTopN])
-
-	optMap, resetOpts, err = handleAnalyzeOptions([]ast.AnalyzeOpt{
-		{
-			Type:  ast.AnalyzeOptNumBuckets,
-			Value: ast.NewValueExpr(1024, "", ""),
-		},
-	})
-	require.NoError(t, err)
-	filledMap = fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(1024), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumTopN: 0}).Histogram
+	require.Zero(t, hist.NumTopN)
+	require.False(t, hist.AllowTopNPruning)
 }
 
 func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
@@ -1799,7 +1796,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	}
 
 	// Test case 1: AllColumns.
-	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, nil, nil, nil, false, false)
+	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, ast.AllColumns, nil, nil, nil, false, false)
 	require.NoError(t, err)
 	require.Equal(t, columns, cols)
 
@@ -1811,7 +1808,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	// Test case 3: ColumnList.
 	specifiedCols := []*model.ColumnInfo{columns[0], columns[2]}
 	mustAnalyzedCols.data[3] = struct{}{}
-	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, specifiedCols, nil, mustAnalyzedCols, false, false)
+	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, ast.AllColumns, specifiedCols, nil, mustAnalyzedCols, false, false)
 	require.NoError(t, err)
 	require.Equal(t, specifiedCols, cols)
 }

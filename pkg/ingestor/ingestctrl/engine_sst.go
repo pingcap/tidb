@@ -21,12 +21,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/docker/go-units"
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -220,15 +222,104 @@ func (h *sstIterHeap) Next() (key, val []byte, err error) {
 // sstIngester is a interface used to merge and ingest SST files.
 // it's a interface mainly used for test convenience
 type sstIngester interface {
+	// A nil meta and nil error indicate that the original files should be ingested directly.
 	mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error)
 	ingest([]*sstMeta) error
 }
 
 type dbSSTIngester struct {
 	// Borrow the live DB slot because resetEngine replaces its database.
-	db              *atomic.Pointer[pebble.DB]
-	logger          log.Logger
-	pendingFileSize *atomic.Int64
+	db                 *atomic.Pointer[pebble.DB]
+	logger             log.Logger
+	pendingFileSize    *atomic.Int64
+	skipMergeOnLowDisk bool
+}
+
+// Merge workers share this process-wide reservation to account for the space
+// their outputs need while the source SSTs are still on disk.
+var sstMergeDiskReservation struct {
+	sync.Mutex
+	bytes uint64
+}
+
+type sstMergeReservation struct {
+	outputBytes        uint64
+	totalKVBytes       uint64
+	processedKVBytes   uint64
+	lastCheckedKVBytes uint64
+	releasedBytes      uint64
+}
+
+const mergeReservationStep = 64 * units.MiB
+
+// advance releases estimated output space in coarse steps as input KVs are
+// processed. Written output already reduces available disk space, so keeping
+// its full reservation would double-count it and could skip other large merges.
+// Raw KV bytes are only a progress estimate for the on-disk output.
+func (r *sstMergeReservation) advance(kvBytes uint64) {
+	if r.totalKVBytes == 0 || r.releasedBytes == r.outputBytes {
+		return
+	}
+	r.processedKVBytes += min(kvBytes, r.totalKVBytes-r.processedKVBytes)
+	if r.processedKVBytes-r.lastCheckedKVBytes < mergeReservationStep {
+		return
+	}
+	r.lastCheckedKVBytes = r.processedKVBytes
+	target := uint64(float64(r.outputBytes) * float64(r.processedKVBytes) / float64(r.totalKVBytes))
+	// Keep one step reserved until the writer closes to cover buffered output.
+	if r.outputBytes > mergeReservationStep {
+		target = min(target, r.outputBytes-mergeReservationStep)
+	} else {
+		target = 0
+	}
+	if target <= r.releasedBytes || target-r.releasedBytes < mergeReservationStep {
+		return
+	}
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= target - r.releasedBytes
+	r.releasedBytes = target
+	sstMergeDiskReservation.Unlock()
+}
+
+func (r *sstMergeReservation) release() {
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= r.outputBytes - r.releasedBytes
+	r.releasedBytes = r.outputBytes
+	sstMergeDiskReservation.Unlock()
+}
+
+func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*sstMergeReservation, error) {
+	sstMergeDiskReservation.Lock()
+	defer sstMergeDiskReservation.Unlock()
+
+	sz, err := common.GetStorageSize(dir)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	minFree := common.MinFreeDiskBytes(sz.Capacity)
+	// TODO: Account for buffered writer output when reserving merge space.
+	// DDL checks it separately, so a merge and concurrent writer flushes
+	// can still consume the same free space and fill the disk.
+	requiredFree := minFree + sstMergeDiskReservation.bytes + outputBytes
+	if sz.Available <= requiredFree {
+		return nil, errors.Errorf(
+			"insufficient disk space for SST merge: available %d, output estimate %d, other merges reserved %d, minimum free %d",
+			sz.Available, outputBytes, sstMergeDiskReservation.bytes, minFree)
+	}
+	sstMergeDiskReservation.bytes += outputBytes
+	return &sstMergeReservation{outputBytes: outputBytes, totalKVBytes: totalKVBytes}, nil
+}
+
+func reserveSSTMergeDiskSpaceForMetas(dir string, metas []*sstMeta) (*sstMergeReservation, error) {
+	// The merged SST temporarily coexists with its inputs. Use their on-disk
+	// size to estimate the extra space needed before starting the writer.
+	var outputBytes uint64
+	var totalKVBytes uint64
+	for _, m := range metas {
+		outputBytes += uint64(m.fileSize)
+		totalKVBytes += uint64(m.totalSize)
+	}
+	return reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
 }
 
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -243,6 +334,16 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		return nil, errors.New("sst metas is empty")
 	} else if len(metas) == 1 {
 		return metas[0], nil
+	}
+	var reservation *sstMergeReservation
+	if i.skipMergeOnLowDisk {
+		var err error
+		reservation, err = reserveSSTMergeDiskSpaceForMetas(dir, metas)
+		if err != nil {
+			i.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
+			return nil, nil
+		}
+		defer reservation.release()
 	}
 
 	start := time.Now()
@@ -327,6 +428,9 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		}
 		lastKey = append(lastKey[:0], key...)
 	nextKey:
+		if reservation != nil {
+			reservation.advance(uint64(len(key) + len(val)))
+		}
 		key, val, err = mergeIter.Next()
 		if err != nil {
 			return nil, err
