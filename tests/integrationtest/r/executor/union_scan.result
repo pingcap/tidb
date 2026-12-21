@@ -586,3 +586,108 @@ id	tenant	payload
 9	csong	uncommitted
 ROLLBACK;
 DROP TABLE repro_union_scan_hint;
+drop table if exists t, totals;
+create table t (id int not null, customer varchar(20) collate utf8mb4_general_ci not null, amount int not null, primary key (customer, id) clustered);
+create table totals (customer varchar(20) collate utf8mb4_general_ci, total int);
+insert into t values (1,'alice',10),(2,'Bob',20),(3,'carol',30),(4,'Dave',40),(5,'bob',50);
+begin;
+insert into t values (6,'Alice',60),(7,'BOB',70),(8,'dave',80);
+select id, customer from t order by customer, id;
+id	customer
+1	alice
+6	Alice
+2	Bob
+5	bob
+7	BOB
+3	carol
+4	Dave
+8	dave
+select id, customer from t order by customer desc, id desc;
+id	customer
+8	dave
+4	Dave
+3	carol
+7	BOB
+5	bob
+2	Bob
+6	Alice
+1	alice
+select customer, sum(amount) from t group by customer;
+customer	sum(amount)
+Bob	140
+Dave	120
+alice	70
+carol	30
+insert into totals select customer, sum(amount) from t group by customer;
+select id from t order by customer, id limit 3;
+id
+1
+6
+2
+delete from t order by customer, id limit 2;
+select id from t order by id;
+id
+2
+3
+4
+5
+7
+8
+commit;
+select id, customer from t order by id;
+id	customer
+2	Bob
+3	carol
+4	Dave
+5	bob
+7	BOB
+8	dave
+select customer, total from totals order by customer, total;
+customer	total
+alice	70
+Bob	140
+carol	30
+Dave	120
+drop table if exists t, totals;
+drop table if exists t2;
+create table t2 (b varchar(20) collate utf8mb4_bin not null, a varchar(20) collate utf8mb4_general_ci not null, primary key (a, b) clustered);
+insert into t2 values ('x','alice'),('y','Bob'),('z','carol');
+begin;
+insert into t2 values ('p','Alice'),('q','BOB');
+select a, b from t2 order by a, b;
+a	b
+Alice	p
+alice	x
+BOB	q
+Bob	y
+carol	z
+select a, b from t2 order by a desc, b desc;
+a	b
+carol	z
+Bob	y
+BOB	q
+alice	x
+Alice	p
+commit;
+select a, b from t2 order by a, b;
+a	b
+Alice	p
+alice	x
+BOB	q
+Bob	y
+carol	z
+drop table if exists t2;
+drop table if exists t3;
+create table t3 (id int not null, customer varchar(20) collate utf8mb4_bin not null, primary key (customer, id) clustered);
+insert into t3 values (1,'alice'),(2,'Bob'),(3,'carol');
+begin;
+insert into t3 values (4,'Alice'),(5,'BOB');
+select id, customer from t3 order by customer, id;
+id	customer
+4	Alice
+5	BOB
+2	Bob
+1	alice
+3	carol
+commit;
+drop table if exists t3;
