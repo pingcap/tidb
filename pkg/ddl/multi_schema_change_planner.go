@@ -852,5 +852,5 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 			}
 		}
 	}
-	return checkOperateBaseTableDependentMViewMinMaxIndexConstraints(is, sctx, schema, baseTable, t, info)
+	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info)
 }

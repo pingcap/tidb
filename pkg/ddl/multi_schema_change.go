@@ -549,7 +549,7 @@ func checkNeedAnalyze(job *model.Job, tblInfo *model.TableInfo) bool {
 	return false
 }
 
-func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
+func checkMViewMinMaxIndexes(
 	is infoschema.InfoSchema,
 	sctx sessionctx.Context,
 	schemaName ast.CIStr,
