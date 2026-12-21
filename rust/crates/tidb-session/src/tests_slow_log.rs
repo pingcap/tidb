@@ -69,6 +69,35 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// Go `LogSlowQuery` charges the slow-query families when it selects a
+/// statement (`adapter.go:2014-2027`): a general session's statement over the
+/// threshold counts once under `general`, whatever ran it (here no
+/// connection).
+#[test]
+fn a_selected_slow_statement_charges_the_slow_query_families() {
+    let dir = log_dir("families");
+    let _ = install_loggers(&dir);
+    let mut session = Session::new();
+    session.run("SET GLOBAL tidb_slow_log_threshold = 0").unwrap();
+    session.run("CREATE TABLE slow_m (a INT PRIMARY KEY)").unwrap();
+    let total = || tidb_metrics::server::SLOW_QUERY_TOTAL.with_label_values(&["general"]).get();
+    let observed = || {
+        tidb_metrics::server::SLOW_QUERY_PROCESS_DURATION
+            .with_label_values(&["general"])
+            .get_sample_count()
+    };
+    let (before_total, before_observed) = (total(), observed());
+    session.run("SELECT a FROM slow_m WHERE a = 1").unwrap();
+    assert!(total() > before_total, "slow-query counter unchanged");
+    assert!(observed() > before_observed, "slow-query duration unobserved");
+
+    session.run("SET GLOBAL tidb_slow_log_threshold = 100000").unwrap();
+    let (before_total, before_observed) = (total(), observed());
+    session.run("SELECT a FROM slow_m WHERE a = 1").unwrap();
+    assert_eq!(total(), before_total);
+    assert_eq!(observed(), before_observed);
+}
+
 /// A statement over `tidb_slow_log_threshold` is written to the slow log in
 /// Go's entry format, and `SLOW_QUERY` parses this node's own file back.
 #[test]

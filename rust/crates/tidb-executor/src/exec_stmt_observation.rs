@@ -728,6 +728,29 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         if !match_rules {
             return;
         }
+        // Go's `executor_metrics` slow-query families, pre-bound to the
+        // internal/general split (`adapter.go:2014-2027`).
+        {
+            use tidb_metrics::server as m;
+            let label = if self.session_vars().restricted_sql { "internal" } else { "general" };
+            let cop = &items.exec_detail.cop_exec_details;
+            m::SLOW_QUERY_PROCESS_DURATION.with_label_values(&[label]).observe(items.time_total.as_secs_f64());
+            m::SLOW_QUERY_COP_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.process_time.as_secs_f64());
+            m::SLOW_QUERY_WAIT_DURATION
+                .with_label_values(&[label])
+                .observe(cop.time_detail.wait_time.as_secs_f64());
+            m::SLOW_QUERY_TOTAL.with_label_values(&[label]).inc();
+            // Go observes the MVCC ratio for general sessions only.
+            if label == "general" {
+                if let Some(scan) = cop.scan_detail.as_ref().filter(|scan| scan.processed_keys != 0) {
+                    m::SLOW_QUERY_COP_MVCC_RATIO
+                        .with_label_values(&[label])
+                        .observe(scan.total_keys as f64 / scan.processed_keys as f64);
+                }
+            }
+        }
         let table_ids = if plan.table_ids.is_empty() {
             String::new()
         } else {

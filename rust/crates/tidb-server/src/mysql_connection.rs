@@ -3036,30 +3036,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         engine.flush_multi_statement_warning();
                     }
                     engine.finish_execute_stmt(query_started.elapsed());
-                    // Go charges the slow-query families inside
-                    // `LogSlowQuery` (`adapter.go:2007-2024`) when the
-                    // statement cost reaches the threshold. The families'
-                    // `sql_type` label carries Go's internal/general scope
-                    // split (`executor_metrics.TotalQueryProcHistogramGeneral`
-                    // is pre-bound with `LblGeneral`), not the statement kind;
-                    // the wire serves general sessions only. This node has no
-                    // coprocessor time detail yet, so the cop/wait/mvcc
-                    // histograms stay uncharged, and one observation covers
-                    // the whole command.
-                    {
-                        let elapsed = query_started.elapsed();
-                        if engine
-                            .slow_log_threshold()
-                            .is_some_and(|threshold| elapsed >= threshold)
-                        {
-                            tidb_metrics::server::SLOW_QUERY_PROCESS_DURATION
-                                .with_label_values(&["general"])
-                                .observe(elapsed.as_secs_f64());
-                            tidb_metrics::server::SLOW_QUERY_TOTAL
-                                .with_label_values(&["general"])
-                                .inc();
-                        }
-                    }
                 
 
         Ok(None)
