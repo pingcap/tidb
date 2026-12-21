@@ -47,25 +47,6 @@ impl Session {
         self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
-    /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
-    /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
-    /// `mysql` table the parser names, refused as the `SHOW` command.
-    pub(crate) fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError> {
-        if self.has_scoped_privilege("mysql", table, tidb_mysql::SelectPriv) {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                "SHOW".into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                table.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// The account table plus this session's authenticated identity -- what
     /// every privilege gate needs, and `None` for a session that is
@@ -360,26 +341,6 @@ impl Session {
         registry.db_is_visible_with_roles(user, host, self.active_roles(), database)
     }
 
-    /// The `ErrDBaccessDenied` (1044) gate Go's `executeUse`,
-    /// `fetchShowTables`, `fetchShowTableStatus` and
-    /// `fetchShowCreateDatabase` all apply BEFORE they look the schema up --
-    /// which is why naming a schema that does not exist reports 1044 and not
-    /// `ErrBadDB` for an account that could not have seen it either way
-    /// (measured: `SHOW TABLES IN nosuchdb` as an unprivileged user is
-    /// 1044).
-    pub(crate) fn require_visible_database(&self, database: &str) -> Result<(), DriverError> {
-        if self.database_is_visible(database) {
-            return Ok(());
-        }
-        let (user, host) = self.current_identity().unwrap_or_default();
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
-                user.to_owned().into(),
-                host.to_owned().into(),
-                database.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// Go `RequestDynamicVerification(activeRoles, name, grantable)`. The
     /// registry's own SUPER fallback is part of this, which is why Go's
@@ -1835,27 +1796,6 @@ fn dynamic_privilege(
 }
 
 impl Session {
-    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
-    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
-    /// replica-writer bypass, for the statement context.
-    pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        // The flags are read when the statement context is built: evaluation
-        // runs under the session's catalog lock.
-        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
-        if read_only.is_empty() {
-            return None;
-        }
-        let can_write = self.schema_read_only_write_check();
-        Some(std::sync::Arc::new(move |db: &str| {
-            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
-                return Ok(());
-            };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
-                return Ok(());
-            }
-            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
-        }))
-    }
 }
 
 /// Go `privilege.ReplicaWriterAdminPriv` (bf712cf67f6): the dynamic

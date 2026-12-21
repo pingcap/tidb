@@ -167,21 +167,6 @@ impl Session {
 }
 
 impl Session {
-    /// Go `BaseExecutor.GetSysSession` for `ADMIN CHECK`'s
-    /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
-    pub(crate) fn get_sys_session(
-        &self,
-    ) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError> {
-        use crate::domain::cluster_session_node::DomainSessions as _;
-        let domain = self
-            .domain_services()
-            .and_then(|services| services.domain.upgrade())
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
-        let session = domain
-            .open_system_session()
-            .map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)?;
-        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
-    }
 }
 
 /// Go `session.GetRestrictedSQLExecutor`: a borrow of the issuing session.

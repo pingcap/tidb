@@ -586,8 +586,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_hooks(self)
     }
 
-    fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        Session::statement_kv_exec_counter(self)
+    fn statement_kv_exec_counter(
+        &self,
+    ) -> tidb_topsql_stmtstats::KvExecCounterHandle {
+        self.statement_observation
+            .as_ref()
+            .map(|o| o.kv_exec_counter.clone())
+            .unwrap_or_default()
     }
 
     fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
@@ -600,8 +605,18 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .map(|observation| std::sync::Arc::clone(&observation.ruv2_metrics))
     }
 
-    fn statement_cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        Session::statement_cop_response_sink(self)
+    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
+    /// coprocessor response details, `None` while the instance switch is OFF
+    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
+    fn statement_cop_response_sink(
+        &self,
+    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
+        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
+        if !self.vars.enable_collect_execution_info() {
+            return None;
+        }
+        let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
+        Some(stats)
     }
 
     fn effective_replica_read(
@@ -624,8 +639,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::sys_warning_count(self)
     }
 
+    /// Go's matching hook on `error_count`, `s.SysErrorCount`.
     fn sys_error_count(&self) -> usize {
-        Session::sys_error_count(self)
+        self.vars.sys_error_count
     }
 
     fn sql_executor(&self) -> Option<std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>> {
@@ -650,8 +666,26 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
+    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
+    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
+    /// replica-writer bypass, for the statement context.
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        Session::sequence_read_only_check(self)
+        // The flags are read when the statement context is built: evaluation
+        // runs under the session's catalog lock.
+        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
+        if read_only.is_empty() {
+            return None;
+        }
+        let can_write = self.schema_read_only_write_check();
+        Some(std::sync::Arc::new(move |db: &str| {
+            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
+                return Ok(());
+            };
+            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
+                return Ok(());
+            }
+            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
+        }))
     }
 
     fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
@@ -662,8 +696,41 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::pessimistic_constraint_check_in_place(self)
     }
 
+    /// The node's followed cluster schema version, or 0 for a tier with no
+    /// cluster to follow -- the same source `ADMIN SHOW DDL` reports. This is
+    /// Go's `domainSchemaVer` in `preprocess.go:2264` (the LATEST domain
+    /// version, not the transaction's pinned one), which is the version the
+    /// metadata-lock recording stamps a table's first use with.
+    /// Go `GetRelatedTableForMDL().Store(id, domainSchemaVer)` as the planner
+    /// reaches it from `buildDataSource`: each stored table it binds -- a
+    /// view's body included -- joins the transaction's map at the node's
+    /// schema version then. `None` when this statement locks nothing.
     fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        Session::mdl_related_table_recorder(self)
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
+        let mode = self.mdl_statement_locks;
+        if mode == MdlStatementLocks::Off {
+            return None;
+        }
+        // The recorder depends on these alone: statements share it until one
+        // changes.
+        let key = [
+            addr(self.mdl_related_tables.as_ref()?),
+            addr(&self.mdl_statement_tables),
+            self.cluster_schema_version.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
+            self.process.as_ref().map_or(0, |process| process.id() as usize),
+        ];
+        let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
+        if let Some((cached_mode, built_from, recorder)) = &*cached {
+            if *cached_mode == mode && *built_from == key {
+                return Some(std::sync::Arc::clone(recorder));
+            }
+        }
+        let recorder = self.build_mdl_related_table_recorder(mode)?;
+        *cached = Some((mode, key, std::sync::Arc::clone(&recorder)));
+        Some(recorder)
     }
 
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {

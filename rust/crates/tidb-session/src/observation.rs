@@ -201,28 +201,7 @@ impl Session {
         observe_statement_tables_in(&observation.phases, names);
     }
 
-    pub(crate) fn statement_kv_exec_counter(
-        &self,
-    ) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        self.statement_observation
-            .as_ref()
-            .map(|o| o.kv_exec_counter.clone())
-            .unwrap_or_default()
-    }
 
-    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
-    /// coprocessor response details, `None` while the instance switch is OFF
-    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
-    pub(crate) fn statement_cop_response_sink(
-        &self,
-    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
-        if !self.vars.enable_collect_execution_info() {
-            return None;
-        }
-        let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
-        Some(stats)
-    }
 
     /// The session's observation of the running statement: one object
     /// for its phase boundaries and its Top SQL registration.

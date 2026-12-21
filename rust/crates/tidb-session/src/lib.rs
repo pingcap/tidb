@@ -1860,42 +1860,6 @@ impl Session {
         )
     }
 
-    /// The node's followed cluster schema version, or 0 for a tier with no
-    /// cluster to follow -- the same source `ADMIN SHOW DDL` reports. This is
-    /// Go's `domainSchemaVer` in `preprocess.go:2264` (the LATEST domain
-    /// version, not the transaction's pinned one), which is the version the
-    /// metadata-lock recording stamps a table's first use with.
-    /// Go `GetRelatedTableForMDL().Store(id, domainSchemaVer)` as the planner
-    /// reaches it from `buildDataSource`: each stored table it binds -- a
-    /// view's body included -- joins the transaction's map at the node's
-    /// schema version then. `None` when this statement locks nothing.
-    pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
-            std::sync::Arc::as_ptr(handle) as *const () as usize
-        }
-        let mode = self.mdl_statement_locks;
-        if mode == MdlStatementLocks::Off {
-            return None;
-        }
-        // The recorder depends on these alone: statements share it until one
-        // changes.
-        let key = [
-            addr(self.mdl_related_tables.as_ref()?),
-            addr(&self.mdl_statement_tables),
-            self.cluster_schema_version.as_ref().map_or(0, addr),
-            self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
-            self.process.as_ref().map_or(0, |process| process.id() as usize),
-        ];
-        let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
-        if let Some((cached_mode, built_from, recorder)) = &*cached {
-            if *cached_mode == mode && *built_from == key {
-                return Some(std::sync::Arc::clone(recorder));
-            }
-        }
-        let recorder = self.build_mdl_related_table_recorder(mode)?;
-        *cached = Some((mode, key, std::sync::Arc::clone(&recorder)));
-        Some(recorder)
-    }
 
     fn build_mdl_related_table_recorder(
         &self,
@@ -2195,12 +2159,6 @@ impl Session {
         self.bdr_role_store.is_some()
     }
 
-    /// Go `meta.Mutator`'s `BDRRole` key on the session's store.
-    fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError> {
-        self.bdr_role_store.clone().ok_or_else(|| {
-            DriverError::unsupported("ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store")
-        })
-    }
 
     /// Whether the running statement is a peer's broadcast.
     pub fn is_from_remote(&self) -> bool {
@@ -2218,17 +2176,6 @@ impl Session {
         result
     }
 
-    /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
-    /// failures as warnings while retaining successful nodes.
-    fn cluster_config_table_rows(
-        &mut self,
-        filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
-        let ctx = self.statement_context(false);
-        let rows = self.viewer_state().cluster_config_rows(&ctx, filters);
-        self.drain_eval_warnings(&ctx);
-        rows
-    }
 
     /// Go's seven-source GetClusterServerInfo in dataForTiDBClusterInfo column order.
     #[cfg(test)]
@@ -2471,13 +2418,6 @@ impl Session {
         tidb_executor::simple::execute_use(self, &catalog, name)
     }
 
-    /// The current database, or Go's `ErrNoDB` when none is selected.
-    fn require_current_database(&self) -> Result<&str, DriverError> {
-        if self.vars.current_db.is_empty() {
-            return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-        }
-        Ok(&self.vars.current_db)
-    }
 
     /// Go `LAST_INSERT_ID()`: the first id the most recent ALLOCATING
     /// statement handed out. A statement that allocated nothing -- an explicit

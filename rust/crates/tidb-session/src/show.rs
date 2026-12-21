@@ -25,97 +25,12 @@ use crate::*;
 use tidb_executor::show::exec::ShowExec;
 
 impl Session {
-    /// Go `Compile` + `runStmt` for a SHOW the planner builds: the statement
-    /// the preprocess walk resolved (`resolveShowStmt`), planned (`buildShow` and the
-    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_show`],
-    /// Go `ShowExec.fetchAll`), and the plan's selections, limit, projection
-    /// and sort run over them. Planning and running read the statement's
-    /// catalog (its snapshot and temporary tables); fetching holds none, so
-    /// a fetcher reads it as it needs.
-    pub(crate) fn run_planned_show(
-        &mut self,
-        show: &tidb_ast::ShowStmt,
-    ) -> Result<StmtOutput, DriverError> {
-        let ctx = self.statement_context(false);
-        let current_db = self.vars.current_db.clone();
-        let (plan, visits) = self.with_catalog_mut(|catalog| {
-            tidb_executor::driver::plan_show_stmt(
-                show,
-                catalog,
-                &current_db,
-                &ctx,
-            )
-        })?;
-        // Go `CheckPrivilege` over `buildShow`'s visit infos.
-        self.check_visit_infos(&visits)?;
-        let mut physical = match plan {
-            tidb_planner::common_plans::Plan::Physical(physical) => physical,
-            tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
-                return tidb_executor::builder::show_next_row_id_exec(self, &plan);
-            }
-            _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
-        };
-        // A selection the optimizer folded to false leaves no `PhysicalShow`
-        // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
-        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
-            let rows = self.fetch_show(&leaf)?;
-            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
-        }
-        let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
-        })?;
-        Ok(StmtOutput::Rows { columns, rows })
-    }
 
 
 
 }
 
 impl Session {
-    /// Go `buildShow` for SHOW CREATE TABLE/SEQUENCE/VIEW: a view needs SHOW
-    /// VIEW, anything else any privilege but CREATE TEMPORARY TABLES (a
-    /// local temporary table any at all), each refused as its own command
-    /// denied on the lower-cased name. A missing table is checked as a table.
-    pub(crate) fn require_show_create_privilege(
-        &self,
-        database: &str,
-        table_name: &str,
-    ) -> Result<(), DriverError> {
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        let is_view = self.lock_catalog()?.is_view_in(database, table_name);
-        let (granted, command) = if is_view {
-            (
-                self.has_scoped_privilege(
-                    database,
-                    table_name,
-                    tidb_mysql::ShowViewPriv,
-                ),
-                "SHOW VIEW",
-            )
-        } else {
-            let mut mask = tidb_privilege::all_priv_mask();
-            if !self.is_local_temporary_table(database, table_name) {
-                mask &= !tidb_mysql::CreateTMPTablePriv.bit();
-            }
-            (
-                self.has_any_scoped_privilege(database, table_name, mask),
-                "SHOW",
-            )
-        };
-        if granted {
-            return Ok(());
-        }
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                command.into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                (tidb_hack::go_to_lower(table_name)).into(),
-            ]),
-        ))
-    }
 
 }
 
@@ -185,28 +100,119 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::schema_visibility(self)
     }
 
+    /// The `ErrDBaccessDenied` (1044) gate Go's `executeUse`,
+    /// `fetchShowTables`, `fetchShowTableStatus` and
+    /// `fetchShowCreateDatabase` all apply BEFORE they look the schema up --
+    /// which is why naming a schema that does not exist reports 1044 and not
+    /// `ErrBadDB` for an account that could not have seen it either way
+    /// (measured: `SHOW TABLES IN nosuchdb` as an unprivileged user is
+    /// 1044).
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError> {
-        Session::require_visible_database(self, database)
+        if self.database_is_visible(database) {
+            return Ok(());
+        }
+        let (user, host) = self.current_identity().unwrap_or_default();
+        Err(DriverError::from(
+            tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
+                user.to_owned().into(),
+                host.to_owned().into(),
+                database.to_owned().into(),
+            ]),
+        ))
     }
 
+    /// The current database, or Go's `ErrNoDB` when none is selected.
     fn require_current_database(&self) -> Result<&str, DriverError> {
-        Session::require_current_database(self)
+        if self.vars.current_db.is_empty() {
+            return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+        }
+        Ok(&self.vars.current_db)
     }
 
+    /// Go `buildShow` for SHOW CREATE TABLE/SEQUENCE/VIEW: a view needs SHOW
+    /// VIEW, anything else any privilege but CREATE TEMPORARY TABLES (a
+    /// local temporary table any at all), each refused as its own command
+    /// denied on the lower-cased name. A missing table is checked as a table.
     fn require_show_create_privilege(
         &self,
         database: &str,
         table_name: &str,
     ) -> Result<(), DriverError> {
-        Session::require_show_create_privilege(self, database, table_name)
+        let Some((_, user, host)) = self.privilege_context() else {
+            return Ok(());
+        };
+        let is_view = self.lock_catalog()?.is_view_in(database, table_name);
+        let (granted, command) = if is_view {
+            (
+                self.has_scoped_privilege(
+                    database,
+                    table_name,
+                    tidb_mysql::ShowViewPriv,
+                ),
+                "SHOW VIEW",
+            )
+        } else {
+            let mut mask = tidb_privilege::all_priv_mask();
+            if !self.is_local_temporary_table(database, table_name) {
+                mask &= !tidb_mysql::CreateTMPTablePriv.bit();
+            }
+            (
+                self.has_any_scoped_privilege(database, table_name, mask),
+                "SHOW",
+            )
+        };
+        if granted {
+            return Ok(());
+        }
+        Err(DriverError::from(
+            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                command.into(),
+                user.to_owned().into(),
+                host.to_owned().into(),
+                (tidb_hack::go_to_lower(table_name)).into(),
+            ]),
+        ))
     }
 
+    /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
+    /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
+    /// `mysql` table the parser names, refused as the `SHOW` command.
     fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError> {
-        Session::require_show_stats_privilege(self, table)
+        if self.has_scoped_privilege("mysql", table, tidb_mysql::SelectPriv) {
+            return Ok(());
+        }
+        let Some((_, user, host)) = self.privilege_context() else {
+            return Ok(());
+        };
+        Err(DriverError::from(
+            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                "SHOW".into(),
+                user.to_owned().into(),
+                host.to_owned().into(),
+                table.to_owned().into(),
+            ]),
+        ))
     }
 
-    fn table_storage_statistics_catalog(&mut self) -> Result<SessionExtendedInfoSchema, DriverError> {
-        Session::table_storage_statistics_catalog(self)
+    /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs
+    /// it over every column of `information_schema.tables`): the statement's
+    /// own schema image, with each table's sizes estimated from Go
+    /// `storage.GetTableSizeStats` through the node's provider; the
+    /// in-process store answers from its own table statistics.
+    ///
+    /// Go's reader reads exactly the physical IDs the statement's InfoSchema
+    /// holds, so a table the statement's snapshot holds is sized even when a
+    /// later DDL dropped it.
+    fn table_storage_statistics_catalog(
+        &mut self,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
+        let scratch = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
+        tidb_executor::memtable_retrievers::table_storage_statistics_catalog_of(
+            scratch,
+            &self.stats_handle,
+            self.table_storage_stats.as_deref(),
+            true,
+        )
     }
 
     fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>> {
@@ -237,30 +243,48 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::fetch_show_session_states(self)
     }
 
+    /// Go fetchClusterConfig checks CONFIG before discovery and reports per-node
+    /// failures as warnings while retaining successful nodes.
     fn cluster_config_table_rows(
         &mut self,
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
-    ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Session::cluster_config_table_rows(self, filters)
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+        let ctx = self.statement_context(false);
+        let rows = self.viewer_state().cluster_config_rows(&ctx, filters);
+        self.drain_eval_warnings(&ctx);
+        rows
     }
 }
 
 impl tidb_executor::bind_exec::SqlBindExec for Session {
+    /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: the
+    /// operation runs on a session of the node's binding pool.
     fn with_global_binding_storage(
         &mut self,
         operation: &mut dyn FnMut(
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError> {
-        Session::with_global_binding_storage(self, operation)
+        let writer = self.global_binding_writer.clone().ok_or_else(|| {
+            DriverError::unsupported("the session's node has no binding handle")
+        })?;
+        writer.execute(operation)
     }
 
     fn validate_binding_statement(&mut self, hinted: &tidb_ast::Stmt) -> Result<(), DriverError> {
         Session::validate_binding_statement(self, hinted)
     }
 
+    /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
+    /// which prints with three fractional digits.
     fn binding_timestamp(&self) -> String {
-        Session::binding_timestamp(self)
+        let zone = self.session_time_zone();
+        let (seconds, nanos, offset) = self.statement_clock(&zone);
+        let at = chrono::DateTime::from_timestamp(seconds, nanos)
+            .unwrap_or_else(chrono::Utc::now)
+            .naive_utc()
+            + chrono::Duration::seconds(i64::from(offset));
+        at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
     }
 
     fn set_value_rows(
@@ -271,8 +295,41 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         Session::set_value_rows(self, sql, ctx)
     }
 
-    fn escalate_vanished_binding_hints(&self, bind_sql: &str) -> Result<(), DriverError> {
-        Session::escalate_vanished_binding_hints(self, bind_sql)
+    /// Go `prepareHints`: `ParseHintsSet` re-parses the stored `BindSQL`, and
+    /// a binding whose hints all vanish there while the hint parser warned
+    /// fails with that warning (`hintsStr == "" && len(warns) > 0`) -- so a
+    /// binding Go restores as `WRITE_SLOW_LOG(@`q` )`, which re-parses as no
+    /// hint, is refused with the 1064 at that text's EOF.
+    fn escalate_vanished_binding_hints(
+        &self,
+        bind_sql: &str,
+    ) -> Result<(), DriverError> {
+        let reparsed = tidb_parser::parse_with_connection_and_warnings(
+            bind_sql,
+            &self.binding_charset(),
+            &self.binding_collation(),
+        )
+        .map_err(|error| {
+            DriverError::from(tidb_util::misc::syntax_error(
+                error.compatibility_message(bind_sql),
+            ))
+        })?;
+        let Some(warning) = reparsed.warnings.into_iter().next() else {
+            return Ok(());
+        };
+        if !binding::collect_hints(&reparsed.statement)
+            .restore()
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let message = warning.body().to_owned();
+        Err(DriverError::from(
+            (warning
+                .terror
+                .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT))
+            .gen_with_stack(message),
+        ))
     }
 
     fn binding_charset(&self) -> String {
@@ -352,8 +409,11 @@ impl tidb_executor::admin::AdminExec for Session {
         Session::execute_statement_owned(self, stmt, sql)
     }
 
+    /// Go `meta.Mutator`'s `BDRRole` key on the session's store.
     fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError> {
-        Session::bdr_role_store(self)
+        self.bdr_role_store.clone().ok_or_else(|| {
+            DriverError::unsupported("ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store")
+        })
     }
 
     fn flush_session_plan_cache(
@@ -367,8 +427,20 @@ impl tidb_executor::admin::AdminExec for Session {
         self.take_snapshot.clone()
     }
 
-    fn get_sys_session(&self) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError> {
-        Session::get_sys_session(self)
+    /// Go `BaseExecutor.GetSysSession` for `ADMIN CHECK`'s
+    /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
+    fn get_sys_session(
+        &self,
+    ) -> Result<Box<dyn tidb_sqlexec::SqlExecutor>, DriverError> {
+        use crate::domain::cluster_session_node::DomainSessions as _;
+        let domain = self
+            .domain_services()
+            .and_then(|services| services.domain.upgrade())
+            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
+        let session = domain
+            .open_system_session()
+            .map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)?;
+        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 
     fn admin_check_count(&mut self, sql: &str, snapshot: u64) -> Result<i64, DriverError> {
@@ -393,8 +465,14 @@ impl tidb_executor::admin::AdminExec for Session {
         })
     }
 
+    /// Go `executeFlush`'s `NotifyUpdateAllUsersPrivilege`: the domain
+    /// reloads this node and announces the change so every peer reloads
+    /// too; a session without a domain reloads its own registry.
     fn flush_privileges(&mut self) -> Result<(), DriverError> {
-        Session::flush_privileges(self)
+        match &self.privilege_change_notifier {
+            Some(notify) => notify(),
+            None => self.reload_privileges_from_tables(),
+        }
     }
 
     fn ddl_owner_manager(&self) -> Option<&std::sync::Arc<dyn tidb_owner::Manager>> {
@@ -409,8 +487,46 @@ impl tidb_executor::admin::AdminExec for Session {
         self.cluster_schema_version.as_ref().map_or(0, |source| source())
     }
 
-    fn run_planned_show(&mut self, show: &tidb_ast::ShowStmt) -> Result<StmtOutput, DriverError> {
-        Session::run_planned_show(self, show)
+    /// Go `Compile` + `runStmt` for a SHOW the planner builds: the statement
+    /// the preprocess walk resolved (`resolveShowStmt`), planned (`buildShow` and the
+    /// optimizer), its `PhysicalShow`'s rows fetched ([`Self::fetch_show`],
+    /// Go `ShowExec.fetchAll`), and the plan's selections, limit, projection
+    /// and sort run over them. Planning and running read the statement's
+    /// catalog (its snapshot and temporary tables); fetching holds none, so
+    /// a fetcher reads it as it needs.
+    fn run_planned_show(
+        &mut self,
+        show: &tidb_ast::ShowStmt,
+    ) -> Result<StmtOutput, DriverError> {
+        let ctx = self.statement_context(false);
+        let current_db = self.vars.current_db.clone();
+        let (plan, visits) = self.with_catalog_mut(|catalog| {
+            tidb_executor::driver::plan_show_stmt(
+                show,
+                catalog,
+                &current_db,
+                &ctx,
+            )
+        })?;
+        // Go `CheckPrivilege` over `buildShow`'s visit infos.
+        self.check_visit_infos(&visits)?;
+        let mut physical = match plan {
+            tidb_planner::common_plans::Plan::Physical(physical) => physical,
+            tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
+                return tidb_executor::builder::show_next_row_id_exec(self, &plan);
+            }
+            _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
+        };
+        // A selection the optimizer folded to false leaves no `PhysicalShow`
+        // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
+        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
+            let rows = self.fetch_show(&leaf)?;
+            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
+        }
+        let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
+            tidb_executor::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
+        })?;
+        Ok(StmtOutput::Rows { columns, rows })
     }
 
     fn plan_replayer_stmt(
