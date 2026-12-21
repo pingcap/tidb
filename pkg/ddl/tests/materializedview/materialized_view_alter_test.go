@@ -437,6 +437,8 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 
 	// Case-only rename is allowed even when the column is referenced by materialized views.
 	tk.MustExec("alter table t rename column B to B")
+	showCreate = tk.MustQuery("show create table t").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`B` int(11)")
 
 	err = tk.ExecToErr("alter table t modify column b bigint not null")
 	require.ErrorContains(t, err, "does not support modifying columns used in WHERE clause")
