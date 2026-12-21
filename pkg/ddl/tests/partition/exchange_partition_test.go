@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
@@ -358,6 +359,9 @@ func TestIssue74272ExchangePartitionPartialIndex(t *testing.T) {
 	})
 
 	t.Run("partial index added via alter table", func(t *testing.T) {
+		if model.GetJobVerInUse() == model.JobVersion1 {
+			t.Skip("JobVersion1 job args do not carry the partial index condition")
+		}
 		standalone := kv.StandAloneTiDB
 		fastReorg := vardef.EnableFastReorg.Swap(true)
 		kv.StandAloneTiDB = true
