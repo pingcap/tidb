@@ -289,7 +289,10 @@ type validator struct {
 	fix []byte
 
 	// visit, if set, gets each position until it returns an error, kept in visitErr.
-	visit    func(x, y float64) error
+	visit func(x, y float64) error
+	// part, if set, gets each point, linestring and polygon until it returns an error, kept in
+	// visitErr.
+	part     func(typ GeomType, seqs [][]float64) error
 	visitErr error
 
 	// broken is reported only after the whole value is read, so ErrTooDeep comes first.
@@ -335,9 +338,12 @@ func (v *validator) geometry(depth int, want GeomType, parentDims dims) error {
 	case TypePoint:
 		return v.point(size)
 	case TypeLineString:
-		n, err := v.sequence(size)
+		coords, n, err := v.sequence(size)
 		if n == 1 && v.bare {
 			v.broken = true
+		}
+		if err == nil {
+			v.visitPart(TypeLineString, coords, size)
 		}
 		return err
 	case TypePolygon:
@@ -364,6 +370,7 @@ func (v *validator) point(size int) error {
 	}
 	if finite(coords) {
 		v.positions(coords, size)
+		v.visitPart(TypePoint, coords, size)
 		return nil
 	}
 	for i := 0; i < len(coords); i += 8 {
@@ -407,18 +414,35 @@ func (v *validator) positions(coords []byte, size int) {
 	v.sum.Envelope = env
 }
 
-func (v *validator) sequence(size int) (int, error) {
+func (v *validator) sequence(size int) ([]byte, int, error) {
 	n, err := v.c.count(size)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	// count checked that n*size bytes remain.
 	coords, _ := v.c.next(n * size)
 	if !finite(coords) {
-		return 0, ErrInvalid
+		return nil, 0, ErrInvalid
 	}
 	v.positions(coords, size)
-	return n, nil
+	return coords, n, nil
+}
+
+// visitPart gives part a point or a non-empty linestring as one sequence of x, y pairs.
+func (v *validator) visitPart(typ GeomType, coords []byte, size int) {
+	if v.part != nil && v.visitErr == nil && len(coords) > 0 {
+		v.visitErr = v.part(typ, [][]float64{xyPairs(coords, size)})
+	}
+}
+
+// xyPairs is the x, y pairs of positions of size bytes each.
+func xyPairs(coords []byte, size int) []float64 {
+	xy := make([]float64, 0, 2*len(coords)/size)
+	for i := 0; i < len(coords); i += size {
+		xy = append(xy, math.Float64frombits(binary.LittleEndian.Uint64(coords[i:])),
+			math.Float64frombits(binary.LittleEndian.Uint64(coords[i+8:])))
+	}
+	return xy
 }
 
 // polygon requires a point in each ring; no rings is POLYGON EMPTY.
@@ -427,8 +451,9 @@ func (v *validator) polygon(size int) error {
 	if err != nil {
 		return err
 	}
+	var rings [][]float64
 	for range n {
-		points, err := v.sequence(size)
+		coords, points, err := v.sequence(size)
 		if err != nil {
 			return err
 		}
@@ -438,6 +463,12 @@ func (v *validator) polygon(size int) error {
 		if points < 4 && v.bare {
 			v.broken = true
 		}
+		if v.part != nil {
+			rings = append(rings, xyPairs(coords, size))
+		}
+	}
+	if v.part != nil && v.visitErr == nil && n > 0 {
+		v.visitErr = v.part(TypePolygon, rings)
 	}
 	return nil
 }

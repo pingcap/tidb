@@ -172,6 +172,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.StHasM:            {},
 	ast.StHasZ:            {},
 	ast.StLatitude:        {},
+	ast.StLength:          {},
 	ast.StLongitude:       {},
 	ast.StM:               {},
 	ast.StMakePoint:       {},
