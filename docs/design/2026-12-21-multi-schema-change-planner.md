@@ -55,7 +55,7 @@ ALTER TABLE specs
        2. buildGraph()        : conflict checks + directed dependency edges (DAG)
        3. checkCapabilities() : statement-level allow-list + edge-level gating
   -> multiSchemaPlanner.execute(...)
-       4. topoSort()          : 2-phase Kahn sort (Phase 0 non-rename, Phase 1 rename)
+       4. topoSort()          : Kahn sort with priorities for renames and charset conversion
           multiSchemaBuildCtx : translate renamed names back to owner-visible names
           validate()          : unified column-limit, FK, and MV coverage checks
           mergeAddIndex()     : preserve ordering before dependent rename sub-jobs
@@ -76,21 +76,21 @@ Binding proceeds in three ordered passes aligned with MySQL semantics:
 
 From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives three kinds of directed edges:
 
-- **`mscEdgeData` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
-- **`mscEdgePrePublishName` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before Phase 2 publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
-- **`mscEdgeNameRelease` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
+- **`mscEdgeCreateBeforeUse` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
+- **`mscEdgeUseBeforeRename` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before Phase 2 publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
+- **`mscEdgeReleaseBeforeClaim` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
 
 ### Stage 3: Capability Gating (`checkCapabilities`)
 
 Capability checks are split into two granularities so unrelated clauses are not penalized by a dependency elsewhere in the same statement:
 
-- **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `bctx.submit()` with zero standalone job escapes.
+- **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `bctx.submitOrCollect()` with zero standalone job escapes.
 - **Edge-level gating**: Validates only the endpoints of each dependency edge. Unrelated clauses (such as `MODIFY COLUMN u BIGINT` alongside `ADD COLUMN c INT, ADD INDEX ic(c)`) remain allowed.
 
 ### Stage 4: Two-Phase Compilation and Validation (`execute`)
 
-- **Two-phase topological sort (`topoSort`)**: Statements with no edges keep their original clause order. When edges exist, Kahn's algorithm orders nodes in two phases: Phase 0 contains all non-rename clauses (breaking ties by statement order), and Phase 1 defers `RENAME COLUMN` so index backfills always run before renames are published.
-- **Owner-name translation (`multiSchemaBuildCtx`)**: Translates projected column names back to pre-rename names for `ownerPosition` and `ownerIndexParts` without mutating the original AST, and tracks newly added index names so anonymous expression indexes cannot collide.
+- **Topological sort (`topoSort`)** preserves statement order when there are no edges. Otherwise, Kahn's algorithm uses `sortPriority` to choose among ready nodes, breaking ties by statement order. Ordinary clauses run first so indexes backfill using the original names. Column renames run next, followed by `CONVERT TO CHARACTER SET` so the conversion applies to the renamed column definitions. Default-only charset changes keep ordinary priority.
+- **Owner-name translation (`multiSchemaBuildCtx`)**: Translates projected column names back to pre-rename names using `resolvePreRenameColumn`, `resolvePreRenamePosition`, and `resolvePreRenameIndexParts` without mutating the original AST, and tracks newly added index names so anonymous expression indexes cannot collide.
 - **Order-preserving `mergeAddIndex`**: Merges multiple `ActionAddIndex` sub-jobs into a single backfill job; when a dependent `ActionModifyColumn` (`RENAME COLUMN`) follows, the merged job is placed before it rather than appended to the end.
 - **Submission-time validation (`validate`)**: Refreshes `projectedTable.Indices` against the latest `baseTable` at submission (pruning concurrently dropped indexes and syncing both `State` and `Invisible` for retained indexes), normalizes full-width char prefix lengths via `normalizeIndexColumnLength`, and validates column limits, foreign keys (including incoming parent-table FK projections), and materialized-view `MIN`/`MAX` covering indexes in one place.
 
@@ -98,8 +98,8 @@ Capability checks are split into two granularities so unrelated clauses are not 
 
 The DDL owner state machine requires only minimal targeted updates and zero persisted format changes:
 
-- **Phase 1 (Backfill)**: New columns advance to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. Any failure or cancellation rolls back sub-jobs in reverse order.
-- **Phase 2 (Atomic Publish)**: Transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` preserves `PriKeyFlag | UniqueKeyFlag | MultipleKeyFlag` set by earlier sub-jobs in the same batch and refreshes index column names.
+- **Phase 1 (Backfill)**: New columns advance to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions non-public hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. Any failure or cancellation rolls back sub-jobs in reverse order.
+- **Phase 2 (Atomic Publish)**: Transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` copies the latest key flags, including `NotNullFlag` for primary keys, and refreshes index column names.
 - **Phase 3 (Drop Cleanup)**: Advances `DROP` sub-jobs to `StateNone`.
 
 ## Supported Scope and Boundaries
@@ -117,7 +117,7 @@ The DDL owner state machine requires only minimal targeted updates and zero pers
 
 - **New generated columns (both `VIRTUAL` and `STORED`) as dependency producers or consumers**: Rejected with `dependent generated column`. Allowing an index on a newly added `VIRTUAL` column is unsafe under concurrent online `INSERT`/`UPDATE` because `resolveGeneratedColumns` (`pkg/planner/core/planbuilder.go`) only evaluates `StatePublic` columns, causing `AddRecord` (`pkg/table/tables/tables.go`) to write `OriginDefaultValue` (`NULL`) into writable indexes. Marked with `TODO(joechenrh)` in `checkDependentColumn`.
 - **Dependent `CHANGE COLUMN`, renamed generated columns, dependent partial indexes, dependent primary keys or global indexes on renamed columns**: Rejected at edge-level capability gating.
-- **Same-name index / nonclustered primary key replacement (`mscEdgeNameRelease`)**: Reserved in the dependency graph for a dedicated follow-up PR that adds owner-side temporary-name backfill and atomic swap semantics.
+- **Same-name index / nonclustered primary key replacement (`mscEdgeReleaseBeforeClaim`)**: Reserved in the dependency graph for a dedicated follow-up PR that adds owner-side temporary-name backfill and atomic swap semantics.
 
 ### Compatibility with MySQL and Previous TiDB Versions
 

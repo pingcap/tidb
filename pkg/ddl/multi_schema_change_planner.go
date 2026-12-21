@@ -58,17 +58,26 @@ type mscNode struct {
 	spec                     *ast.AlterTableSpec
 	reads, writes            []mscObjKey
 	nameClaims, nameReleases []mscNameSlot
-	stale                    []ast.CIStr
+	staleColumnRefs          []ast.CIStr
 }
 
 type mscEdgeKind uint8
 
 const (
-	mscEdgeData mscEdgeKind = iota + 1
-	mscEdgePrePublishName
-	mscEdgeNameRelease
+	// ADD COLUMN c INT precedes ADD INDEX ic(c) so the index can backfill from c.
+	mscEdgeCreateBeforeUse mscEdgeKind = iota + 1
+	// For RENAME COLUMN b TO x, ADD INDEX ix(x), the owner backfills ix using b before publishing x.
+	mscEdgeUseBeforeRename
+	// DROP INDEX ix must release the name before ADD INDEX ix(a) claims it.
+	// checkCapabilities currently rejects this combination.
+	mscEdgeReleaseBeforeClaim
 )
 
+// An mscEdge orders sub-jobs from -> to. The owner advances them to their last
+// revertible states in order, then publishes changes in the same order in one
+// transaction. ADD COLUMN c need only reach WriteReorganization before ADD INDEX
+// ic(c) backfills. For RENAME COLUMN b TO x, ADD INDEX ix(x), the index runs
+// first so it can use b until the rename takes effect.
 type mscEdge struct {
 	from, to int
 	kind     mscEdgeKind
@@ -270,7 +279,7 @@ func (p *multiSchemaPlanner) bindAddColumns() error {
 				} else if _, ok := p.origNames[slot]; !ok {
 					return infoschema.ErrColumnNotExists.GenWithStackByArgs(after, t.Name)
 				} else {
-					n.stale = append(n.stale, after)
+					n.staleColumnRefs = append(n.staleColumnRefs, after)
 				}
 			}
 		}
@@ -335,7 +344,7 @@ func (p *multiSchemaPlanner) readColumn(n *mscNode, name ast.CIStr) {
 	if key, ok := p.finalNames[slot]; ok {
 		n.reads = append(n.reads, key)
 	} else if _, ok := p.origNames[slot]; ok {
-		n.stale = append(n.stale, name)
+		n.staleColumnRefs = append(n.staleColumnRefs, name)
 	}
 }
 
@@ -382,25 +391,25 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			entry := p.objects[key]
 			switch {
 			case key.id < 0:
-				p.edges = append(p.edges, mscEdge{w.id, n.id, mscEdgeData})
+				p.edges = append(p.edges, mscEdge{w.id, n.id, mscEdgeCreateBeforeUse})
 			case entry.renamed:
-				p.edges = append(p.edges, mscEdge{n.id, w.id, mscEdgePrePublishName})
+				p.edges = append(p.edges, mscEdge{n.id, w.id, mscEdgeUseBeforeRename})
 			default:
 				return mscConflict(mscNameSlot{key.kind, entry.origName.L})
 			}
 		}
 		for _, slot := range n.nameClaims {
 			if r := releases[slot]; r != nil {
-				p.edges = append(p.edges, mscEdge{r.id, n.id, mscEdgeNameRelease})
+				p.edges = append(p.edges, mscEdge{r.id, n.id, mscEdgeReleaseBeforeClaim})
 			}
 		}
 	}
 	// Preserve legacy conflict errors unless a dependency requires final-name binding.
 	for _, n := range p.nodes {
-		if len(n.stale) == 0 {
+		if len(n.staleColumnRefs) == 0 {
 			continue
 		}
-		name := n.stale[0]
+		name := n.staleColumnRefs[0]
 		mutation := releases[mscNameSlot{mscObjColumn, name.L}]
 		if !slices.ContainsFunc(p.edges, func(edge mscEdge) bool {
 			return edge.from == n.id || edge.to == n.id || edge.to == mutation.id
@@ -540,21 +549,21 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, edge := range p.edges {
 		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
 		switch edge.kind {
-		case mscEdgeNameRelease:
+		case mscEdgeReleaseBeforeClaim:
 			slot := p.nodes[edge.to].nameClaims[0]
 			if slot.kind == mscObjIndex {
 				return dbterror.ErrDupKeyName.GenWithStackByArgs(slot.name)
 			}
 			// CHANGE and RENAME validate the target against the original table.
 			return infoschema.ErrColumnExists.GenWithStackByArgs(slot.name)
-		case mscEdgeData:
+		case mscEdgeCreateBeforeUse:
 			if err := checkDependentColumn(from); err != nil {
 				return err
 			}
 			if err := p.checkColumnConsumer(to, edge.kind); err != nil {
 				return err
 			}
-		case mscEdgePrePublishName:
+		case mscEdgeUseBeforeRename:
 			// Only a pure rename preserves the column used for backfill.
 			if to.Tp != ast.AlterTableRenameColumn {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("column dependency")
@@ -595,14 +604,14 @@ func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind msc
 		switch c.Tp {
 		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniqKey, ast.ConstraintUniq, ast.ConstraintUniqIndex:
 		case ast.ConstraintPrimaryKey:
-			if kind != mscEdgeData || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
+			if kind != mscEdgeCreateBeforeUse || p.origTable.PKIsHandle || p.origTable.IsCommonHandle ||
 				(c.Option != nil && c.Option.PrimaryKeyTp == ast.PrimaryKeyTypeClustered) {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent primary key")
 			}
 		default:
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent constraint")
 		}
-		if o := c.Option; o != nil && (o.Condition != nil || (o.Global && kind != mscEdgeData)) {
+		if o := c.Option; o != nil && (o.Condition != nil || (o.Global && kind != mscEdgeCreateBeforeUse)) {
 			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent index option")
 		}
 		for _, part := range c.Keys {
@@ -610,7 +619,7 @@ func (p *multiSchemaPlanner) checkColumnConsumer(s *ast.AlterTableSpec, kind msc
 				continue
 			}
 			// Hidden columns are built against the original schema.
-			if kind != mscEdgeData || c.Tp == ast.ConstraintPrimaryKey {
+			if kind != mscEdgeCreateBeforeUse || c.Tp == ast.ConstraintPrimaryKey {
 				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("dependent expression index")
 			}
 			for _, col := range FindColumnNamesInExpr(part.Expr) {
@@ -630,17 +639,23 @@ type mscReady []*mscNode
 
 func (r mscReady) Len() int { return len(r) }
 
-// A rename must wait for all index builds because its consumers may be
-// merged with other indexes that are still waiting for new columns.
-func (n *mscNode) phase() int {
-	if n.spec.Tp == ast.AlterTableRenameColumn {
+func (n *mscNode) sortPriority() int {
+	switch n.spec.Tp {
+	case ast.AlterTableRenameColumn:
+		// Consumers may merge with indexes still waiting for new columns.
 		return 1
+	case ast.AlterTableOption:
+		// A rename publishes a column definition built with the old charset.
+		// CONVERT TO must overwrite it after publication.
+		if NeedToOverwriteColCharset(n.spec.Options) {
+			return 2
+		}
 	}
 	return 0
 }
 
 func (r mscReady) Less(i, j int) bool {
-	if a, b := r[i].phase(), r[j].phase(); a != b {
+	if a, b := r[i].sortPriority(), r[j].sortPriority(); a != b {
 		return a < b
 	}
 	return r[i].id < r[j].id
@@ -661,15 +676,15 @@ func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
 	if len(p.edges) == 0 {
 		return p.nodes, nil
 	}
-	incoming := make([]int, len(p.nodes))
-	next := make([][]int, len(p.nodes))
+	inDegree := make([]int, len(p.nodes))
+	successors := make([][]int, len(p.nodes))
 	for _, e := range p.edges {
-		incoming[e.to]++
-		next[e.from] = append(next[e.from], e.to)
+		inDegree[e.to]++
+		successors[e.from] = append(successors[e.from], e.to)
 	}
 	var ready mscReady
 	for i, n := range p.nodes {
-		if incoming[i] == 0 {
+		if inDegree[i] == 0 {
 			heap.Push(&ready, n)
 		}
 	}
@@ -677,9 +692,9 @@ func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
 	for ready.Len() > 0 {
 		n := heap.Pop(&ready).(*mscNode)
 		order = append(order, n)
-		for _, i := range next[n.id] {
-			incoming[i]--
-			if incoming[i] == 0 {
+		for _, i := range successors[n.id] {
+			inDegree[i]--
+			if inDegree[i] == 0 {
 				heap.Push(&ready, p.nodes[i])
 			}
 		}
@@ -725,7 +740,7 @@ func (b *multiSchemaBuildCtx) validationTable(orig *model.TableInfo) *model.Tabl
 
 // Backfill runs before the rename becomes public. Copy AST nodes so the
 // original statement and the projected schema keep their SQL names.
-func (b *multiSchemaBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
+func (b *multiSchemaBuildCtx) resolvePreRenameColumn(c *ast.ColumnName) *ast.ColumnName {
 	key := b.planner.finalNames[mscNameSlot{mscObjColumn, c.Name.L}]
 	if entry := b.planner.objects[key]; entry != nil && entry.renamed {
 		copyCol := *c
@@ -735,11 +750,11 @@ func (b *multiSchemaBuildCtx) ownerColumn(c *ast.ColumnName) *ast.ColumnName {
 	return c
 }
 
-func (b *multiSchemaBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
+func (b *multiSchemaBuildCtx) resolvePreRenamePosition(pos *ast.ColumnPosition) *ast.ColumnPosition {
 	if b == nil || len(b.planner.edges) == 0 || pos == nil || pos.Tp != ast.ColumnPositionAfter {
 		return pos
 	}
-	col := b.ownerColumn(pos.RelativeColumn)
+	col := b.resolvePreRenameColumn(pos.RelativeColumn)
 	if col == pos.RelativeColumn {
 		return pos
 	}
@@ -748,7 +763,7 @@ func (b *multiSchemaBuildCtx) ownerPosition(pos *ast.ColumnPosition) *ast.Column
 	return &cp
 }
 
-func (b *multiSchemaBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
+func (b *multiSchemaBuildCtx) resolvePreRenameIndexParts(parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
 	if b == nil || len(b.planner.edges) == 0 {
 		return parts
 	}
@@ -759,13 +774,13 @@ func (b *multiSchemaBuildCtx) ownerIndexParts(parts []*ast.IndexPartSpecificatio
 			continue
 		}
 		cp := *part
-		cp.Column = b.ownerColumn(part.Column)
+		cp.Column = b.resolvePreRenameColumn(part.Column)
 		out[i] = &cp
 	}
 	return out
 }
 
-func (b *multiSchemaBuildCtx) submit(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
+func (b *multiSchemaBuildCtx) submitOrCollect(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
 	if b == nil {
 		return e.DoDDLJobWrapper(ctx, w)
 	}

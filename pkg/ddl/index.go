@@ -1028,7 +1028,7 @@ func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model
 	firstNonPublicPos := 0
 	for _, col := range idxInfo.Columns {
 		colInfo := tblInfo.Columns[col.Offset]
-		if !colInfo.Hidden {
+		if !colInfo.Hidden || colInfo.State == model.StatePublic {
 			continue
 		}
 		// Moving a hidden column also changes offsets of later key parts.
@@ -2454,8 +2454,9 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 			for i, indexID := range indexIDs {
 				addIndexArgs.IndexArgs = append(addIndexArgs.IndexArgs,
 					&model.IndexArg{
-						IndexID: indexID,
-						IfExist: dropArgs.IndexArgs[i].IfExist,
+						IndexID:  indexID,
+						IfExist:  dropArgs.IndexArgs[i].IfExist,
+						IsGlobal: dropArgs.IndexArgs[i].IsGlobal,
 					})
 			}
 			job.FillFinishedArgs(addIndexArgs)

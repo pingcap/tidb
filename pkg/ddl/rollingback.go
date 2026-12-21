@@ -82,6 +82,7 @@ func convertAddIdxJob2RollbackJob(
 		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,
+			IsGlobal:  indexInfo.Global,
 			IfExist:   false,
 		})
 	}

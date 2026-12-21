@@ -1599,6 +1599,35 @@ func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
 }
 
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	t.Run("convert after rename", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		const create = "create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin"
+		const convert = ", convert to character set utf8mb4 collate utf8mb4_general_ci"
+		// An index built with the old collation prevents incompatible conversion.
+		tk.MustExec(create)
+		err := tk.ExecToErr("alter table t rename column a to x, add index ix(x)" + convert)
+		require.ErrorContains(t, err, "Unsupported converting collation of column")
+		tk.MustQuery("show index from t").Check(testkit.Rows())
+		require.Equal(t, "utf8mb4_bin", tk.MustQuery("show full columns from t like 'a'").Rows()[0][2])
+		tk.MustExec("drop table t")
+
+		for _, colType := range []string{"int", "varchar(10)"} {
+			tk.MustExec(create)
+			tk.MustExec("alter table t rename column a to x, add c " + colType + " after x" + convert)
+			tk.MustQuery("select table_collation from information_schema.tables where table_schema='test' and table_name='t'").
+				Check(testkit.Rows("utf8mb4_general_ci"))
+			rows := tk.MustQuery("show full columns from t").Rows()
+			require.Len(t, rows, 2)
+			require.Equal(t, "x", rows[0][0])
+			require.Equal(t, "utf8mb4_general_ci", rows[0][2], colType)
+			if colType == "varchar(10)" {
+				require.Equal(t, "utf8mb4_general_ci", rows[1][2])
+			}
+			tk.MustExec("drop table t")
+		}
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -1654,6 +1683,21 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 }
 
 func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
+	t.Run("rename after concurrent add primary key", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database test_db_state")
+		tk.MustExec("set sql_mode='STRICT_ALL_TABLES'")
+		testControlParallelExecSQL(t, tk, store, dom, "",
+			"alter table t add primary key(b) nonclustered",
+			"alter table t rename column b to x, add index ix(x)",
+			func(err1, err2 error) {
+				require.NoError(t, err1)
+				require.NoError(t, err2)
+				tk.MustGetErrCode("insert into t(x) values(null)", errno.ErrBadNull)
+			})
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -1811,6 +1855,8 @@ func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestK
 }
 
 func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
+	t.Run("global index", testMultiSchemaGlobalIndexRollback)
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

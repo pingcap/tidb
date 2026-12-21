@@ -42,7 +42,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	} {
 		p := bind(sql)
 		require.NoError(t, p.buildGraph(), sql)
-		require.Equal(t, []mscEdge{{0, 1, mscEdgeData}}, p.edges, sql)
+		require.Equal(t, []mscEdge{{0, 1, mscEdgeCreateBeforeUse}}, p.edges, sql)
 		require.NoError(t, p.checkCapabilities(), sql)
 	}
 	for _, sql := range []string{
@@ -74,19 +74,23 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.NoError(t, p.buildGraph(), tc.sql)
 		require.EqualError(t, p.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for "+tc.action, tc.sql)
 	}
+	// Changing only the table default must not be deferred past a rename.
+	defaultCharset := bind("rename column b to x, add index ix(x), default character set utf8mb4 collate utf8mb4_general_ci")
+	require.Equal(t, 0, defaultCharset.nodes[2].sortPriority())
+
 	hash := bind("add c int, add partition partitions 2")
 	hash.origTable = &model.TableInfo{Partition: &model.PartitionInfo{Enable: true, Type: ast.PartitionTypeHash}}
 	require.EqualError(t, hash.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for alter table reorganize partition")
 	p := bind("rename column b to x, add index ix(x,f), add column f int after x")
 	require.NoError(t, p.buildGraph())
 	require.NoError(t, p.checkCapabilities())
-	require.ElementsMatch(t, []mscEdge{{1, 0, mscEdgePrePublishName}, {2, 1, mscEdgeData}, {2, 0, mscEdgePrePublishName}}, p.edges)
+	require.ElementsMatch(t, []mscEdge{{1, 0, mscEdgeUseBeforeRename}, {2, 1, mscEdgeCreateBeforeUse}, {2, 0, mscEdgeUseBeforeRename}}, p.edges)
 	order, err := p.topoSort()
 	require.NoError(t, err)
 	require.Equal(t, []int{2, 1, 0}, []int{order[0].id, order[1].id, order[2].id})
 	require.Equal(t, "b", orig.Columns[0].Name.L)
 	require.Equal(t, "x", p.projectedTable.Columns[0].Name.L)
-	p.edges = append(p.edges, mscEdge{0, 2, mscEdgeData})
+	p.edges = append(p.edges, mscEdge{0, 2, mscEdgeCreateBeforeUse})
 	_, err = p.topoSort()
 	require.Error(t, err)
 	require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("drop column b, rename column b to x").buildGraph()))
@@ -112,12 +116,25 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	arg := &model.IndexArg{IndexName: ast.NewCIStr("iexpr"), IndexPartSpecifications: parts, HiddenCols: []*model.ColumnInfo{hidden}}
 	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
 	w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
-	require.NoError(t, b.submit(nil, nil, w))
+	require.NoError(t, b.submitOrCollect(nil, nil, w))
 	require.Empty(t, b.planner.projectedTable.Indices)
 	require.Len(t, b.info.SubJobs, 1)
 }
 
 func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {
+	t.Run("already public hidden column", func(t *testing.T) {
+		a := &model.ColumnInfo{State: model.StatePublic}
+		public := &model.ColumnInfo{Offset: 1, Hidden: true, State: model.StatePublic}
+		newHidden := &model.ColumnInfo{Offset: 2, Hidden: true, State: model.StateWriteReorganization}
+		idx := &model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 2}, {Offset: 1}}}
+		tbl := &model.TableInfo{Columns: []*model.ColumnInfo{a, public, newHidden}, Indices: []*model.IndexInfo{idx}}
+		require.NotPanics(t, func() { moveAndUpdateHiddenColumnsToPublic(tbl, idx) })
+		require.Same(t, public, tbl.Columns[1])
+		require.Equal(t, 1, public.Offset)
+		require.Same(t, newHidden, tbl.Columns[2])
+		require.Equal(t, model.StatePublic, newHidden.State)
+	})
+
 	added := &model.ColumnInfo{Offset: 0, State: model.StateWriteReorganization}
 	hidden := &model.ColumnInfo{Offset: 1, Hidden: true, State: model.StateNone}
 	idx := &model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 1}, {Offset: 0}}}

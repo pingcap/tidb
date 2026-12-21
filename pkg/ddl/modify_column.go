@@ -1070,7 +1070,11 @@ func adjustTableInfoAfterModifyColumn(
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
 	// An earlier subjob may have published or dropped an index since submission.
-	const keyFlags = mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	keyFlags := mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
+		// A concurrent ADD PRIMARY KEY may have made the column NOT NULL.
+		keyFlags |= mysql.NotNullFlag
+	}
 	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
 	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
 		return err
