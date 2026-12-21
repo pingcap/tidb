@@ -13317,7 +13317,7 @@ index 9bc56ed..4167a08 100644
  
      // fetch from TiKV
 diff --git a/src/transaction/client.rs b/src/transaction/client.rs
-index f224e3f..334c3b9 100644
+index f224e3f..8875f11 100644
 --- a/src/transaction/client.rs
 +++ b/src/transaction/client.rs
 @@ -97,6 +97,25 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
@@ -13354,7 +13354,19 @@ index f224e3f..334c3b9 100644
          }
      }
  }
-@@ -263,6 +283,7 @@ impl Client {
+@@ -124,8 +144,9 @@ struct PdReadTimestampValidator {
+     /// `SetOracle` replaces.
+     store_oracle: crate::oracle::StoreOracle,
+     /// The owning `KvStore`'s txn safe point, which its transactions check
+-    /// after each snapshot read (client-go `KVStore.CheckVisibility`).
+-    safe_point: RwLock<Option<Arc<crate::tikv::TxnSafePointCache>>>,
++    /// after each snapshot read (client-go `KVStore.CheckVisibility`), as
++    /// the check its snapshots share.
++    safe_point: RwLock<Option<Arc<dyn crate::SnapshotVisibilityValidator>>>,
+ }
+ 
+ /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check.
+@@ -263,6 +284,7 @@ impl Client {
              None => (Keyspace::Disable, None),
          };
          Ok(Client {
@@ -13362,7 +13374,7 @@ index f224e3f..334c3b9 100644
              pd,
              read_timestamp_validator,
              keyspace,
-@@ -294,6 +315,7 @@ impl Client {
+@@ -294,6 +316,7 @@ impl Client {
          let pd = Arc::new(PdRpcClient::connect(&pd_endpoints, config.clone(), true).await?);
          let (read_timestamp_validator, lock_resolver_context) = store_oracle_parts(&pd).await?;
          Ok(Client {
@@ -13370,7 +13382,7 @@ index f224e3f..334c3b9 100644
              pd,
              read_timestamp_validator,
              keyspace: Keyspace::ApiV2NoPrefix,
-@@ -324,6 +346,7 @@ impl<PdC: PdClient> Client<PdC> {
+@@ -324,6 +347,7 @@ impl<PdC: PdClient> Client<PdC> {
              None => (Keyspace::Disable, None),
          };
          Ok(Client {
@@ -13378,7 +13390,7 @@ index f224e3f..334c3b9 100644
              pd,
              read_timestamp_validator,
              keyspace,
-@@ -462,7 +485,7 @@ impl<PdC: PdClient> Client<PdC> {
+@@ -462,7 +486,7 @@ impl<PdC: PdClient> Client<PdC> {
          // client-go `KVStore.CurrentTimestamp` (and `Begin`): `getTimestampWithRetry`
          // on `retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil)`.
          let mut bo = crate::retry::RetryBackoffer::new(
@@ -13387,7 +13399,7 @@ index f224e3f..334c3b9 100644
              super::transaction::TSO_MAX_BACKOFF,
          );
          self.lock_resolver_context
-@@ -636,17 +659,6 @@ impl<PdC: PdClient> Client<PdC> {
+@@ -636,17 +660,6 @@ impl<PdC: PdClient> Client<PdC> {
              .await
      }
  
@@ -13405,7 +13417,7 @@ index f224e3f..334c3b9 100644
  
      /// Runs one source `ResolveLocksWithOpts` pass for root split-region
      /// callers. The caller owns the cumulative retry budget and uses the
-@@ -703,7 +715,7 @@ impl<PdC: PdClient> Client<PdC> {
+@@ -703,7 +716,7 @@ impl<PdC: PdClient> Client<PdC> {
              match backoff.next_delay_duration() {
                  None => return Ok(live_locks),
                  Some(delay_duration) => {
@@ -13414,15 +13426,22 @@ index f224e3f..334c3b9 100644
                  }
              }
          }
-@@ -824,6 +836,7 @@ impl<PdC: PdClient> Client<PdC> {
-             Some(self.read_timestamp_validator.clone()),
+@@ -815,13 +828,9 @@ impl<PdC: PdClient> Client<PdC> {
+             options.with_config_commit_defaults(self.enable_async_commit, self.enable_one_pc);
+         Transaction::new_with_store_state(
+             timestamp,
+-            self.pd.clone(),
++            Arc::clone(&self.snapshot_store),
+             options,
+-            self.keyspace,
+-            self.keyspace_name.clone(),
+             self.latches.clone(),
+-            self.lock_resolver_context.clone(),
+-            Some(self.read_timestamp_validator.clone()),
              self.store_visibility(),
              self.enable_async_batch_get,
-+            Some(Arc::clone(&self.snapshot_store)),
          )
-     }
- 
-@@ -831,15 +844,7 @@ impl<PdC: PdClient> Client<PdC> {
+@@ -831,15 +840,7 @@ impl<PdC: PdClient> Client<PdC> {
      /// with the store's lock resolver, read-timestamp validation and txn
      /// safe point, as [`Self::begin_with_options`] gives a transaction.
      pub fn kv_snapshot(&self, timestamp: Timestamp) -> KvSnapshot<PdC> {
@@ -13439,7 +13458,25 @@ index f224e3f..334c3b9 100644
      }
  
      /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check:
-@@ -1001,7 +1006,7 @@ fn close_transaction_latches(latches: &Option<Arc<LatchesScheduler>>) {
+@@ -853,7 +854,7 @@ impl<PdC: PdClient> Client<PdC> {
+             .read()
+             .expect("read timestamp validator lock poisoned")
+             .clone()?;
+-        Some(Arc::new(StoreVisibility(safe_point)))
++        Some(safe_point)
+     }
+ 
+     /// Returns the injected or production PD/routing client shared by this
+@@ -883,7 +884,7 @@ impl<PdC: PdClient> Client<PdC> {
+             .read_timestamp_validator
+             .safe_point
+             .write()
+-            .expect("read timestamp validator lock poisoned") = Some(cache);
++            .expect("read timestamp validator lock poisoned") = Some(Arc::new(StoreVisibility(cache)));
+     }
+ 
+     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+@@ -1001,7 +1002,7 @@ fn close_transaction_latches(latches: &Option<Arc<LatchesScheduler>>) {
  mod latch_config_tests {
      use super::*;
  
@@ -13448,7 +13485,7 @@ index f224e3f..334c3b9 100644
      async fn a_client_over_any_pd_client_runs_transactions() {
          // client-go builds a KVStore over any pd.Client and tikv.Client; the
          // transaction client here runs over client-go's mock PD and store.
-@@ -1033,7 +1038,7 @@ mod latch_config_tests {
+@@ -1033,7 +1034,7 @@ mod latch_config_tests {
      /// lock resolver (an abandoned transaction's expired lock is rolled back
      /// and the committed value read) and checks the store's txn safe point
      /// after the read (`KVSnapshot.Get` -> `KVStore.CheckVisibility`).
@@ -13457,7 +13494,7 @@ index f224e3f..334c3b9 100644
      async fn a_kv_snapshot_reads_through_the_stores_lock_resolver_and_safe_point() {
          let (_client, cluster, pd) =
              crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
-@@ -1077,7 +1082,7 @@ mod latch_config_tests {
+@@ -1077,7 +1078,7 @@ mod latch_config_tests {
      /// client-go binds a transaction's RPC interceptor to the caller's context
      /// (`KVTxn.Commit`), and commits the secondaries on `store.Ctx()`: the
      /// interceptor sees the primary's commit, not the detached secondaries'.
@@ -13466,7 +13503,7 @@ index f224e3f..334c3b9 100644
      async fn detached_secondary_commits_run_without_the_transactions_interceptor() {
          let (_client, cluster, pd) =
              crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
-@@ -1117,7 +1122,7 @@ mod latch_config_tests {
+@@ -1117,7 +1118,7 @@ mod latch_config_tests {
      /// validation (`ValidateReadTS`) and low-resolution reads use. A store
      /// timestamp that bypassed it made the next read at that timestamp fetch
      /// another TSO to validate.
@@ -13475,7 +13512,7 @@ index f224e3f..334c3b9 100644
      async fn the_stores_timestamps_pass_through_its_pd_oracle() {
          let (_client, cluster, pd) =
              crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
-@@ -1151,7 +1156,7 @@ mod latch_config_tests {
+@@ -1151,7 +1152,7 @@ mod latch_config_tests {
          txn.rollback().await.unwrap();
      }
  
@@ -13484,7 +13521,7 @@ index f224e3f..334c3b9 100644
      async fn set_oracle_supplies_the_stores_timestamps() {
          let (_client, cluster, pd) =
              crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
-@@ -1187,7 +1192,7 @@ mod latch_config_tests {
+@@ -1187,7 +1188,7 @@ mod latch_config_tests {
      /// client-go's lock resolver judges a lock's TTL by `store.GetOracle()`:
      /// a lock alive by PD's clock has expired by an oracle ten minutes ahead,
      /// so a reader rolls it back at once instead of waiting it out.
@@ -14691,7 +14728,7 @@ index 1226c19..d099e95 100644
      /// for a caller that wraps the future (a trace span, a ctx).
      #[inline(always)]
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 31fe043..74b6266 100644
+index 31fe043..d507547 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -27,10 +27,11 @@ use crate::pd::PdClient;
@@ -15353,46 +15390,87 @@ index 31fe043..74b6266 100644
  }
  
  /// An undo-able set of actions on the dataset.
-@@ -2528,9 +2619,12 @@ impl<PdC: PdClient> Transaction<PdC> {
-             None,
-             None,
-             false,
-+            None,
-         )
+@@ -2376,14 +2467,14 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
+     /// independently as `KVSnapshot.version`, and `SetSnapshotTS` must not
+     /// change the transaction start timestamp.
+     buffer: Buffer,
+-    rpc: Arc<PdC>,
++    /// client-go `KVTxn.store`: the PD/KV client, the keyspace and its
++    /// canonical API V2 name (so direct and retry/shard-cloned requests
++    /// receive the same context), shared with the transaction's snapshot and
++    /// every transaction of its client.
++    store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
+     options: TransactionOptions,
+     commit_settings: CommitSettings,
+     commit_timestamp: Option<Timestamp>,
+-    keyspace: Keyspace,
+-    /// Canonical API V2 keyspace name retained from the creating client so
+-    /// direct and retry/shard-cloned requests receive the same context.
+-    keyspace_name: Option<String>,
+     rpc_interceptor: Option<RpcInterceptorChain>,
+     resource_group_name: Option<String>,
+     /// Snapshot-only override; transaction writes retain their own group.
+@@ -2425,7 +2516,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
+     /// they must not leak across transactions with different read timestamps.
+     read_lock_context: ReadLockContext,
+     /// Shared client-side final-status and resolving-lock observer state.
+-    lock_resolver_context: ResolveLocksContext,
++    /// A lock resolver context set on this transaction over its store's.
++    lock_resolver_context: Option<ResolveLocksContext>,
+     is_heartbeat_started: FlagRef,
+     heartbeat_control: HeartbeatRef,
+     committer_initialized: bool,
+@@ -2517,33 +2609,27 @@ impl<PdC: PdClient> Transaction<PdC> {
+         keyspace_name: Option<String>,
+         latches: Option<Arc<LatchesScheduler>>,
+     ) -> Transaction<PdC> {
+-        Self::new_with_store_state(
+-            timestamp,
++        let store = Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
+             rpc,
+-            options,
+             keyspace,
+             keyspace_name,
+-            latches,
+-            ResolveLocksContext::default(),
+-            None,
+-            None,
+-            false,
+-        )
++            lock_resolver_context: ResolveLocksContext::default(),
++            read_timestamp_validator: None,
++        });
++        Self::new_with_store_state(timestamp, store, options, latches, None, false)
      }
  
-+    /// `snapshot_store` is the creating client's store, which the
-+    /// transaction's snapshot shares; `None` builds one from the arguments.
-     #[allow(clippy::too_many_arguments)]
+-    #[allow(clippy::too_many_arguments)]
++    /// A transaction over `store`, its creating client's (client-go
++    /// `KVTxn.store`), which its snapshot shares.
      pub(crate) fn new_with_store_state(
          timestamp: Timestamp,
-@@ -2543,6 +2637,7 @@ impl<PdC: PdClient> Transaction<PdC> {
-         read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
+-        rpc: Arc<PdC>,
++        store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
+         options: TransactionOptions,
+-        keyspace: Keyspace,
+-        keyspace_name: Option<String>,
+         latches: Option<Arc<LatchesScheduler>>,
+-        lock_resolver_context: ResolveLocksContext,
+-        read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
          visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
          enable_async_batch_get: bool,
-+        snapshot_store: Option<Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>>,
      ) -> Transaction<PdC> {
++        let keyspace = store.keyspace;
          let status = if options.read_only {
              TransactionStatus::ReadOnly
-@@ -2555,17 +2650,22 @@ impl<PdC: PdClient> Transaction<PdC> {
-         let pipelined = options.pipelined.enable;
-         let start_version = timestamp.version();
+         } else {
+@@ -2557,15 +2643,11 @@ impl<PdC: PdClient> Transaction<PdC> {
          let read_lock_context = ReadLockContext::default();
-+        let snapshot_store = snapshot_store.unwrap_or_else(|| {
-+            Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
-+                rpc: Arc::clone(&rpc),
-+                keyspace,
-+                keyspace_name: keyspace_name.clone(),
-+                lock_resolver_context: lock_resolver_context.clone(),
-+                read_timestamp_validator,
-+            })
-+        });
          let snapshot = Arc::new(KvSnapshot::new_for_transaction(
              timestamp.clone(),
 -            Arc::clone(&rpc),
 -            keyspace,
 -            keyspace_name.clone(),
-+            snapshot_store,
++            Arc::clone(&store),
              options.retry_options.lock_backoff.clone(),
              options.retry_options.region_backoff.clone(),
              options.priority,
@@ -15402,7 +15480,57 @@ index 31fe043..74b6266 100644
              visibility_validator,
              enable_async_batch_get,
          ));
-@@ -2662,11 +2762,15 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -2579,12 +2661,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+             status: StatusRef(Arc::clone(&flags)),
+             timestamp: timestamp.clone(),
+             buffer: Buffer::new_with_keyspace(options.is_pessimistic(), keyspace),
+-            rpc,
++            store,
+             options,
+             commit_settings,
+             commit_timestamp: None,
+-            keyspace,
+-            keyspace_name,
+             rpc_interceptor: None,
+             resource_group_name: None,
+             resource_control: None,
+@@ -2593,7 +2673,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+             caller_context: None,
+             snapshot_pipelined: false,
+             read_lock_context,
+-            lock_resolver_context,
++            lock_resolver_context: None,
+             is_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.heartbeat_started),
+             heartbeat_control: HeartbeatRef(Arc::clone(&flags)),
+             committer_initialized: pipelined,
+@@ -2620,9 +2700,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+     }
+ 
+     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+-        PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
++        PlanBuilder::new(self.store.rpc.clone(), self.store.keyspace, request)
+             .request_source(self.commit_settings.request_source.context_value())
+-            .keyspace_name_option(self.keyspace_name.as_deref())
++            .keyspace_name_option(self.store.keyspace_name.as_deref())
+             .rpc_interceptor_option(self.rpc_interceptor.clone())
+             .resource_group_option(self.resource_group_name.as_deref())
+             .resource_control_option(self.resource_control.clone())
+@@ -2654,19 +2734,28 @@ impl<PdC: PdClient> Transaction<PdC> {
+     /// Share the store-owned final-status cache, cleanup pool and resolving-lock
+     /// observations, as client-go KVTxn shares its store's LockResolver.
+     pub fn set_lock_resolver_context(&mut self, context: ResolveLocksContext) {
+-        self.lock_resolver_context = context;
+-        self.snapshot.set_lock_resolver_context(self.lock_resolver_context.clone());
++        self.snapshot.set_lock_resolver_context(context.clone());
++        self.lock_resolver_context = Some(context);
++    }
++
++    /// The transaction's lock resolver context: its own, else its store's.
++    fn lock_resolver_context(&self) -> &ResolveLocksContext {
++        self.lock_resolver_context.as_ref().unwrap_or(&self.store.lock_resolver_context)
+     }
+ 
+     /// The forUpdateTS client-go `LockKeysWithWaitTime` takes:
      /// `txn.store.GetTimestampWithRetry(retry.NewBackofferWithVars(
      /// context.Background(), TsoMaxBackoff, nil), txn.scope)`.
      async fn store_timestamp(&self) -> Result<Timestamp> {
@@ -15414,15 +15542,15 @@ index 31fe043..74b6266 100644
 +    /// [`Self::store_timestamp`] on the caller's goroutine.
 +    pub(crate) fn store_timestamp_blocking(&self) -> Result<Timestamp> {
 +        let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::background(), TSO_MAX_BACKOFF);
-+        crate::go::block_on(self.lock_resolver_context
++        crate::go::block_on(self.lock_resolver_context()
              .store_oracle()
 -            .get_timestamp_with_retry(&self.rpc, &mut bo)
 -            .await
-+            .get_timestamp_with_retry(&self.rpc, &mut bo))
++            .get_timestamp_with_retry(&self.store.rpc, &mut bo))
      }
  
      /// Reset the transaction-owned snapshot's read timestamp without changing
-@@ -2818,6 +2922,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -2818,6 +2907,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          self.commit_settings.resource_group_tagger = resource_group_tagger;
      }
  
@@ -15430,15 +15558,56 @@ index 31fe043..74b6266 100644
      pub(crate) fn set_read_timestamp_validator(
          &mut self,
          validator: Arc<dyn ReadTimestampValidator>,
-@@ -2851,6 +2956,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -2851,19 +2941,20 @@ impl<PdC: PdClient> Transaction<PdC> {
          if !self.is_pipelined() {
              return;
          }
 +        self.pipelined_state.init_pipelined();
          let primary_hint = self.buffer.get_primary_key();
          let start_version = self.timestamp.clone();
-         let rpc = self.rpc.clone();
-@@ -3288,23 +3394,33 @@ impl<PdC: PdClient> Transaction<PdC> {
+-        let rpc = self.rpc.clone();
++        let rpc = self.store.rpc.clone();
+         let options = self.options.clone();
+         let settings = self.commit_settings.clone();
+         let write_throttle_ratio = self.commit_settings.pipelined.write_throttle_ratio;
+-        let keyspace = self.keyspace;
+-        let keyspace_name = self.keyspace_name.clone();
++        let keyspace = self.store.keyspace;
++        let keyspace_name = self.store.keyspace_name.clone();
+         let rpc_interceptor = self.rpc_interceptor.clone();
+         let resource_group_name = self.resource_group_name.clone();
+         let resource_control = self.resource_control.clone();
+         let ru_details = self.ru_details.clone();
+-        let lock_resolver_context = self.lock_resolver_context.clone();
++        let lock_resolver_context = self.lock_resolver_context().clone();
+         let pipelined_state = self.pipelined_state.clone();
+         let pipelined_cancellation = self
+             .pipelined_cancellation
+@@ -2987,11 +3078,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 }
+             },
+         );
+-        let remote_rpc = self.rpc.clone();
++        let remote_rpc = self.store.rpc.clone();
+         let remote = self.snapshot.batch_get_request();
+         let remote_timestamp = remote.settings.timestamp.clone();
+-        let remote_keyspace = self.keyspace;
+-        let remote_keyspace_name = self.keyspace_name.clone();
++        let remote_keyspace = self.store.keyspace;
++        let remote_keyspace_name = self.store.keyspace_name.clone();
+         let remote_rpc_interceptor = remote.settings.rpc_interceptor.clone();
+         let remote_snapshot_runtime_stats = remote.settings.runtime_stats.clone();
+         let remote_snapshot_variables = remote.settings.variables.clone();
+@@ -3014,7 +3105,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let remote_replica_read_config = remote.settings.replica_read_config.clone();
+         let remote_replica_read_adjuster = remote.replica_read_adjuster.clone();
+         let remote_read_lock_context = self.read_lock_context.clone();
+-        let remote_lock_resolver_context = self.lock_resolver_context.clone();
++        let remote_lock_resolver_context = self.lock_resolver_context().clone();
+         let remote_request_source = self.commit_settings.request_source.context_value();
+         let remote_internal = self.commit_settings.request_source.is_internal();
+         let remote_enable_async_batch_get = remote.enable_async_batch_get;
+@@ -3288,23 +3379,33 @@ impl<PdC: PdClient> Transaction<PdC> {
      /// # });
      /// ```
      pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
@@ -15479,7 +15648,7 @@ index 31fe043..74b6266 100644
      }
  
      /// Read a snapshot entry with source `GetOption` behavior. In particular,
-@@ -3381,29 +3497,39 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3381,29 +3482,39 @@ impl<PdC: PdClient> Transaction<PdC> {
      /// # });
      /// ```
      pub async fn get_for_update(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
@@ -15522,13 +15691,14 @@ index 31fe043..74b6266 100644
 +            self.lock_keys_blocking(iter::once(key.clone()))?;
 +            self.get_blocking(key)
          } else {
-             let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+-            let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
 -            let mut pairs = self.pessimistic_lock(iter::once(key), true).await?;
++            let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
 +            let mut pairs = self.pessimistic_lock_blocking(iter::once(key), true)?;
              debug_assert!(pairs.len() <= 1);
              match pairs.pop() {
                  Some(pair) => Ok(Some(pair.1)),
-@@ -3499,6 +3625,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3499,6 +3610,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          Ok(self.get_union_store().batch_get(keys).await?.into_iter())
      }
  
@@ -15536,7 +15706,16 @@ index 31fe043..74b6266 100644
      /// The snapshot half of [`Self::batch_get`] (client-go `KVSnapshot.BatchGet`).
      async fn batch_get_snapshot_in_statement(
          &self,
-@@ -3522,6 +3649,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3509,7 +3621,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let mut pairs = Vec::new();
+         let mut undetermined = Vec::new();
+         for key in keys {
+-            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
++            let physical_key = key.clone().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+             match self.buffer.local_value(&physical_key) {
+                 Some(Some(value)) => pairs.push(KvPair(key, value)),
+                 Some(None) => {}
+@@ -3522,6 +3634,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          Ok(pairs.into_iter())
      }
  
@@ -15544,7 +15723,7 @@ index 31fe043..74b6266 100644
      /// Batch-read snapshot entries with source `GetOption` behavior. Missing
      /// keys are omitted and every returned [`ValueEntry`] retains its commit
      /// timestamp only when [`GetOption::ReturnCommitTs`] is requested.
-@@ -3529,40 +3657,55 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3529,36 +3642,51 @@ impl<PdC: PdClient> Transaction<PdC> {
          &self,
          keys: impl IntoIterator<Item = impl Into<Key>>,
          options: &[GetOption],
@@ -15593,10 +15772,8 @@ index 31fe043..74b6266 100644
 -            .batch_get_with_options(keys, options)
 -            .await
 +        crate::go::run_sync(move || self.batch_get_with_options_in_statement_blocking(keys, options))
-     }
- 
--    /// Read values from the pipelined transaction buffer tier.
--    ///
++    }
++
 +    /// [`Self::batch_get_with_options_in_statement`] on the caller's goroutine.
 +    pub(crate) fn batch_get_with_options_in_statement_blocking(
 +        &self,
@@ -15606,14 +15783,32 @@ index 31fe043..74b6266 100644
 +        self.check_allow_operation_blocking()?;
 +        crate::go::block_on(self.get_union_store()
 +            .batch_get_with_options(keys, options))
-+    }
-+
-+    /// Read values from the pipelined transaction buffer tier.
-+    ///
-     /// This is the native counterpart of client-go
-     /// `KVSnapshot.BatchGetWithTier(BatchGetBufferTier)`. The tier is only
-     /// available after [`Snapshot::set_pipelined`](super::Snapshot::set_pipelined).
-@@ -3752,38 +3895,53 @@ impl<PdC: PdClient> Transaction<PdC> {
+     }
+ 
+     /// Read values from the pipelined transaction buffer tier.
+@@ -3626,9 +3754,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let batch = self.snapshot.batch_get_request();
+         let timestamp = batch.settings.timestamp.clone();
+         let snapshot_version = timestamp.version();
+-        let rpc = self.rpc.clone();
+-        let keyspace = self.keyspace;
+-        let keyspace_name = self.keyspace_name.clone();
++        let rpc = self.store.rpc.clone();
++        let keyspace = self.store.keyspace;
++        let keyspace_name = self.store.keyspace_name.clone();
+         let rpc_interceptor = batch.settings.rpc_interceptor.clone();
+         let snapshot_runtime_stats = batch.settings.runtime_stats.clone();
+         let snapshot_variables = batch.settings.variables.clone();
+@@ -3655,7 +3783,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let replica_read_adjuster = batch.replica_read_adjuster.clone();
+         let stale_read = replica_read_config.stale_read;
+         let read_lock_context = self.read_lock_context.clone();
+-        let lock_resolver_context = self.lock_resolver_context.clone();
++        let lock_resolver_context = self.lock_resolver_context().clone();
+         let request_source = self.commit_settings.request_source.context_value();
+         let internal = self.commit_settings.request_source.is_internal();
+         let enable_async_batch_get = batch.enable_async_batch_get;
+@@ -3752,38 +3880,53 @@ impl<PdC: PdClient> Transaction<PdC> {
      pub async fn batch_get_for_update(
          &mut self,
          keys: impl IntoIterator<Item = impl Into<Key>>,
@@ -15666,7 +15861,8 @@ index 31fe043..74b6266 100644
 +            crate::go::block_on(self.lock_keys(keys.clone()))?;
 +            Ok(crate::go::block_on(self.batch_get(keys))?.collect())
          } else {
-             let keyspace = self.keyspace;
+-            let keyspace = self.keyspace;
++            let keyspace = self.store.keyspace;
              let keys = keys
                  .into_iter()
                  .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
@@ -15677,7 +15873,7 @@ index 31fe043..74b6266 100644
                  .truncate_keyspace(keyspace);
              Ok(pairs)
          }
-@@ -3821,27 +3979,45 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -3821,27 +3964,45 @@ impl<PdC: PdClient> Transaction<PdC> {
          &self,
          range: impl Into<BoundRange>,
          limit: u32,
@@ -15729,7 +15925,52 @@ index 31fe043..74b6266 100644
      }
  
      /// Create a new 'scan' request that only returns the keys.
-@@ -4210,12 +4386,20 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4003,7 +4164,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         options: Option<MutationOptions>,
+     ) -> Result<()> {
+         self.check_allow_operation().await?;
+-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+         let value = value.into();
+         if value.is_empty() {
+             return Err(crate::error::StaticError::CannotSetNilValue.into());
+@@ -4058,7 +4219,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         options: Option<MutationOptions>,
+     ) -> Result<()> {
+         self.check_allow_operation().await?;
+-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+         let value = value.into();
+         if value.is_empty() {
+             return Err(crate::error::StaticError::CannotSetNilValue.into());
+@@ -4118,7 +4279,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         options: Option<MutationOptions>,
+     ) -> Result<()> {
+         self.check_allow_operation().await?;
+-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+         self.buffer.delete(key.clone())?;
+         if let Some(options) = options {
+             self.buffer.set_mutation_options(&key, options)?;
+@@ -4136,7 +4297,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         options: MutationOptions,
+     ) -> Result<()> {
+         self.check_allow_operation().await?;
+-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+         self.buffer.set_mutation_options(&key, options)
+     }
+ 
+@@ -4167,7 +4328,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         self.check_allow_operation().await?;
+         let mutations: Vec<Mutation> = mutations
+             .into_iter()
+-            .map(|mutation| mutation.encode_keyspace(self.keyspace, KeyMode::Txn))
++            .map(|mutation| mutation.encode_keyspace(self.store.keyspace, KeyMode::Txn))
+             .collect();
+         if mutations
+             .iter()
+@@ -4210,12 +4371,20 @@ impl<PdC: PdClient> Transaction<PdC> {
      pub async fn lock_keys(
          &mut self,
          keys: impl IntoIterator<Item = impl Into<Key>>,
@@ -15751,7 +15992,7 @@ index 31fe043..74b6266 100644
      }
  
      pub async fn lock_keys_with_wait_time(
-@@ -4223,80 +4407,91 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4223,80 +4392,91 @@ impl<PdC: PdClient> Transaction<PdC> {
          lock_wait_time_ms: i64,
          keys: impl IntoIterator<Item = impl Into<Key>>,
      ) -> Result<()> {
@@ -15885,7 +16126,7 @@ index 31fe043..74b6266 100644
          if let Some(error) = self.shared_lock_abort_error() {
              return Err(error);
          }
-@@ -4310,7 +4505,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4310,7 +4490,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  ));
              }
              if keys.len() > 1 && !self.try_done_aggressive_locking_sync() {
@@ -15894,7 +16135,7 @@ index 31fe043..74b6266 100644
              }
          }
          // client-go registers LockKeysFunc's defer only after
-@@ -4332,15 +4527,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4332,15 +4512,9 @@ impl<PdC: PdClient> Transaction<PdC> {
          // lock and runs the rest of the call under it.
          let started = std::time::Instant::now();
          let result = if context.in_share_mode {
@@ -15912,21 +16153,49 @@ index 31fe043..74b6266 100644
          };
          // client-go `LockKeys`' deferred `lockCtx.Stats.TotalTime`.
          if let Some(stats) = context.stats.as_mut() {
-@@ -4375,9 +4564,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4375,10 +4549,11 @@ impl<PdC: PdClient> Transaction<PdC> {
          stats.aggressive_lock_derived_count += filtered_aggressive_locked_keys_count;
      }
  
 -    /// The part of `lock_keys_with_context_inner` after client-go's
 -    /// applicability checks, where `LockKeys` has opened its span.
 -    async fn lock_keys_checked(&mut self, context: &mut LockContext, keys: Vec<Key>) -> Result<()> {
+-        let keyspace = self.keyspace;
 +    /// [`Self::lock_keys_checked`] on the caller's goroutine (Part F): the same steps,
 +    /// with the lock chain's own calls synchronous and every other wait
 +    /// parking the goroutine.
 +    fn lock_keys_checked_blocking(&mut self, context: &mut LockContext, keys: Vec<Key>) -> Result<()> {
-         let keyspace = self.keyspace;
++        let keyspace = self.store.keyspace;
          let mut keys: Vec<Key> = keys
              .into_iter()
-@@ -4480,7 +4670,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+             .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn))
+@@ -4395,10 +4570,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 .and_then(|aggressive| aggressive.current.get(&key))
+             {
+                 if self.buffer.needs_check_exists(&key) && entry.value.exists {
+-                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
++                    return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
+                 }
+                 if context.return_values {
+-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
++                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
+                     context.insert_returned_value(
+                         <&[u8]>::from(&logical_key).to_vec(),
+                         ReturnedValue {
+@@ -4429,10 +4604,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+                     && self.buffer.needs_check_exists(&key)
+                     && self.buffer.locked_value_exists(&key)
+                 {
+-                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
++                    return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
+                 }
+                 if context.return_values {
+-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
++                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
+                     context.insert_returned_value(
+                         <&[u8]>::from(&logical_key).to_vec(),
+                         ReturnedValue {
+@@ -4480,7 +4655,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  self.buffer.lock(key);
              }
              if self.is_pipelined() {
@@ -15935,7 +16204,7 @@ index 31fe043..74b6266 100644
              }
              return Ok(());
          }
-@@ -4518,28 +4708,26 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4518,28 +4693,26 @@ impl<PdC: PdClient> Transaction<PdC> {
                  ..Default::default()
              });
              if !pending.is_empty() {
@@ -15969,7 +16238,16 @@ index 31fe043..74b6266 100644
              }
              return Ok(());
          }
-@@ -4641,7 +4829,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4604,7 +4777,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+                         .try_skip_locking_on_retry(context.return_values, context.check_existence)
+                 {
+                     if context.return_values || context.check_existence {
+-                        let logical_key = key.clone().truncate_keyspace(self.keyspace);
++                        let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
+                         context.insert_returned_value(
+                             <&[u8]>::from(&logical_key).to_vec(),
+                             entry.value.clone(),
+@@ -4641,7 +4814,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              }
          }
          if self.aggressive_locking.is_some() && pending.len() > 1 && !self.try_done_aggressive_locking_sync() {
@@ -15978,7 +16256,7 @@ index 31fe043..74b6266 100644
          }
          let wake_up_mode = if self.aggressive_locking.is_some() && pending.len() == 1 {
              kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock
-@@ -4659,8 +4847,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4659,15 +4832,14 @@ impl<PdC: PdClient> Transaction<PdC> {
              crate::metrics::add_shortcut_counter("AggressiveLockedKeysNew", pending.len() as f64);
              pending.clone()
          });
@@ -15988,7 +16266,15 @@ index 31fe043..74b6266 100644
          if let Some(keys) = aggressive_keys {
              // client-go `lockKeys`: a `LockOnlyIfExists` key whose value does
              // not exist was not locked.
-@@ -4679,7 +4866,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+             let skipped_lock_keys = if context.lock_only_if_exists {
+                 keys.iter()
+                     .filter(|key| {
+-                        let logical_key = (*key).clone().truncate_keyspace(self.keyspace);
++                        let logical_key = (*key).clone().truncate_keyspace(self.store.keyspace);
+                         context
+                             .returned_value(<&[u8]>::from(&logical_key))
+                             .is_some_and(|value| !value.exists)
+@@ -4679,7 +4851,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              Self::collect_aggressive_locking_stats(context, keys.len(), skipped_lock_keys, 0, wake_up_mode);
          }
          if self.is_pipelined() {
@@ -15997,7 +16283,7 @@ index 31fe043..74b6266 100644
          }
          Ok(())
      }
-@@ -4693,21 +4880,31 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4693,21 +4865,31 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
      pub async fn retry_aggressive_locking(&mut self) -> Result<()> {
@@ -16034,7 +16320,7 @@ index 31fe043..74b6266 100644
          let mut context = self
              .aggressive_locking
              .take()
-@@ -4715,7 +4912,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4715,7 +4897,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          self.pessimistic_lock_count = self
              .pessimistic_lock_count
              .saturating_sub(context.previous.len());
@@ -16043,7 +16329,7 @@ index 31fe043..74b6266 100644
              log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
          }
          if context.assigned_primary_key {
-@@ -4735,21 +4932,31 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4735,21 +4917,31 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
      pub async fn cancel_aggressive_locking(&mut self) -> Result<()> {
@@ -16080,7 +16366,7 @@ index 31fe043..74b6266 100644
          let context = self
              .aggressive_locking
              .take()
-@@ -4761,7 +4968,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4761,7 +4953,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          let mut keys = context.previous;
          keys.extend(context.current);
          self.pessimistic_lock_count = self.pessimistic_lock_count.saturating_sub(keys.len());
@@ -16089,7 +16375,7 @@ index 31fe043..74b6266 100644
              log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
          }
          Ok(())
-@@ -4807,6 +5014,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4807,6 +4999,11 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
      pub async fn done_aggressive_locking(&mut self) -> Result<()> {
@@ -16101,7 +16387,7 @@ index 31fe043..74b6266 100644
          if self.try_done_aggressive_locking_sync() {
              return Ok(());
          }
-@@ -4814,17 +5026,22 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4814,17 +5011,22 @@ impl<PdC: PdClient> Transaction<PdC> {
          // the box), so the common path keeps the operation's own size.
          match self.statement_trace_context() {
              Some(statement) => {
@@ -16129,7 +16415,7 @@ index 31fe043..74b6266 100644
          let context = self
              .aggressive_locking
              .take()
-@@ -4833,7 +5050,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4833,7 +5035,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              .pessimistic_lock_count
              .saturating_sub(context.previous.len());
          if !context.previous.is_empty() {
@@ -16138,7 +16424,7 @@ index 31fe043..74b6266 100644
                  log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
              }
          }
-@@ -4841,9 +5058,18 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4841,9 +5043,18 @@ impl<PdC: PdClient> Transaction<PdC> {
          Ok(())
      }
  
@@ -16157,7 +16443,7 @@ index 31fe043..74b6266 100644
      ) -> Result<()> {
          if keys.is_empty() {
              return Ok(());
-@@ -4854,8 +5080,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4854,8 +5065,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              .max_by_key(|timestamp| timestamp.version())
              .cloned()
              .expect("non-empty keys");
@@ -16167,7 +16453,16 @@ index 31fe043..74b6266 100644
      }
  
      pub fn is_in_aggressive_locking_mode(&self) -> bool {
-@@ -4911,26 +5136,24 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4863,7 +5073,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+     }
+ 
+     pub fn is_in_aggressive_locking_stage(&self, key: impl Into<Key>) -> bool {
+-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
++        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
+         self.aggressive_locking
+             .as_ref()
+             .is_some_and(|context| context.current.contains_key(&key))
+@@ -4911,26 +5121,24 @@ impl<PdC: PdClient> Transaction<PdC> {
      /// # });
      /// ```
      pub async fn commit(&mut self) -> Result<Option<Timestamp>> {
@@ -16208,7 +16503,7 @@ index 31fe043..74b6266 100644
          // client-go `KVTxn.Commit`: a transaction without a committer yet
          // creates one with the ctx's `util.SessionID`.
          if !self.committer_initialized {
-@@ -4967,13 +5190,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -4967,13 +5175,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                      "trying to commit transaction when aggressive locking is pending".to_owned(),
                  ));
              }
@@ -16226,7 +16521,7 @@ index 31fe043..74b6266 100644
              .ok()
              .flatten()
              .flatten()
-@@ -5042,7 +5266,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5042,7 +5251,7 @@ impl<PdC: PdClient> Transaction<PdC> {
          let has_any_constraint_check = built.has_any_constraint_check;
          let extra_presume_key_not_exists_keys = built.extra_presume_key_not_exists_keys;
          let skip_assertion_check_from_lock =
@@ -16235,7 +16530,31 @@ index 31fe043..74b6266 100644
                  .ok()
                  .flatten()
                  .is_some();
-@@ -5188,7 +5412,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5072,9 +5281,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+                 }
+             }
+             if mutation.op == kvrpcpb::Op::CheckNotExists as i32 {
+-                let logical_key = match self.keyspace {
++                let logical_key = match self.store.keyspace {
+                     Keyspace::Enable { .. } => Key::from(mutation.key.clone())
+-                        .truncate_keyspace(self.keyspace)
++                        .truncate_keyspace(self.store.keyspace)
+                         .into(),
+                     _ => mutation.key.clone(),
+                 };
+@@ -5153,9 +5362,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+         // Count logical key bytes because API-V2 request encoding is a Rust
+         // transport boundary, not part of client-go's MemDB size.
+         let write_size = mutations.iter().fold(0_u64, |total, mutation| {
+-            let logical_key_len = match self.keyspace {
++            let logical_key_len = match self.store.keyspace {
+                 Keyspace::Enable { .. } => {
+-                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.keyspace);
++                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.store.keyspace);
+                     <&[u8]>::from(&logical_key).len()
+                 }
+                 _ => mutation.key.len(),
+@@ -5188,7 +5397,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  .map(|mutation| mutation.key.clone())
                  .collect();
              let started = Instant::now();
@@ -16244,10 +16563,41 @@ index 31fe043..74b6266 100644
              // client-go `commitDetail.LocalLatchTime`.
              local_latch_time = started.elapsed();
              if latch.is_stale() {
-@@ -5216,6 +5440,75 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5216,42 +5425,27 @@ impl<PdC: PdClient> Transaction<PdC> {
                  None
              }
          };
+-        let committer = Committer::new(
+-            primary_key,
+-            mutations,
+-            self.timestamp.clone(),
+-            self.rpc.clone(),
+-            self.options.clone(),
+-            self.commit_settings.clone(),
+-            self.keyspace,
+-            self.keyspace_name.clone(),
+-            self.rpc_interceptor.clone(),
+-            self.resource_group_name.clone(),
+-            self.resource_control.clone(),
+-            self.ru_details.clone(),
+-            self.lock_resolver_context.clone(),
+-            self.pipelined_state.clone(),
+-            write_size,
+-            buffer_size,
+-            self.start_instant,
+-        )
+-        .with_commit_mutation_flags(
+-            mutation_flags,
+-            has_any_constraint_check,
+-            extra_presume_key_not_exists_keys,
+-        )
+-        .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
+-        .with_stashed_assertion(stashed_assertion)
+-        .with_auto_heartbeat_starter(auto_heartbeat_starter);
+-        let committer = if self.is_pipelined() {
+-            committer.with_pipelined_commit_detail()
+-        } else {
+-            committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
 +        // The committer is moved into its commit future; built in a block,
 +        // its own slot is not kept beside that future (client-go's
 +        // committer is one heap object every step reads).
@@ -16268,35 +16618,18 @@ index 31fe043..74b6266 100644
 +            );
 +            detail = Arc::clone(&committer.detail);
 +            committer.commit_with_value_discard_blocking(|| self.buffer.mem_buffer().discard_values())
-+        };
-+        // client-go `KVTxn.Commit`'s deferred publication into
-+        // `CommitDetailCtxKey`: a retried commit only counts the retry.
-+        if let Some(slot) = commit_details {
-+            let mut slot = slot.lock().unwrap();
-+            match slot.as_mut() {
-+                Some(published) => published.transaction_retry += 1,
-+                None => {
-+                    // client-go publishes the committer's detail itself,
-+                    // `PrewriteReqNum` included (which `Clone` drops).
-+                    let detail = detail.lock().unwrap();
-+                    let mut published = detail.clone();
-+                    published.prewrite_request_num = detail.prewrite_request_num;
-+                    *slot = Some(published);
-+                }
-+            }
-+        }
-+
-+        if let (Some(latch), Ok(Some(commit_timestamp))) = (&latch, &res) {
-+            latch.set_commit_timestamp(commit_timestamp.version());
-+        }
-+
-+        if let Ok(commit_ts) = &res {
-+            self.commit_timestamp = commit_ts.clone();
-+            self.set_status(TransactionStatus::Committed);
-+        }
-+        res
-+    }
-+
+         };
+-        let detail = Arc::clone(&committer.detail);
+-        let res = committer
+-            .commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
+-            .await;
+         // client-go `KVTxn.Commit`'s deferred publication into
+         // `CommitDetailCtxKey`: a retried commit only counts the retry.
+         if let Some(slot) = commit_details {
+@@ -5280,6 +5474,60 @@ impl<PdC: PdClient> Transaction<PdC> {
+         res
+     }
+ 
 +    /// client-go `newTwoPhaseCommitter` + `initKeysAndMutations`' result, in
 +    /// a frame of its own: each builder step moves the 1.4 KB committer by
 +    /// value, and inline those moves were nine slots of `commit_txn`'s poll
@@ -16317,53 +16650,65 @@ index 31fe043..74b6266 100644
 +        write_keys: usize,
 +        local_latch_time: Duration,
 +    ) -> Committer<PdC> {
-         let committer = Committer::new(
-             primary_key,
-             mutations,
-@@ -5243,41 +5536,11 @@ impl<PdC: PdClient> Transaction<PdC> {
-         .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
-         .with_stashed_assertion(stashed_assertion)
-         .with_auto_heartbeat_starter(auto_heartbeat_starter);
--        let committer = if self.is_pipelined() {
++        let committer = Committer::new(
++            primary_key,
++            mutations,
++            self.timestamp.clone(),
++            self.store.rpc.clone(),
++            self.options.clone(),
++            self.commit_settings.clone(),
++            self.store.keyspace,
++            self.store.keyspace_name.clone(),
++            self.rpc_interceptor.clone(),
++            self.resource_group_name.clone(),
++            self.resource_control.clone(),
++            self.ru_details.clone(),
++            self.lock_resolver_context().clone(),
++            self.pipelined_state.clone(),
++            write_size,
++            buffer_size,
++            self.start_instant,
++        )
++        .with_commit_mutation_flags(
++            mutation_flags,
++            has_any_constraint_check,
++            extra_presume_key_not_exists_keys,
++        )
++        .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
++        .with_stashed_assertion(stashed_assertion)
++        .with_auto_heartbeat_starter(auto_heartbeat_starter);
 +        if self.is_pipelined() {
-             committer.with_pipelined_commit_detail()
-         } else {
-             committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
--        };
--        let detail = Arc::clone(&committer.detail);
--        let res = committer
--            .commit_with_value_discard(|| self.buffer.mem_buffer().discard_values())
--            .await;
--        // client-go `KVTxn.Commit`'s deferred publication into
--        // `CommitDetailCtxKey`: a retried commit only counts the retry.
--        if let Some(slot) = commit_details {
--            let mut slot = slot.lock().unwrap();
--            match slot.as_mut() {
--                Some(published) => published.transaction_retry += 1,
--                None => {
--                    // client-go publishes the committer's detail itself,
--                    // `PrewriteReqNum` included (which `Clone` drops).
--                    let detail = detail.lock().unwrap();
--                    let mut published = detail.clone();
--                    published.prewrite_request_num = detail.prewrite_request_num;
--                    *slot = Some(published);
--                }
--            }
--        }
--
--        if let (Some(latch), Ok(Some(commit_timestamp))) = (&latch, &res) {
--            latch.set_commit_timestamp(commit_timestamp.version());
--        }
--
--        if let Ok(commit_ts) = &res {
--            self.commit_timestamp = commit_ts.clone();
--            self.set_status(TransactionStatus::Committed);
-         }
--        res
-     }
- 
++            committer.with_pipelined_commit_detail()
++        } else {
++            committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
++        }
++    }
++
      fn spawn_pessimistic_initialization_rollback(&self, mutations: Vec<kvrpcpb::Mutation>) {
-@@ -5315,16 +5578,18 @@ impl<PdC: PdClient> Transaction<PdC> {
+         if !self.is_pessimistic() || mutations.is_empty() {
+             return;
+@@ -5292,16 +5540,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+             None,
+             mutations,
+             self.timestamp.clone(),
+-            self.rpc.clone(),
++            self.store.rpc.clone(),
+             self.options.clone(),
+             self.commit_settings.clone(),
+-            self.keyspace,
+-            self.keyspace_name.clone(),
++            self.store.keyspace,
++            self.store.keyspace_name.clone(),
+             self.rpc_interceptor.clone(),
+             self.resource_group_name.clone(),
+             self.resource_control.clone(),
+             self.ru_details.clone(),
+-            self.lock_resolver_context.clone(),
++            self.lock_resolver_context().clone(),
+             PipelinedTransactionState::default(),
+             0,
+             0,
+@@ -5315,16 +5563,18 @@ impl<PdC: PdClient> Transaction<PdC> {
                  &committer.settings.variables,
              )
          });
@@ -16390,7 +16735,7 @@ index 31fe043..74b6266 100644
      }
  
      /// Rollback the transaction.
-@@ -5344,8 +5609,13 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5344,8 +5594,13 @@ impl<PdC: PdClient> Transaction<PdC> {
      /// # });
      /// ```
      pub async fn rollback(&mut self) -> Result<()> {
@@ -16405,7 +16750,7 @@ index 31fe043..74b6266 100644
          }
          // A transaction that already started committing may have placed prewrite
          // (2PC) locks; use the persisted flag so the committer rolls those back
-@@ -5375,14 +5645,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5375,14 +5630,14 @@ impl<PdC: PdClient> Transaction<PdC> {
              ));
          }
          if self.aggressive_locking.is_some() {
@@ -16422,7 +16767,28 @@ index 31fe043..74b6266 100644
                  if value.as_string() == Some("skipRollbackPessimisticLock") {
                      self.set_status(TransactionStatus::Rolledback);
                      return Ok(());
-@@ -5424,19 +5694,17 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5404,16 +5659,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+             primary_key,
+             mutations,
+             self.timestamp.clone(),
+-            self.rpc.clone(),
++            self.store.rpc.clone(),
+             self.options.clone(),
+             self.commit_settings.clone(),
+-            self.keyspace,
+-            self.keyspace_name.clone(),
++            self.store.keyspace,
++            self.store.keyspace_name.clone(),
+             self.rpc_interceptor.clone(),
+             self.resource_group_name.clone(),
+             self.resource_control.clone(),
+             self.ru_details.clone(),
+-            self.lock_resolver_context.clone(),
++            self.lock_resolver_context().clone(),
+             self.pipelined_state.clone(),
+             self.buffer.get_write_size() as u64,
+             self.buffer.get_write_size() as u64,
+@@ -5424,19 +5679,17 @@ impl<PdC: PdClient> Transaction<PdC> {
              let hooks = self.commit_settings.lifecycle_hooks.clone();
              let committer = committer.detached();
              let cancellation = committer.lock_resolver_context.background_cancellation();
@@ -16445,7 +16811,7 @@ index 31fe043..74b6266 100644
          {
              // client-go `KVTxn.Rollback`: `logutil.BgLogger().Error(err.Error())`.
              log::error!("{error}");
-@@ -5445,6 +5713,31 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5445,6 +5698,31 @@ impl<PdC: PdClient> Transaction<PdC> {
          Ok(())
      }
  
@@ -16477,7 +16843,7 @@ index 31fe043..74b6266 100644
      /// [`Self::rollback`] under its statement ctx. The future is built on the
      /// heap in this frame, so the common path keeps `rollback`'s own stack use.
      fn rollback_with_statement(
-@@ -5526,7 +5819,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5526,7 +5804,7 @@ impl<PdC: PdClient> Transaction<PdC> {
      }
  
      pub fn set_scope(&mut self, scope: impl Into<String>) {
@@ -16486,7 +16852,61 @@ index 31fe043..74b6266 100644
      }
  
      pub fn scope(&self) -> &str {
-@@ -6024,14 +6317,25 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -5638,7 +5916,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+     /// client-go `KVTxn.GetUnionStore`: the MemDB over the snapshot, which
+     /// the transaction's reads go through and readers share.
+     pub fn get_union_store(&self) -> UnionStore<PdC> {
+-        UnionStore::new(Arc::clone(self.buffer.mem_buffer()), Arc::clone(&self.snapshot), self.keyspace)
++        UnionStore::new(Arc::clone(self.buffer.mem_buffer()), Arc::clone(&self.snapshot), self.store.keyspace)
+     }
+ 
+     pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
+@@ -5716,7 +5994,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+     }
+ 
+     pub async fn cluster_id(&self) -> u64 {
+-        self.rpc.cluster_id().await
++        self.store.rpc.cluster_id().await
+     }
+ 
+     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
+@@ -5737,9 +6015,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+         self.commit_settings
+             .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
+         let plan = plan_with_keyspace_name(
+-            self.rpc.clone(),
+-            self.keyspace,
+-            self.keyspace_name.as_deref(),
++            self.store.rpc.clone(),
++            self.store.keyspace,
++            self.store.keyspace_name.as_deref(),
+             self.rpc_interceptor.clone(),
+             None,
+             None,
+@@ -5767,10 +6045,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let scan = self.snapshot.scan_request(false, reverse);
+         let timestamp = scan.get.timestamp.clone();
+         let snapshot_version = timestamp.version();
+-        let rpc = self.rpc.clone();
++        let rpc = self.store.rpc.clone();
+         let retry_options = self.options.retry_options.clone();
+-        let keyspace = self.keyspace;
+-        let keyspace_name = self.keyspace_name.clone();
++        let keyspace = self.store.keyspace;
++        let keyspace_name = self.store.keyspace_name.clone();
+         let scan_rpc_interceptor = scan.scan_rpc_interceptor.clone();
+         let get_rpc_interceptor = scan.get.rpc_interceptor.clone();
+         let snapshot_runtime_stats = scan.get.runtime_stats.clone();
+@@ -5796,7 +6074,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let snapshot_read_timeout = scan.get.read_timeout;
+         let read_replica_scope = scan.get.read_replica_scope.clone();
+         let read_lock_context = self.read_lock_context.clone();
+-        let lock_resolver_context = self.lock_resolver_context.clone();
++        let lock_resolver_context = self.lock_resolver_context().clone();
+         let request_source = self.commit_settings.request_source.context_value();
+         let max_timestamp_point_get = timestamp.version() == u64::MAX;
+         let mut logical_range = range;
+@@ -6024,14 +6302,25 @@ impl<PdC: PdClient> Transaction<PdC> {
          key_only: bool,
          reverse: bool,
      ) -> Result<impl Iterator<Item = KvPair>> {
@@ -16516,7 +16936,7 @@ index 31fe043..74b6266 100644
      /// Pessimistically lock the keys, and optionally retrieve corresponding values.
      /// If a key does not exist, the corresponding pair will not appear in the result.
      ///
-@@ -6046,13 +6350,21 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6046,13 +6335,21 @@ impl<PdC: PdClient> Transaction<PdC> {
          keys: impl IntoIterator<Item = impl PessimisticLock>,
          need_value: bool,
      ) -> Result<Vec<KvPair>> {
@@ -16541,7 +16961,7 @@ index 31fe043..74b6266 100644
      }
  
      async fn pessimistic_lock_with_options(
-@@ -6069,7 +6381,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6069,7 +6366,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  (lock.key(), assertion)
              })
              .collect();
@@ -16550,7 +16970,7 @@ index 31fe043..74b6266 100644
              locks,
              need_value,
              kvrpcpb::Op::PessimisticLock,
-@@ -6077,11 +6389,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6077,11 +6374,11 @@ impl<PdC: PdClient> Transaction<PdC> {
              wake_up_mode,
              false,
              None,
@@ -16565,7 +16985,7 @@ index 31fe043..74b6266 100644
          &mut self,
          keys: Vec<Key>,
          lock_type: kvrpcpb::Op,
-@@ -6093,19 +6405,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6093,19 +6390,10 @@ impl<PdC: PdClient> Transaction<PdC> {
              .into_iter()
              .map(|key| (key, kvrpcpb::Assertion::None))
              .collect();
@@ -16587,7 +17007,7 @@ index 31fe043..74b6266 100644
          &mut self,
          keys: Vec<Key>,
          wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
-@@ -6115,7 +6418,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6115,7 +6403,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              .into_iter()
              .map(|key| (key, kvrpcpb::Assertion::None))
              .collect();
@@ -16596,7 +17016,7 @@ index 31fe043..74b6266 100644
              locks,
              context.return_values,
              kvrpcpb::Op::PessimisticLock,
-@@ -6124,12 +6427,15 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6124,12 +6412,15 @@ impl<PdC: PdClient> Transaction<PdC> {
              true,
              Some(context),
          )
@@ -16615,7 +17035,7 @@ index 31fe043..74b6266 100644
          timing: PessimisticLockDispatchTiming,
          resource_group_tag: Vec<u8>,
          resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
-@@ -6138,10 +6444,19 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6138,10 +6429,19 @@ impl<PdC: PdClient> Transaction<PdC> {
          let uses_dynamic_tagger = resource_group_tag.is_empty() && resource_group_tagger.is_some();
          let single_mutation = request.mutations.len() == 1;
          if !uses_dynamic_tagger && !resource_group_tag.is_empty() {
@@ -16638,7 +17058,7 @@ index 31fe043..74b6266 100644
          let decorated_requests = (uses_dynamic_tagger && !single_mutation).then(|| {
              Arc::new(Mutex::new(BTreeMap::<
                  Vec<Vec<u8>>,
-@@ -6150,93 +6465,154 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6150,99 +6450,160 @@ impl<PdC: PdClient> Transaction<PdC> {
          });
          // client-go `handleSingleBatch`: the first send of a one-key lock
          // goes out as built ([`send_pessimistic_lock_first`]).
@@ -16737,7 +17157,7 @@ index 31fe043..74b6266 100644
 +                &resource_group_tagger,
 +            );
 +            let region = located.take().expect("a first pass has its located region");
-+            match send_pessimistic_lock_first_blocking(&self.rpc, &mut plan, region) {
++            match send_pessimistic_lock_first_blocking(&self.store.rpc, &mut plan, region) {
                  FirstLock::Clean(response, shard) => {
                      match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
 -                        Err(Error::PessimisticLockRetry) => continue,
@@ -16868,7 +17288,15 @@ index 31fe043..74b6266 100644
              let mut plan = plan
                  .resolve_lock_with_context_and_pessimistic_region(
                      self.timestamp.clone(),
-@@ -6290,15 +6666,18 @@ impl<PdC: PdClient> Transaction<PdC> {
+                     self.options.retry_options.lock_backoff.clone(),
+-                    self.keyspace,
+-                    self.lock_resolver_context.clone(),
++                    self.store.keyspace,
++                    self.lock_resolver_context().clone(),
+                     source_retry_owner.as_ref().map(|_| {
+                         Arc::new(move || timing_for_wait.check_wait())
+                             as Arc<dyn Fn() -> Result<()> + Send + Sync>
+@@ -6290,15 +6651,18 @@ impl<PdC: PdClient> Transaction<PdC> {
      ) -> Option<Arc<tokio::sync::Mutex<RetryBackoffer>>> {
          self.options.source_retry_owner(|| {
              RetryBackoffer::with_variables(
@@ -16889,7 +17317,7 @@ index 31fe043..74b6266 100644
          &mut self,
          locks: Vec<(Key, kvrpcpb::Assertion)>,
          need_value: bool,
-@@ -6321,29 +6700,42 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6321,29 +6685,42 @@ impl<PdC: PdClient> Transaction<PdC> {
                      ..Default::default()
                  }))
              });
@@ -16948,7 +17376,7 @@ index 31fe043..74b6266 100644
          let Some(stats) = context.and_then(|context| context.stats.as_mut()) else {
              return result;
          };
-@@ -6379,8 +6771,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6379,8 +6756,11 @@ impl<PdC: PdClient> Transaction<PdC> {
          result
      }
  
@@ -16961,7 +17389,7 @@ index 31fe043..74b6266 100644
          &mut self,
          mut locks: Vec<(Key, kvrpcpb::Assertion)>,
          need_value: bool,
-@@ -6402,12 +6797,12 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6402,12 +6782,12 @@ impl<PdC: PdClient> Transaction<PdC> {
          // Go `twoPhaseCommitter.pessimisticLockMutations`.
          if self.commit_settings.session_id > 0 {
              if let Some(value) =
@@ -16976,7 +17404,7 @@ index 31fe043..74b6266 100644
                              "fail" => return Err(Error::StringError("injected failure at pessimistic lock".into())),
                              _ => {},
                          }
-@@ -6445,7 +6840,9 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6445,7 +6825,9 @@ impl<PdC: PdClient> Transaction<PdC> {
              existing_primary.is_none() && lock_type != kvrpcpb::Op::SharedPessimisticLock;
          let for_update_ts = match context.as_deref() {
              Some(context) => Timestamp::from_version(context.for_update_ts),
@@ -16987,7 +17415,7 @@ index 31fe043..74b6266 100644
          };
          let requested_wait_timeout = match context.as_deref_mut() {
              Some(context) => context.lock_wait_time(),
-@@ -6470,8 +6867,8 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6470,8 +6852,8 @@ impl<PdC: PdClient> Transaction<PdC> {
              },
          };
          // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
@@ -16998,13 +17426,14 @@ index 31fe043..74b6266 100644
              return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
          }
          let lock_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
-@@ -6516,50 +6913,52 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6516,50 +6898,52 @@ impl<PdC: PdClient> Transaction<PdC> {
          if request.mutations.len()
              >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
          {
 -            Box::pin(pre_split_large_mutation_regions(
+-                self.rpc.clone(),
 +            crate::go::block_on(Box::pin(pre_split_large_mutation_regions(
-                 self.rpc.clone(),
++                self.store.rpc.clone(),
                  &request.mutations,
                  self.timestamp.version(),
 -            ))
@@ -17031,7 +17460,7 @@ index 31fe043..74b6266 100644
 -            {
 -                details.lock().unwrap().region_num = request.mutations.len() as i32;
 +                let key: &Key = (&first.key).into();
-+                located = Some(crate::go::block_on(self.rpc.region_for_key(key))?);
++                located = Some(crate::go::block_on(self.store.rpc.region_for_key(key))?);
              }
 +            let region_num = request.mutations.len() as i32;
 +            crate::trace::with_active_trace_context(|context| {
@@ -17046,7 +17475,7 @@ index 31fe043..74b6266 100644
              // client-go's `doActionOnGroupMutations` for pessimistic locks.
 -            let located_shards = Box::pin(request.shards(&self.rpc).collect::<Vec<_>>())
 -                .await
-+            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.rpc).collect::<Vec<_>>()))
++            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.store.rpc).collect::<Vec<_>>()))
                  .into_iter()
                  .collect::<Result<Vec<_>>>()?;
              // client-go `doActionOnGroupMutations`: a pessimistic lock sets
@@ -17074,7 +17503,7 @@ index 31fe043..74b6266 100644
              (located_shards.len() > 1)
                  .then(|| {
                      located_shards.iter().find_map(|((mutations, _), _)| {
-@@ -6578,22 +6977,22 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6578,22 +6962,22 @@ impl<PdC: PdClient> Transaction<PdC> {
  
          let output = if let Some(primary_mutations) = primary_batch {
              let context_ref = context.as_deref();
@@ -17102,7 +17531,7 @@ index 31fe043..74b6266 100644
                          let primary_keys = primary_mutations
                              .iter()
                              .map(|mutation| mutation.key.clone())
-@@ -6603,14 +7002,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6603,14 +6987,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                              .mutations
                              .retain(|mutation| !primary_keys.contains(&mutation.key));
                          match self
@@ -17120,7 +17549,7 @@ index 31fe043..74b6266 100644
                          {
                              Ok(mut secondary_output) => {
                                  primary_output.pairs.append(&mut secondary_output.pairs);
-@@ -6639,17 +7038,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6639,17 +7023,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                          }
                      }
                  }
@@ -17142,7 +17571,7 @@ index 31fe043..74b6266 100644
          };
  
          if output.is_err() && assigned_primary {
-@@ -6691,7 +7089,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6691,7 +7074,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                      || (max_execution_limits_wait && crate::error::is_lock_wait_timeout(error))
                  {
                      if let Ok(remaining) = deadline.duration_since(now) {
@@ -17151,7 +17580,7 @@ index 31fe043..74b6266 100644
                      }
                      return Err(crate::error::QueryInterruptedWithSignalError {
                          signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
-@@ -6728,19 +7126,19 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6728,19 +7111,19 @@ impl<PdC: PdClient> Transaction<PdC> {
              let definitive_single_key_failure = locks.len() == 1
                  && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
              if !is_shared_lock_upgrade && !definitive_single_key_failure {
@@ -17179,7 +17608,16 @@ index 31fe043..74b6266 100644
              }
              if let Some(deadlock) = deadlock {
                  Err(crate::error::DeadlockError {
-@@ -6824,7 +7222,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6771,7 +7154,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+                     if !expose {
+                         continue;
+                     }
+-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
++                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
+                     let mut value = value.clone();
+                     // In ForceLock normal results, CheckExistence populates
+                     // only Exists. A conflict result always carries its value
+@@ -6824,7 +7207,7 @@ impl<PdC: PdClient> Transaction<PdC> {
              let aggressive = self.aggressive_locking.is_some()
                  && wake_up_mode == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock;
              if any_locked {
@@ -17188,7 +17626,7 @@ index 31fe043..74b6266 100644
              }
              if aggressive && any_locked {
                  self.aggressive_locking_dirty = true;
-@@ -6914,6 +7312,16 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6914,6 +7297,16 @@ impl<PdC: PdClient> Transaction<PdC> {
          keys: impl Iterator<Item = Key>,
          start_version: Timestamp,
          for_update_ts: Timestamp,
@@ -17205,7 +17643,7 @@ index 31fe043..74b6266 100644
      ) -> Result<()> {
          let keys: Vec<_> = keys.into_iter().collect();
          if keys.is_empty() {
-@@ -6921,10 +7329,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6921,10 +7314,10 @@ impl<PdC: PdClient> Transaction<PdC> {
          }
  
          // Go `KVTxn.asyncPessimisticRollback`.
@@ -17218,7 +17656,7 @@ index 31fe043..74b6266 100644
                  _ => {},
              }
          }
-@@ -6937,7 +7345,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6937,15 +7330,15 @@ impl<PdC: PdClient> Transaction<PdC> {
              .apply_pessimistic_rollback_request(&mut req, MAX_WRITE_EXECUTION_TIME);
          let source_retry_owner = self.options.source_retry_owner(|| {
              new_cleanup_backoffer(
@@ -17227,8 +17665,25 @@ index 31fe043..74b6266 100644
                  PESSIMISTIC_LOCK_MAX_BACKOFF,
                  &self.commit_settings.variables,
              )
-@@ -6960,23 +7368,21 @@ impl<PdC: PdClient> Transaction<PdC> {
-             self.lock_resolver_context.clone(),
+         });
+         let plan = plan_with_keyspace_name(
+-            self.rpc.clone(),
+-            self.keyspace,
+-            self.keyspace_name.as_deref(),
++            self.store.rpc.clone(),
++            self.store.keyspace,
++            self.store.keyspace_name.as_deref(),
+             self.rpc_interceptor.clone(),
+             None,
+             None,
+@@ -6956,27 +7349,25 @@ impl<PdC: PdClient> Transaction<PdC> {
+         .resolve_lock_with_context(
+             start_version,
+             self.options.retry_options.lock_backoff.clone(),
+-            self.keyspace,
+-            self.lock_resolver_context.clone(),
++            self.store.keyspace,
++            self.lock_resolver_context().clone(),
          );
          if let Some(owner) = source_retry_owner {
 -            plan.source_retry_owner(Arc::clone(&owner))
@@ -17255,7 +17710,7 @@ index 31fe043..74b6266 100644
          }
  
          for key in keys {
-@@ -6987,6 +7393,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -6987,6 +7378,11 @@ impl<PdC: PdClient> Transaction<PdC> {
  
      /// Checks if the transaction can perform arbitrary operations.
      async fn check_allow_operation(&self) -> Result<()> {
@@ -17267,7 +17722,7 @@ index 31fe043..74b6266 100644
          match self.get_status() {
              TransactionStatus::ReadOnly | TransactionStatus::Active => Ok(()),
              TransactionStatus::Committed
-@@ -7065,7 +7476,13 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7065,7 +7461,13 @@ impl<PdC: PdClient> Transaction<PdC> {
          let control_for_task = heartbeat_control.clone();
          let status_for_task = status.clone();
          let start_ts_for_log = start_ts.version();
@@ -17282,7 +17737,7 @@ index 31fe043..74b6266 100644
              crate::async_util::Cancellation::default(),
              async move {
                  if let Some(pre) = lifecycle_hooks.pre {
-@@ -7074,7 +7491,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7074,7 +7476,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                  let _post_guard = LifecyclePostGuard(lifecycle_hooks.post);
                  let mut consecutive_failures = 0_u32;
                  loop {
@@ -17291,7 +17746,7 @@ index 31fe043..74b6266 100644
                      if control_for_task.current_generation() != generation {
                          break;
                      }
-@@ -7098,7 +7515,7 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7098,7 +7500,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                      // `NewBackofferWithVars(context.Background(),
                      // keepAliveMaxBackoff, c.txn.vars)`.
                      let mut bo = RetryBackoffer::with_variables(
@@ -17300,7 +17755,7 @@ index 31fe043..74b6266 100644
                          KEEP_ALIVE_MAX_BACKOFF,
                          commit_settings.variables.clone(),
                      );
-@@ -7184,8 +7601,11 @@ impl<PdC: PdClient> Transaction<PdC> {
+@@ -7184,8 +7586,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                  }
                  control_for_task.clear_if_generation(generation);
              },
@@ -17314,7 +17769,27 @@ index 31fe043..74b6266 100644
          if Self::is_terminal_status(status.load(atomic::Ordering::Acquire).into()) {
              heartbeat_control.cancel();
          }
-@@ -7418,7 +7838,7 @@ async fn scatter_split_regions<PdC: PdClient>(
+@@ -7215,15 +7620,15 @@ impl<PdC: PdClient> Transaction<PdC> {
+         let status = self.status.clone();
+         let start_ts = self.timestamp.clone();
+         let region_backoff = self.options.retry_options.region_backoff.clone();
+-        let rpc = self.rpc.clone();
+-        let store_oracle = self.lock_resolver_context.store_oracle().clone();
++        let rpc = self.store.rpc.clone();
++        let store_oracle = self.lock_resolver_context().store_oracle().clone();
+         let heartbeat_interval = match self.options.heartbeat_option {
+             HeartbeatOption::NoHeartbeat => DEFAULT_HEARTBEAT_INTERVAL,
+             HeartbeatOption::Managed => Duration::from_millis(managed_lock_ttl() / 2),
+             HeartbeatOption::FixedTime(heartbeat_interval) => heartbeat_interval,
+         };
+-        let keyspace = self.keyspace;
+-        let keyspace_name = self.keyspace_name.clone();
++        let keyspace = self.store.keyspace;
++        let keyspace_name = self.store.keyspace_name.clone();
+         // client-go's keep-alive runs on `context.Background()`, without the
+         // caller's RPC interceptor.
+         let rpc_interceptor: Option<RpcInterceptorChain> = None;
+@@ -7418,7 +7823,7 @@ async fn scatter_split_regions<PdC: PdClient>(
      region_ids: &[u64],
      budget_ms: u64,
  ) -> Result<()> {
@@ -17323,7 +17798,7 @@ index 31fe043..74b6266 100644
      for &region_id in region_ids {
          loop {
              match rpc.clone().scatter_regions(vec![region_id], None).await {
-@@ -7438,7 +7858,7 @@ async fn scatter_split_regions<PdC: PdClient>(
+@@ -7438,7 +7843,7 @@ async fn scatter_split_regions<PdC: PdClient>(
  
  async fn wait_scatter_region_finish<PdC: PdClient>(rpc: Arc<PdC>, region_id: u64) -> Result<()> {
      let mut retry = RetryBackoffer::new(
@@ -17332,7 +17807,7 @@ index 31fe043..74b6266 100644
          WAIT_SCATTER_REGION_BACKOFF_MS,
      );
      loop {
-@@ -7699,7 +8119,7 @@ pub struct TransactionOptions {
+@@ -7699,7 +8104,7 @@ pub struct TransactionOptions {
      /// Priority carried by read and write request contexts.
      priority: Priority,
      /// Transaction timestamp scope retained by commit timestamp allocation.
@@ -17341,7 +17816,7 @@ index 31fe043..74b6266 100644
      /// Optional caller-supplied start timestamp, matching root `tikv.WithStartTS`.
      start_timestamp: Option<Timestamp>,
      /// Optional pipelined transaction protocol.
-@@ -7779,7 +8199,7 @@ impl TransactionOptions {
+@@ -7779,7 +8184,7 @@ impl TransactionOptions {
              retry_options: RetryOptions::default_optimistic(),
              check_level: CheckLevel::Panic,
              priority: Priority::Normal,
@@ -17350,7 +17825,7 @@ index 31fe043..74b6266 100644
              start_timestamp: None,
              pipelined: PipelinedTxnOptions::default(),
              heartbeat_option: HeartbeatOption::Managed,
-@@ -7796,7 +8216,7 @@ impl TransactionOptions {
+@@ -7796,7 +8201,7 @@ impl TransactionOptions {
              retry_options: RetryOptions::default_pessimistic(),
              check_level: CheckLevel::Panic,
              priority: Priority::Normal,
@@ -17359,7 +17834,7 @@ index 31fe043..74b6266 100644
              start_timestamp: None,
              pipelined: PipelinedTxnOptions::default(),
              heartbeat_option: HeartbeatOption::Managed,
-@@ -7861,7 +8281,7 @@ impl TransactionOptions {
+@@ -7861,7 +8266,7 @@ impl TransactionOptions {
  
      #[must_use]
      pub fn scope(mut self, scope: impl Into<String>) -> TransactionOptions {
@@ -17368,7 +17843,7 @@ index 31fe043..74b6266 100644
          self
      }
  
-@@ -8251,7 +8671,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8251,7 +8656,7 @@ impl<PdC: PdClient> Committer<PdC> {
      /// maxSleep, c.txn.vars)`, with `bo`'s span as its ctx.
      fn new_txn_backoffer(&self, bo: &crate::trace::BoSpanSlot, max_sleep_ms: u64) -> RetryBackoffer {
          let mut backoffer = RetryBackoffer::with_variables(
@@ -17377,7 +17852,7 @@ index 31fe043..74b6266 100644
              max_sleep_ms,
              self.settings.variables.clone(),
          );
-@@ -8374,11 +8794,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8374,11 +8779,13 @@ impl<PdC: PdClient> Committer<PdC> {
          self
      }
  
@@ -17391,7 +17866,7 @@ index 31fe043..74b6266 100644
      fn with_constraint_check_keys(mut self, keys: BTreeSet<Vec<u8>>) -> Self {
          self.constraint_check_keys = keys;
          self
-@@ -8416,7 +8838,11 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8416,7 +8823,11 @@ impl<PdC: PdClient> Committer<PdC> {
      /// A pipelined transaction's one committer detail (client-go keeps the
      /// `InitPipelinedMemDB` detail; `Commit` skips `initKeysAndMutations`).
      fn with_pipelined_commit_detail(mut self) -> Self {
@@ -17404,7 +17879,7 @@ index 31fe043..74b6266 100644
          self
      }
  
-@@ -8445,8 +8871,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8445,8 +8856,8 @@ impl<PdC: PdClient> Committer<PdC> {
          let is_pessimistic = matches!(committer.options.kind, TransactionKind::Pessimistic(_));
          let is_one_pc = committer.options.try_one_pc;
          let cancellation = committer.lock_resolver_context.background_cancellation();
@@ -17415,7 +17890,7 @@ index 31fe043..74b6266 100644
                  Err(error) => log::info!(
                      error:% = error,
                      txnStartTS = start_timestamp,
-@@ -8470,16 +8896,18 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8470,16 +8881,18 @@ impl<PdC: PdClient> Committer<PdC> {
          });
      }
  
@@ -17437,7 +17912,7 @@ index 31fe043..74b6266 100644
  
          if result.is_err() && !self.committed && !self.undetermined {
              if self.txn_file_chunks.is_empty() {
-@@ -8512,11 +8940,12 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8512,11 +8925,12 @@ impl<PdC: PdClient> Committer<PdC> {
                  let cancellation = self.lock_resolver_context.background_cancellation();
                  // Boxed: the txn-file path is cold, and inline its future is
                  // most of every commit's future.
@@ -17455,7 +17930,7 @@ index 31fe043..74b6266 100644
                  {
                      log::error!(error:% = error; "txn file: rollback on error failed");
                  }
-@@ -8546,9 +8975,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8546,9 +8960,8 @@ impl<PdC: PdClient> Committer<PdC> {
                      .ok()
                      .and_then(|timestamp| timestamp.as_ref())
                      .map_or(0, |timestamp| timestamp.version() as i64);
@@ -17467,7 +17942,7 @@ index 31fe043..74b6266 100644
              }
          }
  
-@@ -8562,7 +8990,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8562,7 +8975,7 @@ impl<PdC: PdClient> Committer<PdC> {
              };
              let error = result.as_ref().err().map(ToString::to_string);
              let info = TxnInfo {
@@ -17476,7 +17951,7 @@ index 31fe043..74b6266 100644
                  start_ts: self.start_version.version(),
                  commit_ts: result.as_ref().ok().and_then(|timestamp| timestamp.as_ref()).map_or(0, TimestampExt::version),
                  txn_commit_mode: commit_mode.to_owned(),
-@@ -8578,7 +9006,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8578,7 +8991,10 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
  
@@ -17488,7 +17963,7 @@ index 31fe043..74b6266 100644
          &mut self,
          discard_values: &mut Option<F>,
      ) -> Result<Option<Timestamp>>
-@@ -8600,26 +9031,27 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8600,26 +9016,27 @@ impl<PdC: PdClient> Committer<PdC> {
          if self.settings.pipelined.enable {
              self.options.async_commit = false;
              self.options.try_one_pc = false;
@@ -17525,7 +18000,7 @@ index 31fe043..74b6266 100644
                  )
              } else {
                  None
-@@ -8637,11 +9069,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8637,11 +9054,10 @@ impl<PdC: PdClient> Committer<PdC> {
          {
              let started = Instant::now();
              let latest = match &prewrite_owner {
@@ -17539,7 +18014,7 @@ index 31fe043..74b6266 100644
                  }
              }
              .version();
-@@ -8656,32 +9087,35 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8656,32 +9072,35 @@ impl<PdC: PdClient> Committer<PdC> {
          // Go `twoPhaseCommitter.execute`: after calculateMaxCommitTS, before prewrite starts.
          #[cfg(any(test, feature = "failpoints"))]
          if self.settings.session_id > 0 {
@@ -17593,7 +18068,7 @@ index 31fe043..74b6266 100644
          };
          // client-go `commitDetail.PrewriteTime`.
          self.detail.lock().unwrap().prewrite_time = prewrite_started.elapsed();
-@@ -8694,7 +9128,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8694,7 +9113,9 @@ impl<PdC: PdClient> Committer<PdC> {
          let min_commit_ts = match prewrite_result {
              Ok(min_commit_ts) => min_commit_ts,
              Err(error) => {
@@ -17604,7 +18079,7 @@ index 31fe043..74b6266 100644
              }
          };
  
-@@ -8741,16 +9177,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8741,16 +9162,13 @@ impl<PdC: PdClient> Committer<PdC> {
              self.validate_commit_timestamp(&commit_timestamp)?;
              commit_timestamp
          } else if self.mutations.is_empty() {
@@ -17623,7 +18098,7 @@ index 31fe043..74b6266 100644
                  Ok(commit_ts) => commit_ts,
                  Err(e) => {
                      return if self.undetermined {
-@@ -8784,13 +9217,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8784,13 +9202,13 @@ impl<PdC: PdClient> Committer<PdC> {
          }
          // client-go `go func() { ... commitSecondaries }`.
          crate::go::go_detached(async move {
@@ -17639,7 +18114,7 @@ index 31fe043..74b6266 100644
                      if async_commit {
                          log::warn!(
                              sessionID = session_id,
-@@ -8894,21 +9327,19 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8894,21 +9312,19 @@ impl<PdC: PdClient> Committer<PdC> {
          let secondary = self.clone().detached();
          let secondary_commit_timestamp = commit_timestamp.clone();
          let hooks = self.settings.lifecycle_hooks.clone();
@@ -17667,7 +18142,7 @@ index 31fe043..74b6266 100644
          Ok(Some(commit_timestamp))
      }
  
-@@ -8954,7 +9385,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -8954,7 +9370,7 @@ impl<PdC: PdClient> Committer<PdC> {
                      loop {
                          tokio::select! {
                              _ = cancellation.cancelled() => break,
@@ -17676,7 +18151,7 @@ index 31fe043..74b6266 100644
                          }
                          match committer.send_pipelined_heartbeat().await {
                              Ok(false) => consecutive_failures = 0,
-@@ -9025,9 +9456,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9025,9 +9441,9 @@ impl<PdC: PdClient> Committer<PdC> {
              );
              return Ok(true);
          }
@@ -17689,7 +18164,7 @@ index 31fe043..74b6266 100644
          let new_ttl = self.start_instant.elapsed().as_millis() as u64 + managed_lock_ttl();
          log::info!(
              startTS = self.start_version.version(),
-@@ -9036,7 +9467,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9036,7 +9452,7 @@ impl<PdC: PdClient> Committer<PdC> {
              "send TxnHeartBeat"
          );
          let mut request = new_heart_beat_request(self.start_version.clone(), primary, new_ttl);
@@ -17698,7 +18173,7 @@ index 31fe043..74b6266 100644
          self.settings
              .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
          plan_with_keyspace_name(
-@@ -9267,7 +9698,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9267,7 +9683,13 @@ impl<PdC: PdClient> Committer<PdC> {
          Ok(())
      }
  
@@ -17712,7 +18187,7 @@ index 31fe043..74b6266 100644
          let mut next = self
              .pipelined_state
              .range_start
-@@ -9281,11 +9718,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9281,11 +9703,10 @@ impl<PdC: PdClient> Committer<PdC> {
          exclusive_end.push(0);
          let mut ranges = Vec::new();
          while next < exclusive_end {
@@ -17726,7 +18201,7 @@ index 31fe043..74b6266 100644
              let region_end = store.region_with_leader.region.end_key.clone();
              let end = if region_end.is_empty() || region_end >= exclusive_end {
                  exclusive_end.clone()
-@@ -9301,21 +9737,30 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9301,38 +9722,58 @@ impl<PdC: PdClient> Committer<PdC> {
              next = end;
          }
          let concurrency = self.settings.pipelined.resolve_lock_concurrency.max(1);
@@ -17749,7 +18224,12 @@ index 31fe043..74b6266 100644
          next: Vec<u8>,
          exclusive_end: Vec<u8>,
          commit_version: u64,
-+    ) -> Result<()> {
+     ) -> Result<()> {
+-        let max_sleep_ms = if commit_version == 0 {
+-            CLEANUP_MAX_BACKOFF
+-        } else {
+-            COMMIT_SECONDARY_MAX_BACKOFF
+-        };
 +        crate::go::run_sync(move || self.resolve_pipelined_lock_range_blocking(next, exclusive_end, commit_version))
 +    }
 +
@@ -17759,12 +18239,12 @@ index 31fe043..74b6266 100644
 +        next: Vec<u8>,
 +        exclusive_end: Vec<u8>,
 +        commit_version: u64,
-     ) -> Result<()> {
-         let max_sleep_ms = if commit_version == 0 {
-             CLEANUP_MAX_BACKOFF
-@@ -9323,16 +9768,27 @@ impl<PdC: PdClient> Committer<PdC> {
-             COMMIT_SECONDARY_MAX_BACKOFF
-         };
++    ) -> Result<()> {
++        let max_sleep_ms = if commit_version == 0 {
++            CLEANUP_MAX_BACKOFF
++        } else {
++            COMMIT_SECONDARY_MAX_BACKOFF
++        };
          let mut retry_backoff = self.txn_file_retry_backoff(max_sleep_ms);
 -        self.resolve_pipelined_lock_range_with_backoff(
 +        self.resolve_pipelined_lock_range_with_backoff_blocking(
@@ -17792,7 +18272,7 @@ index 31fe043..74b6266 100644
          &self,
          mut next: Vec<u8>,
          exclusive_end: Vec<u8>,
-@@ -9340,18 +9796,17 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9340,18 +9781,17 @@ impl<PdC: PdClient> Committer<PdC> {
          retry_backoff: &mut TxnFileRetryBackoff,
      ) -> Result<()> {
          while next < exclusive_end {
@@ -17815,7 +18295,7 @@ index 31fe043..74b6266 100644
                  self.rpc.clone(),
                  self.keyspace,
                  self.keyspace_name.as_deref(),
-@@ -9363,35 +9818,29 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9363,35 +9803,29 @@ impl<PdC: PdClient> Committer<PdC> {
                  request,
              )
              .priority(self.options.priority)
@@ -17861,7 +18341,7 @@ index 31fe043..74b6266 100644
                  continue;
              }
              if let Some(error) = response.error {
-@@ -9425,7 +9874,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9425,7 +9859,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let status = kvrpcpb::TxnStatus {
              start_ts: self.start_version.version(),
              min_commit_ts: include_min_commit_ts
@@ -17870,7 +18350,7 @@ index 31fe043..74b6266 100644
                  .unwrap_or_default(),
              commit_ts: commit_version,
              rolled_back,
-@@ -9470,15 +9919,26 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9470,15 +9904,26 @@ impl<PdC: PdClient> Committer<PdC> {
                  }
              }
          };
@@ -17902,7 +18382,7 @@ index 31fe043..74b6266 100644
              log::error!(
                  "txn-status" = status,
                  startTS = self.start_version.version(),
-@@ -9496,9 +9956,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9496,9 +9941,8 @@ impl<PdC: PdClient> Committer<PdC> {
              session = self.settings.session_id;
              "[pipelined dml] resolve flushed locks done"
          );
@@ -17914,7 +18394,7 @@ index 31fe043..74b6266 100644
          Ok(())
      }
  
-@@ -9629,7 +10088,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9629,7 +10073,7 @@ impl<PdC: PdClient> Committer<PdC> {
          let Some(controller) = self
              .resource_control
              .clone()
@@ -17923,7 +18403,7 @@ index 31fe043..74b6266 100644
          else {
              return Ok(None);
          };
-@@ -9791,7 +10250,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9791,7 +10235,7 @@ impl<PdC: PdClient> Committer<PdC> {
                      )
                      .await?;
                      if resolution.ms_before_expired > 0 {
@@ -17932,7 +18412,7 @@ index 31fe043..74b6266 100644
                              resolution.ms_before_expired as u64,
                          ))
                          .await;
-@@ -9805,7 +10264,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9805,7 +10249,7 @@ impl<PdC: PdClient> Committer<PdC> {
              let delay = backoff.next_delay_duration().ok_or_else(|| {
                  Error::StringError("txn file: pre-split retry exhausted".to_owned())
              })?;
@@ -17941,7 +18421,7 @@ index 31fe043..74b6266 100644
              pending = retry_keys;
          }
          Ok(())
-@@ -9873,7 +10332,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -9873,7 +10317,7 @@ impl<PdC: PdClient> Committer<PdC> {
              let mut secondary = self.clone().detached();
              let secondary_chunks = chunks.clone();
              let hooks = self.settings.lifecycle_hooks.clone();
@@ -17950,7 +18430,7 @@ index 31fe043..74b6266 100644
                  secondary.lock_resolver_context.background_cancellation(),
                  async move {
                      let mut retry_backoff =
-@@ -10048,6 +10507,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10048,6 +10492,7 @@ impl<PdC: PdClient> Committer<PdC> {
          self.prewrite_txn_file_batch_with_retry(batch, false).await
      }
  
@@ -17958,7 +18438,7 @@ index 31fe043..74b6266 100644
      async fn prewrite_txn_file_batch_with_retry(
          &mut self,
          batch: &ChunkBatch,
-@@ -10208,6 +10668,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10208,6 +10653,7 @@ impl<PdC: PdClient> Committer<PdC> {
          self.commit_txn_file_batch_with_retry(batch, false).await
      }
  
@@ -17966,7 +18446,7 @@ index 31fe043..74b6266 100644
      async fn commit_txn_file_batch_with_retry(
          &mut self,
          batch: &ChunkBatch,
-@@ -10327,6 +10788,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10327,6 +10773,7 @@ impl<PdC: PdClient> Committer<PdC> {
          self.rollback_txn_file_batch_with_retry(batch, false).await
      }
  
@@ -17974,7 +18454,7 @@ index 31fe043..74b6266 100644
      async fn rollback_txn_file_batch_with_retry(
          &mut self,
          batch: &ChunkBatch,
-@@ -10462,18 +10924,22 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10462,18 +10909,22 @@ impl<PdC: PdClient> Committer<PdC> {
  
      /// client-go `txn.GetTimestampForCommit(NewBackoffer(ctx, ...))`.
      async fn get_timestamp_for_commit(&self) -> Result<Timestamp> {
@@ -18004,7 +18484,7 @@ index 31fe043..74b6266 100644
          let expected = self.settings.commit_wait_until_tso;
          if expected == 0 || first.version() > expected {
              return Ok(first);
-@@ -10481,7 +10947,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10481,7 +10932,9 @@ impl<PdC: PdClient> Committer<PdC> {
          let started = Instant::now();
          let mut attempts = 1_u64;
          let timeout = self.settings.commit_wait_until_tso_timeout;
@@ -18015,7 +18495,7 @@ index 31fe043..74b6266 100644
              if timeout.is_zero() {
                  return Err(Error::CommitTimestampLag {
                      message: format!(
-@@ -10506,15 +10974,14 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10506,15 +10959,14 @@ impl<PdC: PdClient> Committer<PdC> {
  
              // client-go `bo = retry.NewBackoffer(bo.GetCtx(), maxSleep)`.
              let mut backoffer = RetryBackoffer::new(
@@ -18034,7 +18514,7 @@ index 31fe043..74b6266 100644
                      .is_err()
                  {
                      return Err(Error::CommitTimestampLag {
-@@ -10526,11 +10993,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10526,11 +10978,10 @@ impl<PdC: PdClient> Committer<PdC> {
                      });
                  }
                  attempts = attempts.saturating_add(1);
@@ -18048,7 +18528,7 @@ index 31fe043..74b6266 100644
  
          let wait_time = started.elapsed();
          crate::stats::observe_commit_ts_lag(wait_time, attempts, result.is_ok());
-@@ -10637,10 +11103,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10637,10 +11088,13 @@ impl<PdC: PdClient> Committer<PdC> {
          }
      }
  
@@ -18065,7 +18545,7 @@ index 31fe043..74b6266 100644
      }
  
      /// client-go `execute`'s `bo := retry.NewBackofferWithVars(ctx,
-@@ -10660,9 +11129,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10660,9 +11114,10 @@ impl<PdC: PdClient> Committer<PdC> {
          owner
      }
  
@@ -18079,7 +18559,7 @@ index 31fe043..74b6266 100644
          &mut self,
          bo: &crate::trace::BoSpanSlot,
          source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-@@ -10676,14 +11146,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10676,14 +11131,13 @@ impl<PdC: PdClient> Committer<PdC> {
                  merge_commit_primary: false,
              },
          );
@@ -18101,7 +18581,7 @@ index 31fe043..74b6266 100644
          drop(span);
          // client-go `execute`: the prewrite Backoffer's sleep, when longer
          // than any batch's.
-@@ -10698,7 +11167,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10698,7 +11152,10 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
  
@@ -18113,7 +18593,7 @@ index 31fe043..74b6266 100644
          &mut self,
          source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
      ) -> Result<Option<Timestamp>> {
-@@ -10715,7 +11187,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10715,7 +11172,7 @@ impl<PdC: PdClient> Committer<PdC> {
              lock_ttl = lock_ttl.max(safe_ttl);
          }
          // Go `actionPrewrite.handleSingleBatch` applies this after the async-commit TTL bound.
@@ -18122,7 +18602,7 @@ index 31fe043..74b6266 100644
              lock_ttl = 1;
          }
          let pessimistic_for_update_ts = match &self.options.kind {
-@@ -10766,7 +11238,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10766,7 +11223,7 @@ impl<PdC: PdClient> Committer<PdC> {
          request.use_async_commit = self.options.async_commit;
          request.try_one_pc = self.options.try_one_pc;
          let skip_assertion_check_from_prewrite =
@@ -18131,7 +18611,7 @@ index 31fe043..74b6266 100644
                  .ok()
                  .flatten()
                  .is_some();
-@@ -10864,72 +11336,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10864,72 +11321,7 @@ impl<PdC: PdClient> Committer<PdC> {
              }
              None => rpc_interceptor,
          };
@@ -18205,7 +18685,7 @@ index 31fe043..74b6266 100644
          let response = match response_result {
              Ok(response) => response,
              Err(error) => {
-@@ -10989,10 +11396,85 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -10989,10 +11381,85 @@ impl<PdC: PdClient> Committer<PdC> {
              .then(|| Timestamp::from_version(self.min_commit_ts.get())))
      }
  
@@ -18293,7 +18773,7 @@ index 31fe043..74b6266 100644
          // client-go `commitDetail.GetCommitTsTime`.
          self.detail.lock().unwrap().get_commit_ts_time = started.elapsed();
          crate::trace::client_span_event(|| "finish get commit ts".to_owned());
-@@ -11004,15 +11486,15 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11004,15 +11471,15 @@ impl<PdC: PdClient> Committer<PdC> {
          self.validate_commit_timestamp(&commit_version)?;
          // Go `twoPhaseCommitter.execute`'s beforeCommit test actions.
          if self.settings.session_id > 0 {
@@ -18312,7 +18792,7 @@ index 31fe043..74b6266 100644
                          }
                      }
                  }
-@@ -11036,8 +11518,8 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11036,8 +11503,8 @@ impl<PdC: PdClient> Committer<PdC> {
          Ok(commit_version)
      }
  
@@ -18323,7 +18803,7 @@ index 31fe043..74b6266 100644
          &mut self,
          commit_version: Timestamp,
          discard_values: &mut Option<F>,
-@@ -11061,7 +11543,7 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11061,7 +11528,7 @@ impl<PdC: PdClient> Committer<PdC> {
                  request
              }
              None => {
@@ -18332,7 +18812,7 @@ index 31fe043..74b6266 100644
                  let mut request = new_commit_request(
                      self.primary_commit_batch.iter().cloned(),
                      self.start_version.clone(),
-@@ -11078,51 +11560,34 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11078,51 +11545,34 @@ impl<PdC: PdClient> Committer<PdC> {
          *retained_request = Some(req.clone());
          let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
          let tracked_undetermined = Arc::clone(&primary_undetermined);
@@ -18407,7 +18887,7 @@ index 31fe043..74b6266 100644
          let plan = plan_with_keyspace_name(
              self.rpc.clone(),
              self.keyspace,
-@@ -11141,34 +11606,21 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11141,34 +11591,21 @@ impl<PdC: PdClient> Committer<PdC> {
              self.keyspace,
              self.lock_resolver_context.clone(),
          );
@@ -18452,7 +18932,7 @@ index 31fe043..74b6266 100644
      }
  
      /// client-go `appendBatchMutationsBySize` over the primary key's region
-@@ -11205,48 +11657,40 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11205,48 +11642,40 @@ impl<PdC: PdClient> Committer<PdC> {
      }
  
      /// Prepares and commits the primary key, returning the commit version.
@@ -18521,7 +19001,7 @@ index 31fe043..74b6266 100644
          let source_retry_owner =
              self.source_retry_owner(COMMIT_MAX_BACKOFF.load(atomic::Ordering::Relaxed));
          // client-go `commitBo := NewBackofferWithVars(ctx, ...)`; the
-@@ -11267,19 +11711,12 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11267,19 +11696,12 @@ impl<PdC: PdClient> Committer<PdC> {
                  merge_commit_primary: !self.options.async_commit,
              },
          );
@@ -18547,7 +19027,7 @@ index 31fe043..74b6266 100644
          let mut detail = self.detail.lock().unwrap();
          // client-go `commitTxn`'s `commitDetail.CommitTime`, and the commit
          // Backoffer's sleep and classes.
-@@ -11304,11 +11741,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11304,11 +11726,10 @@ impl<PdC: PdClient> Committer<PdC> {
          result
      }
  
@@ -18563,7 +19043,7 @@ index 31fe043..74b6266 100644
          &mut self,
          mut commit_version: Timestamp,
          discard_values: &mut Option<F>,
-@@ -11320,15 +11756,12 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11320,15 +11741,12 @@ impl<PdC: PdClient> Committer<PdC> {
      {
          let mut retained_request = None;
          loop {
@@ -18585,7 +19065,7 @@ index 31fe043..74b6266 100644
                  Ok(commit_version) => return Ok(commit_version),
                  Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
                      Some(Error::KeyError(key_err)) => {
-@@ -11368,11 +11801,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11368,11 +11786,10 @@ impl<PdC: PdClient> Committer<PdC> {
                              // client-go `actionCommit` retries on its batch
                              // Backoffer, whose ctx the commit's sends set.
                              commit_version = match &source_retry_owner {
@@ -18599,7 +19079,7 @@ index 31fe043..74b6266 100644
                                  }
                              };
                              continue;
-@@ -11398,7 +11830,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11398,7 +11815,9 @@ impl<PdC: PdClient> Committer<PdC> {
          self
      }
  
@@ -18610,7 +19090,7 @@ index 31fe043..74b6266 100644
          // client-go uses store.Ctx() for secondary commits, including async commit.
          let committer = self.detached();
          let cancellation = committer.lock_resolver_context.background_cancellation();
-@@ -11409,136 +11843,152 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11409,136 +11828,152 @@ impl<PdC: PdClient> Committer<PdC> {
                  result = committer.commit_secondary_in_background(commit_version) => result,
              }
          })
@@ -18881,7 +19361,7 @@ index 31fe043..74b6266 100644
          &self,
          mut request: kvrpcpb::BatchRollbackRequest,
          source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-@@ -11579,46 +12029,42 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11579,46 +12014,42 @@ impl<PdC: PdClient> Committer<PdC> {
                  self.lock_resolver_context.clone(),
              );
          if let Some(owner) = source_retry_owner {
@@ -18946,7 +19426,7 @@ index 31fe043..74b6266 100644
          let source_retry_owner = self.options.source_retry_owner(|| {
              new_cleanup_backoffer(
                  cancellation.clone(),
-@@ -11626,14 +12072,13 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11626,14 +12057,13 @@ impl<PdC: PdClient> Committer<PdC> {
                  &self.settings.variables,
              )
          });
@@ -18966,7 +19446,7 @@ index 31fe043..74b6266 100644
          self,
          prewritten: bool,
          source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-@@ -11645,10 +12090,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11645,10 +12075,10 @@ impl<PdC: PdClient> Committer<PdC> {
          });
          if self.settings.pipelined.enable {
              if self.pipelined_state.generation == 0 {
@@ -18979,7 +19459,7 @@ index 31fe043..74b6266 100644
          }
          if self.options.kind == TransactionKind::Optimistic && !prewritten {
              return Ok(());
-@@ -11691,21 +12136,19 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11691,21 +12121,19 @@ impl<PdC: PdClient> Committer<PdC> {
                      self.lock_resolver_context.clone(),
                  );
                  if let Some(owner) = source_retry_owner {
@@ -19005,7 +19485,7 @@ index 31fe043..74b6266 100644
                  }
              }
              // Optimistic, or pessimistic after prewrite: BatchRollback clears
-@@ -11713,10 +12156,9 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11713,10 +12141,9 @@ impl<PdC: PdClient> Committer<PdC> {
              _ => {
                  let request =
                      new_batch_rollback_request(keys.into_iter(), self.start_version.clone());
@@ -19018,7 +19498,7 @@ index 31fe043..74b6266 100644
                      .into_iter()
                      .collect::<Result<Vec<_>>>()?;
                  let primary_key = self.primary_key.as_ref().map(<&[u8]>::from);
-@@ -11734,19 +12176,16 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -11734,19 +12161,16 @@ impl<PdC: PdClient> Committer<PdC> {
                  if let Some(primary_keys) = primary_batch {
                      let mut primary_request = request.clone();
                      primary_request.keys = primary_keys.clone();
@@ -19041,7 +19521,7 @@ index 31fe043..74b6266 100644
                  }
              }
          }
-@@ -12633,7 +13072,7 @@ mod tests {
+@@ -12633,7 +13057,7 @@ mod tests {
          );
      }
  
@@ -19050,7 +19530,7 @@ index 31fe043..74b6266 100644
      async fn source_session_id_only_applies_after_committer_initialization() {
          let mut ordinary = Transaction::new(
              Timestamp::from_version(1),
-@@ -12680,7 +13119,7 @@ mod tests {
+@@ -12680,7 +13104,7 @@ mod tests {
          assert_eq!(pipelined.commit_settings.session_id, 33);
      }
  
@@ -19059,7 +19539,7 @@ index 31fe043..74b6266 100644
      // It feeds the process-wide commit-ts-lag counters that
      // `TestSetCommitWaitUntilTSO` (serial) measures.
      #[serial_test::serial]
-@@ -12741,7 +13180,7 @@ mod tests {
+@@ -12741,7 +13165,7 @@ mod tests {
          assert!(error.to_string().contains("fail immediately"));
      }
  
@@ -19068,7 +19548,7 @@ index 31fe043..74b6266 100644
      async fn source_check_only_prewrites_without_commit_and_pessimistic_actions_follow_locks() {
          let prewrites = Arc::new(Mutex::new(Vec::new()));
          let commit_calls = Arc::new(AtomicUsize::new(0));
-@@ -12848,7 +13287,7 @@ mod tests {
+@@ -12848,7 +13272,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::Relaxed), 0);
      }
  
@@ -19077,7 +19557,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_prewrite_omits_async_secondaries() {
          let prewrites = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&prewrites);
-@@ -12889,7 +13328,7 @@ mod tests {
+@@ -12889,7 +13313,7 @@ mod tests {
          assert!(prewrites.lock().unwrap()[0].secondaries.is_empty());
      }
  
@@ -19086,7 +19566,7 @@ index 31fe043..74b6266 100644
      async fn source_single_batch_one_pc_fallback_requires_zero_min_commit_ts() {
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
              Ok(Box::new(kvrpcpb::PrewriteResponse {
-@@ -12927,7 +13366,7 @@ mod tests {
+@@ -12927,7 +13351,7 @@ mod tests {
          assert!(!fallback.options.async_commit);
      }
  
@@ -19095,7 +19575,7 @@ index 31fe043..74b6266 100644
      async fn source_single_batch_one_pc_preserves_try_one_pc_across_repeated_region_retries() {
          let attempts = Arc::new(AtomicUsize::new(0));
          let observed = Arc::new(Mutex::new(Vec::<(bool, u64)>::new()));
-@@ -12990,7 +13429,7 @@ mod tests {
+@@ -12990,7 +13414,7 @@ mod tests {
          );
      }
  
@@ -19104,7 +19584,7 @@ index 31fe043..74b6266 100644
      async fn source_one_pc_failure_cleanup_depends_on_transaction_kind() {
          let optimistic_cleanups = Arc::new(AtomicUsize::new(0));
          let captured_optimistic_cleanups = Arc::clone(&optimistic_cleanups);
-@@ -13066,7 +13505,7 @@ mod tests {
+@@ -13066,7 +13490,7 @@ mod tests {
          );
      }
  
@@ -19113,7 +19593,16 @@ index 31fe043..74b6266 100644
      async fn source_completion_rpc_lifetimes_follow_the_operation_owner() {
          // These operations all issue rollback RPCs, but Go assigns different
          // lifetimes to explicit rollback, failed commit, and pipelined cleanup.
-@@ -13153,7 +13592,7 @@ mod tests {
+@@ -13128,7 +13552,7 @@ mod tests {
+                             .drop_check(CheckLevel::None),
+                         Keyspace::Disable,
+                     );
+-                    txn.lock_resolver_context = committer.lock_resolver_context;
++                    txn.lock_resolver_context = Some(committer.lock_resolver_context);
+                     txn.rollback().await.unwrap();
+                 }
+                 Completion::TxnFileCleanup => {
+@@ -13153,7 +13577,7 @@ mod tests {
          }
      }
  
@@ -19122,7 +19611,7 @@ index 31fe043..74b6266 100644
      async fn source_secondary_rpc_lifetimes_follow_the_store() {
          for pipelined in [false, true] {
              let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-@@ -13252,7 +13691,7 @@ mod tests {
+@@ -13252,7 +13676,7 @@ mod tests {
      /// client-go `sendReqState.next`: an interruptible request asks the
      /// query's `KillSignalHandler` before each attempt, so a killed query (a
      /// dead client connection, for TiDB) never sends the pessimistic lock.
@@ -19131,7 +19620,7 @@ index 31fe043..74b6266 100644
      async fn a_killed_query_stops_an_interruptible_request_before_sending_it() {
          for kill in [false, true] {
              let sent = Arc::new(AtomicUsize::new(0));
-@@ -13426,22 +13865,22 @@ mod tests {
+@@ -13426,22 +13850,22 @@ mod tests {
          }
      }
  
@@ -19158,7 +19647,7 @@ index 31fe043..74b6266 100644
      async fn source_cleanup_preserves_explicit_retry_limits() {
          for kind in [
              CleanupKind::Prewrite,
-@@ -13514,7 +13953,7 @@ mod tests {
+@@ -13514,7 +13938,7 @@ mod tests {
          assert_eq!(calls.load(Ordering::SeqCst), 1);
      }
  
@@ -19167,7 +19656,7 @@ index 31fe043..74b6266 100644
      async fn source_cleanup_actions_use_one_cumulative_retry_owner() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&observed);
-@@ -13602,7 +14041,7 @@ mod tests {
+@@ -13602,7 +14026,7 @@ mod tests {
          assert!(pessimistic_owner.lock().await.total_sleep_ms() >= 1);
      }
  
@@ -19176,7 +19665,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_actions_tag_each_physical_batch_and_cleanup_primary_first() {
          let tagger_calls = Arc::new(Mutex::new(Vec::new()));
          let captured_tagger_calls = Arc::clone(&tagger_calls);
-@@ -13713,8 +14152,14 @@ mod tests {
+@@ -13713,8 +14137,14 @@ mod tests {
          let requests = requests.lock().unwrap();
          assert_eq!(tagger_calls.len(), 6);
          assert_eq!(requests.len(), 6);
@@ -19192,7 +19681,7 @@ index 31fe043..74b6266 100644
          {
              assert_eq!(tag_action, request_action);
              assert_eq!(tag_keys, request_keys);
-@@ -13726,7 +14171,7 @@ mod tests {
+@@ -13726,7 +14156,7 @@ mod tests {
          assert_eq!(requests[5].1, vec![vec![1]]);
      }
  
@@ -19201,7 +19690,7 @@ index 31fe043..74b6266 100644
      async fn source_async_commit_validates_maximum_lifetime_after_prewrite() {
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request| {
-@@ -13750,16 +14195,14 @@ mod tests {
+@@ -13750,16 +14180,14 @@ mod tests {
              Instant::now() - Duration::from_millis(super::MAX_TXN_TIME_USE.saturating_add(1));
  
          let mut discard_values: Option<fn()> = None;
@@ -19220,7 +19709,7 @@ index 31fe043..74b6266 100644
      async fn source_async_prewrite_transport_failure_is_ambiguous() {
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
              Err(Error::GrpcAPI(tonic::Status::unavailable(
-@@ -13781,7 +14224,7 @@ mod tests {
+@@ -13781,7 +14209,7 @@ mod tests {
          assert!(matches!(error, Error::UndeterminedError(_)));
      }
  
@@ -19229,7 +19718,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_lock_commit_sends_expected_for_update_ts() {
          let prewrites = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&prewrites);
-@@ -13843,7 +14286,7 @@ mod tests {
+@@ -13843,7 +14271,7 @@ mod tests {
          );
      }
  
@@ -19238,7 +19727,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_retry_relocks_after_the_managed_ttl_window() {
          let dispatches = Arc::new(AtomicUsize::new(0));
          let captured_dispatches = dispatches.clone();
-@@ -13896,7 +14339,7 @@ mod tests {
+@@ -13896,7 +14324,7 @@ mod tests {
          transaction.cancel_aggressive_locking().await.unwrap();
      }
  
@@ -19247,7 +19736,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_retry_reselects_primary_when_the_key_changes() {
          let primaries = Arc::new(Mutex::new(Vec::new()));
          let captured_primaries = primaries.clone();
-@@ -13943,7 +14386,7 @@ mod tests {
+@@ -13943,7 +14371,7 @@ mod tests {
          transaction.cancel_aggressive_locking().await.unwrap();
      }
  
@@ -19256,7 +19745,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_retry_normalizes_reused_force_lock_metadata() {
          let dispatches = Arc::new(AtomicUsize::new(0));
          let captured_dispatches = dispatches.clone();
-@@ -14011,7 +14454,7 @@ mod tests {
+@@ -14011,7 +14439,7 @@ mod tests {
          transaction.done_aggressive_locking().await.unwrap();
      }
  
@@ -19265,7 +19754,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_same_stage_and_original_multi_key_exit_semantics() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = requests.clone();
-@@ -14088,7 +14531,7 @@ mod tests {
+@@ -14088,7 +14516,7 @@ mod tests {
          );
      }
  
@@ -19274,7 +19763,7 @@ index 31fe043..74b6266 100644
      async fn source_aggressive_invalid_conflict_is_retained_for_cancel_cleanup() {
          let rollbacks = Arc::new(Mutex::new(Vec::new()));
          let captured_rollbacks = rollbacks.clone();
-@@ -14139,7 +14582,7 @@ mod tests {
+@@ -14139,7 +14567,7 @@ mod tests {
          assert_eq!(*rollbacks.lock().unwrap(), [(vec![b"key".to_vec()], 2)]);
      }
  
@@ -19283,7 +19772,7 @@ index 31fe043..74b6266 100644
      async fn source_force_lock_failed_result_retries_the_same_mutation() {
          let attempts = Arc::new(AtomicUsize::new(0));
          let captured_attempts = attempts.clone();
-@@ -14181,7 +14624,7 @@ mod tests {
+@@ -14181,7 +14609,7 @@ mod tests {
          transaction.done_aggressive_locking().await.unwrap();
      }
  
@@ -19292,7 +19781,7 @@ index 31fe043..74b6266 100644
      async fn source_single_pessimistic_lock_transport_error_rolls_back_the_key() {
          let rollbacks = Arc::new(Mutex::new(Vec::new()));
          let captured_rollbacks = rollbacks.clone();
-@@ -14220,7 +14663,7 @@ mod tests {
+@@ -14220,7 +14648,7 @@ mod tests {
          assert!(transaction.buffer.get_primary_key().is_none());
      }
  
@@ -19301,7 +19790,7 @@ index 31fe043..74b6266 100644
      async fn source_set_and_delete_do_not_implicitly_acquire_pessimistic_locks() {
          let lock_requests = Arc::new(AtomicUsize::new(0));
          let captured_lock_requests = lock_requests.clone();
-@@ -14261,7 +14704,7 @@ mod tests {
+@@ -14261,7 +14689,7 @@ mod tests {
                  == kvrpcpb::prewrite_request::PessimisticAction::SkipPessimisticCheck as i32)));
      }
  
@@ -19310,7 +19799,7 @@ index 31fe043..74b6266 100644
      async fn source_explicit_pessimistic_rollback_sends_only_acquired_locks() {
          let rollbacks = Arc::new(Mutex::new(Vec::new()));
          let captured_rollbacks = Arc::clone(&rollbacks);
-@@ -14308,7 +14751,7 @@ mod tests {
+@@ -14308,7 +14736,7 @@ mod tests {
          assert_eq!(*rollbacks.lock().unwrap(), [vec![b"locked".to_vec()]]);
      }
  
@@ -19319,7 +19808,7 @@ index 31fe043..74b6266 100644
      async fn source_buffered_writes_select_the_first_sorted_commit_primary() {
          let primary = Arc::new(Mutex::new(None));
          let captured_primary = primary.clone();
-@@ -14338,7 +14781,7 @@ mod tests {
+@@ -14338,7 +14766,7 @@ mod tests {
          assert_eq!(*primary.lock().unwrap(), Some(b"a".to_vec()));
      }
  
@@ -19328,7 +19817,7 @@ index 31fe043..74b6266 100644
      async fn source_optimistic_local_lock_does_not_select_commit_primary() {
          let primary = Arc::new(Mutex::new(None));
          let captured_primary = primary.clone();
-@@ -14368,7 +14811,7 @@ mod tests {
+@@ -14368,7 +14796,7 @@ mod tests {
          assert_eq!(*primary.lock().unwrap(), Some(b"a".to_vec()));
      }
  
@@ -19337,7 +19826,7 @@ index 31fe043..74b6266 100644
      async fn source_public_mutation_options_reach_filter_and_prewrite() {
          struct Filter(Arc<Mutex<Vec<super::MutationFlags>>>);
          impl super::KvFilter for Filter {
-@@ -14443,7 +14886,7 @@ mod tests {
+@@ -14443,7 +14871,7 @@ mod tests {
          );
      }
  
@@ -19346,7 +19835,7 @@ index 31fe043..74b6266 100644
      async fn source_mutation_initialization_error_rolls_back_pessimistic_prefix() {
          struct FailOnSecondKey;
          impl super::KvFilter for FailOnSecondKey {
-@@ -14532,7 +14975,7 @@ mod tests {
+@@ -14532,7 +14960,7 @@ mod tests {
          assert!(!transaction.prewritten);
      }
  
@@ -19355,7 +19844,7 @@ index 31fe043..74b6266 100644
      async fn source_check_not_exists_marks_authoritative_memdb_prewrite_only() {
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -14571,7 +15014,7 @@ mod tests {
+@@ -14571,7 +14999,7 @@ mod tests {
              .has_prewrite_only());
      }
  
@@ -19364,7 +19853,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_assertion_is_stashed_until_prewrite_succeeds() {
          let prewrites = Arc::new(Mutex::new(Vec::new()));
          let captured_prewrites = Arc::clone(&prewrites);
-@@ -14643,7 +15086,7 @@ mod tests {
+@@ -14643,7 +15071,7 @@ mod tests {
          assert_eq!(commit_requests.load(Ordering::Relaxed), 0);
      }
  
@@ -19373,7 +19862,7 @@ index 31fe043..74b6266 100644
      async fn source_server_assertion_failure_rechecks_schema_before_returning() {
          struct Version;
          impl super::SchemaVersion for Version {
-@@ -14701,7 +15144,7 @@ mod tests {
+@@ -14701,7 +15129,7 @@ mod tests {
          assert_eq!(checker_calls.load(Ordering::SeqCst), 1);
      }
  
@@ -19382,7 +19871,7 @@ index 31fe043..74b6266 100644
      async fn source_commit_discards_memdb_values_only_after_prewrite_succeeds() {
          let success_rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -14805,7 +15248,7 @@ mod tests {
+@@ -14805,7 +15233,7 @@ mod tests {
          assert!(matches!(retryable, Error::RetryableKey(_)));
      }
  
@@ -19391,7 +19880,7 @@ index 31fe043..74b6266 100644
      async fn source_prewrite_lock_policy_returns_typed_conflicts_without_resolving() {
          let resolver_calls = Arc::new(AtomicUsize::new(0));
          let captured_resolver_calls = Arc::clone(&resolver_calls);
-@@ -15030,7 +15473,7 @@ mod tests {
+@@ -15030,7 +15458,7 @@ mod tests {
          );
      }
  
@@ -19400,7 +19889,7 @@ index 31fe043..74b6266 100644
      #[cfg_attr(
          feature = "nextgen",
          ignore = "client-go skips return-commit-TS snapshot reads in NextGen"
-@@ -15242,7 +15685,7 @@ mod tests {
+@@ -15242,7 +15670,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 2);
      }
  
@@ -19409,7 +19898,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_fail_test_TestResetSnapshotTS() {
          let dispatches = Arc::new(AtomicUsize::new(0));
-@@ -15285,7 +15728,7 @@ mod tests {
+@@ -15285,7 +15713,7 @@ mod tests {
          assert_eq!(*versions.lock().unwrap(), [1, 2]);
      }
  
@@ -19418,7 +19907,7 @@ index 31fe043..74b6266 100644
      async fn source_max_timestamp_snapshot_does_not_cache_gets() {
          let dispatches = Arc::new(AtomicUsize::new(0));
          let captured_dispatches = Arc::clone(&dispatches);
-@@ -15321,7 +15764,7 @@ mod tests {
+@@ -15321,7 +15749,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 2);
      }
  
@@ -19427,7 +19916,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestSnapshotCacheBypassMaxUint64() {
          let dispatches = Arc::new(AtomicUsize::new(0));
-@@ -15421,7 +15864,7 @@ mod tests {
+@@ -15421,7 +15849,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 8);
      }
  
@@ -19436,7 +19925,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestSnapshotThreadSafe() {
          fn assert_send_sync<T: Send + Sync>() {}
-@@ -15507,7 +15950,7 @@ mod tests {
+@@ -15507,7 +15935,7 @@ mod tests {
          let _ = crate::Snapshot::new(transaction);
      }
  
@@ -19445,7 +19934,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_fail_test_TestRetryMaxTsPointGetSkipLock() {
          let get_attempts = Arc::new(AtomicUsize::new(0));
-@@ -15571,7 +16014,7 @@ mod tests {
+@@ -15571,7 +15999,7 @@ mod tests {
          assert_eq!(status_checks.load(Ordering::SeqCst), 1);
      }
  
@@ -19454,7 +19943,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestPointGetSkipTxnLock() {
          let get_attempts = Arc::new(AtomicUsize::new(0));
-@@ -15629,7 +16072,7 @@ mod tests {
+@@ -15629,7 +16057,7 @@ mod tests {
          assert_eq!(status_checks.load(Ordering::SeqCst), 1);
      }
  
@@ -19463,7 +19952,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_fail_test_TestRetryPointGetResolveTS() {
          let get_attempts = Arc::new(AtomicUsize::new(0));
-@@ -15683,7 +16126,7 @@ mod tests {
+@@ -15683,7 +16111,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -19472,7 +19961,7 @@ index 31fe043..74b6266 100644
      async fn source_batch_get_retries_only_pair_locked_keys_and_keeps_clean_pairs() {
          let batch_attempts = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
          let captured_batch_attempts = Arc::clone(&batch_attempts);
-@@ -15813,7 +16256,7 @@ mod tests {
+@@ -15813,7 +16241,7 @@ mod tests {
          assert_eq!(*adjustment_counts.lock().unwrap(), [2, 1]);
      }
  
@@ -19481,7 +19970,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_fail_test_TestBatchGetResponseKeyError() {
          let attempts = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
-@@ -15893,7 +16336,7 @@ mod tests {
+@@ -15893,7 +16321,7 @@ mod tests {
          assert_eq!(attempts.lock().unwrap().len(), 2);
      }
  
@@ -19490,7 +19979,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_split_test_TestBatchGetUsingAsyncAPI() {
          let mut first_region = MockPdClient::region1();
-@@ -15967,7 +16410,7 @@ mod tests {
+@@ -15967,7 +16395,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -19499,7 +19988,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestReplicaReadAdjuster() {
          let mut first_region = MockPdClient::region1();
-@@ -16018,7 +16461,7 @@ mod tests {
+@@ -16018,7 +16446,7 @@ mod tests {
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestReplicaReadAdjuster() {}
  
@@ -19508,7 +19997,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_batch_get_caches_missing_keys() {
          let dispatches = Arc::new(AtomicUsize::new(0));
          let captured_dispatches = Arc::clone(&dispatches);
-@@ -16051,7 +16494,7 @@ mod tests {
+@@ -16051,7 +16479,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 1);
      }
  
@@ -19517,7 +20006,7 @@ index 31fe043..74b6266 100644
      async fn source_empty_snapshot_values_are_missing_but_buffer_deletes_are_retained() {
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -16125,7 +16568,7 @@ mod tests {
+@@ -16125,7 +16553,7 @@ mod tests {
          );
      }
  
@@ -19526,7 +20015,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scans_do_not_fill_the_point_read_cache() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -16187,7 +16630,7 @@ mod tests {
+@@ -16187,7 +16615,7 @@ mod tests {
          transaction.set_snapshot_timestamp(Timestamp::from_version(i64::MAX as u64));
      }
  
@@ -19535,7 +20024,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_sample_step_reaches_every_scan_request() {
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -16215,7 +16658,7 @@ mod tests {
+@@ -16215,7 +16643,7 @@ mod tests {
          assert!(pairs.is_empty());
      }
  
@@ -19544,7 +20033,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scan_batch_size_chunks_forward_scan_requests() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -16291,7 +16734,7 @@ mod tests {
+@@ -16291,7 +16719,7 @@ mod tests {
          );
      }
  
@@ -19553,7 +20042,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_scan_test_TestScan() {
          fn key(index: usize) -> Vec<u8> {
-@@ -16466,7 +16909,7 @@ mod tests {
+@@ -16466,7 +16894,7 @@ mod tests {
          snapshot
      }
  
@@ -19562,7 +20051,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_scan_mock_test_TestScanMultipleRegions() {
          let mut snapshot = source_alphabet_snapshot();
-@@ -16495,7 +16938,7 @@ mod tests {
+@@ -16495,7 +16923,7 @@ mod tests {
          );
      }
  
@@ -19571,7 +20060,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_scan_mock_test_TestReverseScan() {
          let mut snapshot = source_alphabet_snapshot();
-@@ -16526,7 +16969,7 @@ mod tests {
+@@ -16526,7 +16954,7 @@ mod tests {
          );
      }
  
@@ -19580,7 +20069,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_iterator_fetches_and_advances_one_batch_at_a_time() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -16602,7 +17045,7 @@ mod tests {
+@@ -16602,7 +17030,7 @@ mod tests {
          );
      }
  
@@ -19589,7 +20078,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_iterator_routes_one_boundary_region_and_crosses_empty_regions() {
          let mut first_region = MockPdClient::region1();
          first_region.region.start_key.clear();
-@@ -16726,7 +17169,7 @@ mod tests {
+@@ -16726,7 +17154,7 @@ mod tests {
          );
      }
  
@@ -19598,7 +20087,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scanner_point_reads_pair_locks_without_rescanning_clean_pairs() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -16801,7 +17244,7 @@ mod tests {
+@@ -16801,7 +17229,7 @@ mod tests {
          assert_eq!(*requests.lock().unwrap(), ["scan", "get:a"]);
      }
  
@@ -19607,7 +20096,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scanner_advances_past_a_missing_locked_pair() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -16881,7 +17324,7 @@ mod tests {
+@@ -16881,7 +17309,7 @@ mod tests {
          );
      }
  
@@ -19616,7 +20105,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_fail_test_TestScanResponseKeyError() {
          let scan_attempts = Arc::new(AtomicUsize::new(0));
-@@ -16955,7 +17398,7 @@ mod tests {
+@@ -16955,7 +17383,7 @@ mod tests {
          assert_eq!(resolve_requests.load(Ordering::SeqCst), 1);
      }
  
@@ -19625,7 +20114,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scan_batch_size_chunks_reverse_scan_requests() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -17034,7 +17477,7 @@ mod tests {
+@@ -17034,7 +17462,7 @@ mod tests {
          );
      }
  
@@ -19634,7 +20123,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_runtime_stats_exclude_scanner_rpcs() {
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -17143,7 +17586,7 @@ mod tests {
+@@ -17143,7 +17571,7 @@ mod tests {
          assert_eq!(stats.rpc_count(crate::SnapshotRpcCommand::Get), 1);
      }
  
@@ -19643,7 +20132,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_read_sli_does_not_require_runtime_stats() {
          let before = crate::stats::snapshot_read_sli_sample_counts();
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -17182,7 +17625,7 @@ mod tests {
+@@ -17182,7 +17610,7 @@ mod tests {
          assert!(after.1 >= before.1);
      }
  
@@ -19652,7 +20141,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_runtime_stats_record_region_retry_classes() {
          let attempts = Arc::new(AtomicUsize::new(0));
          let captured_attempts = Arc::clone(&attempts);
-@@ -17227,7 +17670,7 @@ mod tests {
+@@ -17227,7 +17655,7 @@ mod tests {
          assert_eq!(access[0].error, "server_is_busy");
      }
  
@@ -19661,7 +20150,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_key_only_forces_scan_requests_to_omit_values() {
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -17303,7 +17746,7 @@ mod tests {
+@@ -17303,7 +17731,7 @@ mod tests {
          );
      }
  
@@ -19670,7 +20159,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_context_settings_reach_all_read_requests() {
          let calls = Arc::new(Mutex::new(Vec::new()));
          let captured_calls = Arc::clone(&calls);
-@@ -17370,7 +17813,7 @@ mod tests {
+@@ -17370,7 +17798,7 @@ mod tests {
          assert_eq!(*calls.lock().unwrap(), vec!["get", "batch-get", "scan"]);
      }
  
@@ -19679,7 +20168,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_default_read_timeouts_are_short_for_get_and_medium_for_scans() {
          let calls = Arc::new(Mutex::new(Vec::new()));
          let captured_calls = Arc::clone(&calls);
-@@ -17432,7 +17875,7 @@ mod tests {
+@@ -17432,7 +17860,7 @@ mod tests {
          assert_eq!(*calls.lock().unwrap(), vec!["get", "batch-get", "scan"]);
      }
  
@@ -19688,7 +20177,7 @@ index 31fe043..74b6266 100644
      async fn source_lock_retries_drop_the_configurable_snapshot_read_timeout() {
          let get_attempts = Arc::new(AtomicUsize::new(0));
          let batch_attempts = Arc::new(AtomicUsize::new(0));
-@@ -17522,7 +17965,7 @@ mod tests {
+@@ -17522,7 +17950,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -19697,7 +20186,7 @@ index 31fe043..74b6266 100644
      async fn source_stale_snapshot_lock_retry_is_a_threshold_free_leader_read() {
          let attempts = Arc::new(AtomicUsize::new(0));
          let captured_attempts = Arc::clone(&attempts);
-@@ -17594,7 +18037,7 @@ mod tests {
+@@ -17594,7 +18022,7 @@ mod tests {
          assert_eq!(attempts.load(Ordering::SeqCst), 2);
      }
  
@@ -19706,7 +20195,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_resource_group_tagger_tags_each_read_and_yields_to_static_tag() {
          let tagged_requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&tagged_requests);
-@@ -17711,7 +18154,7 @@ mod tests {
+@@ -17711,7 +18139,7 @@ mod tests {
          );
      }
  
@@ -19715,7 +20204,7 @@ index 31fe043..74b6266 100644
      async fn source_transaction_resource_group_tagger_covers_reads_writes_and_static_precedence() {
          let observed_tags = Arc::new(Mutex::new(Vec::new()));
          let captured_tags = observed_tags.clone();
-@@ -17926,7 +18369,7 @@ mod tests {
+@@ -17926,7 +18354,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 1);
      }
  
@@ -19724,7 +20213,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_scope_validates_physical_reads_before_dispatch() {
          let validations = Arc::new(Mutex::new(Vec::new()));
          let dispatches = Arc::new(AtomicUsize::new(0));
-@@ -17981,7 +18424,7 @@ mod tests {
+@@ -17981,7 +18409,7 @@ mod tests {
          );
      }
  
@@ -19733,7 +20222,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_timestamp_validation_failure_prevents_transport_dispatch() {
          let validations = Arc::new(Mutex::new(Vec::new()));
          let dispatches = Arc::new(AtomicUsize::new(0));
-@@ -18013,7 +18456,7 @@ mod tests {
+@@ -18013,7 +18441,7 @@ mod tests {
          );
      }
  
@@ -19742,7 +20231,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_visibility_runs_after_successful_physical_reads() {
          let visibility_calls = Arc::new(Mutex::new(Vec::new()));
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -18068,7 +18511,7 @@ mod tests {
+@@ -18068,7 +18496,7 @@ mod tests {
          assert_eq!(*visibility_calls.lock().unwrap(), [11, 11, 11, 11]);
      }
  
@@ -19751,7 +20240,7 @@ index 31fe043..74b6266 100644
      async fn source_snapshot_visibility_failure_is_not_cached() {
          let visibility_calls = Arc::new(Mutex::new(Vec::new()));
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -18106,7 +18549,7 @@ mod tests {
+@@ -18106,7 +18534,7 @@ mod tests {
      /// response, and `CheckVisibility` runs only after a successful page: a
      /// scan whose first answer is a region error returns the retried rows,
      /// not an empty region.
@@ -19760,7 +20249,7 @@ index 31fe043..74b6266 100644
      async fn a_scan_retries_a_region_error_under_the_visibility_check() {
          let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
          let seen = attempts.clone();
-@@ -18156,7 +18599,7 @@ mod tests {
+@@ -18156,7 +18584,7 @@ mod tests {
          assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
      }
  
@@ -19769,7 +20258,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_safepoint_test_TestSafePoint() {
          struct SafePointValidator(Arc<crate::tikv::TxnSafePointCache>);
-@@ -18260,7 +18703,7 @@ mod tests {
+@@ -18260,7 +18688,7 @@ mod tests {
          );
      }
  
@@ -19778,7 +20267,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_store_test_TestRequestPriority() {
          let expected = Arc::new(std::sync::atomic::AtomicI32::new(
-@@ -18353,7 +18796,7 @@ mod tests {
+@@ -18353,7 +18781,7 @@ mod tests {
          assert!(requests.contains(&("scan", kvrpcpb::CommandPri::High as i32)));
      }
  
@@ -19787,7 +20276,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_store_test_TestFailBusyServerKV() {
          let attempts = Arc::new(AtomicUsize::new(0));
-@@ -18463,7 +18906,7 @@ mod tests {
+@@ -18463,7 +18891,7 @@ mod tests {
          );
      }
  
@@ -19796,7 +20285,7 @@ index 31fe043..74b6266 100644
      async fn transaction_priority_reaches_read_and_write_request_contexts() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let observed_by_hook = Arc::clone(&observed);
-@@ -18526,7 +18969,7 @@ mod tests {
+@@ -18526,7 +18954,7 @@ mod tests {
          );
      }
  
@@ -19805,7 +20294,7 @@ index 31fe043..74b6266 100644
      async fn source_write_actions_use_their_own_request_context_contracts() {
          let observed = Arc::new(Mutex::new(Vec::<(&'static str, kvrpcpb::Context)>::new()));
          let observed_by_hook = Arc::clone(&observed);
-@@ -18694,7 +19137,7 @@ mod tests {
+@@ -18694,7 +19122,7 @@ mod tests {
          );
      }
  
@@ -19814,7 +20303,7 @@ index 31fe043..74b6266 100644
      async fn transactional_read_retries_with_client_go_lock_hints() {
          let get_attempts = Arc::new(AtomicUsize::new(0));
          let get_attempts_by_hook = Arc::clone(&get_attempts);
-@@ -18754,7 +19197,7 @@ mod tests {
+@@ -18754,7 +19182,7 @@ mod tests {
          assert!(stats.resolve_lock_duration() >= Duration::from_millis(2));
      }
  
@@ -19823,7 +20312,7 @@ index 31fe043..74b6266 100644
      async fn transactional_read_uses_snapshot_retry_variables_for_txn_lock_fast() {
          let lock_version = Timestamp {
              physical: 10,
-@@ -18834,7 +19277,7 @@ mod tests {
+@@ -18834,7 +19262,7 @@ mod tests {
          );
      }
  
@@ -19832,7 +20321,7 @@ index 31fe043..74b6266 100644
      async fn transactional_reads_share_the_client_lock_resolver_status_cache() {
          let get_attempts = Arc::new(Mutex::new(HashMap::<Vec<u8>, usize>::new()));
          let get_attempts_by_hook = Arc::clone(&get_attempts);
-@@ -18895,7 +19338,7 @@ mod tests {
+@@ -18895,7 +19323,7 @@ mod tests {
          assert_eq!(status_checks.load(Ordering::SeqCst), 1);
      }
  
@@ -19841,7 +20330,7 @@ index 31fe043..74b6266 100644
      async fn source_transaction_heartbeat_key_errors_do_not_resolve_locks() {
          let heartbeat_attempts = Arc::new(AtomicUsize::new(0));
          let heartbeat_attempts_by_hook = Arc::clone(&heartbeat_attempts);
-@@ -18964,7 +19407,7 @@ mod tests {
+@@ -18964,7 +19392,7 @@ mod tests {
          assert_eq!(status_checks.load(Ordering::SeqCst), 0);
      }
  
@@ -19850,7 +20339,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_interceptor_test_TestInterceptor() {
          let manager = crate::MockInterceptorManager::new();
-@@ -19020,7 +19463,7 @@ mod tests {
+@@ -19020,7 +19448,7 @@ mod tests {
      /// client-go's `ctx` carries the caller's interceptor into every read,
      /// whether or not the statement charges `ExecDetails`; one already in the
      /// active ctx is not linked twice.
@@ -19859,7 +20348,7 @@ index 31fe043..74b6266 100644
      async fn a_caller_context_interceptor_wraps_reads_without_exec_details() {
          let manager = crate::MockInterceptorManager::new();
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -19062,7 +19505,7 @@ mod tests {
+@@ -19062,7 +19490,7 @@ mod tests {
          assert_eq!(manager.exec_log(), ["CALLER"]);
      }
  
@@ -19868,7 +20357,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_resource_group_test_TestResourceGroupName() {
          let observed = Arc::new(Mutex::new(Vec::new()));
-@@ -19178,7 +19621,7 @@ mod tests {
+@@ -19178,7 +19606,7 @@ mod tests {
          );
      }
  
@@ -19877,7 +20366,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_resource_tag_test_TestResourceGroupTag() {
          let observed = Arc::new(Mutex::new(Vec::new()));
-@@ -19276,7 +19719,7 @@ mod tests {
+@@ -19276,7 +19704,7 @@ mod tests {
          );
      }
  
@@ -19886,7 +20375,7 @@ index 31fe043..74b6266 100644
      async fn source_test_send_request_settles_on_success() {
          let events = Arc::new(Mutex::new(Vec::new()));
          let controller = Arc::new(RecordingResourceController {
-@@ -19324,7 +19767,7 @@ mod tests {
+@@ -19324,7 +19752,7 @@ mod tests {
          assert_eq!(ru_details.ru_wait_duration(), Duration::from_millis(10));
      }
  
@@ -19895,7 +20384,7 @@ index 31fe043..74b6266 100644
      async fn source_test_send_request_does_not_settle_and_keeps_ru_details_on_transport_failure() {
          let events = Arc::new(Mutex::new(Vec::new()));
          let controller = Arc::new(RecordingResourceController {
-@@ -19347,7 +19790,7 @@ mod tests {
+@@ -19347,7 +19775,7 @@ mod tests {
          txn.set_status(TransactionStatus::Rolledback);
      }
  
@@ -19904,7 +20393,7 @@ index 31fe043..74b6266 100644
      async fn source_test_send_request_async_does_not_settle_and_keeps_ru_details_on_transport_failure(
      ) {
          let events = Arc::new(Mutex::new(Vec::new()));
-@@ -19371,7 +19814,47 @@ mod tests {
+@@ -19371,7 +19799,47 @@ mod tests {
          txn.set_status(TransactionStatus::Rolledback);
      }
  
@@ -19953,7 +20442,7 @@ index 31fe043..74b6266 100644
      async fn global_resource_control_requires_enable_and_uses_source_group_name() {
          let _global_test_guard = GLOBAL_RESOURCE_CONTROL_TEST_LOCK.lock().unwrap();
          disable_resource_control();
-@@ -19422,7 +19905,7 @@ mod tests {
+@@ -19422,7 +19890,7 @@ mod tests {
          assert_eq!(*events.lock().unwrap(), ["request", "response"]);
      }
  
@@ -19962,7 +20451,7 @@ index 31fe043..74b6266 100644
      async fn transaction_keyspace_name_reaches_read_and_two_pc_request_contexts() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let observed_by_hook = Arc::clone(&observed);
-@@ -19470,7 +19953,7 @@ mod tests {
+@@ -19470,7 +19938,7 @@ mod tests {
          assert_eq!(*observed.lock().unwrap(), vec!["get", "prewrite", "commit"]);
      }
  
@@ -19971,7 +20460,7 @@ index 31fe043..74b6266 100644
      async fn api_v2_batch_get_and_scan_reencode_only_at_the_physical_buffer_boundary() {
          let calls = Arc::new(Mutex::new(Vec::new()));
          let captured_calls = Arc::clone(&calls);
-@@ -19522,7 +20005,7 @@ mod tests {
+@@ -19522,7 +19990,7 @@ mod tests {
          txn.rollback().await.unwrap();
      }
  
@@ -19980,7 +20469,7 @@ index 31fe043..74b6266 100644
      async fn source_api_v2_direct_memdb_commit_filters_logical_and_dispatches_physical_keys() {
          struct LogicalKeyFilter(Arc<Mutex<Vec<Vec<u8>>>>);
          impl super::KvFilter for LogicalKeyFilter {
-@@ -19581,7 +20064,7 @@ mod tests {
+@@ -19581,7 +20049,7 @@ mod tests {
          assert_eq!(*dispatched.lock().unwrap(), vec!["prewrite", "commit"]);
      }
  
@@ -19989,7 +20478,7 @@ index 31fe043..74b6266 100644
      async fn optimistic_commit_rejects_a_stale_local_latch_before_rpc() {
          let scheduler = crate::transaction::latch::LatchesScheduler::new(8);
          let committed = scheduler.lock(1, vec![b"key".to_vec()]).await;
-@@ -19617,7 +20100,7 @@ mod tests {
+@@ -19617,7 +20085,7 @@ mod tests {
      #[rstest::rstest]
      #[case(Keyspace::Disable)]
      #[case(Keyspace::Enable { keyspace_id: 0 })]
@@ -19998,7 +20487,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      async fn source_small_optimistic_transaction_does_not_start_ttl_manager(
          #[case] keyspace: Keyspace,
-@@ -19657,7 +20140,7 @@ mod tests {
+@@ -19657,7 +20125,7 @@ mod tests {
          Ok(())
      }
  
@@ -20007,7 +20496,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      async fn source_large_primary_prewrite_success_starts_ttl_manager() {
          let restore = crate::config::update_global(|config| {
-@@ -19699,7 +20182,7 @@ mod tests {
+@@ -19699,7 +20167,7 @@ mod tests {
          restore();
      }
  
@@ -20016,7 +20505,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      async fn source_filtered_entries_do_not_inflate_ttl_manager_txn_size() {
          struct SkipFiltered;
-@@ -19755,7 +20238,7 @@ mod tests {
+@@ -19755,7 +20223,7 @@ mod tests {
          restore();
      }
  
@@ -20025,7 +20514,7 @@ index 31fe043..74b6266 100644
      async fn source_filtered_pessimistic_write_retains_value_on_lock_mutation() {
          struct FilterLockedWrite;
          impl super::KvFilter for FilterLockedWrite {
-@@ -19815,7 +20298,7 @@ mod tests {
+@@ -19815,7 +20283,7 @@ mod tests {
      #[rstest::rstest]
      #[case(Keyspace::Disable)]
      #[case(Keyspace::Enable { keyspace_id: 0 })]
@@ -20034,7 +20523,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      async fn source_pessimistic_primary_lock_starts_ttl_manager(
          #[case] keyspace: Keyspace,
-@@ -19864,7 +20347,7 @@ mod tests {
+@@ -19864,7 +20332,7 @@ mod tests {
          Ok(())
      }
  
@@ -20043,7 +20532,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_ttl_manager_stops_after_first_key_error() {
          let heartbeat_attempts = Arc::new(AtomicUsize::new(0));
          let captured_attempts = Arc::clone(&heartbeat_attempts);
-@@ -20079,7 +20562,7 @@ mod tests {
+@@ -20079,7 +20547,7 @@ mod tests {
  
      /// client-go's `broadcastToAllStores` logs each TiKV store's failure on
      /// its own line, with the store's id and address.
@@ -20052,7 +20541,7 @@ index 31fe043..74b6266 100644
      async fn pipelined_broadcast_logs_each_failed_store() {
          crate::logutil::test_capture::install();
          let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -20129,7 +20612,7 @@ mod tests {
+@@ -20129,7 +20597,7 @@ mod tests {
  
      /// client-go logs a failed commit's cleanup as "2PC prewrite lock cleanup
      /// finished" with zap fields `txnStartTS` and `isPessimistic`.
@@ -20061,7 +20550,7 @@ index 31fe043..74b6266 100644
      async fn commit_cleanup_logs_client_go_line_with_fields() {
          crate::logutil::test_capture::install();
  
-@@ -20175,7 +20658,7 @@ mod tests {
+@@ -20175,7 +20643,7 @@ mod tests {
          );
      }
  
@@ -20070,7 +20559,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_transaction_TestLockKeys() {
          let mut optimistic = Transaction::new(
-@@ -20383,7 +20866,7 @@ mod tests {
+@@ -20383,7 +20851,7 @@ mod tests {
          );
      }
  
@@ -20079,7 +20568,7 @@ index 31fe043..74b6266 100644
      async fn shared_lock_upgrade_locks_regular_keys_first_and_counts_each_key_once() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&observed);
-@@ -20470,7 +20953,7 @@ mod tests {
+@@ -20470,7 +20938,7 @@ mod tests {
          assert_eq!(transaction.pessimistic_lock_count, 4);
      }
  
@@ -20088,7 +20577,7 @@ index 31fe043..74b6266 100644
      async fn shared_lock_upgrade_requires_opt_in_pessimistic_mode_and_timestamp() {
          let lock_requests = Arc::new(AtomicUsize::new(0));
          let captured = Arc::clone(&lock_requests);
-@@ -20553,7 +21036,7 @@ mod tests {
+@@ -20553,7 +21021,7 @@ mod tests {
          );
      }
  
@@ -20097,7 +20586,7 @@ index 31fe043..74b6266 100644
      async fn shared_lock_upgrade_errors_abort_later_lock_and_commit_but_allow_rollback() {
          for (upgrade_error, expect_lost) in [
              (
-@@ -20664,7 +21147,7 @@ mod tests {
+@@ -20664,7 +21132,7 @@ mod tests {
          }
      }
  
@@ -20106,7 +20595,7 @@ index 31fe043..74b6266 100644
      async fn source_uncovered_lock_keys_callback_starts_after_aggressive_preflight() {
          let mut transaction = Transaction::new(
              Timestamp::from_version(1),
-@@ -20714,7 +21197,7 @@ mod tests {
+@@ -20714,7 +21182,7 @@ mod tests {
          assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
      }
  
@@ -20115,7 +20604,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_selects_and_dispatches_primary_first_with_elapsed_ttl() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = observed.clone();
-@@ -20761,7 +21244,7 @@ mod tests {
+@@ -20761,7 +21229,7 @@ mod tests {
          assert!(observed.iter().all(|(_, _, ttl)| *ttl >= MAX_TTL + 100));
      }
  
@@ -20124,7 +20613,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_primary_and_secondary_share_one_retry_owner() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&observed);
-@@ -20821,8 +21304,7 @@ mod tests {
+@@ -20821,8 +21289,7 @@ mod tests {
              keys.first().cloned().unwrap_or_default()
          }));
  
@@ -20134,7 +20623,7 @@ index 31fe043..74b6266 100644
                  vec![
                      (Key::from(vec![1]), kvrpcpb::Assertion::None),
                      (Key::from(vec![20]), kvrpcpb::Assertion::None),
-@@ -20834,8 +21316,7 @@ mod tests {
+@@ -20834,8 +21301,7 @@ mod tests {
                  false,
                  Some(&mut context),
                  Some(Arc::clone(&owner)),
@@ -20144,7 +20633,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
  
          assert_eq!(
-@@ -20853,7 +21334,7 @@ mod tests {
+@@ -20853,7 +21319,7 @@ mod tests {
          assert!(owner.lock().await.total_sleep_ms() > 0);
      }
  
@@ -20153,7 +20642,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_tagger_runs_for_each_physical_region_batch() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = observed.clone();
-@@ -20917,7 +21398,7 @@ mod tests {
+@@ -20917,7 +21383,7 @@ mod tests {
  
      /// client-go `actionPessimisticLock` charges `lockCtx.Stats`: the region
      /// groups of the call, every lock RPC and the slowest successful one.
@@ -20162,7 +20651,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_fills_the_lock_keys_details() {
          let rpc = Arc::new(MockPdClient::with_client_and_regions(
              MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
-@@ -20957,7 +21438,7 @@ mod tests {
+@@ -20957,7 +21423,7 @@ mod tests {
      /// client-go's committer charges `CommitDetails` per batch: the prewrite
      /// grouping's regions and requests, every successful prewrite and the
      /// primary commit (slowest request), and the longest prewrite Backoffer.
@@ -20171,7 +20660,7 @@ index 31fe043..74b6266 100644
      async fn source_commit_fills_the_commit_details_per_batch() {
          let busy = Arc::new(AtomicBool::new(false));
          let rpc = Arc::new(MockPdClient::with_client_and_regions(
-@@ -21026,7 +21507,7 @@ mod tests {
+@@ -21026,7 +21492,7 @@ mod tests {
      /// client-go `execute`: the linearizability timestamp of an async-commit
      /// prewrite is fetched with the prewrite Backoffer itself, so a TSO
      /// retry there is the prewrite's backoff (`pdRPC` in its details).
@@ -20180,7 +20669,16 @@ index 31fe043..74b6266 100644
      async fn async_commit_latest_ts_retries_on_the_prewrite_backoffer() {
          let rpc = Arc::new(MockPdClient::with_client_and_regions(
              MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
-@@ -21078,7 +21559,7 @@ mod tests {
+@@ -21052,7 +21518,7 @@ mod tests {
+         );
+         let oracle = Arc::new(crate::oracle::oracles::MockOracle::new());
+         oracle.disable();
+-        transaction.lock_resolver_context.store_oracle().set(oracle.clone());
++        transaction.lock_resolver_context().store_oracle().set(oracle.clone());
+         let recovered = Arc::clone(&oracle);
+         tokio::spawn(async move {
+             tokio::time::sleep(Duration::from_millis(200)).await;
+@@ -21078,7 +21544,7 @@ mod tests {
      /// locked again through `doActionOnMutations`, which resets
      /// `Stats.RegionNum` to the batch's new region groups; a batch whose
      /// region is unchanged retries in place and keeps the count.
@@ -20189,7 +20687,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_region_num_follows_a_relocated_batch() {
          for (split, expected_region_num) in [(true, 2), (false, 3)] {
              let mut split_low = MockPdClient::region2();
-@@ -21176,7 +21657,7 @@ mod tests {
+@@ -21176,7 +21642,7 @@ mod tests {
  
      /// client-go `lockKeys` adds the lock Backoffer's sleep and classes to
      /// `lockCtx.Stats`.
@@ -20198,7 +20696,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_charges_its_backoff() {
          let busy = Arc::new(AtomicBool::new(false));
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
-@@ -21221,7 +21702,7 @@ mod tests {
+@@ -21221,7 +21687,7 @@ mod tests {
      /// client-go's 2PC batch executor gives each concurrent batch a forked
      /// Backoffer it never merges back: a secondary batch's sleep does not
      /// reach the `LockKeys` Backoffer, so `Stats.BackoffTime` stays zero.
@@ -20207,7 +20705,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_fanout_batch_backoff_stays_in_its_fork() {
          let busy = Arc::new(AtomicBool::new(false));
          let rpc = Arc::new(MockPdClient::with_client_and_regions(
-@@ -21271,7 +21752,7 @@ mod tests {
+@@ -21271,7 +21737,7 @@ mod tests {
  
      /// client-go `actionPessimisticLock` resolves a met lock into
      /// `Stats.ResolveLock`, and both lock RPCs charge the stats.
@@ -20216,7 +20714,7 @@ index 31fe043..74b6266 100644
      async fn source_pessimistic_lock_charges_resolve_lock_time() {
          let lock_requests = Arc::new(AtomicUsize::new(0));
          let captured_lock_requests = Arc::clone(&lock_requests);
-@@ -21366,7 +21847,7 @@ mod tests {
+@@ -21366,7 +21832,7 @@ mod tests {
          assert!(!secondary_started_early.load(Ordering::SeqCst));
      }
  
@@ -20225,7 +20723,7 @@ index 31fe043..74b6266 100644
      async fn source_lock_context_fields_results_callbacks_and_preflight_errors() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let captured = observed.clone();
-@@ -21462,7 +21943,7 @@ mod tests {
+@@ -21462,7 +21928,7 @@ mod tests {
          assert_eq!(dispatches.load(Ordering::SeqCst), 1);
      }
  
@@ -20234,7 +20732,7 @@ index 31fe043..74b6266 100644
      async fn source_lock_context_lock_only_if_exists_and_deadlock_callback() {
          let missing_rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request: &dyn Any| {
-@@ -21546,7 +22027,7 @@ mod tests {
+@@ -21546,7 +22012,7 @@ mod tests {
          assert!(callback.lock().unwrap().as_ref().unwrap().is_retryable);
      }
  
@@ -20243,7 +20741,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_transaction_TestSharedLockCommitterIncompatibilities() {
          let options = TransactionOptions::new_optimistic()
-@@ -21613,7 +22094,7 @@ mod tests {
+@@ -21613,7 +22079,7 @@ mod tests {
              .contains("shared lock is not supported in pipelined transaction"));
      }
  
@@ -20252,7 +20750,7 @@ index 31fe043..74b6266 100644
      async fn source_pipelined_multi_generation_flushes_only_changed_delta() {
          let flushed = Arc::new(Mutex::new(Vec::new()));
          let captured = flushed.clone();
-@@ -21763,7 +22244,7 @@ mod tests {
+@@ -21763,7 +22229,7 @@ mod tests {
          assert!(owner.lock().await.total_sleep_ms() >= 1);
      }
  
@@ -20261,7 +20759,7 @@ index 31fe043..74b6266 100644
      async fn source_pipelined_resolve_retries_transport_with_its_action_context() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured_requests = Arc::clone(&requests);
-@@ -21845,7 +22326,7 @@ mod tests {
+@@ -21845,7 +22311,7 @@ mod tests {
          b"x\0\0\x07a".to_vec(),
          b"x\0\0\x07b".to_vec()
      )]
@@ -20270,7 +20768,7 @@ index 31fe043..74b6266 100644
      async fn source_direct_mem_buffer_flush_rotates_the_authoritative_generation(
          #[case] keyspace: Keyspace,
          #[case] physical_a: Vec<u8>,
-@@ -22157,7 +22638,7 @@ mod tests {
+@@ -22157,7 +22623,7 @@ mod tests {
          }
      }
  
@@ -20279,7 +20777,7 @@ index 31fe043..74b6266 100644
      async fn source_empty_pipelined_commit_is_a_read_only_noop() {
          let observed = Arc::new(Mutex::new(Vec::new()));
          let observed_by_hook = observed.clone();
-@@ -22193,7 +22674,7 @@ mod tests {
+@@ -22193,7 +22659,7 @@ mod tests {
          assert_eq!(transaction.get_status(), TransactionStatus::Committed);
      }
  
@@ -20288,7 +20786,7 @@ index 31fe043..74b6266 100644
      async fn source_empty_pipelined_rollback_broadcasts_completed_status_without_flushing() {
          let statuses = Arc::new(Mutex::new(Vec::new()));
          let statuses_by_hook = statuses.clone();
-@@ -22244,7 +22725,7 @@ mod tests {
+@@ -22244,7 +22710,7 @@ mod tests {
      /// `CommitDetails`: its flushes resolve locks into it and its commit
      /// publishes it, without `initKeysAndMutations`' write keys.
      #[cfg(not(feature = "nextgen"))]
@@ -20297,7 +20795,7 @@ index 31fe043..74b6266 100644
      async fn source_pipelined_flush_resolves_into_the_published_commit_detail() {
          let first_flush = Arc::new(std::sync::atomic::AtomicBool::new(true));
          let first_flush_by_hook = first_flush.clone();
-@@ -22320,7 +22801,7 @@ mod tests {
+@@ -22320,7 +22786,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -20306,7 +20804,16 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestResolveLockRace() {
          let status_sent = Arc::new(tokio::sync::Notify::new());
-@@ -22402,7 +22883,7 @@ mod tests {
+@@ -22380,7 +22846,7 @@ mod tests {
+             .put("a".to_owned(), b"value".to_vec())
+             .await
+             .unwrap();
+-        let context = transaction.lock_resolver_context.clone();
++        let context = transaction.lock_resolver_context().clone();
+         assert!(transaction.maybe_flush_pipelined(true).await.unwrap());
+ 
+         tokio::time::timeout(Duration::from_secs(1), status_sent.notified())
+@@ -22402,7 +22868,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -20315,7 +20822,16 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedRollback() {
          let status_sent = Arc::new(tokio::sync::Notify::new());
-@@ -22480,7 +22961,7 @@ mod tests {
+@@ -22466,7 +22932,7 @@ mod tests {
+             .put("key".to_owned(), "value".to_owned())
+             .await
+             .unwrap();
+-        let context = transaction.lock_resolver_context.clone();
++        let context = transaction.lock_resolver_context().clone();
+         assert!(transaction.maybe_flush_pipelined(true).await.unwrap());
+         tokio::time::timeout(Duration::from_secs(1), status_sent.notified())
+             .await
+@@ -22480,7 +22946,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -20324,7 +20840,7 @@ index 31fe043..74b6266 100644
      // The heartbeat's TTL reads `MANAGED_LOCK_TTL`, which serial tests lower.
      #[serial_test::serial]
      #[allow(non_snake_case)]
-@@ -22582,7 +23063,7 @@ mod tests {
+@@ -22582,7 +23048,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -20333,7 +20849,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedDMLFailedByPKRollback() {
          let flushes = Arc::new(AtomicUsize::new(0));
-@@ -22648,7 +23129,7 @@ mod tests {
+@@ -22648,7 +23114,7 @@ mod tests {
      }
  
      #[cfg(not(feature = "nextgen"))]
@@ -20342,7 +20858,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedDMLFailedByPKMaxTTLExceeded(
      ) {
-@@ -22713,7 +23194,7 @@ mod tests {
+@@ -22713,7 +23179,7 @@ mod tests {
          if let Some(cancellation) = &transaction.pipelined_cancellation { cancellation.cancel(); }
      }
  
@@ -20351,7 +20867,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      async fn source_pipelined_heartbeat_honors_larger_configured_maximum_lifetime() {
          let restore = crate::config::update_global(|config| {
-@@ -23596,7 +24077,7 @@ mod tests {
+@@ -23596,7 +24062,7 @@ mod tests {
      /// client-go `prewrite1BatchReqHandler.handleRegionErr`: a standard-2PC
      /// prewrite batch that meets `UndeterminedResult` backs off and is
      /// resent alone; the other batch is not sent again.
@@ -20360,7 +20876,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_prewrite_retries_an_undetermined_batch_in_place() {
          let sent = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&sent);
-@@ -23642,7 +24123,7 @@ mod tests {
+@@ -23642,7 +24108,7 @@ mod tests {
          assert!(!committer.undetermined);
      }
  
@@ -20369,7 +20885,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_commit_primary_region_undetermined_is_ambiguous() {
          let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
              |request| {
-@@ -23673,7 +24154,7 @@ mod tests {
+@@ -23673,7 +24139,7 @@ mod tests {
          assert!(committer.undetermined);
      }
  
@@ -20378,7 +20894,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_commit_request_marks_primary_role_and_key() {
          let requests = Arc::new(Mutex::new(Vec::new()));
          let captured = Arc::clone(&requests);
-@@ -23711,7 +24192,7 @@ mod tests {
+@@ -23711,7 +24177,7 @@ mod tests {
          );
      }
  
@@ -20387,7 +20903,7 @@ index 31fe043..74b6266 100644
      async fn source_prewrite_and_primary_commit_use_cumulative_retry_owners() {
          fn retry_owner(max_sleep_ms: u64) -> Arc<tokio::sync::Mutex<super::RetryBackoffer>> {
              Arc::new(tokio::sync::Mutex::new(super::RetryBackoffer::new(
-@@ -23746,9 +24227,7 @@ mod tests {
+@@ -23746,9 +24212,7 @@ mod tests {
              CommitSettings::default(),
          );
          let prewrite_owner = retry_owner(1);
@@ -20398,7 +20914,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
          assert_eq!(prewrite_calls.load(Ordering::SeqCst), 2);
          assert!(prewrite_owner.lock().await.total_sleep_ms() >= 1);
-@@ -23781,14 +24260,12 @@ mod tests {
+@@ -23781,14 +24245,12 @@ mod tests {
          let commit_owner = retry_owner(1);
          let mut discard_values: Option<fn()> = None;
          let mut retained_request = None;
@@ -20415,7 +20931,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
          assert_eq!(commit_calls.load(Ordering::SeqCst), 2);
          assert!(commit_owner.lock().await.total_sleep_ms() >= 1);
-@@ -23823,7 +24300,7 @@ mod tests {
+@@ -23823,7 +24285,7 @@ mod tests {
          assert!(super::commit_ts_expired_gap_is_too_large(&expired(1, 2)));
      }
  
@@ -20424,7 +20940,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_commit_ts_expired_reallocates_without_revalidating() {
          struct Version;
          impl super::SchemaVersion for Version {
-@@ -23935,7 +24412,7 @@ mod tests {
+@@ -23935,7 +24397,7 @@ mod tests {
          assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 1);
      }
  
@@ -20433,7 +20949,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_commit_timestamp_checks_schema_before_lifetime_and_upper_bound() {
          struct Version;
          impl super::SchemaVersion for Version {
-@@ -23989,9 +24466,7 @@ mod tests {
+@@ -23989,9 +24451,7 @@ mod tests {
          };
  
          let events = Arc::new(Mutex::new(Vec::new()));
@@ -20444,7 +20960,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
          assert!(schema_error.to_string().contains("schema changed"));
          assert_eq!(*events.lock().unwrap(), vec!["schema"]);
-@@ -23999,9 +24474,7 @@ mod tests {
+@@ -23999,9 +24459,7 @@ mod tests {
          let events = Arc::new(Mutex::new(Vec::new()));
          let mut expired = committer(Arc::clone(&events), false);
          expired.start_instant = Instant::now() - Duration::from_millis(super::MAX_TXN_TIME_USE + 1);
@@ -20455,7 +20971,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
          assert!(lifetime_error
              .to_string()
-@@ -24009,9 +24482,7 @@ mod tests {
+@@ -24009,9 +24467,7 @@ mod tests {
          assert_eq!(*events.lock().unwrap(), vec!["schema"]);
  
          let events = Arc::new(Mutex::new(Vec::new()));
@@ -20466,7 +20982,7 @@ index 31fe043..74b6266 100644
              .unwrap_err();
          assert!(upper_bound_error
              .to_string()
-@@ -24019,7 +24490,7 @@ mod tests {
+@@ -24019,7 +24475,7 @@ mod tests {
          assert_eq!(*events.lock().unwrap(), vec!["schema", "upper-bound"]);
      }
  
@@ -20475,7 +20991,7 @@ index 31fe043..74b6266 100644
      async fn source_standard_commit_retains_transport_ambiguity_until_a_definitive_response() {
          let calls = Arc::new(AtomicUsize::new(0));
          let captured_calls = Arc::clone(&calls);
-@@ -24244,7 +24715,7 @@ mod tests {
+@@ -24244,7 +24700,7 @@ mod tests {
          assert_eq!(request_count.load(Ordering::SeqCst), 1);
      }
  
@@ -20484,7 +21000,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_transaction_TestTxnFileCommitTSExpiredRetryUsesPreparedTimestamp() {
          let batch = source_test_chunk_batch(true);
-@@ -24402,7 +24873,7 @@ mod tests {
+@@ -24402,7 +24858,7 @@ mod tests {
          }
      }
  
@@ -20493,7 +21009,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      #[allow(non_snake_case)]
      async fn source_go_txnkv_transaction_TestTxnFileCommitPrimaryRPCErrorIsNormalized() {
-@@ -24475,7 +24946,7 @@ mod tests {
+@@ -24475,7 +24931,7 @@ mod tests {
          assert!(!committer.committed);
      }
  
@@ -20502,7 +21018,7 @@ index 31fe043..74b6266 100644
      #[serial_test::serial]
      #[allow(non_snake_case)]
      async fn source_go_txnkv_transaction_TestTxnFileCommitPreservesCommitOnResourceControlResponseError(
-@@ -24568,7 +25039,7 @@ mod tests {
+@@ -24568,7 +25024,7 @@ mod tests {
          });
  
          assert_eq!(
@@ -20511,7 +21027,7 @@ index 31fe043..74b6266 100644
              Some(Timestamp::from_version(2))
          );
          restore();
-@@ -24709,7 +25180,7 @@ mod tests {
+@@ -24709,7 +25165,7 @@ mod tests {
          assert_eq!(ru_details.ru_wait_duration(), Duration::from_millis(7));
      }
  
@@ -20520,7 +21036,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      // It feeds the process-wide commit-ts-lag counters that
      // `TestSetCommitWaitUntilTSO` (serial) measures.
-@@ -24967,7 +25438,7 @@ mod tests {
+@@ -24967,7 +25423,7 @@ mod tests {
          );
      }
  
@@ -20529,7 +21045,7 @@ index 31fe043..74b6266 100644
      async fn source_schema_filter_callback_and_memory_contracts() {
          struct Version(i64);
          impl super::SchemaVersion for Version {
-@@ -25087,7 +25558,7 @@ mod tests {
+@@ -25087,7 +25543,7 @@ mod tests {
          assert!(info.get("error").is_none());
      }
  
@@ -20538,7 +21054,7 @@ index 31fe043..74b6266 100644
      async fn source_async_commit_max_timestamp_and_zero_minimum_fallback() {
          struct Version;
          impl super::SchemaVersion for Version {
-@@ -25171,7 +25642,7 @@ mod tests {
+@@ -25171,7 +25627,7 @@ mod tests {
          assert!(!fallback.options.async_commit);
      }
  
@@ -20547,7 +21063,7 @@ index 31fe043..74b6266 100644
      async fn source_binlog_prewrite_commit_and_skip_lifecycle() {
          struct WriteResult(bool);
          impl super::BinlogWriteResult for WriteResult {
-@@ -25272,7 +25743,7 @@ mod tests {
+@@ -25272,7 +25728,7 @@ mod tests {
          assert!(row_nums.is_empty());
      }
  
@@ -20556,7 +21072,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_txnkv_txnsnapshot_snapshot_test_TestSkipLargeTxnLock() {
          let attempts = Arc::new(AtomicUsize::new(0));
-@@ -25325,7 +25796,7 @@ mod tests {
+@@ -25325,7 +25781,7 @@ mod tests {
      #[allow(non_snake_case)]
      fn source_go_txnkv_txnsnapshot_snapshot_test_TestRCRead() {}
  
@@ -20565,7 +21081,7 @@ index 31fe043..74b6266 100644
      #[cfg_attr(
          feature = "nextgen",
          ignore = "client-go skips commit-TS assertions in NextGen"
-@@ -25341,7 +25812,7 @@ mod tests {
+@@ -25341,7 +25797,7 @@ mod tests {
          }
      }
  
@@ -20574,7 +21090,7 @@ index 31fe043..74b6266 100644
      #[cfg_attr(
          feature = "nextgen",
          ignore = "client-go skips read-through-lock snapshot tests in NextGen"
-@@ -25398,7 +25869,7 @@ mod tests {
+@@ -25398,7 +25854,7 @@ mod tests {
          }
      }
  
@@ -20583,7 +21099,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_prewrite_test_TestSetMinCommitTSInAsyncCommit() {
          let observed = Arc::new(Mutex::new(Vec::new()));
-@@ -25462,7 +25933,7 @@ mod tests {
+@@ -25462,7 +25918,7 @@ mod tests {
          );
      }
  
@@ -20592,7 +21108,7 @@ index 31fe043..74b6266 100644
      #[allow(non_snake_case)]
      async fn source_go_integration_tests_prewrite_test_TestIsRetryRequestFlagWithRegionError() {
          let mut full_region = MockPdClient::region1();
-@@ -25542,9 +26013,7 @@ mod tests {
+@@ -25542,9 +25998,7 @@ mod tests {
              crate::async_util::Cancellation::default(),
              100,
          )));
@@ -20603,7 +21119,7 @@ index 31fe043..74b6266 100644
              .unwrap();
  
          let observed = observed.lock().unwrap();
-@@ -25750,7 +26219,7 @@ mod ownership_regressions {
+@@ -25750,7 +26204,7 @@ mod ownership_regressions {
      use std::any::Any;
      use std::sync::atomic::{AtomicUsize, Ordering};
  
@@ -20612,7 +21128,7 @@ index 31fe043..74b6266 100644
      async fn explicit_no_retry_does_not_reissue_a_pessimistic_lock() {
          let attempts = Arc::new(AtomicUsize::new(0));
          let seen = attempts.clone();
-@@ -25816,7 +26285,7 @@ mod ownership_regressions {
+@@ -25816,7 +26270,7 @@ mod ownership_regressions {
          );
          assert_eq!(attempts.load(Ordering::SeqCst), 1);
      }
@@ -20621,7 +21137,7 @@ index 31fe043..74b6266 100644
      async fn explicit_finite_retries_cover_live_and_recently_updated_locks() {
          for recently_updated in [false, true] {
              for allowed_retries in [0, 2] {
-@@ -25927,7 +26396,7 @@ mod ownership_regressions {
+@@ -25927,7 +26381,7 @@ mod ownership_regressions {
          assert!(may_need_auto_heartbeat(0, &config));
      }
  

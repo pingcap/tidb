@@ -144,8 +144,9 @@ struct PdReadTimestampValidator {
     /// `SetOracle` replaces.
     store_oracle: crate::oracle::StoreOracle,
     /// The owning `KvStore`'s txn safe point, which its transactions check
-    /// after each snapshot read (client-go `KVStore.CheckVisibility`).
-    safe_point: RwLock<Option<Arc<crate::tikv::TxnSafePointCache>>>,
+    /// after each snapshot read (client-go `KVStore.CheckVisibility`), as
+    /// the check its snapshots share.
+    safe_point: RwLock<Option<Arc<dyn crate::SnapshotVisibilityValidator>>>,
 }
 
 /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check.
@@ -827,16 +828,11 @@ impl<PdC: PdClient> Client<PdC> {
             options.with_config_commit_defaults(self.enable_async_commit, self.enable_one_pc);
         Transaction::new_with_store_state(
             timestamp,
-            self.pd.clone(),
+            Arc::clone(&self.snapshot_store),
             options,
-            self.keyspace,
-            self.keyspace_name.clone(),
             self.latches.clone(),
-            self.lock_resolver_context.clone(),
-            Some(self.read_timestamp_validator.clone()),
             self.store_visibility(),
             self.enable_async_batch_get,
-            Some(Arc::clone(&self.snapshot_store)),
         )
     }
 
@@ -858,7 +854,7 @@ impl<PdC: PdClient> Client<PdC> {
             .read()
             .expect("read timestamp validator lock poisoned")
             .clone()?;
-        Some(Arc::new(StoreVisibility(safe_point)))
+        Some(safe_point)
     }
 
     /// Returns the injected or production PD/routing client shared by this
@@ -888,7 +884,7 @@ impl<PdC: PdClient> Client<PdC> {
             .read_timestamp_validator
             .safe_point
             .write()
-            .expect("read timestamp validator lock poisoned") = Some(cache);
+            .expect("read timestamp validator lock poisoned") = Some(Arc::new(StoreVisibility(cache)));
     }
 
     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {

@@ -246,6 +246,7 @@ impl DomainSessions for Domain {
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError> {
+        let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
         // Go's `GetSnapshotWithStmtReadTS` beside the for-update snapshot:

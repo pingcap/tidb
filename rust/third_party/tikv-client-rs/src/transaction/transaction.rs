@@ -2467,14 +2467,14 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// independently as `KVSnapshot.version`, and `SetSnapshotTS` must not
     /// change the transaction start timestamp.
     buffer: Buffer,
-    rpc: Arc<PdC>,
+    /// client-go `KVTxn.store`: the PD/KV client, the keyspace and its
+    /// canonical API V2 name (so direct and retry/shard-cloned requests
+    /// receive the same context), shared with the transaction's snapshot and
+    /// every transaction of its client.
+    store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
     options: TransactionOptions,
     commit_settings: CommitSettings,
     commit_timestamp: Option<Timestamp>,
-    keyspace: Keyspace,
-    /// Canonical API V2 keyspace name retained from the creating client so
-    /// direct and retry/shard-cloned requests receive the same context.
-    keyspace_name: Option<String>,
     rpc_interceptor: Option<RpcInterceptorChain>,
     resource_group_name: Option<String>,
     /// Snapshot-only override; transaction writes retain their own group.
@@ -2516,7 +2516,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     /// they must not leak across transactions with different read timestamps.
     read_lock_context: ReadLockContext,
     /// Shared client-side final-status and resolving-lock observer state.
-    lock_resolver_context: ResolveLocksContext,
+    /// A lock resolver context set on this transaction over its store's.
+    lock_resolver_context: Option<ResolveLocksContext>,
     is_heartbeat_started: FlagRef,
     heartbeat_control: HeartbeatRef,
     committer_initialized: bool,
@@ -2608,37 +2609,27 @@ impl<PdC: PdClient> Transaction<PdC> {
         keyspace_name: Option<String>,
         latches: Option<Arc<LatchesScheduler>>,
     ) -> Transaction<PdC> {
-        Self::new_with_store_state(
-            timestamp,
+        let store = Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
             rpc,
-            options,
             keyspace,
             keyspace_name,
-            latches,
-            ResolveLocksContext::default(),
-            None,
-            None,
-            false,
-            None,
-        )
+            lock_resolver_context: ResolveLocksContext::default(),
+            read_timestamp_validator: None,
+        });
+        Self::new_with_store_state(timestamp, store, options, latches, None, false)
     }
 
-    /// `snapshot_store` is the creating client's store, which the
-    /// transaction's snapshot shares; `None` builds one from the arguments.
-    #[allow(clippy::too_many_arguments)]
+    /// A transaction over `store`, its creating client's (client-go
+    /// `KVTxn.store`), which its snapshot shares.
     pub(crate) fn new_with_store_state(
         timestamp: Timestamp,
-        rpc: Arc<PdC>,
+        store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
         options: TransactionOptions,
-        keyspace: Keyspace,
-        keyspace_name: Option<String>,
         latches: Option<Arc<LatchesScheduler>>,
-        lock_resolver_context: ResolveLocksContext,
-        read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
         visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
         enable_async_batch_get: bool,
-        snapshot_store: Option<Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>>,
     ) -> Transaction<PdC> {
+        let keyspace = store.keyspace;
         let status = if options.read_only {
             TransactionStatus::ReadOnly
         } else {
@@ -2650,18 +2641,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         let pipelined = options.pipelined.enable;
         let start_version = timestamp.version();
         let read_lock_context = ReadLockContext::default();
-        let snapshot_store = snapshot_store.unwrap_or_else(|| {
-            Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
-                rpc: Arc::clone(&rpc),
-                keyspace,
-                keyspace_name: keyspace_name.clone(),
-                lock_resolver_context: lock_resolver_context.clone(),
-                read_timestamp_validator,
-            })
-        });
         let snapshot = Arc::new(KvSnapshot::new_for_transaction(
             timestamp.clone(),
-            snapshot_store,
+            Arc::clone(&store),
             options.retry_options.lock_backoff.clone(),
             options.retry_options.region_backoff.clone(),
             options.priority,
@@ -2679,12 +2661,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             status: StatusRef(Arc::clone(&flags)),
             timestamp: timestamp.clone(),
             buffer: Buffer::new_with_keyspace(options.is_pessimistic(), keyspace),
-            rpc,
+            store,
             options,
             commit_settings,
             commit_timestamp: None,
-            keyspace,
-            keyspace_name,
             rpc_interceptor: None,
             resource_group_name: None,
             resource_control: None,
@@ -2693,7 +2673,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             caller_context: None,
             snapshot_pipelined: false,
             read_lock_context,
-            lock_resolver_context,
+            lock_resolver_context: None,
             is_heartbeat_started: FlagRef(Arc::clone(&flags), |flags| &flags.heartbeat_started),
             heartbeat_control: HeartbeatRef(Arc::clone(&flags)),
             committer_initialized: pipelined,
@@ -2720,9 +2700,9 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
-        PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
+        PlanBuilder::new(self.store.rpc.clone(), self.store.keyspace, request)
             .request_source(self.commit_settings.request_source.context_value())
-            .keyspace_name_option(self.keyspace_name.as_deref())
+            .keyspace_name_option(self.store.keyspace_name.as_deref())
             .rpc_interceptor_option(self.rpc_interceptor.clone())
             .resource_group_option(self.resource_group_name.as_deref())
             .resource_control_option(self.resource_control.clone())
@@ -2754,8 +2734,13 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// Share the store-owned final-status cache, cleanup pool and resolving-lock
     /// observations, as client-go KVTxn shares its store's LockResolver.
     pub fn set_lock_resolver_context(&mut self, context: ResolveLocksContext) {
-        self.lock_resolver_context = context;
-        self.snapshot.set_lock_resolver_context(self.lock_resolver_context.clone());
+        self.snapshot.set_lock_resolver_context(context.clone());
+        self.lock_resolver_context = Some(context);
+    }
+
+    /// The transaction's lock resolver context: its own, else its store's.
+    fn lock_resolver_context(&self) -> &ResolveLocksContext {
+        self.lock_resolver_context.as_ref().unwrap_or(&self.store.lock_resolver_context)
     }
 
     /// The forUpdateTS client-go `LockKeysWithWaitTime` takes:
@@ -2768,9 +2753,9 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// [`Self::store_timestamp`] on the caller's goroutine.
     pub(crate) fn store_timestamp_blocking(&self) -> Result<Timestamp> {
         let mut bo = RetryBackoffer::new(crate::async_util::Cancellation::background(), TSO_MAX_BACKOFF);
-        crate::go::block_on(self.lock_resolver_context
+        crate::go::block_on(self.lock_resolver_context()
             .store_oracle()
-            .get_timestamp_with_retry(&self.rpc, &mut bo))
+            .get_timestamp_with_retry(&self.store.rpc, &mut bo))
     }
 
     /// Reset the transaction-owned snapshot's read timestamp without changing
@@ -2959,17 +2944,17 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.pipelined_state.init_pipelined();
         let primary_hint = self.buffer.get_primary_key();
         let start_version = self.timestamp.clone();
-        let rpc = self.rpc.clone();
+        let rpc = self.store.rpc.clone();
         let options = self.options.clone();
         let settings = self.commit_settings.clone();
         let write_throttle_ratio = self.commit_settings.pipelined.write_throttle_ratio;
-        let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
+        let keyspace = self.store.keyspace;
+        let keyspace_name = self.store.keyspace_name.clone();
         let rpc_interceptor = self.rpc_interceptor.clone();
         let resource_group_name = self.resource_group_name.clone();
         let resource_control = self.resource_control.clone();
         let ru_details = self.ru_details.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
+        let lock_resolver_context = self.lock_resolver_context().clone();
         let pipelined_state = self.pipelined_state.clone();
         let pipelined_cancellation = self
             .pipelined_cancellation
@@ -3093,11 +3078,11 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
             },
         );
-        let remote_rpc = self.rpc.clone();
+        let remote_rpc = self.store.rpc.clone();
         let remote = self.snapshot.batch_get_request();
         let remote_timestamp = remote.settings.timestamp.clone();
-        let remote_keyspace = self.keyspace;
-        let remote_keyspace_name = self.keyspace_name.clone();
+        let remote_keyspace = self.store.keyspace;
+        let remote_keyspace_name = self.store.keyspace_name.clone();
         let remote_rpc_interceptor = remote.settings.rpc_interceptor.clone();
         let remote_snapshot_runtime_stats = remote.settings.runtime_stats.clone();
         let remote_snapshot_variables = remote.settings.variables.clone();
@@ -3120,7 +3105,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let remote_replica_read_config = remote.settings.replica_read_config.clone();
         let remote_replica_read_adjuster = remote.replica_read_adjuster.clone();
         let remote_read_lock_context = self.read_lock_context.clone();
-        let remote_lock_resolver_context = self.lock_resolver_context.clone();
+        let remote_lock_resolver_context = self.lock_resolver_context().clone();
         let remote_request_source = self.commit_settings.request_source.context_value();
         let remote_internal = self.commit_settings.request_source.is_internal();
         let remote_enable_async_batch_get = remote.enable_async_batch_get;
@@ -3528,7 +3513,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.lock_keys_blocking(iter::once(key.clone()))?;
             self.get_blocking(key)
         } else {
-            let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+            let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
             let mut pairs = self.pessimistic_lock_blocking(iter::once(key), true)?;
             debug_assert!(pairs.len() <= 1);
             match pairs.pop() {
@@ -3636,7 +3621,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let mut pairs = Vec::new();
         let mut undetermined = Vec::new();
         for key in keys {
-            let physical_key = key.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
+            let physical_key = key.clone().encode_keyspace(self.store.keyspace, KeyMode::Txn);
             match self.buffer.local_value(&physical_key) {
                 Some(Some(value)) => pairs.push(KvPair(key, value)),
                 Some(None) => {}
@@ -3769,9 +3754,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         let batch = self.snapshot.batch_get_request();
         let timestamp = batch.settings.timestamp.clone();
         let snapshot_version = timestamp.version();
-        let rpc = self.rpc.clone();
-        let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
+        let rpc = self.store.rpc.clone();
+        let keyspace = self.store.keyspace;
+        let keyspace_name = self.store.keyspace_name.clone();
         let rpc_interceptor = batch.settings.rpc_interceptor.clone();
         let snapshot_runtime_stats = batch.settings.runtime_stats.clone();
         let snapshot_variables = batch.settings.variables.clone();
@@ -3798,7 +3783,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let replica_read_adjuster = batch.replica_read_adjuster.clone();
         let stale_read = replica_read_config.stale_read;
         let read_lock_context = self.read_lock_context.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
+        let lock_resolver_context = self.lock_resolver_context().clone();
         let request_source = self.commit_settings.request_source.context_value();
         let internal = self.commit_settings.request_source.is_internal();
         let enable_async_batch_get = batch.enable_async_batch_get;
@@ -3936,7 +3921,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             crate::go::block_on(self.lock_keys(keys.clone()))?;
             Ok(crate::go::block_on(self.batch_get(keys))?.collect())
         } else {
-            let keyspace = self.keyspace;
+            let keyspace = self.store.keyspace;
             let keys = keys
                 .into_iter()
                 .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
@@ -4179,7 +4164,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         options: Option<MutationOptions>,
     ) -> Result<()> {
         self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
         let value = value.into();
         if value.is_empty() {
             return Err(crate::error::StaticError::CannotSetNilValue.into());
@@ -4234,7 +4219,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         options: Option<MutationOptions>,
     ) -> Result<()> {
         self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
         let value = value.into();
         if value.is_empty() {
             return Err(crate::error::StaticError::CannotSetNilValue.into());
@@ -4294,7 +4279,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         options: Option<MutationOptions>,
     ) -> Result<()> {
         self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
         self.buffer.delete(key.clone())?;
         if let Some(options) = options {
             self.buffer.set_mutation_options(&key, options)?;
@@ -4312,7 +4297,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         options: MutationOptions,
     ) -> Result<()> {
         self.check_allow_operation().await?;
-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
         self.buffer.set_mutation_options(&key, options)
     }
 
@@ -4343,7 +4328,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.check_allow_operation().await?;
         let mutations: Vec<Mutation> = mutations
             .into_iter()
-            .map(|mutation| mutation.encode_keyspace(self.keyspace, KeyMode::Txn))
+            .map(|mutation| mutation.encode_keyspace(self.store.keyspace, KeyMode::Txn))
             .collect();
         if mutations
             .iter()
@@ -4568,7 +4553,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// with the lock chain's own calls synchronous and every other wait
     /// parking the goroutine.
     fn lock_keys_checked_blocking(&mut self, context: &mut LockContext, keys: Vec<Key>) -> Result<()> {
-        let keyspace = self.keyspace;
+        let keyspace = self.store.keyspace;
         let mut keys: Vec<Key> = keys
             .into_iter()
             .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn))
@@ -4585,10 +4570,10 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .and_then(|aggressive| aggressive.current.get(&key))
             {
                 if self.buffer.needs_check_exists(&key) && entry.value.exists {
-                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
+                    return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
                 }
                 if context.return_values {
-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
                     context.insert_returned_value(
                         <&[u8]>::from(&logical_key).to_vec(),
                         ReturnedValue {
@@ -4619,10 +4604,10 @@ impl<PdC: PdClient> Transaction<PdC> {
                     && self.buffer.needs_check_exists(&key)
                     && self.buffer.locked_value_exists(&key)
                 {
-                    return Err(pessimistic_key_exists_error(&key, self.keyspace));
+                    return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
                 }
                 if context.return_values {
-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
                     context.insert_returned_value(
                         <&[u8]>::from(&logical_key).to_vec(),
                         ReturnedValue {
@@ -4792,7 +4777,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         .try_skip_locking_on_retry(context.return_values, context.check_existence)
                 {
                     if context.return_values || context.check_existence {
-                        let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                        let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
                         context.insert_returned_value(
                             <&[u8]>::from(&logical_key).to_vec(),
                             entry.value.clone(),
@@ -4854,7 +4839,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             let skipped_lock_keys = if context.lock_only_if_exists {
                 keys.iter()
                     .filter(|key| {
-                        let logical_key = (*key).clone().truncate_keyspace(self.keyspace);
+                        let logical_key = (*key).clone().truncate_keyspace(self.store.keyspace);
                         context
                             .returned_value(<&[u8]>::from(&logical_key))
                             .is_some_and(|value| !value.exists)
@@ -5088,7 +5073,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     pub fn is_in_aggressive_locking_stage(&self, key: impl Into<Key>) -> bool {
-        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let key = key.into().encode_keyspace(self.store.keyspace, KeyMode::Txn);
         self.aggressive_locking
             .as_ref()
             .is_some_and(|context| context.current.contains_key(&key))
@@ -5296,9 +5281,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
             }
             if mutation.op == kvrpcpb::Op::CheckNotExists as i32 {
-                let logical_key = match self.keyspace {
+                let logical_key = match self.store.keyspace {
                     Keyspace::Enable { .. } => Key::from(mutation.key.clone())
-                        .truncate_keyspace(self.keyspace)
+                        .truncate_keyspace(self.store.keyspace)
                         .into(),
                     _ => mutation.key.clone(),
                 };
@@ -5377,9 +5362,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         // Count logical key bytes because API-V2 request encoding is a Rust
         // transport boundary, not part of client-go's MemDB size.
         let write_size = mutations.iter().fold(0_u64, |total, mutation| {
-            let logical_key_len = match self.keyspace {
+            let logical_key_len = match self.store.keyspace {
                 Keyspace::Enable { .. } => {
-                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.keyspace);
+                    let logical_key = Key::from(mutation.key.clone()).truncate_keyspace(self.store.keyspace);
                     <&[u8]>::from(&logical_key).len()
                 }
                 _ => mutation.key.len(),
@@ -5513,16 +5498,16 @@ impl<PdC: PdClient> Transaction<PdC> {
             primary_key,
             mutations,
             self.timestamp.clone(),
-            self.rpc.clone(),
+            self.store.rpc.clone(),
             self.options.clone(),
             self.commit_settings.clone(),
-            self.keyspace,
-            self.keyspace_name.clone(),
+            self.store.keyspace,
+            self.store.keyspace_name.clone(),
             self.rpc_interceptor.clone(),
             self.resource_group_name.clone(),
             self.resource_control.clone(),
             self.ru_details.clone(),
-            self.lock_resolver_context.clone(),
+            self.lock_resolver_context().clone(),
             self.pipelined_state.clone(),
             write_size,
             buffer_size,
@@ -5555,16 +5540,16 @@ impl<PdC: PdClient> Transaction<PdC> {
             None,
             mutations,
             self.timestamp.clone(),
-            self.rpc.clone(),
+            self.store.rpc.clone(),
             self.options.clone(),
             self.commit_settings.clone(),
-            self.keyspace,
-            self.keyspace_name.clone(),
+            self.store.keyspace,
+            self.store.keyspace_name.clone(),
             self.rpc_interceptor.clone(),
             self.resource_group_name.clone(),
             self.resource_control.clone(),
             self.ru_details.clone(),
-            self.lock_resolver_context.clone(),
+            self.lock_resolver_context().clone(),
             PipelinedTransactionState::default(),
             0,
             0,
@@ -5674,16 +5659,16 @@ impl<PdC: PdClient> Transaction<PdC> {
             primary_key,
             mutations,
             self.timestamp.clone(),
-            self.rpc.clone(),
+            self.store.rpc.clone(),
             self.options.clone(),
             self.commit_settings.clone(),
-            self.keyspace,
-            self.keyspace_name.clone(),
+            self.store.keyspace,
+            self.store.keyspace_name.clone(),
             self.rpc_interceptor.clone(),
             self.resource_group_name.clone(),
             self.resource_control.clone(),
             self.ru_details.clone(),
-            self.lock_resolver_context.clone(),
+            self.lock_resolver_context().clone(),
             self.pipelined_state.clone(),
             self.buffer.get_write_size() as u64,
             self.buffer.get_write_size() as u64,
@@ -5931,7 +5916,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// client-go `KVTxn.GetUnionStore`: the MemDB over the snapshot, which
     /// the transaction's reads go through and readers share.
     pub fn get_union_store(&self) -> UnionStore<PdC> {
-        UnionStore::new(Arc::clone(self.buffer.mem_buffer()), Arc::clone(&self.snapshot), self.keyspace)
+        UnionStore::new(Arc::clone(self.buffer.mem_buffer()), Arc::clone(&self.snapshot), self.store.keyspace)
     }
 
     pub fn get_mem_buffer(&mut self) -> &Arc<MemDb> {
@@ -6009,7 +5994,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     pub async fn cluster_id(&self) -> u64 {
-        self.rpc.cluster_id().await
+        self.store.rpc.cluster_id().await
     }
 
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
@@ -6030,9 +6015,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.commit_settings
             .apply_heartbeat_request(&mut request, MAX_WRITE_EXECUTION_TIME);
         let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
+            self.store.rpc.clone(),
+            self.store.keyspace,
+            self.store.keyspace_name.as_deref(),
             self.rpc_interceptor.clone(),
             None,
             None,
@@ -6060,10 +6045,10 @@ impl<PdC: PdClient> Transaction<PdC> {
         let scan = self.snapshot.scan_request(false, reverse);
         let timestamp = scan.get.timestamp.clone();
         let snapshot_version = timestamp.version();
-        let rpc = self.rpc.clone();
+        let rpc = self.store.rpc.clone();
         let retry_options = self.options.retry_options.clone();
-        let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
+        let keyspace = self.store.keyspace;
+        let keyspace_name = self.store.keyspace_name.clone();
         let scan_rpc_interceptor = scan.scan_rpc_interceptor.clone();
         let get_rpc_interceptor = scan.get.rpc_interceptor.clone();
         let snapshot_runtime_stats = scan.get.runtime_stats.clone();
@@ -6089,7 +6074,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let snapshot_read_timeout = scan.get.read_timeout;
         let read_replica_scope = scan.get.read_replica_scope.clone();
         let read_lock_context = self.read_lock_context.clone();
-        let lock_resolver_context = self.lock_resolver_context.clone();
+        let lock_resolver_context = self.lock_resolver_context().clone();
         let request_source = self.commit_settings.request_source.context_value();
         let max_timestamp_point_get = timestamp.version() == u64::MAX;
         let mut logical_range = range;
@@ -6488,7 +6473,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 &resource_group_tagger,
             );
             let region = located.take().expect("a first pass has its located region");
-            match send_pessimistic_lock_first_blocking(&self.rpc, &mut plan, region) {
+            match send_pessimistic_lock_first_blocking(&self.store.rpc, &mut plan, region) {
                 FirstLock::Clean(response, shard) => {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
                         Err(Error::PessimisticLockRetry) => {
@@ -6617,8 +6602,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                 .resolve_lock_with_context_and_pessimistic_region(
                     self.timestamp.clone(),
                     self.options.retry_options.lock_backoff.clone(),
-                    self.keyspace,
-                    self.lock_resolver_context.clone(),
+                    self.store.keyspace,
+                    self.lock_resolver_context().clone(),
                     source_retry_owner.as_ref().map(|_| {
                         Arc::new(move || timing_for_wait.check_wait())
                             as Arc<dyn Fn() -> Result<()> + Send + Sync>
@@ -6914,7 +6899,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
         {
             crate::go::block_on(Box::pin(pre_split_large_mutation_regions(
-                self.rpc.clone(),
+                self.store.rpc.clone(),
                 &request.mutations,
                 self.timestamp.version(),
             )));
@@ -6931,7 +6916,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let primary_batch = if request.mutations.len() <= 1 {
             if let Some(first) = request.mutations.first() {
                 let key: &Key = (&first.key).into();
-                located = Some(crate::go::block_on(self.rpc.region_for_key(key))?);
+                located = Some(crate::go::block_on(self.store.rpc.region_for_key(key))?);
             }
             let region_num = request.mutations.len() as i32;
             crate::trace::with_active_trace_context(|context| {
@@ -6944,7 +6929,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             // Locate first so the batch containing the primary can complete before
             // any secondary batch starts. This is the ordering contract enforced by
             // client-go's `doActionOnGroupMutations` for pessimistic locks.
-            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.rpc).collect::<Vec<_>>()))
+            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.store.rpc).collect::<Vec<_>>()))
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             // client-go `doActionOnGroupMutations`: a pessimistic lock sets
@@ -7169,7 +7154,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     if !expose {
                         continue;
                     }
-                    let logical_key = key.clone().truncate_keyspace(self.keyspace);
+                    let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
                     let mut value = value.clone();
                     // In ForceLock normal results, CheckExistence populates
                     // only Exists. A conflict result always carries its value
@@ -7351,9 +7336,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             )
         });
         let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
+            self.store.rpc.clone(),
+            self.store.keyspace,
+            self.store.keyspace_name.as_deref(),
             self.rpc_interceptor.clone(),
             None,
             None,
@@ -7364,8 +7349,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         .resolve_lock_with_context(
             start_version,
             self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-            self.lock_resolver_context.clone(),
+            self.store.keyspace,
+            self.lock_resolver_context().clone(),
         );
         if let Some(owner) = source_retry_owner {
             crate::go::block_on(plan.source_retry_owner(Arc::clone(&owner))
@@ -7635,15 +7620,15 @@ impl<PdC: PdClient> Transaction<PdC> {
         let status = self.status.clone();
         let start_ts = self.timestamp.clone();
         let region_backoff = self.options.retry_options.region_backoff.clone();
-        let rpc = self.rpc.clone();
-        let store_oracle = self.lock_resolver_context.store_oracle().clone();
+        let rpc = self.store.rpc.clone();
+        let store_oracle = self.lock_resolver_context().store_oracle().clone();
         let heartbeat_interval = match self.options.heartbeat_option {
             HeartbeatOption::NoHeartbeat => DEFAULT_HEARTBEAT_INTERVAL,
             HeartbeatOption::Managed => Duration::from_millis(managed_lock_ttl() / 2),
             HeartbeatOption::FixedTime(heartbeat_interval) => heartbeat_interval,
         };
-        let keyspace = self.keyspace;
-        let keyspace_name = self.keyspace_name.clone();
+        let keyspace = self.store.keyspace;
+        let keyspace_name = self.store.keyspace_name.clone();
         // client-go's keep-alive runs on `context.Background()`, without the
         // caller's RPC interceptor.
         let rpc_interceptor: Option<RpcInterceptorChain> = None;
@@ -13567,7 +13552,7 @@ mod tests {
                             .drop_check(CheckLevel::None),
                         Keyspace::Disable,
                     );
-                    txn.lock_resolver_context = committer.lock_resolver_context;
+                    txn.lock_resolver_context = Some(committer.lock_resolver_context);
                     txn.rollback().await.unwrap();
                 }
                 Completion::TxnFileCleanup => {
@@ -21533,7 +21518,7 @@ mod tests {
         );
         let oracle = Arc::new(crate::oracle::oracles::MockOracle::new());
         oracle.disable();
-        transaction.lock_resolver_context.store_oracle().set(oracle.clone());
+        transaction.lock_resolver_context().store_oracle().set(oracle.clone());
         let recovered = Arc::clone(&oracle);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -22861,7 +22846,7 @@ mod tests {
             .put("a".to_owned(), b"value".to_vec())
             .await
             .unwrap();
-        let context = transaction.lock_resolver_context.clone();
+        let context = transaction.lock_resolver_context().clone();
         assert!(transaction.maybe_flush_pipelined(true).await.unwrap());
 
         tokio::time::timeout(Duration::from_secs(1), status_sent.notified())
@@ -22947,7 +22932,7 @@ mod tests {
             .put("key".to_owned(), "value".to_owned())
             .await
             .unwrap();
-        let context = transaction.lock_resolver_context.clone();
+        let context = transaction.lock_resolver_context().clone();
         assert!(transaction.maybe_flush_pipelined(true).await.unwrap());
         tokio::time::timeout(Duration::from_secs(1), status_sent.notified())
             .await

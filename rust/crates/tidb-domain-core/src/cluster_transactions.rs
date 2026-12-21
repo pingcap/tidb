@@ -155,6 +155,15 @@ fn add_table_name_in_table_id_field(
 /// implementation is [`RealClusterTransactions`]; the tests drive the same
 /// lifecycle against an in-memory committed store.
 pub trait ClusterTransactions: Send + Sync {
+    /// This store's handle for one session, which its statements open their
+    /// snapshots and transactions through: Go's session holds the store
+    /// pointer, so taking it costs nothing; a session-owned handle keeps each
+    /// statement's count off the node-wide one every core shares. `None`
+    /// shares this one.
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        None
+    }
+
     /// Go `IngestConcurrencyHandler`'s metadata transaction. `None` reads;
     /// `Some` persists a value, with retry on the write transaction.
     fn ingest_parameter(&self, _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, _value: Option<f64>) -> Result<Option<f64>, String> {
@@ -971,6 +980,14 @@ impl<S> ClusterTransactions for RealClusterTransactions<S>
 where
     S: StoreClient,
 {
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        Some(Arc::new(Self {
+            opener: Arc::new(TikvStorage::clone(&self.opener)),
+            timeout: self.timeout,
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        }))
+    }
+
     /// Go `kv.Storage.GetCodec().GetKeyspaceID` from the opened store.
     fn keyspace_id(&self) -> u32 {
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
