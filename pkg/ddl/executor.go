@@ -3645,6 +3645,11 @@ func checkColumnOriginDefaultCompatible(sourceCol, targetCol *model.ColumnInfo) 
 	if err != nil {
 		return false
 	}
+	if sourceDatum.Kind() == types.KindMysqlDecimal && targetDatum.Kind() == types.KindMysqlDecimal {
+		// checkFieldTypeCompatible already requires equal DECIMAL scale. Compare values,
+		// because the encoded precision depends on the column flen.
+		return sourceDatum.GetMysqlDecimal().Compare(targetDatum.GetMysqlDecimal()) == 0
+	}
 	sourceBytes, err := tablecodec.EncodeValue(ctx.GetEvalCtx().Location(), nil, sourceDatum)
 	if err != nil {
 		return false

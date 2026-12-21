@@ -667,8 +667,12 @@ func TestCheckColumnOriginDefaultCompatible(t *testing.T) {
 		d1 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1", nil)
 		d2 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
 		d3 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.01", nil)
+		d4 := makeCol(mysql.TypeNewDecimal, 0, 12, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
+		d5 := makeCol(mysql.TypeNewDecimal, 0, 12, 2, "", "", nil, model.ColumnInfoVersion1, "1.01", nil)
 		require.True(t, checkColumnOriginDefaultCompatible(d1, d2))
 		require.False(t, checkColumnOriginDefaultCompatible(d2, d3))
+		require.True(t, checkColumnOriginDefaultCompatible(d1, d4))
+		require.False(t, checkColumnOriginDefaultCompatible(d2, d5))
 	})
 
 	t.Run("bit normalization", func(t *testing.T) {
