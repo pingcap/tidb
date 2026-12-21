@@ -775,22 +775,33 @@ func TestBuildTableSampleQueries(t *testing.T) {
 }
 
 func TestTableSampleCollation(t *testing.T) {
+	const probe = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'"
+	t.Run("retry and cache the collation probe", func(t *testing.T) {
+		tctx, mock, conn := newMockDumpConn(t)
+		mock.ExpectQuery(probe).WillReturnError(errors.New("invalid connection"))
+		mock.ExpectQuery(probe).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(true))
+		d := &Dumper{}
+		for range 2 {
+			collators, err := d.samplePrefixCollators(tctx, conn, []string{"k", "id"}, map[string]string{"k": "utf8mb4_general_ci"})
+			require.NoError(t, err)
+			require.NotNil(t, collators[0].Collator)
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	for _, tc := range []struct {
 		name, collation     string
-		resultCharset       any
 		lower, upper        string
 		enabled, samePrefix bool
 	}{
-		{"case insensitive", "utf8mb4_general_ci", "utf8mb4", "A", "a", true, true},
-		{"accent insensitive", "utf8mb4_unicode_ci", "utf8mb4", "A", "Á", true, true},
-		{"legacy", "utf8mb4_general_ci", "utf8mb4", "A", "a", false, false},
-		{"binary", "utf8mb4_bin", "utf8mb4", "A", "a", true, false},
-		{"pad space", "utf8mb4_bin", "utf8mb4", "A", "A ", true, true},
-		// GBK encodes 中 and 文 as D6D0 and CEC4 respectively.
-		{"distinct GBK", "utf8mb4_general_ci", "gbk", "\xd6\xd0", "\xce\xc4", true, false},
-		{"equivalent GBK", "utf8mb4_general_ci", "gbk", "\xd6\xd0A", "\xd6\xd0a", true, true},
-		{"binary results", "gbk_chinese_ci", "binary", "\xd6\xd0", "\xce\xc4", true, false},
-		{"null results", "gbk_chinese_ci", nil, "\xd6\xd0", "\xce\xc4", true, false},
+		{"case insensitive", "utf8mb4_general_ci", "A", "a", true, true},
+		{"accent insensitive", "utf8mb4_unicode_ci", "A", "Á", true, true},
+		{"legacy", "utf8mb4_general_ci", "A", "a", false, false},
+		{"binary", "utf8mb4_bin", "A", "a", true, false},
+		{"pad space", "utf8mb4_bin", "A", "A ", true, true},
+		{"distinct GBK", "gbk_chinese_ci", "中", "文", true, false},
+		{"equivalent GBK", "gbk_chinese_ci", "中A", "中a", true, true},
+		{"special bytes", "utf8mb4_bin", "\x00'\\", "a", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tctx, mock, conn := newMockDumpConn(t)
@@ -809,9 +820,9 @@ func TestTableSampleCollation(t *testing.T) {
 			mock.ExpectQuery("SHOW INDEX FROM").WillReturnRows(sqlmock.NewRows(showIndexHeaders).
 				AddRow(table, 0, "PRIMARY", 1, "k", "A", 0, nil, nil, "", "BTREE", "", "").
 				AddRow(table, 0, "PRIMARY", 2, "id", "A", 0, nil, nil, "", "BTREE", "", ""))
-			mock.ExpectQuery("SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a', @@character_set_results").
-				WillReturnRows(sqlmock.NewRows([]string{"enabled", "character_set_results"}).AddRow(tc.enabled, tc.resultCharset))
-			mock.ExpectQuery("SELECT .* TABLESAMPLE REGIONS").WillReturnRows(sqlmock.NewRows([]string{"k", "id"}).
+			mock.ExpectQuery(probe).WillReturnRows(sqlmock.NewRows([]string{"enabled"}).AddRow(tc.enabled))
+			const sample = "SELECT CAST(CONVERT(`k` USING utf8mb4) AS BINARY),`id` FROM `foo`.`bar` TABLESAMPLE REGIONS() ORDER BY `k`,`id`"
+			mock.ExpectQuery(regexp.QuoteMeta(sample)).WillReturnRows(sqlmock.NewRows([]string{"k", "id"}).
 				AddRow(tc.lower, 1).AddRow(tc.upper, 2))
 			tasks := make(chan Task, 3)
 			require.NoError(t, d.concurrentDumpTiDBTables(tctx, conn, meta, tasks))
@@ -819,9 +830,9 @@ func TestTableSampleCollation(t *testing.T) {
 			<-tasks
 			middle := (<-tasks).(*TaskTableData).Data.(*tableData).query
 			if tc.samePrefix {
-				require.Contains(t, middle, fmt.Sprintf("`k`='%s' and(`id`>=1 and `id`<2)", tc.lower))
+				require.Contains(t, middle, fmt.Sprintf("`k`=_utf8mb4 x'%x' and(`id`>=1 and `id`<2)", tc.lower))
 			} else {
-				require.Contains(t, middle, fmt.Sprintf("`k`>'%s' and `k`<'%s'", tc.lower, tc.upper))
+				require.Contains(t, middle, fmt.Sprintf("`k`>_utf8mb4 x'%x' and `k`<_utf8mb4 x'%x'", tc.lower, tc.upper))
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
@@ -889,11 +900,11 @@ func TestBuildPartitionClauses(t *testing.T) {
 func TestBuildTiDBTableSampleQuery(t *testing.T) {
 	require.Equal(t,
 		"SELECT `a`,`b` FROM `test`.`t` TABLESAMPLE REGIONS() ORDER BY `a`,`b`",
-		buildTiDBTableSampleQuery([]string{"a", "b"}, "test", "t"),
+		buildTiDBTableSampleQuery([]string{"a", "b"}, nil, "test", "t"),
 	)
 	require.Equal(t,
-		"SELECT `a` FROM `test`.`t` PARTITION(`p0`,`p1`) TABLESAMPLE REGIONS() ORDER BY `a`",
-		buildTiDBTableSampleQuery([]string{"a"}, "test", "t", "p0", "p1"),
+		"SELECT CAST(CONVERT(`a` USING utf8mb4) AS BINARY) FROM `test`.`t` PARTITION(`p0`,`p1`) TABLESAMPLE REGIONS() ORDER BY `a`",
+		buildTiDBTableSampleQuery([]string{"a"}, map[string]string{"a": "gbk_bin"}, "test", "t", "p0", "p1"),
 	)
 }
 

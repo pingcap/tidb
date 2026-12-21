@@ -94,4 +94,19 @@ DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/where" run_dumpling --params "$params"
 [ "$(grep -h '^(' "$DUMPLING_OUTPUT_DIR/where"/partition_table_ci.t_gbk.[0-9]*.sql)" = "('鍖椾含',1);" ]
 DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/sql" run_dumpling --params "$params" --sql "select $matches"
 [ "$(sed -n '2p' "$DUMPLING_OUTPUT_DIR/sql/result.000000000.csv" | tr -d '\r')" = 1 ]
+
+# A client/results mismatch must not disable splitting when a predicate is present.
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/where-split" run_dumpling --params "$params" --where "$matches" --rows 1
+set -- "$DUMPLING_OUTPUT_DIR/where-split"/partition_table_ci.t_gbk.[0-9]*.sql
+[ "$#" -eq 2 ]
+awk '/^\(/' "$@" | sort > "$DUMPLING_OUTPUT_DIR/where-split/actual"
+printf "%s\n" "('姘存枃',0);" "('鍖椾含',1);" | sort | diff -u - "$DUMPLING_OUTPUT_DIR/where-split/actual"
+
+# The header and the value must both contain the GBK bytes D6 D0 for 中.
+run_sql 'create table t_header (`中` varchar(8) character set gbk primary key clustered)'
+run_sql "insert into t_header values ('中')"
+DUMPLING_OUTPUT_DIR="$DUMPLING_OUTPUT_DIR/header" run_dumpling --filetype csv \
+  --params 'character_set_client=gbk,character_set_connection=gbk,character_set_results=gbk'
+printf '"\326\320"\r\n"\326\320"\r\n' | diff -u - "$DUMPLING_OUTPUT_DIR/header/partition_table_ci.t_header.000000000.csv"
+
 run_sql "drop database partition_table_ci"
