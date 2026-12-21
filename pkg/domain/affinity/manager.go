@@ -100,7 +100,7 @@ func (m *pdManager) UpdateAffinityGroupPolicies(ctx context.Context, ids []strin
 	switch {
 	case isPDGroupNotFound(err):
 		return errors.Annotate(ErrGroupNotFound, err.Error())
-	case isPDRouteNotFound(err):
+	case isUnsupportedError(err):
 		return errors.Annotate(ErrPolicyNotSupported, err.Error())
 	}
 	return err
@@ -108,12 +108,6 @@ func (m *pdManager) UpdateAffinityGroupPolicies(ctx context.Context, ids []strin
 
 func isPDGroupNotFound(err error) bool {
 	return IsPDHTTPStatusError(err, http.StatusNotFound) && strings.Contains(err.Error(), pdGroupNotFoundCode)
-}
-
-// isPDRouteNotFound reports whether PD answered that it has no such API.
-func isPDRouteNotFound(err error) bool {
-	return IsPDHTTPStatusError(err, http.StatusNotFound) && !strings.Contains(err.Error(), pdGroupNotFoundCode) ||
-		IsPDHTTPStatusError(err, http.StatusMethodNotAllowed)
 }
 
 // DeleteAffinityGroups force-deletes affinity groups in PD in bounded batches.

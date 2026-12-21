@@ -420,7 +420,7 @@ func TestUpdateAffinityGroupPoliciesWithoutBatchAPI(t *testing.T) {
 	ctx := context.Background()
 	routeNotFound := pdStatusErrWithBody(http.StatusNotFound, "404 page not found")
 
-	for _, err := range []error{routeNotFound, pdStatusErr(http.StatusMethodNotAllowed)} {
+	for _, err := range []error{routeNotFound, pdStatusErr(http.StatusMethodNotAllowed), pdStatusErr(http.StatusNotImplemented)} {
 		client := &policyPDClient{batchErrs: []error{err}}
 		manager := &pdManager{Client: client}
 		err = manager.UpdateAffinityGroupPolicies(ctx, []string{"g1", "g2"}, "fixed")
@@ -445,6 +445,11 @@ func TestUpdateGroupPoliciesWithRetry(t *testing.T) {
 	client.batchCalls = nil
 	client.batchErrs = []error{pdStatusErr(http.StatusBadRequest)}
 	require.Error(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"))
+	require.Len(t, client.batchCalls, 1)
+
+	client.batchCalls = nil
+	client.batchErrs = []error{pdStatusErr(http.StatusNotImplemented)}
+	require.ErrorIs(t, UpdateGroupPoliciesWithRetry(ctx, []string{"g1"}, "fixed"), ErrPolicyNotSupported)
 	require.Len(t, client.batchCalls, 1)
 
 	client.batchCalls = nil
