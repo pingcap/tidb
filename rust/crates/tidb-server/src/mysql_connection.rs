@@ -1937,6 +1937,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
 /// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
 /// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
 /// on a known-gone peer (`IsAlive() != 0` is alive).
+/// The connection's liveness callback (Go `clientConn.isConnectionAlive`).
+type ConnectionAliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 struct ConnectionAliveProbe {
     state: Arc<crate::buffered_read_conn::ReadConnState>,
 }
@@ -1984,11 +1987,10 @@ fn log_connection_event<S: QuerySession>(engine: &S, connection_id: u64, remote_
 
 fn set_sql_killer_connection_alive<S: QuerySession>(
     engine: &S,
-    probe: &Arc<ConnectionAliveProbe>,
+    probe: &ConnectionAliveFn,
 ) -> Option<ConnectionAliveGuard> {
     let killer = engine.sql_killer()?;
-    let probe = Arc::clone(probe);
-    let registration = killer.set_is_connection_alive(Box::new(move || probe.is_alive()));
+    let registration = killer.set_is_connection_alive_arc(Arc::clone(probe));
     Some(ConnectionAliveGuard {
         killer,
         registration: Some(registration),
@@ -2323,9 +2325,12 @@ fn run_connection_commands<S: QuerySession>(
         change_user,
     } = context;
     let protocol_41 = framing.protocol_41;
-    let connection_alive = Arc::new(ConnectionAliveProbe {
-        state: Arc::clone(reader.state()),
-    });
+    // Go's `clientConn.isConnectionAlive`: one callback for the
+    // connection, which each statement's probe installs.
+    let connection_alive: ConnectionAliveFn = {
+        let probe = ConnectionAliveProbe { state: Arc::clone(reader.state()) };
+        Arc::new(move || probe.is_alive())
+    };
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";
     // Go `clientConn.lastActive`: the moment the previous command finished;
@@ -2578,7 +2583,7 @@ struct CommandDispatchState<'a, 'b, S: QuerySession> {
     events: &'a mut ConnectionExtensions,
     reset_session: &'b dyn Fn(&mut S) -> Result<(), SqlQueryError>,
     change_user: &'b ChangeUser<'b, S>,
-    connection_alive: &'a Arc<ConnectionAliveProbe>,
+    connection_alive: &'a ConnectionAliveFn,
     queries: &'a mut u64,
     command_metrics: &'a mut crate::query_metrics::CommandMetrics,
     pending_extension: &'a mut PendingExtensionEvent,

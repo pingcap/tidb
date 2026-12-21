@@ -119,10 +119,18 @@ pub struct SqlKiller {
     pub in_write_result_set: AtomicBool,
     kill_event: Arc<KillEventShared>,
     finish: Mutex<Option<FinishFn>>,
-    has_alive_probe: AtomicBool,
-    is_connection_alive: Mutex<Option<AliveProbe>>,
+    /// Go `IsConnectionAlive atomic.Pointer[func() bool]`.
+    is_connection_alive: arc_swap::ArcSwapOption<AliveProbe>,
     next_alive_registration: AtomicU64,
-    last_check_time: Mutex<Option<Instant>>,
+    /// Go `lastCheckTime atomic.Pointer[time.Time]`: nanoseconds past
+    /// [`check_time_base`] plus one, `0` for Go's nil.
+    last_check_time: AtomicU64,
+}
+
+/// The monotonic origin `SqlKiller::last_check_time` counts from.
+fn check_time_base() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now)
 }
 
 impl SqlKiller {
@@ -313,34 +321,23 @@ impl SqlKiller {
             .next_alive_registration
             .fetch_add(1, SeqCst)
             .wrapping_add(1);
-        let mut probe = lock_unpoison(&self.is_connection_alive);
-        *probe = Some(AliveProbe {
-            registration,
-            callback,
-        });
-        self.has_alive_probe.store(true, SeqCst);
+        self.is_connection_alive.store(Some(Arc::new(AliveProbe { registration, callback })));
         ConnectionAliveRegistration(registration)
     }
 
     /// Removes the probe only when `registration` still owns the slot.
     pub fn clear_is_connection_alive(&self, registration: ConnectionAliveRegistration) -> bool {
-        let mut probe = lock_unpoison(&self.is_connection_alive);
-        if probe.as_ref().map(|p| p.registration) != Some(registration.0) {
+        // Go `IsConnectionAlive.CompareAndSwap(fn, nil)`.
+        let current = self.is_connection_alive.load_full();
+        if current.as_ref().map(|probe| probe.registration) != Some(registration.0) {
             return false;
         }
-        *probe = None;
-        self.has_alive_probe.store(false, SeqCst);
-        true
+        let previous = self.is_connection_alive.compare_and_swap(&current, None);
+        matches!((&*previous, &current), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
     }
 
     fn alive_probe(&self) -> Option<AliveFn> {
-        // Install and clear the flag under the callback slot's lock.
-        if !self.has_alive_probe.load(SeqCst) {
-            return None;
-        }
-        lock_unpoison(&self.is_connection_alive)
-            .as_ref()
-            .map(|probe| Arc::clone(&probe.callback))
+        self.is_connection_alive.load().as_ref().map(|probe| Arc::clone(&probe.callback))
     }
 
     /// Handles the kill signal, returning the pending kill error (Go
@@ -356,22 +353,16 @@ impl SqlKiller {
             } else {
                 Duration::from_secs(1)
             };
-            let now = Instant::now();
-            let last = *lock_unpoison(&self.last_check_time);
-            let should_check = match last {
-                None => {
-                    *lock_unpoison(&self.last_check_time) = Some(now);
-                    false
-                }
-                Some(prev)
-                    if now
-                        .checked_duration_since(prev)
-                        .is_some_and(|elapsed| elapsed > check_dur) =>
-                {
-                    *lock_unpoison(&self.last_check_time) = Some(now);
-                    true
-                }
-                _ => false,
+            let now = Instant::now().saturating_duration_since(check_time_base()).as_nanos() as u64 + 1;
+            let last = self.last_check_time.load(SeqCst);
+            let should_check = if last == 0 {
+                self.last_check_time.store(now, SeqCst);
+                false
+            } else if now.saturating_sub(last) > check_dur.as_nanos() as u64 {
+                self.last_check_time.store(now, SeqCst);
+                true
+            } else {
+                false
             };
             if should_check && !fn_alive() {
                 self.send_kill_signal(KillSignal::QueryInterrupted);
@@ -417,7 +408,7 @@ impl SqlKiller {
         if status != 0 {
             tracing::warn!(conn = self.conn_id.load(SeqCst), "kill finished");
         }
-        *lock_unpoison(&self.last_check_time) = None;
+        self.last_check_time.store(0, SeqCst);
     }
 }
 

@@ -583,7 +583,7 @@ impl MutationBuffer {
     }
     /// Returns the staged value or tombstone; a missing entry requires a snapshot read.
     pub fn get(&self, key: &Key) -> Option<Option<Vec<u8>>> {
-        self.state().get(key)
+        self.read_state().get(key)
     }
     /// Go `MemBuffer.UpdateFlags`: flags for `key` with no write.
     pub fn update_flags(&self, key: &Key, flags: &[tikv_client::kv::FlagsOp]) {
@@ -721,7 +721,7 @@ impl MutationBuffer {
     /// Go `LazyTxn.IsPipelined`: the buffer is bound to a pipelined
     /// transaction's MemDB.
     pub fn is_pipelined(&self) -> bool {
-        self.state().memdb.read(|buffer| buffer.is_managed_pipelined())
+        self.read_state().memdb.read(|buffer| buffer.is_managed_pipelined())
     }
 
     /// Go `tikvTxn.MayFlush`: a pipelined transaction's MemDB flushes when
@@ -857,7 +857,7 @@ impl MutationBuffer {
     /// Reading metrics must not clone or scan staged values.
     #[must_use]
     pub fn write_details(&self) -> (usize, usize) {
-        self.state()
+        self.read_state()
             .memdb
             .read(|buffer| (buffer.size(), buffer.len()))
     }
@@ -879,19 +879,19 @@ impl MutationBuffer {
     }
     /// Number of native entries, including flags-only keys.
     pub fn len(&self) -> usize {
-        self.state().memdb.len()
+        self.read_state().memdb.len()
     }
     /// Whether the authoritative native buffer is empty.
     pub fn is_empty(&self) -> bool {
-        self.state().memdb.is_empty()
+        self.read_state().memdb.is_empty()
     }
     /// Current native key/value byte count.
     pub fn staged_bytes(&self) -> usize {
-        self.state().memdb.size()
+        self.read_state().memdb.size()
     }
     /// Native MemDB memory retained by values, flags and staging history.
     pub fn memory_footprint(&self) -> u64 {
-        self.state().memdb.memory_footprint()
+        self.read_state().memdb.memory_footprint()
     }
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
@@ -912,7 +912,7 @@ impl MutationBuffer {
     }
     /// Go `txn.MemHookSet`.
     pub fn memory_hook_is_set(&self) -> bool {
-        self.state().memdb.read(|buffer| buffer.memory_hook_is_set())
+        self.read_state().memdb.read(|buffer| buffer.memory_hook_is_set())
     }
     /// Clears the completed transaction buffer and SQL metadata.
     ///
@@ -962,12 +962,20 @@ impl MutationBuffer {
     /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any.
     #[must_use]
     pub fn get_flags(&self, key: &[u8]) -> Option<tikv_client::kv::KeyFlags> {
-        self.state().memdb.read(|db| db.get_flags_readonly(key).ok())
+        self.read_state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
     #[track_caller]
     fn state(&self) -> Arc<BufferState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The binding, read in place for one read (no count taken): what the
+    /// accessors that only look at the MemDB use. Callers that rebind the
+    /// buffer while holding it would deadlock, so only reads take it.
+    #[track_caller]
+    fn read_state(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, Arc<BufferState>> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn store_state(&self, next: Arc<BufferState>) {

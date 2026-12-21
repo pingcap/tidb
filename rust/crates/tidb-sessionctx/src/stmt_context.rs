@@ -1603,6 +1603,13 @@ impl StmtCtxShared {
 /// such as MPP identity is shared across contexts for the same statement;
 /// effects not supplied here are initialized by the context constructor.
 pub struct StmtContextSessionState {
+    /// The statement's state the session reads after it (found rows,
+    /// redaction, read-from-cache): Go `StmtCtx` fields, kept by the session
+    /// and lent to the statement's context.
+    pub shared: Arc<StmtCtxShared>,
+    /// Go `StmtCtx.MPPQueryInfo`, kept by the session (an external MPP
+    /// runner holds it across attempts) and lent to the statement's context.
+    pub mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     /// The session-lifetime cells and callbacks every statement context of
     /// the session shares ([`StmtSessionHandles`]).
     pub handles: Arc<StmtSessionHandles>,
@@ -1718,6 +1725,8 @@ impl Default for StmtContextSessionState {
     fn default() -> Self {
         Self {
             scope: StmtSessionScope::default_shared(),
+            shared: Arc::default(),
+            mpp_query_info: Arc::default(),
             handles: Arc::default(),
             kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle::default(),
             mpp_server_id: 0,
@@ -1832,8 +1841,6 @@ pub struct StmtSessionHandles {
     /// The session's store's regions (Go `sctx.GetStore()` as
     /// `kv.SplittableStore` and `helper.Storage`'s region cache).
     pub regions: tidb_kv::region_map::StoreRegions,
-    /// Go `SessionVars.MPPQueryInfo` (the session's; reset per query).
-    pub mpp_query_info: Arc<tidb_kv::mpp_query::MppQueryInfo>,
     /// Go `SessionVars.TxnCtx.StartTS` as the session publishes it
     /// ([`CurrentTso`]).
     pub current_tso: CurrentTso,
@@ -1845,10 +1852,6 @@ pub struct StmtSessionHandles {
     /// Go `SessionVars.TemporaryTableData`: the session's local temporary
     /// tables' rows, once it has any.
     pub temporary_table_data: Option<tidb_variable::temporary_table_data::SessionData>,
-    /// The session-lifetime state every statement context of the session
-    /// writes (found rows, redaction, read-from-cache), Go's session fields
-    /// the `StmtCtx` reaches through `sctx`.
-    pub shared: Arc<StmtCtxShared>,
 }
 
 impl Default for StmtSessionHandles {
@@ -1875,12 +1878,10 @@ impl Default for StmtSessionHandles {
             stats_handle: None,
             sequence_state: Arc::default(),
             regions: tidb_kv::region_map::StoreRegions(Arc::new(tidb_kv::region_map::LocalRegionStore::default())),
-            mpp_query_info: Arc::default(),
             current_tso: CurrentTso::default(),
             breakpoint_notify_func: None,
             point_plan_val: None,
             temporary_table_data: None,
-            shared: Arc::default(),
         }
     }
 }
@@ -2619,6 +2620,22 @@ pub struct StmtVars {
     parser_config: tidb_parser::ParserConfig,
 }
 
+/// A session value a statement context holds while it is live: a default
+/// context (one with no session) owns a fresh one.
+struct LentToStatement<T>(Option<Arc<T>>);
+
+impl<T> Clone for LentToStatement<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Default> Default for LentToStatement<T> {
+    fn default() -> Self {
+        Self(Some(Arc::default()))
+    }
+}
+
 /// Private configuration payload exposed only as the context's dereference
 /// target. Access and mutation remain on [`StmtContext`].
 #[doc(hidden)]
@@ -2627,6 +2644,11 @@ pub struct StmtContextData {
     /// The session-lifetime cells and callbacks, shared with the session
     /// ([`StmtSessionHandles`]).
     handles: Arc<StmtSessionHandles>,
+    /// [`StmtContextSessionState::shared`]; released once the context is
+    /// back in its pool, so the session's next statement resets it in place.
+    shared: LentToStatement<StmtCtxShared>,
+    /// [`StmtContextSessionState::mpp_query_info`]; released in the pool.
+    mpp_query_info: LentToStatement<tidb_kv::mpp_query::MppQueryInfo>,
     mpp_server_id: u64,
     allow_tiflash_fallback: bool,
     /// Go `StatementContext.CtxID`, unique for each newly created statement.
@@ -3128,6 +3150,11 @@ pub struct StmtContextData {
 // Define owned and borrowed configuration setters together. Session setup
 // borrows the configuration once; standalone with_* calls retain copy-on-write.
 impl StmtContextData {
+    /// The statement's [`StmtCtxShared`] (set on every live context).
+    fn shared(&self) -> &StmtCtxShared {
+        self.shared.0.as_deref().expect("a live statement context carries its shared state")
+    }
+
     /// Reclaims uniquely-owned internal `Arc` cells in place for reuse,
     /// allocating a fresh cell for any field whose inner `Arc` is still shared
     /// externally.
@@ -3197,6 +3224,8 @@ impl StmtContextData {
     /// pooled `StmtContext` drops back into `CachedStmtCtx`, before the next
     /// statement starts.
     fn clear_for_pool(&mut self) {
+        self.shared.0 = None;
+        self.mpp_query_info.0 = None;
         self.memory = StatementMemorySlot(None);
         self.runaway = empty_statement_runaway();
         self.connection_info = None;
@@ -4853,6 +4882,8 @@ statement_context_fields! {
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
             scope: session.scope,
             handles: session.handles,
+            shared: LentToStatement(Some(session.shared)),
+            mpp_query_info: LentToStatement(Some(session.mpp_query_info)),
             mpp_server_id: session.mpp_server_id,
             allow_tiflash_fallback: session.allow_tiflash_fallback,
             client_error_count: 0,
@@ -5017,7 +5048,7 @@ impl StmtContext {
     /// Statement-owned MPP state, retained by every reader and retry.
     #[must_use]
     pub fn mpp_query_info(&self) -> Arc<tidb_kv::mpp_query::MppQueryInfo> {
-        Arc::clone(&self.handles.mpp_query_info)
+        Arc::clone(self.mpp_query_info.0.as_ref().expect("a live statement context carries its MPP query info"))
     }
 
     /// The statement fallback policy that disables TiFlash gather recovery.
@@ -6261,7 +6292,7 @@ impl StmtContext {
     /// Go `restoreLogicalPlanBuildCtx`.
     pub fn restore_logical_plan_build_ctx(&self, saved: &LogicalPlanBuildState) {
         self.truncate_warnings(saved.warnings);
-        self.0.handles.shared.set_ignore_calc_found_rows(saved.ignore_calc_found_rows);
+        self.0.shared().set_ignore_calc_found_rows(saved.ignore_calc_found_rows);
         self.cells.extra_warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6786,13 +6817,13 @@ impl StmtContext {
     /// Go `StatementContext.ReadsMaskedColumn`.
     #[must_use]
     pub fn reads_masked_column(&self) -> bool {
-        self.0.handles.shared.reads_masked_column.load(Ordering::Acquire)
+        self.0.shared().reads_masked_column.load(Ordering::Acquire)
     }
 
     /// Go `StatementContext.RedactDiagnostics`.
     #[must_use]
     pub fn redact_diagnostics(&self) -> bool {
-        self.0.handles.shared.redact_diagnostics.load(Ordering::Acquire)
+        self.0.shared().redact_diagnostics.load(Ordering::Acquire)
     }
 
     /// Go `SetRedactDiagnostics` (`masking_diagnostics.go`): the statement
@@ -6801,12 +6832,12 @@ impl StmtContext {
     /// values, so from now on the data values in its warnings and execution
     /// errors are redacted, and so are those in its plan.
     pub fn set_redact_diagnostics(&self) {
-        self.0.handles.shared.reads_masked_column.store(true, Ordering::Release);
+        self.0.shared().reads_masked_column.store(true, Ordering::Release);
         self.set_redact_txn_diagnostics();
         // Go `ExecuteStmt`: "Mark the transaction before the statement may
         // end it" (`TxnCtx.RedactDiagnostics = true` once compiled; the flag
         // is only set while the statement is planned).
-        if let Some(txn) = self.0.handles.shared.txn_redact_diagnostics.get() {
+        if let Some(txn) = self.0.shared().txn_redact_diagnostics.get() {
             txn.store(true, Ordering::Release);
         }
     }
@@ -6816,8 +6847,7 @@ impl StmtContext {
     pub fn record_masking_policy_check(&self, check: tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck) {
         let mut checks = self
             .0
-            .handles
-            .shared
+            .shared()
             .masking_policy_checks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6830,8 +6860,7 @@ impl StmtContext {
     #[must_use]
     pub fn masking_policy_checks(&self) -> Vec<tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck> {
         self.0
-            .handles
-            .shared
+            .shared()
             .masking_policy_checks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6848,7 +6877,7 @@ impl StmtContext {
         if self.reads_masked_column() {
             txn.store(true, Ordering::Release);
         }
-        let _ = self.0.handles.shared.txn_redact_diagnostics.set(txn);
+        let _ = self.0.shared().txn_redact_diagnostics.set(txn);
     }
 
     /// Go `SetRedactTxnDiagnostics`: an earlier statement of the transaction
@@ -6857,7 +6886,7 @@ impl StmtContext {
     /// installs the warning handler's redactor here; the handler of this
     /// context is [`Self::push_warning`], which reads the flag.
     pub fn set_redact_txn_diagnostics(&self) {
-        self.0.handles.shared.redact_diagnostics.store(true, Ordering::Release);
+        self.0.shared().redact_diagnostics.store(true, Ordering::Release);
     }
 
     /// Go `RedactExecError`: the error to report for one the statement's
@@ -6888,47 +6917,47 @@ impl StmtContext {
 
     /// Go `StmtCtx.ReadFromTableCache = true`.
     pub fn set_read_from_table_cache(&self) {
-        self.0.handles.shared.set_read_from_table_cache(true);
+        self.0.shared().set_read_from_table_cache(true);
     }
 
     /// Go `ExecStmt.PointGet` in place of `runStmt`: the statement took the
     /// short point-get path.
     pub fn set_short_point_get(&self) {
-        self.0.handles.shared.set_short_point_get(true);
+        self.0.shared().set_short_point_get(true);
     }
 
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     #[must_use]
     pub fn ignore_calc_found_rows(&self) -> bool {
-        self.0.handles.shared.ignore_calc_found_rows()
+        self.0.shared().ignore_calc_found_rows()
     }
 
     /// Go `StmtCtx.SetFoundRows`: the final row count after successful
     /// result consumption.
     pub fn set_found_rows(&self, rows: u64) {
-        self.0.handles.shared.set_found_rows(rows);
+        self.0.shared().set_found_rows(rows);
     }
 
     /// Go `StmtCtx.FoundRows()`, `None` before `SetFoundRows`.
     #[must_use]
     pub fn found_rows(&self) -> Option<u64> {
-        self.0.handles.shared.found_rows()
+        self.0.shared().found_rows()
     }
 
     /// Go `ExecStmt.recordStatementRURootEOF`.
     pub fn record_statement_ru_root_eof(&self) {
-        self.0.handles.shared.record_statement_ru_root_eof();
+        self.0.shared().record_statement_ru_root_eof();
     }
 
     /// Go `StmtCtx.IgnoreCalcFoundRows = true`.
     pub fn set_ignore_calc_found_rows(&self) {
-        self.0.handles.shared.set_ignore_calc_found_rows(true);
+        self.0.shared().set_ignore_calc_found_rows(true);
     }
 
     /// Go `StmtCtx.ReadFromTableCache`.
     #[must_use]
     pub fn read_from_table_cache(&self) -> bool {
-        self.0.handles.shared.read_from_table_cache()
+        self.0.shared().read_from_table_cache()
     }
 
     /// Go `b.Ti` under `withStmtCtxLock`: the statement's telemetry, which
@@ -7095,7 +7124,7 @@ impl StmtContext {
     /// runs a cached plan.
     #[must_use]
     pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
-        self.cached_plan_digest.as_deref().or_else(|| self.handles.shared.plan_digest().map(|digest| &**digest))
+        self.cached_plan_digest.as_deref().or_else(|| self.shared().plan_digest().map(|digest| &**digest))
     }
 
     /// The planner's cost-model-v2 snapshot, when one is attached.

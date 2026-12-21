@@ -1094,6 +1094,11 @@ impl SessionPlanCache {
 
     /// Select the Domain cache for this statement; the session LRU remains separate.
     pub fn select_instance(&self, owner: &PlanCacheInvalidation, enabled: bool) {
+        // Off and nothing selected: the selection stays empty (the usual
+        // statement, with `tidb_enable_instance_plan_cache` at its default).
+        if !enabled && !self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if enabled {
             owner.start_maintenance();
         }

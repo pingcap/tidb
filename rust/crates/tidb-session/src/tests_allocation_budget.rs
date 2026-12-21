@@ -276,10 +276,10 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-19 (238, 987, 1162, 555, 610, 675, 2076, 203 and 370
+/// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [243, 989, 1168, 567, 623, 689, 2118, 206, 376];
+const LOCK_BUDGETS: [u64; 9] = [185, 480, 534, 339, 353, 399, 1208, 172, 310];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):

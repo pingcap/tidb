@@ -1962,6 +1962,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         };
         let session_state = crate::StmtContextSessionState {
+            shared: Arc::clone(self.stmt_ctx_shared()),
+            mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
@@ -3079,8 +3081,6 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         stats_handle: Some(tidb_stats_handle::stmt_ctx::erase_stats_handle(session.stats_handle())),
         sequence_state: Arc::clone(session.sequence_last_values_ref()),
         regions: tidb_kv::region_map::StoreRegions(session.region_store()),
-        mpp_query_info: Arc::clone(session.mpp_query_info_ref()),
-        shared: Arc::clone(session.stmt_ctx_shared()),
         current_tso: session.current_tso(),
         breakpoint_notify_func: session.breakpoint_notify_func(),
         point_plan_val: session.point_plan_val(),

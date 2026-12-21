@@ -16,6 +16,7 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 intest = ["tidb-intest/intest"]
 
 [dependencies]
+arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-terror = { path = "../tidb-terror" }
