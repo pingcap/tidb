@@ -139,9 +139,8 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 			}
 		}
 
-		if err := deleteTableAffinityGroupsInPD(jobCtx, tblInfo, nil); err != nil {
-			logutil.DDLLogger().Error("failed to delete affinity groups from PD", zap.Error(err), zap.Int64("tableID", tblInfo.ID))
-		}
+		// Keep affinity groups until delete-range GC so flashback/recover can retain
+		// the dropped table's affinity groups. doGCAffinityGroups removes them later.
 
 		// Clean up masking policies associated with the dropped table.
 		if err := w.dropMaskingPoliciesOnTable(jobCtx, tblInfo.ID); err != nil {
@@ -638,9 +637,8 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 			return ver, errors.Trace(err)
 		}
 	}
-	// Keep the old table's affinity groups until this step commits. A later
-	// failure can still cancel the job and restore the old table metadata.
-	// cleanupTruncateTableAffinityGroupsAfterCommit deletes them afterwards.
+	// Keep the old table's affinity groups until delete-range GC removes them
+	// after the GC safe point, so flashback/recover can retain them.
 
 	ver, err = updateSchemaVersion(jobCtx, job)
 	if err != nil {
@@ -658,28 +656,6 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	args.NewPartitionIDs = newPartitionIDs
 	job.FillFinishedArgs(args)
 	return ver, nil
-}
-
-// cleanupTruncateTableAffinityGroupsAfterCommit deletes the affinity groups of
-// the table replaced by a TRUNCATE TABLE job that has committed as done. It is
-// best effort: a failure leaves an unused group on the old table ID.
-func cleanupTruncateTableAffinityGroupsAfterCommit(jobCtx *jobContext, job *model.Job) {
-	newTblInfo := job.BinlogInfo.TableInfo
-	if newTblInfo == nil || newTblInfo.Affinity == nil {
-		return
-	}
-	args, err := model.GetFinishedTruncateTableArgs(job)
-	if err != nil {
-		logutil.DDLLogger().Warn("failed to decode truncate table args for post-commit affinity cleanup",
-			zap.Int64("jobID", job.ID), zap.Error(err))
-		return
-	}
-	// TRUNCATE TABLE keeps the affinity level, and job.TableID is the old table ID.
-	oldTblInfo := &model.TableInfo{ID: job.TableID, Name: newTblInfo.Name, Affinity: newTblInfo.Affinity}
-	oldDefs := partitionDefinitionsFromIDs(args.OldPartitionIDs)
-	if err := deleteTableAffinityGroupsWithTimeout(jobCtx, oldTblInfo, oldDefs); err != nil {
-		logutil.DDLLogger().Warn("failed to delete old affinity groups from PD", zap.Error(err), zap.Int64("tableID", oldTblInfo.ID))
-	}
 }
 
 func (w *worker) truncateTTLTableInExternalWorkload(
