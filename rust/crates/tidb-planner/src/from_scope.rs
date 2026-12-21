@@ -83,17 +83,6 @@ impl Default for FromScope {
 }
 
 impl FromScope {
-    /// An empty scope carrying `ctx`'s expression settings.
-    pub fn for_statement(ctx: &tidb_sessionctx::StmtContext) -> Self {
-        Self {
-            constant_context: Some(ctx.clone()),
-            zone: ctx.session_zone(),
-            like_default_escape: ctx.like_default_escape(),
-            no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-            div_precision_increment: ctx.div_precision_increment(),
-            ..Self::default()
-        }
-    }
 
     /// The joined row's column count.
     pub fn width(&self) -> usize {

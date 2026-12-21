@@ -564,6 +564,9 @@ pub mod count {
         static LOCKS: Cell<u64> = const { Cell::new(0) };
         static TRACING: Cell<bool> = const { Cell::new(false) };
         static SITES: RefCell<HashMap<&'static Location<'static>, u64>> = RefCell::new(HashMap::new());
+        /// Sites (`file:line` parts) whose call chains [`sites_with_chains`] records.
+        static CHAIN_FILTER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static CHAINS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     }
 
     // Not inlined: the count must not grow the frames of the functions
@@ -584,6 +587,47 @@ pub mod count {
                 *sites.entry(site).or_default() += 1;
             }
         });
+        let name = format!("{}:{}", site.file(), site.line());
+        let wanted = CHAIN_FILTER.with(|filter| filter.borrow().iter().any(|part| name.contains(part.as_str())));
+        if wanted {
+            let chain = first_party_chain(&std::backtrace::Backtrace::force_capture().to_string());
+            CHAINS.with(|chains| {
+                if let Ok(mut chains) = chains.try_borrow_mut() {
+                    *chains.entry(format!("{name}\n{chain}")).or_default() += 1;
+                }
+            });
+        }
+    }
+
+    /// The TiDB and client frames of a captured backtrace, innermost first,
+    /// past the lock machinery: who took the lock.
+    fn first_party_chain(backtrace: &str) -> String {
+        backtrace
+            .lines()
+            .filter_map(|line| line.trim_start().split_once(": ").map(|(_, symbol)| symbol))
+            .filter(|symbol| symbol.contains("tidb_") || symbol.contains("tikv_client"))
+            .filter(|symbol| !symbol.contains("golock") && !symbol.contains("lock_count"))
+            .map(|symbol| symbol.rsplit_once("::h").filter(|(_, hash)| hash.len() == 16).map_or(symbol, |(name, _)| name))
+            .take(10)
+            .map(|symbol| format!("    <- {symbol}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// [`sites`], also returning the call chains of the sites whose
+    /// `file:line` contains one of `filter`, by how often each chain took
+    /// the lock.
+    pub fn sites_with_chains<R>(
+        filter: &[&str],
+        run: impl FnOnce() -> R,
+    ) -> (R, Vec<(String, u64)>, Vec<(String, u64)>) {
+        CHAIN_FILTER.with(|wanted| *wanted.borrow_mut() = filter.iter().map(|part| (*part).to_owned()).collect());
+        CHAINS.with(|chains| chains.borrow_mut().clear());
+        let (result, sites) = sites(run);
+        CHAIN_FILTER.with(|wanted| wanted.borrow_mut().clear());
+        let mut chains: Vec<(String, u64)> = CHAINS.with(|chains| std::mem::take(&mut *chains.borrow_mut())).into_iter().collect();
+        chains.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (result, sites, chains)
     }
 
     /// The locks this thread has taken so far (read, write and try locks
@@ -591,6 +635,13 @@ pub mod count {
     #[must_use]
     pub fn thread_locks() -> u64 {
         LOCKS.with(Cell::get)
+    }
+
+    /// Replaces this thread's lock count with `count` and returns the one it
+    /// held: [`crate::proc`] swaps a goroutine's own count in while it runs,
+    /// so a goroutine's count is its own and not its worker's.
+    pub(crate) fn exchange_thread_locks(count: u64) -> u64 {
+        LOCKS.with(|locks| locks.replace(count))
     }
 
     /// Runs `run` and returns the locks this thread took in it by the source

@@ -277,7 +277,7 @@ impl Index {
 
     /// The shared `IndexInfo`, read.
     #[track_caller]
-    pub fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::IndexInfo> {
+    pub fn read(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::IndexInfo> {
         self.info.read()
     }
 

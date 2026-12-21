@@ -694,7 +694,7 @@ use tidb_kv::Key;
                 assert_eq!(
                     table
                         .get_row_by_handle(
-                            &mut *crate::statement_store(&ctx),
+                            &*crate::statement_store(&ctx),
                             &TableHandle::Int(1),
                             &ctx.session_zone(),
                         )

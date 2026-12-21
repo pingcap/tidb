@@ -2831,6 +2831,7 @@ impl DataReaderBuilder {
             self.logical_table_id,
             self.stats.clone(),
             self.ctx.index_usage_collector().cloned(),
+            self.ctx.executor_runtime_stats_source().cloned(),
             self.usage_index_id,
         )))
     }
@@ -4928,10 +4929,10 @@ fn point_lock(
 fn point_store(
     table: &tidb_table::tables::TableCommon,
     ctx: &crate::StmtContext,
-) -> Box<dyn tidb_kv::storage::TableStorage> {
+) -> std::sync::Arc<dyn tidb_kv::storage::TableStorage> {
     let store = crate::statement_store(ctx);
     match cached_table_data(table, ctx, false) {
-        Some(cache) => store.with_cache_table_snapshot(cache).unwrap_or(store),
+        Some(cache) => store.with_cache_table_snapshot(cache).map_or(store, std::sync::Arc::from),
         None => store,
     }
 }
@@ -5475,7 +5476,6 @@ fn build_partial_table_worker(
         chunk: None,
         table: table.clone(),
         stats: crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
-        cop_count_and_rows: (0, 0),
         reported: false,
     })
 }
@@ -6380,6 +6380,7 @@ fn build_reader_node(
                 table.table_id(),
                 crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
                 ctx.index_usage_collector().cloned(),
+                ctx.executor_runtime_stats_source().cloned(),
                 tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table),
             )));
         }
@@ -6417,6 +6418,7 @@ fn build_reader_node(
                 table.table_id(),
                 crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
                 ctx.index_usage_collector().cloned(),
+                ctx.executor_runtime_stats_source().cloned(),
                 Some(scan.index_id),
             )));
         }
@@ -6455,6 +6457,7 @@ fn build_reader_node(
                 table.table_id(),
                 crate::access_cost::load_table_stats(ctx, catalog, table.stats_physical_id()),
                 ctx.index_usage_collector().cloned(),
+                ctx.executor_runtime_stats_source().cloned(),
                 Some(scan.index_id),
             )));
         }

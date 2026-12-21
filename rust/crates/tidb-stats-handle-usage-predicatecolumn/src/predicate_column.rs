@@ -156,7 +156,7 @@ fn usage_time_in(
     };
     let mut value = *value;
     value
-        .convert_time_zone(&tidb_datatype::SessionTimeZone::utc(), location)
+        .convert_time_zone(tidb_datatype::SessionTimeZone::utc_ref(), location)
         .map_err(|error| Box::new(error) as SqlExecError)?;
     value.set_kind(tidb_datatype::TimeType::Timestamp);
     value

@@ -52,7 +52,7 @@ tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest", "jemalloc"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }

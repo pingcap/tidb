@@ -2362,7 +2362,7 @@ mod tests {
             domain => panic!("no literal for {domain:?}"),
         };
         let constant = Expression::Constant(Constant::new(value, FieldType::new(code)));
-        crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+        crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&constant)
             .unwrap()
     }
@@ -2401,7 +2401,7 @@ mod tests {
                 Datum::new_string_datum(value),
                 FieldType::new(FieldTypeCode::VarString),
             ));
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&constant)
             .unwrap()
         };

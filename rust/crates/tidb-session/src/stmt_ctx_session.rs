@@ -62,7 +62,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
                 let flag = std::sync::Arc::clone(&self.use_chunk_alloc);
                 let pool = std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
                     tidb_chunk::alloc::new_sync_allocator(self.chunk_alloc.clone()),
-                    move || flag.store(true, std::sync::atomic::Ordering::Relaxed),
+                    move || flag.set(true),
                 ));
                 *kept = Some((identity, std::sync::Arc::clone(&pool)));
                 pool
@@ -71,7 +71,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(pool)
     }
 
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>> {
         Some(std::sync::Arc::clone(&self.chunk_pool_valid))
     }
 
@@ -84,7 +84,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
+    ) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>> {
         self.connection_writes_results
             .then(|| std::sync::Arc::clone(&self.result_write_chunk))
     }
@@ -214,15 +214,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.phase_durations
     }
 
-    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+    fn planned_apply_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<bool>> {
         &self.planned_apply
     }
 
-    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool> {
+    fn planned_apply_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<bool>> {
         &mut self.planned_apply
     }
 
-    fn telemetry_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
+    fn telemetry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
         &self.telemetry_info
     }
 
@@ -246,11 +246,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.process_plan_info
     }
 
-    fn published_last_insert_id_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>> {
         &self.published_last_insert_id
     }
 
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<Option<u64>>> {
         &mut self.published_last_insert_id
     }
 
@@ -278,19 +278,19 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.vars.rng
     }
 
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
         &self.retry_auto_ids
     }
 
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RetryAutoIds>> {
         &mut self.retry_auto_ids
     }
 
-    fn row_id_shards_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>> {
         &self.row_id_shards
     }
 
-    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>> {
         &mut self.row_id_shards
     }
 
@@ -342,7 +342,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.sql_cpu_usages
     }
 
-    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>> {
+    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<String>> {
         &self.statement_plan_cache_unqualified
     }
 
@@ -358,7 +358,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.txn_cached_tables
     }
 
-    fn txn_store(&self) -> Option<Box<dyn tidb_kv::storage::TableStorage>> {
+    fn txn_store(&self) -> Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>> {
         self.transaction_store()
     }
 
@@ -416,6 +416,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         }
     }
 
+    fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>>> {
+        &self.statement_handles.sequence_snapshot_cache
+    }
+
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>> {
         &self.statement_var_cache
     }
@@ -453,6 +457,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.stats_handle),
             addr(&self.sequence_last_values),
             addr(&self.regions),
+            self.vars.current_tso.identity(),
+            self.context_values
+                .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
+                .and_then(|value| value.downcast_ref::<std::sync::Arc<dyn Fn(String) + Send + Sync + 'static>>())
+                .map_or(0, addr),
+            self.point_plan_val.as_ref().map_or(0, addr),
+            self.temporary_table_data.as_ref().map_or(0, addr),
         ];
         let mut cached = self.statement_handles.session_handles.borrow_mut();
         if let Some((built_from, handles)) = &*cached {
@@ -488,11 +499,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         }
     }
 
-    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater> {
+    fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater> {
         self.statement_handles
             .column_stats_usage
             .get_or_init(|| tidb_executor::stmt_ctx_build::col_stats_usage_updater(&self.stats_collector))
-            .clone()
+            .as_ref()
     }
 
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints {
@@ -591,8 +602,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_hooks(self)
     }
 
-    fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        Session::statement_kv_exec_counter(self)
+    fn statement_kv_exec_counter(
+        &self,
+    ) -> tidb_topsql_stmtstats::KvExecCounterHandle {
+        self.statement_observation
+            .as_ref()
+            .map(|o| o.kv_exec_counter.clone())
+            .unwrap_or_default()
     }
 
     fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
@@ -605,8 +621,18 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .map(|observation| std::sync::Arc::clone(&observation.ruv2_metrics))
     }
 
-    fn statement_cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        Session::statement_cop_response_sink(self)
+    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
+    /// coprocessor response details, `None` while the instance switch is OFF
+    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
+    fn statement_cop_response_sink(
+        &self,
+    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
+        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
+        if !self.vars.enable_collect_execution_info() {
+            return None;
+        }
+        let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
+        Some(stats)
     }
 
     fn effective_replica_read(
@@ -618,7 +644,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn current_tso(&self) -> tidb_exprctx::CurrentTso {
-        Session::current_tso(self)
+        Session::current_tso(self).clone()
     }
 
     fn with_txn_catalog<T>(&self, body: impl FnOnce(&SessionExtendedInfoSchema) -> T, ) -> Result<T, DriverError> {
@@ -629,8 +655,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::sys_warning_count(self)
     }
 
+    /// Go's matching hook on `error_count`, `s.SysErrorCount`.
     fn sys_error_count(&self) -> usize {
-        Session::sys_error_count(self)
+        self.vars.sys_error_count
     }
 
     fn sql_executor(&self) -> Option<std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>> {
@@ -655,8 +682,26 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
+    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
+    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
+    /// replica-writer bypass, for the statement context.
     fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        Session::sequence_read_only_check(self)
+        // The flags are read when the statement context is built: evaluation
+        // runs under the session's catalog lock.
+        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
+        if read_only.is_empty() {
+            return None;
+        }
+        let can_write = self.schema_read_only_write_check();
+        Some(std::sync::Arc::new(move |db: &str| {
+            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
+                return Ok(());
+            };
+            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
+                return Ok(());
+            }
+            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
+        }))
     }
 
     fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
@@ -667,8 +712,41 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::pessimistic_constraint_check_in_place(self)
     }
 
+    /// The node's followed cluster schema version, or 0 for a tier with no
+    /// cluster to follow -- the same source `ADMIN SHOW DDL` reports. This is
+    /// Go's `domainSchemaVer` in `preprocess.go:2264` (the LATEST domain
+    /// version, not the transaction's pinned one), which is the version the
+    /// metadata-lock recording stamps a table's first use with.
+    /// Go `GetRelatedTableForMDL().Store(id, domainSchemaVer)` as the planner
+    /// reaches it from `buildDataSource`: each stored table it binds -- a
+    /// view's body included -- joins the transaction's map at the node's
+    /// schema version then. `None` when this statement locks nothing.
     fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
-        Session::mdl_related_table_recorder(self)
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
+        let mode = self.mdl_statement_locks;
+        if mode == MdlStatementLocks::Off {
+            return None;
+        }
+        // The recorder depends on these alone: statements share it until one
+        // changes.
+        let key = [
+            addr(self.mdl_related_tables.as_ref()?),
+            addr(&self.mdl_statement_tables),
+            self.cluster_schema_version.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, |process| std::ptr::from_ref(process.registry()) as usize),
+            self.process.as_ref().map_or(0, |process| process.id() as usize),
+        ];
+        let mut cached = self.statement_handles.mdl_recorder.borrow_mut();
+        if let Some((cached_mode, built_from, recorder)) = &*cached {
+            if *cached_mode == mode && *built_from == key {
+                return Some(std::sync::Arc::clone(recorder));
+            }
+        }
+        let recorder = self.build_mdl_related_table_recorder(mode)?;
+        *cached = Some((mode, key, std::sync::Arc::clone(&recorder)));
+        Some(recorder)
     }
 
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
@@ -692,7 +770,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn breakpoint_notify_func(&self) -> Option<Arc<dyn Fn(String) + Send + Sync + 'static>> {
-        Session::breakpoint_notify_func(self)
+        self.context_values
+            .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
+            .and_then(|value| value.downcast_ref::<Arc<dyn Fn(String) + Send + Sync + 'static>>())
+            .cloned()
     }
 
     fn observe_parse_duration(&self, seconds: f64, internal: bool) {
@@ -721,7 +802,11 @@ fn differing_session_handles(
             .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
             .map(std::sync::Arc::as_ptr)
     };
-    let checks: [(&'static str, bool); 21] = [
+    let checks: [(&'static str, bool); 25] = [
+        ("current_tso", kept.current_tso.identity() == fresh.current_tso.identity()),
+        ("breakpoint_notify_func", same(&kept.breakpoint_notify_func, &fresh.breakpoint_notify_func)),
+        ("point_plan_val", same(&kept.point_plan_val, &fresh.point_plan_val)),
+        ("temporary_table_data", same(&kept.temporary_table_data, &fresh.temporary_table_data)),
         ("sql_executor", same(&kept.sql_executor, &fresh.sql_executor)),
         ("ddl_owner_info", same(&kept.ddl_owner_info, &fresh.ddl_owner_info)),
         ("min_safe_ts_provider", same(&kept.min_safe_ts_provider, &fresh.min_safe_ts_provider)),

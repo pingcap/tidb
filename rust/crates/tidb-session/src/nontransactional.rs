@@ -475,17 +475,13 @@ impl Session {
         if self.session_bool("tidb_enable_batch_dml", false)
             && dml_batch_size > 0
             && (self.session_bool("tidb_batch_delete", false)
-                || self.session_bool("tidb_batch_insert", false))
+                || self.vars.batch_insert())
         {
             return Err(plain_error(
                 "can't run non-transactional DML with batch-dml",
             ));
         }
-        if self
-            .vars
-            .system_value("tidb_read_consistency")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
-        {
+        if self.vars.read_consistency_is_weak() {
             return Err(plain_error(
                 "can't run non-transactional under weak read consistency",
             ));

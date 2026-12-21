@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
+use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_stats_handle_usage_indexusage::{new_sample, StmtIndexUsageCollector};
 
 use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
@@ -27,17 +28,22 @@ use tidb_driver_error::ExecError;
 use tidb_table::tables::TableCommon;
 
 /// Go `IndexUsageReporter`: common reporting rules for coprocessor and point
-/// readers. Request and row counters are supplied by their authoritative
-/// execution owners.
+/// readers. A coprocessor reader's counts are its scan plan's in the
+/// statement's `RuntimeStatsColl`; a point reader supplies its own.
 pub struct IndexUsageReporter<'a> {
     collector: Option<&'a Arc<StmtIndexUsageCollector>>,
+    runtime_stats: Option<&'a Arc<dyn ExecutorRuntimeStatsSource>>,
 }
 
 impl<'a> IndexUsageReporter<'a> {
     /// Go `exec.NewIndexUsageReporter`: a reporter over the statement's
-    /// collector, which is absent when index usage is not collected.
-    pub fn new(collector: Option<&'a Arc<StmtIndexUsageCollector>>) -> Self {
-        Self { collector }
+    /// collector, which is absent when index usage is not collected, and its
+    /// `RuntimeStatsColl`.
+    pub fn new(
+        collector: Option<&'a Arc<StmtIndexUsageCollector>>,
+        runtime_stats: Option<&'a Arc<dyn ExecutorRuntimeStatsSource>>,
+    ) -> Self {
+        Self { collector, runtime_stats }
     }
 
     /// Go `ReportCopIndexUsageForTable`.
@@ -46,20 +52,19 @@ impl<'a> IndexUsageReporter<'a> {
         table: &TableCommon,
         stats: Option<&UsedStatsInfoForTable>,
         index_id: i64,
-        kv_requests: u64,
-        accessed_rows: u64,
+        plan_id: i64,
     ) {
-        self.report_cop_index_usage(table.table_id(), index_id, stats, kv_requests, accessed_rows);
+        self.report_cop_index_usage(table.table_id(), index_id, stats, plan_id);
     }
 
-    /// Go `ReportCopIndexUsage`.
+    /// Go `ReportCopIndexUsage`: the cop tasks and rows the statement's
+    /// `RuntimeStatsColl` recorded for `plan_id`.
     pub fn report_cop_index_usage(
         &self,
         logical_table_id: i64,
         index_id: i64,
         stats: Option<&UsedStatsInfoForTable>,
-        kv_requests: u64,
-        accessed_rows: u64,
+        plan_id: i64,
     ) {
         let Some(collector) = self.collector else {
             return;
@@ -67,6 +72,10 @@ impl<'a> IndexUsageReporter<'a> {
         let Some(table_rows) = real_table_row_count(stats) else {
             return;
         };
+        let (kv_requests, accessed_rows) = self
+            .runtime_stats
+            .map_or((0, 0), |runtime_stats| runtime_stats.get_cop_count_and_rows(plan_id));
+        let (kv_requests, accessed_rows) = (kv_requests.max(0) as u64, accessed_rows.max(0) as u64);
         if kv_requests == 0 && accessed_rows == 0 {
             return;
         }
@@ -178,7 +187,7 @@ pub struct PointSnapshotStats {
 /// `Init` set its stats on).
 pub struct PointIndexUsageRecreate {
     /// The statement's store the point read goes through.
-    pub store: Box<dyn tidb_kv::storage::TableStorage>,
+    pub store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     /// The statement's index-usage collector.
     pub collector: Option<Arc<StmtIndexUsageCollector>>,
     /// The reader's own snapshot statistics, when the statement collects them.
@@ -191,7 +200,7 @@ pub struct PointIndexUsageExec {
     table: std::sync::Arc<TableCommon>,
     /// The statement's store the point read went through (Go's snapshot);
     /// `None` while the executor is kept between executions.
-    store: Option<Box<dyn tidb_kv::storage::TableStorage>>,
+    store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     stats: Option<UsedStatsInfoForTable>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
     index_id: Option<i64>,
@@ -210,7 +219,7 @@ impl PointIndexUsageExec {
     pub fn new(
         child: Box<dyn Executor>,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         stats: Option<UsedStatsInfoForTable>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
         index_id: Option<i64>,
@@ -253,7 +262,7 @@ impl PointIndexUsageExec {
                 }
             }
         };
-        let reporter = IndexUsageReporter::new(self.collector.as_ref());
+        let reporter = IndexUsageReporter::new(self.collector.as_ref(), None);
         match self.index_id {
             Some(index_id) => reporter.report_point_for_table(
                 &self.table,
@@ -364,6 +373,7 @@ pub struct CopIndexUsageExec {
     logical_table_id: i64,
     stats: Option<UsedStatsInfoForTable>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
+    runtime_stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
     index_id: Option<i64>,
     reported: bool,
 }
@@ -376,6 +386,7 @@ impl CopIndexUsageExec {
         logical_table_id: i64,
         stats: Option<UsedStatsInfoForTable>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
+        runtime_stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
         index_id: Option<i64>,
     ) -> Self {
         Self {
@@ -383,6 +394,7 @@ impl CopIndexUsageExec {
             logical_table_id,
             stats,
             collector,
+            runtime_stats,
             index_id,
             reported: false,
         }
@@ -393,22 +405,12 @@ impl CopIndexUsageExec {
             return;
         }
         self.reported = true;
-        let Some(access) = self.child.table_access() else {
+        let Some(plan_id) = self.child.table_access().and_then(|access| access.index_usage_plan_id()) else {
             return;
         };
-        let (kv_requests, accessed_rows) = access.cop_count_and_rows().unwrap_or_default();
-        if kv_requests == 0 && accessed_rows == 0 {
-            return;
-        }
-        let reporter = IndexUsageReporter::new(self.collector.as_ref());
+        let reporter = IndexUsageReporter::new(self.collector.as_ref(), self.runtime_stats.as_ref());
         if let Some(index_id) = self.index_id {
-            reporter.report_cop_index_usage(
-                self.logical_table_id,
-                index_id,
-                self.stats.as_ref(),
-                kv_requests,
-                accessed_rows,
-            );
+            reporter.report_cop_index_usage(self.logical_table_id, index_id, self.stats.as_ref(), plan_id);
         }
     }
 }
@@ -512,9 +514,26 @@ mod tests {
     }
 
     impl crate::table_access::TableAccess for CountedScanExecutor {
-        fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
-            Some((1, 70))
+        fn index_usage_plan_id(&self) -> Option<i64> {
+            Some(5)
         }
+    }
+
+    /// A statement `RuntimeStatsColl` holding fixed cop counts per plan.
+    struct FixedCopCounts(std::collections::HashMap<i64, (i32, i64)>);
+
+    impl ExecutorRuntimeStatsSource for FixedCopCounts {
+        fn for_executor(&self, _plan_id: i64) -> Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStats>> {
+            None
+        }
+
+        fn get_cop_count_and_rows(&self, plan_id: i64) -> (i32, i64) {
+            self.0.get(&plan_id).copied().unwrap_or_default()
+        }
+    }
+
+    fn cop_counts(counts: &[(i64, (i32, i64))]) -> Arc<dyn ExecutorRuntimeStatsSource> {
+        Arc::new(FixedCopCounts(counts.iter().copied().collect()))
     }
 
     fn collectors() -> (
@@ -541,14 +560,16 @@ mod tests {
     #[test]
     fn source_go_indexusage_test_reporter_rules() {
         let (global, session, statement) = collectors();
-        let reporter = IndexUsageReporter::new(Some(&statement));
+        let runtime_stats = cop_counts(&[(10, (1, 2024))]);
+        let reporter = IndexUsageReporter::new(Some(&statement), Some(&runtime_stats));
         let real = stats_with_count(100, false);
         let pseudo = stats_with_count(100, true);
 
         reporter.report_point_for_table(&TableCommon::new(1, vec![]), Some(&real), 2, 1, 2024);
-        reporter.report_cop_index_usage(1, 2, Some(&real), 1, 2024);
-        reporter.report_cop_index_usage(1, 2, Some(&pseudo), 1, 2024);
-        reporter.report_cop_index_usage(1, 2, Some(&real), 0, 0);
+        reporter.report_cop_index_usage(1, 2, Some(&real), 10);
+        reporter.report_cop_index_usage(1, 2, Some(&pseudo), 10);
+        // A plan the statement recorded no cop task for reports nothing.
+        reporter.report_cop_index_usage(1, 2, Some(&real), 11);
         session.lock().expect("session collector").flush();
         global.close();
 
@@ -559,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn cop_executor_reports_live_scan_counts_on_close() {
+    fn cop_executor_reports_its_scan_plans_statement_counts_on_close() {
         let (global, session, statement) = collectors();
         let scan = CountedScanExecutor {
             meta: crate::ExecutorMeta::new(Schema::default(), 0, 1, 1),
@@ -569,6 +590,7 @@ mod tests {
             42,
             Some(stats_with_count(100, false)),
             Some(statement),
+            Some(cop_counts(&[(5, (1, 70))])),
             Some(7),
         );
 
@@ -587,11 +609,12 @@ mod tests {
     #[test]
     fn disabled_reporter_does_not_record_index_usage() {
         let (global, session, _statement) = collectors();
-        let reporter = IndexUsageReporter::new(None);
+        let runtime_stats = cop_counts(&[(10, (1, 1))]);
+        let reporter = IndexUsageReporter::new(None, Some(&runtime_stats));
         let stats = stats_with_count(100, false);
 
         reporter.report_point_get_index_usage(1, Some(&stats), 2, 1, 1);
-        reporter.report_cop_index_usage(1, 2, Some(&stats), 1, 1);
+        reporter.report_cop_index_usage(1, 2, Some(&stats), 10);
         session.lock().expect("session collector").flush();
         global.close();
 
@@ -601,7 +624,7 @@ mod tests {
     #[test]
     fn point_get_without_real_stats_uses_smallest_nonzero_bucket() {
         let (global, session, statement) = collectors();
-        let reporter = IndexUsageReporter::new(Some(&statement));
+        let reporter = IndexUsageReporter::new(Some(&statement), None);
         reporter.report_point_for_table(&TableCommon::new(1, vec![]), None, 2, 1, 1);
         session.lock().expect("session collector").flush();
         global.close();
@@ -624,7 +647,7 @@ mod tests {
     #[test]
     fn common_handle_without_primary_uses_zero_index_id() {
         let (global, session, statement) = collectors();
-        let reporter = IndexUsageReporter::new(Some(&statement));
+        let reporter = IndexUsageReporter::new(Some(&statement), None);
         let mut table = TableCommon::new(1, vec![handle_column()]);
         table.set_common_handle_offsets(vec![0]);
 

@@ -246,7 +246,7 @@ pub struct ParamState {
 /// A marker's [`ParamState`] as a marker table holds it, to set the marker
 /// without walking its tree (Go `PlanCacheStmt.Params` holds pointers to the
 /// markers themselves).
-pub type ParamCell = std::sync::Arc<tidb_goruntime::sync::Mutex<ParamState>>;
+pub type ParamCell = std::sync::Arc<tidb_hack::go_plain::GoPlain<ParamState>>;
 
 /// Where a marker keeps its [`ParamState`].
 ///
@@ -277,7 +277,7 @@ impl ParamSlot {
     pub fn read<R>(&self, read: impl FnOnce(&ParamState) -> R) -> R {
         match self {
             Self::Owned(state) => read(state),
-            Self::Shared(cell) => read(&cell.lock().expect("parameter cell lock is never poisoned")),
+            Self::Shared(cell) => read(&cell.read()),
         }
     }
 
@@ -291,14 +291,14 @@ impl ParamSlot {
     pub fn write<R>(&mut self, write: impl FnOnce(&mut ParamState) -> R) -> R {
         match self {
             Self::Owned(state) => write(state),
-            Self::Shared(cell) => write(&mut cell.lock().expect("parameter cell lock is never poisoned")),
+            Self::Shared(cell) => write(&mut cell.write()),
         }
     }
 
     /// The state's cell, shared with this node from now on.
     pub fn share(&mut self) -> ParamCell {
         if let Self::Owned(state) = self {
-            *self = Self::Shared(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(std::mem::take(state))));
+            *self = Self::Shared(std::sync::Arc::new(tidb_hack::go_plain::GoPlain::new(std::mem::take(state))));
         }
         match self {
             Self::Shared(cell) => std::sync::Arc::clone(cell),

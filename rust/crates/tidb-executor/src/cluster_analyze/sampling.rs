@@ -1551,7 +1551,7 @@ mod tests {
             tidb_codec::encode_value(&[Datum::UInt(u64::MAX)]).unwrap(),
         )];
         let handle = schema
-            .decode_handle(&mut row, &tidb_datatype::SessionTimeZone::utc())
+            .decode_handle(&mut row, tidb_datatype::SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(handle.encoded(), tidb_kv::IntHandle::new(-1).encoded());
         assert_eq!(row, vec![Datum::UInt(u64::MAX)]);

@@ -1850,9 +1850,9 @@ impl<E: AdminExec + ?Sized> crate::check_table_index::CheckTableSession for Admi
             let Some(index) = table.index_list_for_check().into_iter().find(|index| index.read().id == index_id) else {
                 return Ok(());
             };
-            let mut store = crate::statement_store(ctx);
+            let store = crate::statement_store(ctx);
             let report = crate::admin_check::ReportContext::of(ctx);
-            crate::admin_check::check_record_and_index(table, &mut *store, &index, decode_context, &report)
+            crate::admin_check::check_record_and_index(table, &*store, &index, decode_context, &report)
                 .map_err(admin_check_error)
         })
     }

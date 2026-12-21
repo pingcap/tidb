@@ -164,34 +164,61 @@ where
     })
 }
 
-/// [`with_series`] for a per-thread sharded histogram vector
-/// (`tikv_client::metrics::ShardedHistogramVec`): its children are resolved
-/// once per thread too, so a statement neither takes the vector's lock nor
-/// writes a shared reference count.
-pub fn with_sharded_series<R>(
-    vec: &'static tikv_client::metrics::ShardedHistogramVec,
-    labels: &[&str],
-    f: impl FnOnce(&tikv_client::metrics::ShardedHistogram) -> R,
-) -> R {
+/// A sharded metric vector (`tikv_client::metrics::ShardedHistogramVec`,
+/// `ShardedCounterVec`) whose children [`with_sharded_series`] keeps per thread.
+pub trait ShardedVec: Sync + 'static {
+    /// The vector's child series.
+    type Child: 'static;
+    /// The child of `labels`.
+    fn child(&self, labels: &[&str]) -> Self::Child;
+}
+
+impl ShardedVec for tikv_client::metrics::ShardedHistogramVec {
+    type Child = tikv_client::metrics::ShardedHistogram;
+    fn child(&self, labels: &[&str]) -> Self::Child {
+        self.with_label_values(labels)
+    }
+}
+
+/// A metric static (`LazyLock`) is its vector.
+impl<V: ShardedVec + Send> ShardedVec for std::sync::LazyLock<V> {
+    type Child = V::Child;
+    fn child(&self, labels: &[&str]) -> Self::Child {
+        (**self).child(labels)
+    }
+}
+
+impl ShardedVec for tikv_client::metrics::ShardedCounterVec {
+    type Child = tikv_client::metrics::ShardedCounter;
+    fn child(&self, labels: &[&str]) -> Self::Child {
+        self.with_label_values(labels)
+    }
+}
+
+/// [`with_series`] for a per-thread sharded metric vector: its children are
+/// resolved once per thread too, so a statement neither takes the vector's
+/// lock nor writes a shared reference count, and its update writes its
+/// CPU's shard.
+pub fn with_sharded_series<V: ShardedVec, R>(vec: &'static V, labels: &[&str], f: impl FnOnce(&V::Child) -> R) -> R {
     let addr = std::ptr::from_ref(vec) as usize;
     let key = key_of(addr, labels);
     SERIES.with(|cell| {
         let Ok(mut series) = cell.try_borrow_mut() else {
-            return f(&vec.with_label_values(labels));
+            return f(&vec.child(labels));
         };
         let found = series.by_key.get(&key).and_then(|bucket| {
             bucket
                 .iter()
                 .find(|entry| entry.vec == addr && labels_match(&entry.labels, labels))
         });
-        if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<tikv_client::metrics::ShardedHistogram>()) {
+        if let Some(child) = found.and_then(|entry| entry.series.downcast_ref::<V::Child>()) {
             return f(child);
         }
         if series.len >= MAX_SERIES {
             series.by_key.clear();
             series.len = 0;
         }
-        let child = vec.with_label_values(labels);
+        let child = vec.child(labels);
         let out = f(&child);
         series.by_key.entry(key).or_default().push(Entry {
             vec: addr,

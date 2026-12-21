@@ -345,6 +345,7 @@ fn is_pessimistic_lock(lock: &kvrpcpb::LockInfo) -> bool {
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_locks_with_ru_details(
     locks: Vec<kvrpcpb::LockInfo>,
@@ -416,6 +417,7 @@ pub(crate) async fn resolve_locks_with_context_result(
     .await
 }
 
+#[cfg(test)]
 /// Source `LockResolver.ResolveLocksForRead`: record final status in the
 /// snapshot context so TiKV can ignore or read through the lock on retry.
 #[allow(clippy::too_many_arguments)]
@@ -3004,6 +3006,7 @@ pub trait HasLocks {
 
 // Return duration in milliseconds until lock expired.
 // If the lock has expired, return a negative value.
+#[cfg(test)]
 pub fn lock_until_expired_ms(lock_version: u64, ttl: u64, current: Timestamp) -> i64 {
     Timestamp::from_version(lock_version).physical + ttl as i64 - current.physical
 }

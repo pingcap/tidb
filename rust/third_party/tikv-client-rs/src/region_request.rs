@@ -134,6 +134,7 @@ pub(crate) fn rpc_context_backoff_string(context: Option<&RpcContext>) -> String
     context.map_or_else(|| "<nil>".to_owned(), RpcContext::to_backoff_reason_string)
 }
 
+#[cfg(test)]
 pub(crate) fn backoff_error_with_rpc_context(
     reason: impl fmt::Display,
     context: Option<&RpcContext>,
@@ -165,6 +166,7 @@ pub(crate) fn request_error_message(error: Option<&Error>) -> String {
     cause.to_string()
 }
 
+#[cfg(test)]
 pub(crate) fn region_request_sender_string(
     rpc_error: Option<&Error>,
     replica_selector: Option<&str>,
@@ -443,7 +445,9 @@ impl fmt::Display for ReplicaAccessStats {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RegionRequestRuntimeStatsInner {
-    rpc_stats: Vec<RpcRuntimeStats>,
+    /// client-go `RPCStatsList`: "in most cases, only one kind of rpc
+    /// request is sent at a time" -- held inline, no allocation for it.
+    rpc_stats: smallvec::SmallVec<[RpcRuntimeStats; 1]>,
     errors: RequestErrorStats,
     replica_access: ReplicaAccessStatsInner,
 }
@@ -526,7 +530,7 @@ impl RegionRequestRuntimeStats {
             .lock()
             .expect("region request stats lock poisoned")
             .rpc_stats
-            .clone()
+            .to_vec()
     }
 
     pub fn record_error(&self, error: impl Into<String>) {
@@ -1213,6 +1217,65 @@ where
         .plan();
     // This sender owns the plan and backoffer for the lifetime of the call.
     let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
+    let response = match (responses.pop(), responses.is_empty()) {
+        (Some(response), true) => response?,
+        _ => {
+            return Err(Error::StringError(
+                "a region request answered other than once".to_owned(),
+            ))
+        }
+    };
+    Ok((response, address))
+}
+
+/// [`send_req_ctx_with_stats`] on the caller's goroutine (Part F of the
+/// go-shaped hot path plan): client-go's `SendReqCtx` loop, its sends
+/// synchronous ([`crate::request::plan::RetryableMultiRegion::execute_once_with_target_blocking`]).
+pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
+    pd_client: std::sync::Arc<PdC>,
+    keyspace: crate::request::Keyspace,
+    mut request: Req,
+    backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+    timeout: Duration,
+    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    predicted_read_bytes: u64,
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+where
+    PdC: crate::pd::PdClient,
+    Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
+    Req::Response: crate::store::HasRegionError,
+{
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
+        return injected.map(|response| (response, None));
+    }
+    let (cancellation, caller_interceptor) = {
+        let backoffer = crate::go::block_on(backoffer.lock());
+        (
+            backoffer.cancellation().clone(),
+            backoffer.rpc_interceptor().cloned(),
+        )
+    };
+    if crate::store::Request::max_execution_duration_ms(&request) == 0 {
+        crate::store::Request::set_max_execution_duration_ms(
+            &mut request,
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        );
+    }
+    let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
+        .request_timeout(timeout)
+        .region_request_runtime_stats(stats)
+        .predicted_read_bytes(predicted_read_bytes);
+    if let Some(interceptors) = caller_interceptor {
+        builder = builder.rpc_interceptor(interceptors);
+    }
+    let plan = builder
+        .retry_region_request(crate::request::plan::SenderBackoffer::new(
+            backoffer,
+            cancellation,
+        ))
+        .plan();
+    let (mut responses, address) = plan.execute_once_with_target_blocking()?;
     let response = match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response?,
         _ => {

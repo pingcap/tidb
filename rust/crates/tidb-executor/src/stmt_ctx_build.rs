@@ -700,7 +700,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `resolve_session_time_zone_value` parsed with
     /// `tidb_timeutil::parse_time_zone` when `time_zone` was set.
     fn session_time_zone(&self) -> crate::SessionTimeZone {
-        self.statement_var_snapshot().time_zone.clone()
+        self.read_statement_vars(|vars| vars.time_zone.clone())
     }
 
     /// Go `SessionVars.LockWaitTimeout` as a duration: the wait a pessimistic
@@ -708,7 +708,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// than the variable text on every statement.
     #[must_use]
     fn lock_wait_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.statement_var_snapshot().lock_wait_timeout_secs)
+        std::time::Duration::from_secs(self.read_statement_vars(|vars| vars.lock_wait_timeout_secs))
     }
 
     /// The instant every `NOW()` in one statement shares, which Go fixes on
@@ -723,7 +723,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// while the rounding ones report `.654321`.
     fn statement_clock(&self, zone: &crate::SessionTimeZone) -> (i64, u32, i32) {
         use crate::SessionTimeZone;
-        let pinned = self.statement_var_snapshot().timestamp;
+        let pinned = self.read_statement_vars(|vars| vars.timestamp);
         let utc = chrono::Utc::now();
         let (seconds, nanos) = match pinned {
             #[expect(clippy::cast_possible_truncation, reason = "Go's int64(seconds)")]
@@ -774,10 +774,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// clone shares a handle rather than copying by value.
     fn sequence_snapshot(&self) -> Arc<tidb_infoschema::SequenceSnapshot> {
         let snapshot = |catalog: &crate::SessionExtendedInfoSchema| {
-            Arc::new(tidb_infoschema::SequenceSnapshot::new(
-                catalog,
-                self.current_db_shared(),
-            ))
+            let current_db = self.current_db_shared();
+            let mut cached = self.sequence_snapshot_cache_ref().borrow_mut();
+            // Go reads the session's infoschema in place: a statement over
+            // the same catalog image reuses the previous one's snapshot.
+            if let Some(kept) = cached.as_ref().filter(|kept| kept.is_for(catalog, current_db.as_ref())) {
+                return Arc::clone(kept);
+            }
+            let snapshot = Arc::new(tidb_infoschema::SequenceSnapshot::new(catalog, current_db));
+            *cached = Some(Arc::clone(&snapshot));
+            snapshot
         };
         // The statement itself reports a poisoned catalog.
         self.with_txn_catalog(snapshot).unwrap_or_default()
@@ -926,7 +932,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             tidb_datatype::SessionTimeZone::Local => ("Local".to_owned(), 0),
             tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => {
                 if name.parse::<chrono_tz::Tz>().is_ok() {
-                    (name, 0)
+                    (name.into_owned(), 0)
                 } else {
                     (String::new(), i64::from(offset_secs))
                 }
@@ -1144,9 +1150,18 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.statement_context_ignoring(true, ignore_err)
     }
 
-    /// [`Self::statement_context`] for a DML statement that carries the
-    /// `IGNORE` modifier, which Go's `ResetContextOfStmt` reads off the AST
-    /// and folds into every value-level error level.
+    /// Reads `read` off the cached [`StatementVarSnapshot`] without taking a
+    /// count on it: Go reads `SessionVars` fields in place.
+    fn read_statement_vars<R>(&self, read: impl FnOnce(&StatementVarSnapshot) -> R) -> R {
+        let generation = self.session_vars().generation();
+        if let Some(cached) = self.statement_var_cache_ref().borrow().as_ref() {
+            if cached.generation == generation {
+                return read(cached);
+            }
+        }
+        read(&self.statement_var_snapshot())
+    }
+
     /// The cached [`StatementVarSnapshot`], copied again from the session
     /// variables only when a `SET` moved them; see the struct's own doc for
     /// why the GLOBAL-scope reads are NOT in it.
@@ -1690,7 +1705,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         insert: &tidb_ast::InsertStmt,
         stmt: &tidb_ast::Stmt,
     ) -> crate::StmtContext {
-        let enable_strict_not_null_check = self.statement_var_snapshot().extra.enable_strict_not_null_check;
+        let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
         self.statement_context_ignoring(true, insert.ignore)
             // `sc.Priority = stmt.Priority`.
             .with_statement_priority(crate::sessionctx::statement_priority_of(stmt))
@@ -1744,7 +1759,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement (`SetAlloc` in `conn.handleQuery`): `chunkPool =
         // NewReuseHookAllocator(NewSyncAllocator(alloc), ...)` when
         // `tidb_enable_reuse_chunk` is on, else nil; the planner may clear it.
-        let reuse_chunk = self.statement_var_snapshot().extra.enable_reusechunk;
+        let reuse_chunk = self.read_statement_vars(|vars| vars.extra.enable_reusechunk);
         // An internal statement (`InRestrictedSQL`) runs in Go in a session
         // of its own that no connection installs an allocator into.
         let allocator = (!self.session_vars().restricted_sql)
@@ -1880,7 +1895,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             oom_action,
             tmp_storage_on_oom,
         );
-        let statement_memory = result_authority.statement_memory();
+        let statement_memory = result_authority.statement_memory().clone();
         // Go `ResetContextOfStmt` checks this process-wide instance switch on
         // every statement and clears the statement collector while it is OFF.
         // The session collector may outlive a toggle, so its presence alone
@@ -1954,14 +1969,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         };
         let session_state = crate::StmtContextSessionState {
-            mpp_query_info: Arc::clone(&self.mpp_query_info_ref()),
+            shared: Arc::clone(self.stmt_ctx_shared()),
+            mpp_query_info: Arc::clone(self.mpp_query_info_ref()),
             mpp_server_id: (self.server_id_getter_ref())(),
             allow_tiflash_fallback: snapshot.extra.allow_tiflash_fallback,
             handles: self.statement_session_handles(),
             kv_exec_counter: self.statement_kv_exec_counter(),
             runaway: Arc::clone(self.statement_runaway_ref()),
-            breakpoint_notify_func: self.breakpoint_notify_func(),
-            current_tso: self.current_tso(),
             staged_writes: if self.has_statement_snapshot() {
                 std::sync::Arc::default()
             } else {
@@ -1969,9 +1983,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             txn_temporary_tables: Arc::clone(self.txn_temporary_tables_ref()),
             txn_cached_tables: Arc::clone(self.txn_cached_tables_ref()),
-            temporary_table_data: self.temporary_table_data_ref().cloned(),
             txn_store: self.txn_store(),
-            shared: Arc::clone(self.stmt_ctx_shared()),
             sequences: Some(self.sequence_snapshot()),
             scope,
             select_limit: snapshot.select_limit,
@@ -1983,7 +1995,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mdl_related_table: self.mdl_related_table_recorder(),
             session_txn_future: self.session_txn_future(),
             locked_tables: self.locked_tables(),
-            point_plan_val: self.point_plan_val(),
             ddl_sql_mode: sql_mode.0,
         };
         if !is_dml {
@@ -2067,12 +2078,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     
                     .with_current_db(current_db)
-                    .with_user(self.session_vars().current_user.clone(), self.session_vars().login_user.clone())
-                    .with_connection_info(self.session_vars().connection_info.clone(), &self.session_vars().auth_plugin)
+                    .with_user(self.session_vars().current_user.as_ref(), self.session_vars().login_user.as_ref())
+                    .with_connection_info(self.session_vars().connection_info.as_ref(), &self.session_vars().auth_plugin)
                     .with_active_roles(
                         self.session_vars().current_user
                             .as_ref()
-                            .map(|_| Arc::clone(&self.session_vars().active_roles)),
+                            .map(|_| &self.session_vars().active_roles),
                     )
                     .with_connection_id(self.session_vars().connection_id)
                     .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
@@ -2231,17 +2242,17 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 
                 .with_current_db(current_db)
                 .with_user(
-                    self.session_vars().current_user.clone(),
-                    self.session_vars().login_user.clone(),
+                    self.session_vars().current_user.as_ref(),
+                    self.session_vars().login_user.as_ref(),
                 )
                 .with_connection_info(
-                    self.session_vars().connection_info.clone(),
+                    self.session_vars().connection_info.as_ref(),
                     &self.session_vars().auth_plugin,
                 )
                 .with_active_roles(
                     self.session_vars().current_user
                         .as_ref()
-                        .map(|_| Arc::clone(&self.session_vars().active_roles)),
+                        .map(|_| &self.session_vars().active_roles),
                 )
                 .with_connection_id(self.session_vars().connection_id)
                 .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
@@ -2403,7 +2414,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// falls back to the ON default rather than silently disabling the
     /// checks.
     fn foreign_key_checks(&self) -> bool {
-        self.statement_var_snapshot().extra.foreign_key_checks
+        self.read_statement_vars(|vars| vars.extra.foreign_key_checks)
     }
 
     /// Go `SessionVars.AllowRemoveAutoInc`, read off
@@ -2474,8 +2485,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // fails and still moves the id (captured).
         let published = *self
             .published_last_insert_id_ref()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .read();
         if let Some(published) = published {
             self.session_vars_mut().last_insert_id = published;
             // Go `session.LastInsertID()` returns `StmtCtx.LastInsertID` when
@@ -2645,14 +2655,14 @@ impl ResultMaterializationAuthority {
 
     /// The statement tracker retained by this authority.
     #[must_use]
-    pub fn statement_memory(&self) -> crate::StatementMemory {
-        self.memory.clone()
+    pub fn statement_memory(&self) -> &crate::StatementMemory {
+        &self.memory
     }
 }
 
 /// A statement's reusable chunk pool and whether it is still valid.
 pub type StatementChunkPool = (
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
     std::sync::Arc<dyn tidb_chunk::alloc::Allocator>,
 );
 
@@ -2691,7 +2701,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     }
     /// Go `SessionVars.chunkPool`'s validity for the running statement, set
     /// at the statement's `SetAlloc` and cleared by its planning.
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>> {
         None
     }
     /// Where the session keeps the running statement's chunk pool, which
@@ -2711,7 +2721,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// an executor took it from the allocator (Go `ExplainExec`).
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
+    ) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>> {
         None
     }
     /// Go `SessionVars.ResourceGroupName`.
@@ -2789,14 +2799,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `phase_durations`, mutably.
     fn phase_durations_mut(&mut self) -> &mut tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `SessionVars` / `StmtCtx` state `planned_apply`, read.
-    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
+    fn planned_apply_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<bool>>;
     /// Go `SessionVars` / `StmtCtx` state `planned_apply`, mutably.
-    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
+    fn planned_apply_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<bool>>;
     /// The current statement's [`tidb_sessionctx::StmtCtxShared`] (Go's
     /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
     fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;
     /// Go `ExecStmt.Ti`'s session cell.
-    fn telemetry_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
+    fn telemetry_info_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, mutably.
@@ -2806,9 +2816,9 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, mutably.
     fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, read.
-    fn published_last_insert_id_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<Option<u64>>>;
+    fn published_last_insert_id_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, mutably.
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<Option<u64>>>;
+    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<Option<u64>>>;
     /// Go `PlanCtxExtended.readonlyUserVars`, read.
     fn readonly_user_vars_ref(&self) -> &Arc<std::collections::HashSet<String>>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, read.
@@ -2819,13 +2829,13 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.
-    fn retry_auto_ids_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::RetryAutoIds>>;
+    fn retry_auto_ids_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, mutably.
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::RetryAutoIds>>;
+    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RetryAutoIds>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
-    fn row_id_shards_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::RowIdShardGenerator>>;
+    fn row_id_shards_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
-    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::RowIdShardGenerator>>;
+    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, read.
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, mutably.
@@ -2849,7 +2859,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, read.
     fn sql_cpu_usages_ref(&self) -> &Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `StmtCtx.PlanCacheTracker`'s unqualified reason, the statement's.
-    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>>;
+    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<String>>;
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, mutably.
     fn sql_cpu_usages_mut(&mut self) -> &mut Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `SessionVars` / `StmtCtx` state `staged_writes`, read.
@@ -2859,7 +2869,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `TxnCtx.CachedTables`.
     fn txn_cached_tables_ref(&self) -> &tidb_tblctx::temporary_table::CachedTables;
     /// Go `sctx.Txn()`: a handle on the session's store.
-    fn txn_store(&self) -> Option<Box<dyn tidb_kv::storage::TableStorage>>;
+    fn txn_store(&self) -> Option<Arc<dyn tidb_kv::storage::TableStorage>>;
     /// Go `SessionVars.TemporaryTableData`, read.
     fn temporary_table_data_ref(&self) -> Option<&tidb_variable::temporary_table_data::SessionData>;
     /// Go `SessionVars` / `StmtCtx` state `staged_writes`, mutably.
@@ -2887,6 +2897,9 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker
     /// to the process list.
     fn publish_statement_tracker(&self, _tracker: &Arc<tidb_memory::Tracker>) {}
+    /// The session's last statement sequence snapshot
+    /// ([`Self::sequence_snapshot`] reuses it over the same catalog image).
+    fn sequence_snapshot_cache_ref(&self) -> &std::cell::RefCell<Option<Arc<tidb_infoschema::SequenceSnapshot>>>;
     /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, read.
     fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<StatementVarSnapshot>>>;
     /// Go `SessionVars` / `StmtCtx` state `statement_var_cache`, mutably.
@@ -2896,7 +2909,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn current_db_shared(&self) -> Option<Arc<str>>;
     /// Go `StmtCtx.ColStatsUsage`'s sink: the session statistics
     /// collector's `UpdateColStatsUsage` ([`col_stats_usage_updater`]).
-    fn column_stats_usage_updater(&self) -> Option<tidb_sessionctx::ColStatsUsageUpdater>;
+    fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, read.
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
@@ -3116,6 +3129,10 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         stats_handle: Some(tidb_stats_handle::stmt_ctx::erase_stats_handle(session.stats_handle())),
         sequence_state: Arc::clone(session.sequence_last_values_ref()),
         regions: tidb_kv::region_map::StoreRegions(session.region_store()),
+        current_tso: session.current_tso(),
+        breakpoint_notify_func: session.breakpoint_notify_func(),
+        point_plan_val: session.point_plan_val(),
+        temporary_table_data: session.temporary_table_data_ref().cloned(),
     }
 }
 

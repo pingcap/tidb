@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::proto::tikvpb;
+use crate::proto::{kvrpcpb, tikvpb};
 use crate::store::mockserver::{start_mock_tikv_service, MockServer};
 use crate::store::KvConnect;
 use std::sync::atomic::{AtomicUsize, Ordering};

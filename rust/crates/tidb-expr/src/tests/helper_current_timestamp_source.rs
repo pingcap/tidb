@@ -79,9 +79,9 @@ impl ColumnResolver for Zone {
     fn time_zone(&self) -> SessionTimeZone {
         SessionTimeZone::Fixed {
             name: if self.inner.offset_secs == 0 {
-                "+00:00".to_owned()
+                "+00:00".into()
             } else {
-                format!("{:+03}:{:02}", self.inner.offset_secs / 3600, 0)
+                format!("{:+03}:{:02}", self.inner.offset_secs / 3600, 0).into()
             },
             offset_secs: self.inner.offset_secs,
         }

@@ -21,7 +21,7 @@
 //! metadata type and use the explicitly documented decoder plumbing below.
 
 use std::sync::Arc;
-use crate::sync::RwLock;
+use tidb_hack::go_plain::GoPlain;
 
 // Go 1.25's 64-bit allocator size classes. TiDB's supported server targets
 // are 64-bit; `growslice` rounding is defined by these byte classes and, for
@@ -238,7 +238,7 @@ pub fn go_64_slice_decode_capacity(
 /// Cloning copies only `(data,len,cap)`, so element replacement is visible
 /// through sibling headers while changing one header's length is not.
 pub struct GoSharedSlice<T> {
-    backing: Option<Arc<RwLock<Vec<T>>>>,
+    backing: Option<Arc<GoPlain<Vec<T>>>>,
     start: usize,
     len: usize,
     capacity: usize,
@@ -250,7 +250,7 @@ impl<T> GoSharedSlice<T> {
     pub fn from_vec(values: Vec<T>) -> Self {
         let len = values.len();
         Self {
-            backing: Some(Arc::new(RwLock::new(values))),
+            backing: Some(Arc::new(GoPlain::new(values))),
             start: 0,
             len,
             // Rust Vec spare slots are uninitialized. A Go slice's capacity
@@ -270,7 +270,7 @@ impl<T> GoSharedSlice<T> {
         let len = values.len();
         values.resize_with(capacity, T::default);
         Self {
-            backing: Some(Arc::new(RwLock::new(values))),
+            backing: Some(Arc::new(GoPlain::new(values))),
             start: 0,
             len,
             capacity,
@@ -329,17 +329,13 @@ impl<T> GoSharedSlice<T> {
                 return true;
             }
             let backing = self.backing.as_ref().unwrap();
-            let values = backing.read().unwrap_or_else(|e| e.into_inner());
+            let values = backing.read();
             return values[self.start..self.start + self.len]
                 == values[other.start..other.start + other.len];
         }
         let right = other.backing.as_ref().unwrap();
         let equal = self.with_visible(|left| {
-            let values = match right.try_read() {
-                Ok(values) => values,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return None,
-            };
+            let values = right.try_read()?;
             let right = &values[other.start..other.start + other.len];
             // A change to the final ENUM or SET member need not scan every
             // preceding member. Still reject a changed first member first.
@@ -413,12 +409,11 @@ impl<T> GoSharedSlice<T> {
         if let Some(lock) = Arc::get_mut(backing) {
             let slots = lock
                 .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                ;
             write(&mut slots[range])
         } else {
             let mut slots = backing
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .write();
             write(&mut slots[range])
         }
     }
@@ -444,8 +439,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("delete from nil Go slice")
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .write();
         let tail = &mut values[self.start + start..self.start + old_len];
         tail.rotate_left(removed);
         tail[new_len - start..].fill_with(T::default);
@@ -463,8 +457,7 @@ impl<T> GoSharedSlice<T> {
             return Vec::new();
         };
         let values = backing
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read();
         values[self.start..self.start + self.len].to_vec()
     }
 
@@ -476,8 +469,7 @@ impl<T> GoSharedSlice<T> {
             return Vec::new();
         };
         let values = backing
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read();
         values[self.start..self.start + self.len]
             .iter()
             .map(&mut map)
@@ -495,8 +487,7 @@ impl<T> GoSharedSlice<T> {
             return read(&[]);
         };
         let values = backing
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read();
         read(&values[self.start..self.start + self.len])
     }
 
@@ -518,8 +509,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("index of nil Go slice")
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .write();
         update(&mut values[self.start + index]);
     }
 
@@ -535,8 +525,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("index of nil Go slice")
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read();
         values[self.start + index].clone()
     }
 
@@ -547,8 +536,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("index of nil Go slice")
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .write();
         values[self.start + index] = value;
     }
 
@@ -575,8 +563,7 @@ impl<T> GoSharedSlice<T> {
         if let Some(backing) = &self.backing {
             if new_len <= self.capacity {
                 let mut destination = backing
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .write();
                 for (offset, value) in values.into_iter().enumerate() {
                     destination[self.start + offset] = value;
                 }
@@ -658,7 +645,7 @@ impl<T> GoSharedSlice<T> {
             if let Some(lock) = self.backing.as_mut().and_then(Arc::get_mut) {
                 let values = lock
                     .get_mut()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    ;
                 values.resize_with(capacity, T::default);
                 self.capacity = capacity;
                 return;
@@ -683,8 +670,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("decode slot of nil Go slice")
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read();
         values[self.start + index].clone()
     }
 
@@ -696,8 +682,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_ref()
             .expect("decode slot of nil Go slice")
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .write();
         values[self.start + index] = value;
     }
 
@@ -768,8 +753,7 @@ impl<T: Clone + serde::Serialize> serde::Serialize for GoSharedSlice<T> {
         };
         let snapshot = {
             let values = backing
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .read();
             values[self.start..self.start + self.len].to_vec()
         };
         serde::Serialize::serialize(&snapshot, serializer)

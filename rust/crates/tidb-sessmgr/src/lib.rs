@@ -1334,6 +1334,27 @@ const fn kill_signal(max_execution_time: bool, runaway: bool) -> tidb_sqlkiller:
     }
 }
 
+/// [`ProcessGuard::statement_state_updater`]: Go `SetProcessInfo`'s state
+/// write into the process row, held weakly.
+#[derive(Clone)]
+pub struct StatementStateUpdater(std::sync::Weak<Mutex<ProcessEntry>>);
+
+impl StatementStateUpdater {
+    /// Sets the row's `State`.
+    pub fn update(&self, state: &str) {
+        let Some(entry) = self.0.upgrade() else {
+            return;
+        };
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.state != state {
+            entry.state.clear();
+            entry.state.push_str(state);
+        }
+    }
+}
+
 /// Removes one connection from the process list when its session is dropped.
 pub struct ProcessGuard {
     registry: ProcessRegistry,
@@ -1568,20 +1589,14 @@ impl ProcessGuard {
     /// Holds `entry` weakly so phase observers retained inside `ProcessPlanInfo`
     /// cannot form an `entry -> process_plan_info -> observer -> entry` cycle
     /// after `ProcessGuard` drops.
-    pub fn statement_state_updater(&self) -> impl Fn(&str) + Send + Sync + 'static {
-        let entry = Arc::downgrade(&self.entry);
-        move |state: &str| {
-            let Some(entry) = entry.upgrade() else {
-                return;
-            };
-            let mut entry = entry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if entry.state != state {
-                entry.state.clear();
-                entry.state.push_str(state);
-            }
-        }
+    pub fn statement_state_updater(&self) -> StatementStateUpdater {
+        StatementStateUpdater(Arc::downgrade(&self.entry))
+    }
+
+    /// Whether [`Self::statement_state_updater`] would update this guard's
+    /// entry (a kept updater serves the next statement as is).
+    pub fn updates(&self, updater: &StatementStateUpdater) -> bool {
+        std::ptr::eq(updater.0.as_ptr(), Arc::as_ptr(&self.entry))
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::statement_resource_group`].

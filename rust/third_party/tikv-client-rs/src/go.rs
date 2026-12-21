@@ -79,6 +79,289 @@ fn task_runtime() -> &'static tokio::runtime::Handle {
     })
 }
 
+/// The embedder's per-goroutine slot for the client's synchronous scopes:
+/// Go's `ctx` values travel with the call on its goroutine, so a value the
+/// synchronous client-go stack installs must stay the goroutine's while it
+/// parks, never become visible to the worker's other goroutines (as a
+/// thread-local would). Outside a goroutine the slot is the thread's.
+#[derive(Clone, Copy)]
+pub struct GoroutineLocalSlot {
+    /// Runs the closure on the calling goroutine's slot (initially `None`).
+    pub with: fn(&mut dyn FnMut(&mut Option<Box<dyn std::any::Any>>)),
+}
+
+static GOROUTINE_LOCAL: OnceLock<GoroutineLocalSlot> = OnceLock::new();
+
+/// Installs the process's [`GoroutineLocalSlot`]; the first installation wins.
+pub fn set_goroutine_local_slot(slot: GoroutineLocalSlot) {
+    let _ = GOROUTINE_LOCAL.set(slot);
+}
+
+/// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
+/// on this goroutine (a batch reply, a bridged transport) ends with
+/// [`Error::ContextDeadlineExceeded`] once `deadline` passes. Nested scopes
+/// keep the earlier deadline.
+pub fn with_rpc_deadline_blocking<R>(deadline: std::time::Instant, run: impl FnOnce() -> R) -> R {
+    let deadline = rpc_deadline().map_or(deadline, |previous| previous.min(deadline));
+    RPC_DEADLINE.sync_scope(deadline, run)
+}
+
+/// The goroutine's [`with_rpc_deadline_blocking`] deadline, if any.
+pub fn rpc_deadline() -> Option<std::time::Instant> {
+    RPC_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+static RPC_DEADLINE: TaskLocal<std::time::Instant> = TaskLocal::new();
+
+/// Waits for `future` on the goroutine, ending it with
+/// [`Error::ContextDeadlineExceeded`] at the goroutine's RPC deadline.
+pub(crate) fn block_on_within_deadline<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    match rpc_deadline() {
+        None => block_on(future),
+        Some(deadline) => block_on(async move {
+            tokio::select! {
+                biased;
+                result = future => result,
+                () = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    Err(Error::ContextDeadlineExceeded)
+                }
+            }
+        }),
+    }
+}
+
+/// Go's `ctx` values as the client keeps them (its trace context, its
+/// cancellations, its span scopes): `tokio::task_local!`'s API, with the
+/// value stored where the code runs, on the calling goroutine
+/// ([`GoroutineLocalSlot`]) or else on the thread. A tokio task-local lives
+/// in a thread-local for the length of a poll or a `sync_scope`; a
+/// goroutine that parks inside one (the synchronous client-go stack under a
+/// scoped future) left its value to the next goroutine the worker ran, and
+/// took that goroutine's back with it when it resumed, maybe on another
+/// thread. A goroutine's values here park with it.
+pub(crate) struct TaskLocal<T: 'static> {
+    index: OnceLock<usize>,
+    /// Whether any goroutine or thread ever scoped the value: until then a
+    /// read finds nothing without looking (the client-span locals stay
+    /// unset while tracing is off).
+    scoped: std::sync::atomic::AtomicBool,
+    _value: std::marker::PhantomData<fn() -> T>,
+}
+
+/// [`TaskLocal::try_with`] outside any scope of the value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AccessError;
+
+static NEXT_TASK_LOCAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The client's [`TaskLocal`] cells of one goroutine (or thread), each boxed
+/// so it stays in place for the goroutine's life.
+#[derive(Default)]
+struct TaskLocalCells(Vec<Option<Box<dyn std::any::Any>>>);
+
+std::thread_local! {
+    static THREAD_CELLS: std::cell::RefCell<TaskLocalCells> = std::cell::RefCell::new(TaskLocalCells::default());
+}
+
+impl<T: 'static> TaskLocal<T> {
+    pub(crate) const fn new() -> Self {
+        Self { index: OnceLock::new(), scoped: std::sync::atomic::AtomicBool::new(false), _value: std::marker::PhantomData }
+    }
+
+    /// The calling goroutine's (else thread's) cell of this value, boxed in
+    /// its cells, which only grow and live as long as it does: valid for
+    /// the caller's call on that goroutine, also across a park (a goroutine
+    /// keeps its cells). With `create` false a goroutine that never set the
+    /// value gets null and allocates nothing (a read). Not inlined: the
+    /// lookup stays out of its callers' frames.
+    #[inline(never)]
+    fn cell(&'static self, create: bool) -> *const std::cell::RefCell<Option<T>> {
+        let index = *self
+            .index
+            .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let mut cell: *const std::cell::RefCell<Option<T>> = std::ptr::null();
+        let mut find = |cells: &mut TaskLocalCells| {
+            if cells.0.len() <= index {
+                if !create {
+                    return;
+                }
+                // Room for every task-local at once: a goroutine's first
+                // scope sizes the table for the ones after it.
+                let locals = NEXT_TASK_LOCAL.load(std::sync::atomic::Ordering::Relaxed).max(index + 1);
+                cells.0.resize_with(locals, || None);
+            }
+            let boxed = match &mut cells.0[index] {
+                Some(boxed) => boxed,
+                slot @ None if create => {
+                    self.scoped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    slot.insert(Box::new(std::cell::RefCell::new(None::<T>)))
+                }
+                None => return,
+            };
+            // Index `index` belongs to this `TaskLocal<T>` alone, so the
+            // cell is a `RefCell<Option<T>>`: no `type_id` call per lookup.
+            debug_assert!(boxed.is::<std::cell::RefCell<Option<T>>>(), "a task-local's cell holds its type");
+            // SAFETY: the cell at `index` was boxed by this `TaskLocal<T>`
+            // as `RefCell<Option<T>>` (the debug assertion checks it).
+            cell = unsafe { &*(&**boxed as *const dyn std::any::Any).cast::<std::cell::RefCell<Option<T>>>() };
+        };
+        match GOROUTINE_LOCAL.get() {
+            Some(slot) => (slot.with)(&mut |boxed| match boxed {
+                Some(cells) => {
+                    // The slot holds only the client's cells (it is the
+                    // client's alone): no `type_id` call per lookup.
+                    debug_assert!(cells.is::<TaskLocalCells>(), "the client's goroutine slot holds its task-locals");
+                    // SAFETY: only this function fills the slot, with a
+                    // `TaskLocalCells` (the debug assertion checks it).
+                    find(unsafe { &mut *(&mut **cells as *mut dyn std::any::Any).cast::<TaskLocalCells>() })
+                }
+                None if create => find(
+                    boxed
+                        .insert(Box::new(TaskLocalCells::default()))
+                        .downcast_mut::<TaskLocalCells>()
+                        .expect("the client's goroutine slot holds its task-locals"),
+                ),
+                None => {}
+            }),
+            None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
+        }
+        cell
+    }
+
+    /// `tokio::task::LocalKey::try_with`.
+    pub(crate) fn try_with<R>(&'static self, f: impl FnOnce(&T) -> R) -> std::result::Result<R, AccessError> {
+        // SAFETY: see `cell`; the slot's borrow ended there, so `f` may
+        // reach other task-locals.
+        if !self.scoped.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(AccessError);
+        }
+        let cell = self.cell(false);
+        if cell.is_null() {
+            return Err(AccessError);
+        }
+        let cell = unsafe { &*cell };
+        match cell.try_borrow() {
+            Ok(value) => value.as_ref().map(f).ok_or(AccessError),
+            Err(_) => Err(AccessError),
+        }
+    }
+
+    /// `tokio::task::LocalKey::sync_scope`: `run` sees `value`, also while
+    /// its goroutine parks.
+    pub(crate) fn sync_scope<R>(&'static self, value: T, run: impl FnOnce() -> R) -> R {
+        // SAFETY: see `cell`.
+        let cell = unsafe { &*self.cell(true) };
+        let previous = enter(cell, Some(value));
+        let _restore = Restore { cell, previous };
+        run()
+    }
+
+    /// `tokio::task::LocalKey::scope`: `future` sees `value` on each poll.
+    pub(crate) fn scope<F: Future>(&'static self, value: T, future: F) -> TaskLocalFuture<T, F> {
+        TaskLocalFuture { key: self, slot: Some(value), future: Some(future) }
+    }
+}
+
+fn enter<T>(cell: &std::cell::RefCell<Option<T>>, value: Option<T>) -> Option<T> {
+    std::mem::replace(
+        &mut *cell
+            .try_borrow_mut()
+            .expect("cannot enter a task-local scope while the task-local storage is borrowed"),
+        value,
+    )
+}
+
+/// Puts a scope's previous value back, also when the scoped code panics.
+struct Restore<'a, T> {
+    cell: &'a std::cell::RefCell<Option<T>>,
+    previous: Option<T>,
+}
+
+impl<T> Drop for Restore<'_, T> {
+    fn drop(&mut self) {
+        *self.cell.borrow_mut() = self.previous.take();
+    }
+}
+
+/// [`TaskLocal::scope`]'s future: the value is the goroutine's (or
+/// thread's) while `future` is polled, and while it is dropped.
+#[pin_project::pin_project(PinnedDrop)]
+pub(crate) struct TaskLocalFuture<T: 'static, F> {
+    key: &'static TaskLocal<T>,
+    slot: Option<T>,
+    #[pin]
+    future: Option<F>,
+}
+
+impl<T: 'static, F: Future> Future for TaskLocalFuture<T, F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        let this = self.project();
+        let (key, slot, future) = (*this.key, this.slot, this.future);
+        // SAFETY: see `TaskLocal::cell`.
+        let cell = unsafe { &*key.cell(true) };
+        let previous = enter(cell, slot.take());
+        let mut restore = Restore { cell, previous };
+        let poll = poll_scoped(future, cx);
+        // Leave the scope: the value goes back to the future.
+        *slot = std::mem::replace(&mut *cell.borrow_mut(), restore.previous.take());
+        std::mem::forget(restore);
+        poll
+    }
+}
+
+/// The scoped future's poll, dropping it in place once it completes. Its own
+/// frame: inlined into [`TaskLocalFuture::poll`], a large future's poll
+/// (a rollback's, ~30 KB) and the scope's frame did not share their slots,
+/// and the pair took ~54 KB of a goroutine's stack.
+#[inline(never)]
+fn poll_scoped<F: Future>(mut future: Pin<&mut Option<F>>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+    let poll = future
+        .as_mut()
+        .as_pin_mut()
+        .expect("`TaskLocalFuture` polled after completion")
+        .poll(cx);
+    if poll.is_ready() {
+        future.set(None);
+    }
+    poll
+}
+
+#[pin_project::pinned_drop]
+impl<T: 'static, F> PinnedDrop for TaskLocalFuture<T, F> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if this.future.is_none() {
+            return;
+        }
+        let (key, slot, mut future) = (*this.key, this.slot, this.future);
+        // tokio drops an unfinished future inside its scope.
+        // SAFETY: see `TaskLocal::cell`.
+        let cell = unsafe { &*key.cell(true) };
+        let Ok(mut current) = cell.try_borrow_mut() else {
+            future.set(None);
+            return;
+        };
+        let previous = std::mem::replace(&mut *current, slot.take());
+        drop(current);
+        let _restore = Restore { cell, previous };
+        future.set(None);
+    }
+}
+
+/// Go's blocking wait on a leaf future (a batch reply, a timer, a PD load)
+/// from the synchronous client-go stack: the calling goroutine parks.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    crate::transaction::block_on_bridged(future)
+}
+
+/// The client's async transaction API running Go's synchronous call
+/// ([`crate::transaction::run_sync`]).
+pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
+    crate::transaction::run_sync(run)
+}
+
 /// Go `go f()` for a task the client may stop or wait for: a goroutine of
 /// the embedder's when the caller is one (work a statement starts), else a
 /// tokio task on the caller's runtime or the task runtime
@@ -354,6 +637,7 @@ impl Interval {
         self.missed = missed;
     }
 
+    #[cfg(test)]
     /// Restarts the schedule a period from now.
     pub(crate) fn reset(&mut self) {
         self.next = tokio::time::Instant::now() + self.period;
@@ -431,6 +715,31 @@ where
     }
 }
 
+/// Go `go f()` for synchronous client-go work started in the background (a
+/// cleanup, a lock resolution): a goroutine of the embedder's, or, without
+/// its goroutines, a detached thread in the caller's runtime context. A
+/// runtime shutdown does not wait for that thread, as a Go goroutine left
+/// running ends with its process.
+pub(crate) fn go_sync<F>(run: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    match spawner() {
+        Some(spawner) => (spawner.spawn)(boxed_in_place(async move { run() })),
+        None => {
+            let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| task_runtime().clone());
+            std::thread::Builder::new()
+                .name("client-go".to_owned())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let _runtime = handle.enter();
+                    run();
+                })
+                .expect("start a client-go background goroutine");
+        }
+    }
+}
+
 /// Go `go f()` kept on the caller's thread ([`Spawner::spawn_local`]): the
 /// returned handle aborts it and reports whether it ended. Without an
 /// embedder's goroutines the future comes back, for a tokio task instead.
@@ -465,7 +774,11 @@ where
         let _ = Abortable::new(future, registration).await;
         done.store(true, std::sync::atomic::Ordering::Release);
     }));
-    Ok(LocalGoroutine { abort, finished })
+    Ok(LocalGoroutine {
+        abort,
+        #[cfg(test)]
+        finished,
+    })
 }
 
 /// Go `runtime.Gosched`: the embedder's goroutine yield for a caller on one
@@ -516,6 +829,7 @@ impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for LocalExec
 /// A goroutine started by [`go_local`].
 pub(crate) struct LocalGoroutine {
     abort: AbortHandle,
+    #[cfg(test)]
     finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -524,6 +838,7 @@ impl LocalGoroutine {
         self.abort.abort();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(std::sync::atomic::Ordering::Acquire)
     }

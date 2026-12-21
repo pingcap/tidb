@@ -49,7 +49,7 @@ pub trait KvStorage: Send + Sync + fmt::Debug {
     /// The transaction's or `f`'s error.
     fn run_in_new_txn(
         &self,
-        f: &mut dyn FnMut(u64, &mut dyn TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>;
 
     /// Go `kv.RunInNewTxn(ctx, store, true, f)` of a write: each attempt is
@@ -64,7 +64,7 @@ pub trait KvStorage: Send + Sync + fmt::Debug {
     fn run_in_new_write_txn(
         &self,
         _source_type: &str,
-        _f: &mut dyn FnMut(u64, &mut dyn TableStorage) -> Result<(), StorageError>,
+        _f: &mut dyn FnMut(u64, &dyn TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         Err(StorageError::Backend("this storage runs no new write transaction".to_owned()))
     }
@@ -194,10 +194,11 @@ pub struct StagingHandle(pub usize);
 /// and index keys itself, exactly as Go's `tablecodec` does before handing
 /// them to `kv.Retriever`/`kv.Mutator`. Nothing about row or index *layout*
 /// belongs here.
-/// `Send + Sync` because a catalog's entries now live behind `Arc`, which
-/// shares one table handle across the session's staged copies; every backend
-/// is single-threaded in spirit and its interior mutability stays behind
-/// `&mut self` methods.
+/// Go `kv.Transaction` as `sctx.Txn()` hands it out: one handle the
+/// session's statements and tables share, called through `&self` (Go calls
+/// methods on the `txn` pointer). A backend's own state is the session
+/// goroutine's, written in Go's plain way ([`tidb_hack::go_plain::GoPlain`])
+/// or through the shared buffer and snapshot it forwards to.
 pub trait TableStorage: fmt::Debug + Send + Sync {
     /// The bytes (keys plus values) this storage holds, for a backend that
     /// counts them. Go's `checkTempTableSize` reads the same figure from the
@@ -248,20 +249,20 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     }
 
     /// Go snapshot runtime command totals. In-process storage has no RPCs.
-    fn point_rpc_counts(&mut self) -> (u64, u64) {
+    fn point_rpc_counts(&self) -> (u64, u64) {
         (0, 0)
     }
 
     /// Reads one key, Go `kv.Retriever.Get`. Reports
     /// [`StorageError::NotFound`] when the key has no value, as Go returns
     /// `kv.ErrNotExist`.
-    fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError>;
+    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError>;
 
     /// Reads one value and passes it to `consume` exactly once on success.
     /// The backend may lend its bytes under a read guard. The consumer must
     /// finish using them within the callback and must not reenter the backend.
     fn with_value(
-        &mut self,
+        &self,
         key: Cow<'_, [u8]>,
         consume: &mut dyn FnMut(Cow<'_, [u8]>),
     ) -> Result<(), StorageError> {
@@ -275,7 +276,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// staged writes hold nothing for the key. A backend without a staged
     /// write half has nothing local to consult beyond its ordinary read, so
     /// this defaults to [`TableStorage::get`].
-    fn get_local(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get_local(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
         self.get(key)
     }
 
@@ -283,7 +284,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// presumes absent, so a duplicate found later (at prewrite or a lock)
     /// is named from the key and the schema. A backend without a deferred
     /// check has nothing to name and ignores it.
-    fn cache_table_info(&mut self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
+    fn cache_table_info(&self, id: i64, info: &tidb_model::GoShared<tidb_model::TableInfo>) {
         let _ = (id, info);
     }
 
@@ -295,7 +296,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// and, in an optimistic transaction, [`Self::get_local`] reads it and
     /// COMMIT checks the presumed keys. A backend with staged writes of its
     /// own ignores it.
-    fn attach_txn_staging(&mut self, staging: Option<crate::staged_writes::TxnStaging>) {
+    fn attach_txn_staging(&self, staging: Option<crate::staged_writes::TxnStaging>) {
         let _ = staging;
     }
 
@@ -303,7 +304,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// not have a native batch operation retain correctness through the
     /// point-read fallback; cluster storage overrides this with TiKV's
     /// transaction batch-get path.
-    fn batch_get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
+    fn batch_get(&self, keys: &[Key]) -> Result<HashMap<Key, Vec<u8>>, StorageError> {
         let mut values = HashMap::with_capacity(keys.len());
         for key in keys {
             match self.get(key) {
@@ -318,13 +319,13 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     }
 
     /// Writes one key, Go `kv.Mutator.Set`.
-    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError>;
+    fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError>;
 
     /// Writes a value with the assertion selected by the table/index owner.
     /// Transaction backends retain the first assertion for the buffered key;
     /// stores without an MVCC commit boundary only need the value write.
     fn set_with_assertion(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         _assertion: crate::AssertionOp,
@@ -339,7 +340,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// back with the write. Stores without per-key flags already checked
     /// absence eagerly and write the value with its assertion alone.
     fn set_with_flags(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         flags: &[crate::FlagsOp],
@@ -351,11 +352,11 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
 
     /// Removes one key, Go `kv.Mutator.Delete`. Removing an absent key
     /// succeeds, as it does in Go.
-    fn delete(&mut self, key: Key) -> Result<(), StorageError>;
+    fn delete(&self, key: Key) -> Result<(), StorageError>;
 
     /// Deletes a key with the table/index owner's existence assertion.
     fn delete_with_assertion(
-        &mut self,
+        &self,
         key: Key,
         _assertion: crate::AssertionOp,
     ) -> Result<(), StorageError> {
@@ -366,7 +367,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// for unique secondary index entries, Go `pkg/table/tables/index.go:621`)
     /// and the table/index owner's existence assertion.
     fn delete_with_flags(
-        &mut self,
+        &self,
         key: Key,
         flags: &[crate::FlagsOp],
         assertion: crate::AssertionOp,
@@ -378,7 +379,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Iterates `[start, upper_bound)` in key order, Go `kv.Retriever.Iter`.
     /// `None` is Go's `nil` unbounded end.
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError>;
@@ -391,7 +392,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// fallback initially; in-memory storage overrides it with the native
     /// [`Retriever::iter_reverse`] path.
     fn iter_reverse(
-        &mut self,
+        &self,
         upper_bound: Option<&Key>,
         lower_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -410,7 +411,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// override this with a native bounded scan; the default preserves the
     /// iterator semantics for backends without such a primitive.
     fn first(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -430,7 +431,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// transaction. The in-process store writes through and has no snapshot
     /// apart from its rows, so this default reads them.
     fn snapshot_first(
-        &mut self,
+        &self,
         start: &Key,
         upper_bound: &Key,
     ) -> Result<Option<(Key, Vec<u8>)>, StorageError> {
@@ -445,7 +446,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// then answer from the returned values. A backend whose statement takes
     /// no pessimistic locks (the in-process store) answers `Ok(())`.
     fn lock_keys(
-        &mut self,
+        &self,
         _lock_ctx: &mut crate::LockCtx,
         _keys: &[Key],
     ) -> Result<(), StorageError> {
@@ -456,7 +457,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// (`RecoverIndexExec`'s record key): no lock request, the keys commit
     /// as `Op_Lock` mutations that conflict with a concurrent write. A
     /// backend with no transaction buffer answers `Ok(())`.
-    fn lock_keys_optimistically(&mut self, _keys: &[Key]) -> Result<(), StorageError> {
+    fn lock_keys_optimistically(&self, _keys: &[Key]) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -543,20 +544,20 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// writes. A backend whose statement savepoint the session owns
     /// elsewhere (see [`Self::has_external_statement_rollback`]) stages
     /// nothing.
-    fn staging(&mut self) -> StagingHandle {
+    fn staging(&self) -> StagingHandle {
         StagingHandle(0)
     }
 
     /// Go `MemBuffer.Cleanup(h)`: drops every write made since `handle`.
-    fn cleanup(&mut self, _handle: StagingHandle) {}
+    fn cleanup(&self, _handle: StagingHandle) {}
 
     /// Go `MemBuffer.Release(h)`: keeps the stage's writes, folding them
     /// into the enclosing stage.
-    fn release(&mut self, _handle: StagingHandle) {}
+    fn release(&self, _handle: StagingHandle) {}
 
     /// Go `MemBuffer.RemoveFromBuffer(key)`: drops the key's buffered
     /// write. A backend that stages nothing has none to drop.
-    fn remove_from_buffer(&mut self, _key: &Key) {}
+    fn remove_from_buffer(&self, _key: &Key) {}
 
     /// Go `MemBuffer.InspectStage(h, f)`: every key written since `handle`
     /// was opened, once, with its flags and current value (empty for a
@@ -577,7 +578,7 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     }
 
     /// Drops every key this backend holds. Divergence: see the module doc.
-    fn clear(&mut self);
+    fn clear(&self);
 
     /// Clones the backend behind the trait object. Divergence: see the module
     /// doc.
@@ -662,6 +663,12 @@ impl StorageIterator for MaterializedStorageIterator {
 /// the staging buffer -- every read sees the latest write immediately.
 #[derive(Clone, Debug, Default)]
 pub struct MemTableStorage {
+    /// The backend's state, its goroutine's (Go's plain fields).
+    state: tidb_hack::go_plain::GoPlain<MemTableState>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemTableState {
     inner: MemStorage,
     /// Keys plus values currently stored; see [`TableStorage::size_bytes`].
     byte_size: u64,
@@ -682,27 +689,29 @@ impl MemTableStorage {
 }
 
 impl TableStorage for MemTableStorage {
-    fn staging(&mut self) -> StagingHandle {
-        self.stages.push(Vec::new());
-        StagingHandle(self.stages.len())
+    fn staging(&self) -> StagingHandle {
+        let mut st = self.state.write();
+        st.stages.push(Vec::new());
+        StagingHandle(st.stages.len())
     }
 
-    fn cleanup(&mut self, handle: StagingHandle) {
-        while self.stages.len() >= handle.0 && handle.0 > 0 {
-            let Some(stage) = self.stages.pop() else {
+    fn cleanup(&self, handle: StagingHandle) {
+        let mut st = self.state.write();
+        while st.stages.len() >= handle.0 && handle.0 > 0 {
+            let Some(stage) = st.stages.pop() else {
                 break;
             };
             for (key, previous) in stage.into_iter().rev() {
-                let current = Getter::get(&mut self.inner, &key, GetOptions::default())
+                let current = Getter::get(&mut st.inner, &key, GetOptions::default())
                     .map_or(0, |entry| (key.as_bytes().len() + entry.value.len()) as u64);
-                self.byte_size = self.byte_size.saturating_sub(current);
+                st.byte_size = st.byte_size.saturating_sub(current);
                 match previous {
                     Some(value) => {
-                        self.byte_size += (key.as_bytes().len() + value.len()) as u64;
-                        let _ = Mutator::set(&mut self.inner, key, value);
+                        st.byte_size += (key.as_bytes().len() + value.len()) as u64;
+                        let _ = Mutator::set(&mut st.inner, key, value);
                     }
                     None => {
-                        let _ = Mutator::delete(&mut self.inner, key);
+                        let _ = Mutator::delete(&mut st.inner, key);
                     }
                 }
             }
@@ -714,13 +723,15 @@ impl TableStorage for MemTableStorage {
         handle: StagingHandle,
         inspect: &mut dyn FnMut(&Key, crate::KeyFlags, &[u8]),
     ) {
-        if handle.0 == 0 || self.stages.len() < handle.0 {
-            return;
-        }
-        // The map behind `MemStorage` is shared; this clone reads it.
-        let mut inner = self.inner.clone();
+        let (mut inner, keys) = self.state.with(|st| {
+            if handle.0 == 0 || st.stages.len() < handle.0 {
+                return (st.inner.clone(), Vec::new());
+            }
+            // The map behind `MemStorage` is shared; this clone reads it.
+            (st.inner.clone(), st.stages[handle.0 - 1..].iter().flatten().map(|(key, _)| key.clone()).collect())
+        });
         let mut seen = std::collections::HashSet::new();
-        for (key, _) in self.stages[handle.0 - 1..].iter().flatten() {
+        for key in &keys {
             if !seen.insert(key.clone()) {
                 continue;
             }
@@ -731,73 +742,81 @@ impl TableStorage for MemTableStorage {
         }
     }
 
-    fn release(&mut self, handle: StagingHandle) {
-        if handle.0 == 0 || self.stages.len() != handle.0 {
+    fn release(&self, handle: StagingHandle) {
+        let mut st = self.state.write();
+        if handle.0 == 0 || st.stages.len() != handle.0 {
             return;
         }
-        let Some(stage) = self.stages.pop() else {
+        let Some(stage) = st.stages.pop() else {
             return;
         };
-        if let Some(parent) = self.stages.last_mut() {
+        if let Some(parent) = st.stages.last_mut() {
             parent.extend(stage);
         }
     }
 
-    fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
+        let mut st = self.state.write();
         note_storage_op(|ops| ops.gets += 1);
-        Getter::get(&mut self.inner, key, GetOptions::default())
+        Getter::get(&mut st.inner, key, GetOptions::default())
             .map(|entry| entry.value)
             .map_err(StorageError::from)
     }
 
     fn with_value(
-        &mut self,
+        &self,
         key: Cow<'_, [u8]>,
         consume: &mut dyn FnMut(Cow<'_, [u8]>),
     ) -> Result<(), StorageError> {
+        // The map is copy-on-write: read a handle on it outside the state,
+        // so `consume` may reach this storage again (Go has no lock here).
+        let inner = self.state.with(|st| st.inner.clone());
         note_storage_op(|ops| ops.gets += 1);
-        consume(Cow::Borrowed(self.inner.get_ref(&key)?));
+        consume(Cow::Borrowed(inner.get_ref(&key)?));
         Ok(())
     }
 
     fn size_bytes(&self) -> u64 {
-        self.byte_size
+        let st = self.state.write();
+        st.byte_size
     }
 
-    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
-        if let Some(staging) = &self.staging {
+    fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+        let mut st = self.state.write();
+        if let Some(staging) = &st.staging {
             staging.writes.note(staging.table_id, key.as_bytes());
         }
-        let previous = Getter::get(&mut self.inner, &key, GetOptions::default())
+        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
             .ok()
             .map(|entry| entry.value.clone());
         let replaced = previous
             .as_ref()
             .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
         let added = (key.as_bytes().len() + value.len()) as u64;
-        if let Some(stage) = self.stages.last_mut() {
+        if let Some(stage) = st.stages.last_mut() {
             stage.push((key.clone(), previous));
         }
-        Mutator::set(&mut self.inner, key, value).map_err(StorageError::from)?;
-        self.byte_size = self.byte_size.saturating_sub(replaced) + added;
+        Mutator::set(&mut st.inner, key, value).map_err(StorageError::from)?;
+        st.byte_size = st.byte_size.saturating_sub(replaced) + added;
         Ok(())
     }
 
-    fn delete(&mut self, key: Key) -> Result<(), StorageError> {
-        if let Some(staging) = &self.staging {
+    fn delete(&self, key: Key) -> Result<(), StorageError> {
+        let mut st = self.state.write();
+        if let Some(staging) = &st.staging {
             staging.writes.note(staging.table_id, key.as_bytes());
         }
-        let previous = Getter::get(&mut self.inner, &key, GetOptions::default())
+        let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
             .ok()
             .map(|entry| entry.value.clone());
         let removed = previous
             .as_ref()
             .map_or(0, |value| (key.as_bytes().len() + value.len()) as u64);
-        if let Some(stage) = self.stages.last_mut() {
+        if let Some(stage) = st.stages.last_mut() {
             stage.push((key.clone(), previous));
         }
-        Mutator::delete(&mut self.inner, key).map_err(StorageError::from)?;
-        self.byte_size = self.byte_size.saturating_sub(removed);
+        Mutator::delete(&mut st.inner, key).map_err(StorageError::from)?;
+        st.byte_size = st.byte_size.saturating_sub(removed);
         Ok(())
     }
 
@@ -805,11 +824,19 @@ impl TableStorage for MemTableStorage {
     /// reads its value, or an empty tombstone once deleted; any other key
     /// has nothing staged. Without a log every write is the statement's own
     /// and committed at once, so the ordinary read answers.
-    fn get_local(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
-        let Some(staging) = self.staging.as_ref().filter(|staging| staging.optimistic) else {
+    fn get_local(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
+        // The staging check reads the state; the read itself goes through
+        // `get`, after it.
+        let staged = self.state.with(|st| {
+            st.staging
+                .as_ref()
+                .filter(|staging| staging.optimistic)
+                .map(|staging| staging.writes.contains(staging.table_id, key.as_bytes()))
+        });
+        let Some(staged) = staged else {
             return self.get(key);
         };
-        if !staging.writes.contains(staging.table_id, key.as_bytes()) {
+        if !staged {
             return Err(StorageError::NotFound);
         }
         match self.get(key) {
@@ -818,39 +845,44 @@ impl TableStorage for MemTableStorage {
         }
     }
 
-    fn attach_txn_staging(&mut self, staging: Option<crate::staged_writes::TxnStaging>) {
-        self.staging = staging;
+    fn attach_txn_staging(&self, staging: Option<crate::staged_writes::TxnStaging>) {
+        let mut st = self.state.write();
+        st.staging = staging;
     }
 
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
+        let mut st = self.state.write();
         note_storage_op(|ops| ops.scans += 1);
-        Retriever::iter(&mut self.inner, start, upper_bound)
+        Retriever::iter(&mut st.inner, start, upper_bound)
             .map(|iterator| Box::new(iterator) as Box<dyn StorageIterator>)
             .map_err(StorageError::from)
     }
 
     fn iter_reverse(
-        &mut self,
+        &self,
         upper_bound: Option<&Key>,
         lower_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
+        let mut st = self.state.write();
         note_storage_op(|ops| ops.scans += 1);
-        Retriever::iter_reverse(&mut self.inner, upper_bound, lower_bound)
+        Retriever::iter_reverse(&mut st.inner, upper_bound, lower_bound)
             .map(|iterator| Box::new(iterator) as Box<dyn StorageIterator>)
             .map_err(StorageError::from)
     }
 
     fn key_count(&self) -> usize {
-        self.inner.len()
+        let st = self.state.write();
+        st.inner.len()
     }
 
-    fn clear(&mut self) {
-        self.inner = MemStorage::new();
-        self.byte_size = 0;
+    fn clear(&self) {
+        let mut st = self.state.write();
+        st.inner = MemStorage::new();
+        st.byte_size = 0;
     }
 
     fn clone_box(&self) -> Box<dyn TableStorage> {
@@ -942,7 +974,7 @@ mod tests {
 
     #[test]
     fn point_write_read_delete_round_trips() {
-        let mut store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
+        let store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
         assert_eq!(store.get(&key(b"a")), Err(StorageError::NotFound));
         store.set(key(b"a"), vec![1, 2]).unwrap();
         assert_eq!(store.get(&key(b"a")).unwrap(), vec![1, 2]);
@@ -955,7 +987,7 @@ mod tests {
 
     #[test]
     fn with_value_lends_the_in_process_buffer_and_counts_one_read() {
-        let mut store = MemTableStorage::new();
+        let store = MemTableStorage::new();
         let key = key(b"a");
         let bytes = vec![1, 2, 3];
         let address = bytes.as_ptr().addr();
@@ -993,7 +1025,7 @@ mod tests {
 
     #[test]
     fn iteration_is_half_open_and_ordered() {
-        let mut store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
+        let store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
         for byte in *b"abcd" {
             store.set(key(&[byte]), vec![byte]).unwrap();
         }
@@ -1015,9 +1047,9 @@ mod tests {
 
     #[test]
     fn clone_box_copies_the_in_process_bytes() {
-        let mut store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
+        let store: Box<dyn TableStorage> = Box::new(MemTableStorage::new());
         store.set(key(b"a"), vec![1]).unwrap();
-        let mut copy = store.clone();
+        let copy = store.clone();
         copy.set(key(b"b"), vec![2]).unwrap();
         assert_eq!(store.key_count(), 1);
         assert_eq!(copy.key_count(), 2);

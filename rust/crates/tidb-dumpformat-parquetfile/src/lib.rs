@@ -577,7 +577,7 @@ pub fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
     match zone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed { name, offset_secs },
+        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed { name: name.into(), offset_secs },
     }
 }
 
@@ -610,7 +610,7 @@ impl Parser {
         // Go `fallback.String()`: the location's name.
         let fallback = match &loc {
             SessionTimeZone::Named(tz) => tz.name().to_owned(),
-            SessionTimeZone::Fixed { name, .. } => name.clone(),
+            SessionTimeZone::Fixed { name, .. } => name.to_string(),
             SessionTimeZone::Local => "Local".to_owned(),
         };
         let kv: Vec<(&str, Option<&str>)> = file_meta

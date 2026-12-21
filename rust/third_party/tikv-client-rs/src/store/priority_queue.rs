@@ -56,12 +56,14 @@ impl<T: PriorityItem> PriorityQueue<T> {
         self.items.first().map_or(0, PriorityItem::priority)
     }
 
+    #[cfg(test)]
     /// Returns every queued entry in heap order, which is intentionally not
     /// full priority order just as client-go's `all` helper is not.
     pub(crate) fn all(&self) -> &[T] {
         &self.items
     }
 
+    #[cfg(test)]
     /// Removes entries cancelled before selection and restores heap order.
     pub(crate) fn clean(&mut self) {
         self.items.retain(|item| !item.is_cancelled());
@@ -72,6 +74,7 @@ impl<T: PriorityItem> PriorityQueue<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.items.clear();
     }

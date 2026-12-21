@@ -38,15 +38,13 @@ macro_rules! log_request {
 
 /// Go `defaultCallerID`: the default caller ID of the PD HTTP client.
 pub(super) const DEFAULT_CALLER_ID: &str = "pd-http-client";
+#[cfg(test)]
 /// Go `defaultInnerCallerID`: the default caller ID of the inner PD HTTP
 /// client, used to distinguish the requests sent by the inner client via some
 /// internal logic.
 pub(super) const DEFAULT_INNER_CALLER_ID: &str = "pd-http-client-inner";
-pub(super) const HTTP_SCHEME: &str = "http";
-pub(super) const HTTPS_SCHEME: &str = "https";
 pub(super) const NETWORK_ERROR_STATUS: &str = "network error";
 
-pub(super) const DEFAULT_MEMBERS_INFO_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Header key definition constants.

@@ -93,14 +93,6 @@ pub fn all_priv_mask() -> u64 {
     all_privs_mask() | tidb_mysql::GrantPriv.bit()
 }
 
-/// Go's `mysql.AllPrivMask &^ mysql.CreateTMPTablePriv`, the exact mask
-/// `fetchShowTables` (`executor/show.go` around line 613) filters with: a
-/// `CREATE TEMPORARY TABLES` grant alone does not make a table listed.
-#[must_use]
-pub fn show_tables_priv_mask() -> u64 {
-    all_priv_mask() & !tidb_mysql::CreateTMPTablePriv.bit()
-}
-
 /// Go's `globalDBVisible` (`privileges/cache.go` line 60): the GLOBAL
 /// privileges that alone make every schema appear in `SHOW DATABASES`.
 ///

@@ -283,7 +283,7 @@ impl TableCommon {
 /// depends on the actual encoding rules.
 fn corrupt_mutations(
     physical_table_id: i64,
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     sh: StagingHandle,
     cmds: &str,
 ) -> Result<(), KvTableError> {
@@ -348,7 +348,7 @@ fn corrupt_mutations(
 /// Go `injectMutationError`.
 pub(super) fn inject_mutation_error(
     physical_table_id: i64,
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     sh: StagingHandle,
 ) -> Result<(), KvTableError> {
     if let Some(commands) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/corruptMutations") {

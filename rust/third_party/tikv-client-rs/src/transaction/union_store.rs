@@ -86,15 +86,25 @@ impl<PdC: PdClient> UnionStore<PdC> {
 
     /// client-go `KVUnionStore.Get`.
     #[inline]
-    pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
-        self.get_key(key.into()).await
+    pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        crate::go::run_sync(move || self.get_blocking(key))
     }
 
-    async fn get_key(&self, key: Key) -> Result<Option<Value>> {
+    /// client-go `KVUnionStore.Get` on the caller's goroutine: the buffer,
+    /// then [`KvSnapshot::get_blocking`].
+    pub fn get_blocking(&self, key: impl Into<Key>) -> Result<Option<Value>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
         if let Some(value) = self.buffered(&key)? {
             return Ok(value);
         }
-        self.snapshot.get(key).await
+        Ok(self.snapshot.get_blocking(key, &[])?.map(|entry| entry.value))
     }
 
     /// client-go `KVUnionStore.Get` with `GetOption`s: the buffer never
@@ -104,19 +114,28 @@ impl<PdC: PdClient> UnionStore<PdC> {
         &self,
         key: impl Into<Key>,
         options: &[GetOption],
-    ) -> Result<Option<ValueEntry>> {
-        self.get_with_options_key(key.into(), options).await
+    ) -> Result<Option<ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        crate::go::run_sync(move || self.get_with_options_blocking(key, options))
     }
 
-    async fn get_with_options_key(
+    /// [`Self::get_with_options`] on the caller's goroutine.
+    pub fn get_with_options_blocking(
         &self,
-        key: Key,
+        key: impl Into<Key>,
         options: &[GetOption],
-    ) -> Result<Option<ValueEntry>> {
+    ) -> Result<Option<ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
         if let Some(value) = self.buffered(&key)? {
             return Ok(value.map(|value| ValueEntry::new(value, 0)));
         }
-        self.snapshot.get_with_options(key, options).await
+        self.snapshot.get_blocking(key, options)
     }
 
     /// client-go `KVTxn.BatchGet` over `BufferBatchGetter`: the MemDB's
@@ -124,7 +143,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
     pub async fn batch_get(
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-    ) -> Result<Vec<KvPair>> {
+    ) -> Result<Vec<KvPair>>
+    where
+        PdC: 'static,
+    {
         Ok(self
             .batch_get_with_options(keys, &[])
             .await?
@@ -138,7 +160,23 @@ impl<PdC: PdClient> UnionStore<PdC> {
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
-    ) -> Result<BTreeMap<Key, ValueEntry>> {
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
+        crate::go::run_sync(move || self.batch_get_with_options_blocking(keys, options))
+    }
+
+    /// client-go `KVUnionStore.BatchGet` on the caller's goroutine.
+    pub fn batch_get_with_options_blocking(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: &[GetOption],
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
         let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
         let mut entries = BTreeMap::new();
         // A snapshot reader (no MemDB) asks the snapshot for every key.
@@ -161,7 +199,7 @@ impl<PdC: PdClient> UnionStore<PdC> {
             }
         };
         if !missing.is_empty() {
-            entries.extend(self.snapshot.batch_get_with_options(missing, options).await?);
+            entries.extend(self.snapshot.batch_get_with_options_blocking(missing, options)?);
         }
         Ok(entries)
     }
@@ -174,6 +212,12 @@ impl<PdC: PdClient> UnionStore<PdC> {
         reverse: bool,
     ) -> Result<Vec<KvPair>> {
         self.scan_with(range, limit, false, reverse).await
+    }
+
+    /// [`Self::scan`] on the caller's goroutine: the snapshot half is the
+    /// shared request plan, waited for here.
+    pub fn scan_blocking(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        crate::go::block_on(self.scan_with(range, limit, false, reverse))
     }
 
     /// [`Self::scan`], the snapshot half reading keys only when `key_only`.

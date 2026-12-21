@@ -64,6 +64,13 @@ struct Running {
     locals: std::cell::RefCell<Vec<Option<Box<dyn Any>>>>,
     /// The worker it runs on ([`preempt_point`] reads its preempt flag).
     shared: Arc<Shared>,
+    /// Test builds: the goroutine's allocation counts, swapped in while it
+    /// runs ([`Task::resume`]).
+    #[cfg(feature = "count-allocations")]
+    allocation_counts: Cell<(u64, u64)>,
+    /// Test builds: the goroutine's lock count, swapped in while it runs.
+    #[cfg(feature = "lock-count")]
+    lock_count: Cell<u64>,
     /// Its scheduler entry ([`set_priority`]); set once the entry exists.
     g: Cell<*const G>,
     /// [`yield_now`] asked to run again after the others (Go `Gosched`).
@@ -259,7 +266,12 @@ impl<T: 'static> GoroutineLocal<T> {
                 locals.resize_with(index + 1, || None);
             }
             let slot = locals[index].get_or_insert_with(|| Box::new((self.init)()));
-            slot.downcast_ref::<T>().expect("goroutine local type")
+            // Index `index` belongs to this `GoroutineLocal<T>` alone, so the
+            // slot holds a `T`: no `type_id` call per lookup.
+            debug_assert!(slot.is::<T>(), "goroutine local type");
+            // SAFETY: only this `GoroutineLocal<T>` fills the slot at
+            // `index`, with a `T` (the debug assertion checks it).
+            unsafe { &*(&**slot as *const dyn std::any::Any).cast::<T>() }
         };
         // SAFETY: the boxed value lives until the goroutine ends and is never
         // replaced; the vector borrow is released so `f` may use other locals.
@@ -327,7 +339,15 @@ impl Task {
         shared.schedtick.store(tick + 1, Ordering::Relaxed);
         let previous = current.replace(&*task.running);
         reconcile_entered(&task.running.entered.borrow());
+        #[cfg(feature = "count-allocations")]
+        let worker_counts = tidb_jemalloc::exchange_thread_counts(task.running.allocation_counts.get());
+        #[cfg(feature = "lock-count")]
+        let worker_locks = crate::golock::count::exchange_thread_locks(task.running.lock_count.get());
         let resumed = task.coroutine.resume(());
+        #[cfg(feature = "lock-count")]
+        task.running.lock_count.set(crate::golock::count::exchange_thread_locks(worker_locks));
+        #[cfg(feature = "count-allocations")]
+        task.running.allocation_counts.set(tidb_jemalloc::exchange_thread_counts(worker_counts));
         current.set(previous);
         task.running.cx.set(std::ptr::null_mut());
         shared.schedtick.store(tick + 2, Ordering::Relaxed);
@@ -512,6 +532,10 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
             yielder: Cell::new(std::ptr::null()),
             locals: std::cell::RefCell::new(Vec::new()),
             shared: WORKER.with(|worker| Arc::clone(&worker.get().expect("a goroutine starts on its worker").shared)),
+            #[cfg(feature = "count-allocations")]
+            allocation_counts: Cell::new((0, 0)),
+            #[cfg(feature = "lock-count")]
+            lock_count: Cell::new(0),
             g: Cell::new(std::ptr::null()),
             yielded: Cell::new(false),
             stack: bounds,
@@ -638,11 +662,11 @@ pub fn sleep_on_worker(wait: std::time::Duration) -> Pin<Box<dyn Future<Output =
     Box::pin(WorkerSleep::new(wait))
 }
 
-type TimerKey = (u64, u64);
+use timer_heap::{TimerHeap, TimerKey};
 
 #[derive(Default)]
 struct Timers {
-    queue: parking_lot::Mutex<std::collections::BTreeMap<TimerKey, Waker>>,
+    queue: parking_lot::Mutex<TimerHeap>,
     // Zero for the empty queue. A scheduler turn usually needs just this load.
     first: AtomicU64,
     /// Tells apart timers of one queue that share a deadline. Per queue, not
@@ -652,8 +676,8 @@ struct Timers {
 }
 
 impl Timers {
-    fn update(&self, queue: &std::collections::BTreeMap<TimerKey, Waker>) {
-        self.first.store(queue.first_key_value().map_or(0, |(key, _)| key.0), Ordering::Release);
+    fn update(&self, queue: &TimerHeap) {
+        self.first.store(queue.first_deadline().unwrap_or(0), Ordering::Release);
     }
 
     fn remaining(&self) -> Option<std::time::Duration> {
@@ -664,10 +688,9 @@ impl Timers {
     fn fire(&self) {
         while self.remaining() == Some(std::time::Duration::ZERO) {
             let mut queue = self.queue.lock();
-            if queue.first_key_value().is_none_or(|(key, _)| key.0 > nanotime()) {
+            let Some(waker) = queue.pop_due(nanotime()) else {
                 return;
-            }
-            let (_, waker) = queue.pop_first().unwrap();
+            };
             self.update(&queue);
             drop(queue);
             waker.wake();
@@ -706,7 +729,7 @@ impl Future for WorkerSleep {
         }
         if let Some((timers, key)) = &self.registration {
             let mut queue = timers.queue.lock();
-            let Some(waker) = queue.get_mut(key) else { return Poll::Ready(()) };
+            let Some(waker) = queue.get_mut(*key) else { return Poll::Ready(()) };
             if !waker.will_wake(cx.waker()) {
                 let old = std::mem::replace(waker, cx.waker().clone());
                 drop(queue);
@@ -716,9 +739,9 @@ impl Future for WorkerSleep {
             let index = WORKER.with(|w| w.get().map(|w| w.shared.index));
             let owner: &'static Arc<Shared> = &workers().shared[index.unwrap_or(0)];
             let timers: &'static Timers = &owner.timers;
-            let key = (self.deadline, timers.next.fetch_add(1, Ordering::Relaxed));
+            let seq = timers.next.fetch_add(1, Ordering::Relaxed);
             let mut queue = timers.queue.lock();
-            queue.insert(key, cx.waker().clone());
+            let key = queue.insert(self.deadline, seq, cx.waker().clone());
             timers.update(&queue);
             drop(queue);
             self.registration = Some((timers, key));
@@ -734,7 +757,7 @@ impl Drop for WorkerSleep {
     fn drop(&mut self) {
         if let Some((timers, key)) = self.registration.take() {
             let mut queue = timers.queue.lock();
-            let removed = queue.remove(&key);
+            let removed = queue.remove(key);
             timers.update(&queue);
             drop(queue);
             drop(removed);
@@ -960,6 +983,7 @@ pub enum Interest {
 
 mod config;
 mod netpoll;
+mod timer_heap;
 
 pub use netpoll::{Fd, TcpStream};
 

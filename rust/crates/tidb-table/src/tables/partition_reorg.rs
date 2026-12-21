@@ -202,7 +202,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub fn add_partition_copy(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
         handle: &TableHandle,
@@ -253,7 +253,7 @@ impl TableCommon {
     /// Go `removeRecord` on the other side of a reorganization.
     pub fn remove_record(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
         handle: &TableHandle,
@@ -270,7 +270,7 @@ impl TableCommon {
     /// The stored copy under `handle` in `physical_id`, if any.
     pub fn partition_copy(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_id: i64,
         handle: &TableHandle,
     ) -> Result<Option<Vec<u8>>, KvTableError> {
@@ -305,7 +305,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn double_write_insert(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
         handle: &TableHandle,
@@ -338,7 +338,7 @@ impl TableCommon {
     /// table's only while it still holds this row's values.
     pub(crate) fn double_write_remove(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         physical_id: i64,
         row: &[Datum],
         handle: &TableHandle,
@@ -369,7 +369,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_reorg_update(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         old_physical_id: i64,
         new_physical_id: i64,
         handle: &TableHandle,
@@ -448,7 +448,7 @@ impl TableCommon {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_reorg_update(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         plan: ReorgUpdate,
         handle: &TableHandle,
         old_row: &[Datum],

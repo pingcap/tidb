@@ -45,3 +45,44 @@ fn test_commit_ts_order_check() {
         error.message
     );
 }
+
+/// Sessions on goroutines committing across regions at once: a shard's
+/// synchronous send parks its goroutine inside a scoped client future (the
+/// prewrite fan-out's trace and cancellation scopes). Those scopes are the
+/// goroutine's; as tokio task-locals they were left in the worker thread
+/// for the next goroutine, whose statements then failed with "context
+/// canceled" (another commit's cancelled fork) and whose commits wrapped
+/// another commit's trace context, a chain that grew with every commit.
+#[test]
+fn goroutine_sessions_committing_across_regions_keep_their_own_client_scopes() {
+    let store = crate::domain::mock_store::MockStoreDomain::create().unwrap();
+    let mut setup = store.new_session().unwrap();
+    setup.run("use test").unwrap();
+    setup.run("create table t (id int primary key, k int, c int, key k (k))").unwrap();
+    for id in 1..=50 {
+        setup.run(&format!("insert into t values ({id}, {id}, {id})")).unwrap();
+    }
+    setup.run("split table t by (10),(20),(30),(40)").unwrap();
+    setup.run("split table t index k between (0) and (100000) regions 5").unwrap();
+    let workers: Vec<_> = (0..8i64)
+        .map(|w| {
+            let store = store.clone();
+            tidb_goruntime::go::spawn(move || {
+                let mut session = store.new_session().unwrap();
+                session.run("use test").unwrap();
+                let prepared = session.prepare_stmt("update t set k = k + 1 where id = ?").unwrap();
+                let mut failures = 0;
+                for i in 0..400i64 {
+                    let values = [tidb_param::PreparedValue::SignedLongLong(1 + (i * 7 + w) % 10)];
+                    if let Err(error) = session.execute_prepared_stmt(&prepared, &values) {
+                        eprintln!("statement failed: {error}");
+                        failures += 1;
+                    }
+                }
+                failures
+            })
+        })
+        .collect();
+    let failures: i32 = workers.into_iter().map(|worker| worker.join().unwrap()).sum();
+    assert_eq!(failures, 0);
+}

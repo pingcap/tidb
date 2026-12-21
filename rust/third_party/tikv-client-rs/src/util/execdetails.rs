@@ -2542,7 +2542,7 @@ mod tests {
         /// client-go charges `sendReqToRegion`'s RPC wait, the network
         /// collector's traffic and every Backoffer sleep to the statement
         /// ctx's `util.ExecDetails`.
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread")]
         async fn a_read_charges_kv_wait_traffic_and_backoff_to_the_statement() {
             let details = Arc::new(ExecDetails::default());
             let context =
@@ -2563,7 +2563,7 @@ mod tests {
             assert_eq!(charged.wait_pd_response_duration_ns, 0);
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread")]
         async fn set_exec_details_charges_without_a_trace_context() {
             let details = Arc::new(ExecDetails::default());
             let mut txn = transaction(false);
@@ -2581,7 +2581,7 @@ mod tests {
 
         /// The legacy traffic scope only collects when the statement has no
         /// `ExecDetails`, so a caller summing both never double counts.
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread")]
         async fn traffic_goes_to_exec_details_before_the_legacy_scope() {
             let details = Arc::new(ExecDetails::default());
             let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());

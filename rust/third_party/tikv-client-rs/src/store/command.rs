@@ -355,6 +355,7 @@ pub(crate) struct BatchStreamMetricLabels {
 }
 
 impl BatchStreamMetricLabels {
+    #[cfg(test)]
     pub(crate) fn new(target: String, connection_index: usize, forwarded: bool) -> Self {
         Self {
             connection_index,
@@ -444,6 +445,7 @@ pub(crate) struct BatchPendingResponses {
 }
 
 impl BatchPendingResponses {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_connections(4)
     }
@@ -461,6 +463,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     /// Number of published entries not yet retired by a response or an
     /// explicit send/stream failure. This is client-go's batch-client `sent`
     /// counter expressed without its transient negative-value race.
@@ -566,6 +569,7 @@ impl BatchPendingResponses {
         by_connection
     }
 
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         id: u64,
@@ -583,6 +587,7 @@ impl BatchPendingResponses {
         receiver
     }
 
+    #[cfg(test)]
     /// Publication with the caller-owned batch timing state.
     pub(crate) fn register_sender_with_telemetry(
         &self,
@@ -705,6 +710,7 @@ impl BatchPendingResponses {
         true
     }
 
+    #[cfg(test)]
     /// Marks every group entry sent after the outbound stream accepts its
     /// protobuf envelope.
     pub(crate) fn mark_sent(&self, ids: &[u64], now: crate::util::monotonic::Instant) {
@@ -729,6 +735,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     fn take_any(&self, id: u64) -> Option<BatchPendingResponse> {
         {
             let mut entries = self.unassigned.lock().unwrap();
@@ -862,6 +869,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     /// Completes an entry exactly once. A dropped receiver is a cancelled
     /// request, not an outdated response.
     pub(crate) fn complete(
@@ -872,6 +880,7 @@ impl BatchPendingResponses {
         self.complete_result(id, Ok(response))
     }
 
+    #[cfg(test)]
     /// The response conversion can fail for one item while the batch stream
     /// remains usable, so each ID is retired with its own result.
     pub(crate) fn complete_result(
@@ -882,6 +891,7 @@ impl BatchPendingResponses {
         self.complete_result_observed(id, response, |_| {}, |_, _| {})
     }
 
+    #[cfg(test)]
     /// [`Self::complete_result`], first showing the retired entry to
     /// `observe` (client-go's receive loop logs on `entry.ctx` there).
     /// `cancelled` sees the entry and, for a successful response, the
@@ -944,6 +954,7 @@ impl BatchPendingResponses {
         Self::retire_failed_entries(retired, error)
     }
 
+    #[cfg(test)]
     /// Retires only IDs from the failed send. This cannot become a generic
     /// fail-all: a send may be ambiguous and a later TiKV response is then
     /// correctly treated as outdated.
@@ -1025,6 +1036,7 @@ impl BatchPendingResponses {
         Self::retire_failed_entries(retired, error)
     }
 
+    #[cfg(test)]
     /// Retires only the requests assigned to a failed direct or forwarding
     /// stream. Other forwarding hosts can still return responses.
     pub(crate) fn fail_for_host<F>(&self, forwarded_host: &str, error: F) -> usize
@@ -1187,6 +1199,7 @@ impl BatchCommandRequest {
         None
     }
 
+    #[cfg(test)]
     /// The source `CmdType` paired with this concrete request payload.
     pub const fn command_type(&self) -> CommandType {
         match self {

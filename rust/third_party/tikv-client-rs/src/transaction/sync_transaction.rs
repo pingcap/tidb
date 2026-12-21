@@ -52,6 +52,13 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
         &mut self.inner
     }
 
+    /// Runs one synchronous transaction operation (Go's `KVTxn` call) inside
+    /// this wrapper's runtime, whose reactor its waits use off a goroutine.
+    pub fn run_blocking<T>(&mut self, operation: impl FnOnce(&mut Transaction<PdC>) -> Result<T>) -> Result<T> {
+        let inner = &mut self.inner;
+        crate::transaction::sync_client::in_runtime_unless_goroutine(&self.runtime, move || operation(inner))
+    }
+
     /// Runs one asynchronous transaction operation to completion on this
     /// wrapper's runtime, under the same nested-runtime guard as every other
     /// method here.
@@ -319,11 +326,18 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
     /// with no MemDB, for a reader that buffers no writes (a MaxTS
     /// point read needs no transaction).
     pub fn over_snapshot(snapshot: Arc<crate::transaction::KvSnapshot<PdC>>, runtime: Arc<tokio::runtime::Runtime>) -> Self {
-        let keyspace = snapshot.keyspace;
+        let keyspace = snapshot.keyspace();
         Self {
             store: crate::UnionStore::over_snapshot(snapshot, keyspace),
             runtime,
         }
+    }
+
+    /// Runs one synchronous read of the store (Go's `KVUnionStore` call)
+    /// inside this wrapper's runtime, whose reactor its waits use off a
+    /// goroutine.
+    pub fn run_blocking<T>(&self, operation: impl FnOnce(&crate::UnionStore<PdC>) -> Result<T>) -> Result<T> {
+        crate::transaction::sync_client::in_runtime_unless_goroutine(&self.runtime, || operation(&self.store))
     }
 
     /// Runs one read of the store to completion on this wrapper's runtime,

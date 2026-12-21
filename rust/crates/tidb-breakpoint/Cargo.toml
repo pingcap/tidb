@@ -27,5 +27,5 @@ tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-breakpoint = { path = ".", features = ["failpoints"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 # end dev-unify

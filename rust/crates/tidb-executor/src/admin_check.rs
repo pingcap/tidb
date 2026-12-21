@@ -119,7 +119,7 @@ impl ReportContext {
 /// table, or over each partition of a partitioned one.
 pub(crate) fn check_record_and_index(
     table: &mut TableCommon,
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     index: &Index,
     context: &RowDecodeContext,
     report: &ReportContext,
@@ -137,7 +137,7 @@ pub(crate) fn check_record_and_index(
 /// `index.Exist` whether the row's entry is there and names the row.
 fn check_record_and_index_in(
     table: &mut TableCommon,
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     index: &Index,
     physical_id: i64,
     context: &RowDecodeContext,

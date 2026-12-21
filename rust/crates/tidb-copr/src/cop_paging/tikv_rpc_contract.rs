@@ -26,7 +26,6 @@ use tidb_kv::{
 
 use super::{CopReadTaskResponse, PreparedCopReadTask};
 use tidb_kv::KvRequestMetadata;
-use tidb_kv::RequestSource;
 
 /// Native unary coprocessor request plus wrapper-owned send metadata.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +148,11 @@ pub(super) fn build_tikv_unary_context(
         task_id: metadata.task_id,
         stale_read,
         resource_group_tag,
-        request_source: request_source(&metadata.request_source),
+        request_source: tikv_client::util::build_request_source(
+            metadata.request_source.internal,
+            &metadata.request_source.source_type,
+            &metadata.request_source.explicit_source_type,
+        ),
         busy_threshold_ms: task.store_busy_threshold_ms as u32,
         resource_control_context: Some(KvrpcResourceControlContext {
             resource_group_name: rg_name,
@@ -198,27 +201,3 @@ pub(crate) fn classify_tikv_unary_response(response: CoprocessorResponse) -> Cop
     CopReadTaskResponse::success(response)
 }
 
-/// Go `RequestSource.GetRequestSource`: the request source a request's
-/// context carries.
-pub fn request_source(source: &RequestSource) -> String {
-    if source.source_type.is_empty() && source.explicit_source_type.is_empty() {
-        return "unknown".to_owned();
-    }
-    let origin = if source.internal {
-        "internal"
-    } else {
-        "external"
-    };
-    let source_type = if source.source_type.is_empty() {
-        "unknown"
-    } else {
-        &*source.source_type
-    };
-    let mut result = format!("{origin}_{source_type}");
-    if !source.explicit_source_type.is_empty() && source.explicit_source_type != source.source_type
-    {
-        result.push('_');
-        result.push_str(&source.explicit_source_type);
-    }
-    result
-}

@@ -119,10 +119,24 @@ pub struct SqlKiller {
     pub in_write_result_set: AtomicBool,
     kill_event: Arc<KillEventShared>,
     finish: Mutex<Option<FinishFn>>,
+    /// Whether [`Self::is_connection_alive`] holds a probe: a statement with
+    /// none reads no lock.
     has_alive_probe: AtomicBool,
+    /// Go `IsConnectionAlive atomic.Pointer[func() bool]`. A mutex, not an
+    /// `ArcSwap`: an `ArcSwap` store scans the process-wide debt list every
+    /// connection's loads write, and two stores a statement cost ~9 us at 256
+    /// connections (g41's point select).
     is_connection_alive: Mutex<Option<AliveProbe>>,
     next_alive_registration: AtomicU64,
-    last_check_time: Mutex<Option<Instant>>,
+    /// Go `lastCheckTime atomic.Pointer[time.Time]`: nanoseconds past
+    /// [`check_time_base`] plus one, `0` for Go's nil.
+    last_check_time: AtomicU64,
+}
+
+/// The monotonic origin `SqlKiller::last_check_time` counts from.
+fn check_time_base() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now)
 }
 
 impl SqlKiller {
@@ -296,16 +310,10 @@ impl SqlKiller {
         *lock_unpoison(&self.finish) = None;
     }
 
-    /// Installs the connection-liveness probe and returns its registration.
+    /// Go `IsConnectionAlive.Store(&fn)`: installs the connection's
+    /// liveness probe (built once per connection) and returns its
+    /// registration.
     pub fn set_is_connection_alive(
-        &self,
-        f: Box<dyn Fn() -> bool + Send + Sync>,
-    ) -> ConnectionAliveRegistration {
-        self.set_is_connection_alive_arc(Arc::from(f))
-    }
-
-    /// Installs a pre-allocated shared liveness probe without per-statement boxing.
-    pub fn set_is_connection_alive_arc(
         &self,
         callback: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> ConnectionAliveRegistration {
@@ -313,19 +321,16 @@ impl SqlKiller {
             .next_alive_registration
             .fetch_add(1, SeqCst)
             .wrapping_add(1);
-        let mut probe = lock_unpoison(&self.is_connection_alive);
-        *probe = Some(AliveProbe {
-            registration,
-            callback,
-        });
+        *lock_unpoison(&self.is_connection_alive) = Some(AliveProbe { registration, callback });
         self.has_alive_probe.store(true, SeqCst);
         ConnectionAliveRegistration(registration)
     }
 
     /// Removes the probe only when `registration` still owns the slot.
     pub fn clear_is_connection_alive(&self, registration: ConnectionAliveRegistration) -> bool {
+        // Go `IsConnectionAlive.CompareAndSwap(fn, nil)`.
         let mut probe = lock_unpoison(&self.is_connection_alive);
-        if probe.as_ref().map(|p| p.registration) != Some(registration.0) {
+        if probe.as_ref().map(|probe| probe.registration) != Some(registration.0) {
             return false;
         }
         *probe = None;
@@ -334,7 +339,7 @@ impl SqlKiller {
     }
 
     fn alive_probe(&self) -> Option<AliveFn> {
-        // Install and clear the flag under the callback slot's lock.
+        // The flag is set and cleared under the slot's lock.
         if !self.has_alive_probe.load(SeqCst) {
             return None;
         }
@@ -356,22 +361,16 @@ impl SqlKiller {
             } else {
                 Duration::from_secs(1)
             };
-            let now = Instant::now();
-            let last = *lock_unpoison(&self.last_check_time);
-            let should_check = match last {
-                None => {
-                    *lock_unpoison(&self.last_check_time) = Some(now);
-                    false
-                }
-                Some(prev)
-                    if now
-                        .checked_duration_since(prev)
-                        .is_some_and(|elapsed| elapsed > check_dur) =>
-                {
-                    *lock_unpoison(&self.last_check_time) = Some(now);
-                    true
-                }
-                _ => false,
+            let now = Instant::now().saturating_duration_since(check_time_base()).as_nanos() as u64 + 1;
+            let last = self.last_check_time.load(SeqCst);
+            let should_check = if last == 0 {
+                self.last_check_time.store(now, SeqCst);
+                false
+            } else if now.saturating_sub(last) > check_dur.as_nanos() as u64 {
+                self.last_check_time.store(now, SeqCst);
+                true
+            } else {
+                false
             };
             if should_check && !fn_alive() {
                 self.send_kill_signal(KillSignal::QueryInterrupted);
@@ -417,7 +416,7 @@ impl SqlKiller {
         if status != 0 {
             tracing::warn!(conn = self.conn_id.load(SeqCst), "kill finished");
         }
-        *lock_unpoison(&self.last_check_time) = None;
+        self.last_check_time.store(0, SeqCst);
     }
 }
 
@@ -589,8 +588,8 @@ mod kill_event_channel_tests {
     #[test]
     fn stale_liveness_registration_cannot_clear_the_active_probe() {
         let killer = SqlKiller::default();
-        let replaced = killer.set_is_connection_alive(Box::new(|| true));
-        let active = killer.set_is_connection_alive(Box::new(|| false));
+        let replaced = killer.set_is_connection_alive(Arc::new(|| true));
+        let active = killer.set_is_connection_alive(Arc::new(|| false));
         assert!(!killer.clear_is_connection_alive(replaced));
         killer.check_connection_alive();
         assert_eq!(killer.get_kill_signal(), KillSignal::QueryInterrupted);

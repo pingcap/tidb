@@ -4,7 +4,8 @@
 //! durations. [`Instant`] reads the generic timer's counter on aarch64
 //! (about 1 ns) where `std::time::Instant::now` costs about 20 ns on macOS;
 //! one Get reads the clock several times. It is a type of its own, so it
-//! never mixes with std's (TiDB's `tidb_goruntime::time` is the same clock).
+//! never mixes with std's. TiDB installs its goroutine runtime's clock
+//! ([`set_nanotime_source`]), so `tidb_goruntime::time` is the same clock.
 
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::time::Duration;
@@ -129,9 +130,40 @@ pub fn nanotime() -> u64 {
         .saturating_add(u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX))
 }
 
-/// Go `nanotime` (std's clock off aarch64).
+/// The clock off aarch64: the embedder's ([`set_nanotime_source`]) or
+/// std's, fixed by the first read so that no two readings come from
+/// different clocks.
 #[cfg(not(target_arch = "aarch64"))]
+static CLOCK: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// Installs the embedding process's `nanotime` as this clock, so the client
+/// and its embedder read one clock (TiDB's goroutine runtime reads the
+/// time-stamp counter where the kernel keeps time by it: 17 ns a read where
+/// std's `clock_gettime` takes 31). It must return [`nanotime`]'s units:
+/// monotonic nanoseconds well above zero. Refused (`false`) once the clock
+/// has been read; on aarch64 the clock is the generic timer, which the
+/// embedder reads too, and the source is not needed.
+pub fn set_nanotime_source(source: fn() -> u64) -> bool {
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        CLOCK.set(source).is_ok()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = source;
+        false
+    }
+}
+
+/// Go `nanotime` off aarch64: [`set_nanotime_source`]'s clock, else std's.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
 pub fn nanotime() -> u64 {
+    (CLOCK.get_or_init(|| std_nanotime as fn() -> u64))()
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn std_nanotime() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     NANOTIME_EPOCH_BIAS.saturating_add(
         u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_nanos())
@@ -143,6 +175,15 @@ pub fn nanotime() -> u64 {
 mod tests {
     use super::Instant;
     use std::time::Duration;
+
+    /// A clock source offered after the clock has been read is refused:
+    /// two readings never come from different clocks.
+    #[test]
+    fn a_clock_source_installed_after_a_read_is_refused() {
+        let before = super::nanotime();
+        assert!(!super::set_nanotime_source(|| 1));
+        assert!(super::nanotime() >= before);
+    }
 
     /// The fast clock is monotonic and runs at std's rate.
     #[test]

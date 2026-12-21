@@ -107,7 +107,7 @@ impl Session {
     pub fn statement_text<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
         // ASCII without control characters is the common case: it decodes to
         // itself under every client and holds no non-printable literal.
-        if sql.bytes().all(|byte| (0x20..0x7F).contains(&byte)) {
+        if is_printable_ascii(sql.as_bytes()) {
             return std::borrow::Cow::Borrowed(sql);
         }
         statement_text_in(sql, self.vars.build_parser_config().charset_client)
@@ -201,58 +201,87 @@ impl Session {
         observe_statement_tables_in(&observation.phases, names);
     }
 
-    pub(crate) fn statement_kv_exec_counter(
-        &self,
-    ) -> tidb_topsql_stmtstats::KvExecCounterHandle {
-        self.statement_observation
-            .as_ref()
-            .map(|o| o.kv_exec_counter.clone())
-            .unwrap_or_default()
-    }
 
-    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
-    /// coprocessor response details, `None` while the instance switch is OFF
-    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
-    pub(crate) fn statement_cop_response_sink(
-        &self,
-    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
-        if !self.vars.enable_collect_execution_info() {
-            return None;
-        }
-        let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
-        Some(stats)
-    }
 
     /// The session's observation of the running statement: one object
     /// for its phase boundaries and its Top SQL registration.
+    /// The kept hooks let go of the ended statement's phases, so the session
+    /// alone holds them and the next statement resets them in place.
+    fn release_statement_hooks_phases(&mut self) {
+        let slot = self.statement_handles.statement_hooks.get_mut();
+        match slot.as_mut().map(Arc::get_mut) {
+            Some(Some(hooks)) => hooks.phases = None,
+            // Still shared (a statement context holds them): the session lets
+            // go of its copy instead.
+            Some(None) => *slot = None,
+            None => {}
+        }
+    }
+
     pub(crate) fn statement_hooks(&self) -> Option<Arc<dyn tidb_sessionctx::StatementHooks>> {
         let observation = self.statement_observation.as_ref()?;
-        Some(Arc::new(SessionStatementHooks {
-            phases: Arc::clone(&observation.phases),
-            stats: Arc::clone(&self.statement_stats),
-            kv_exec_counter: observation.kv_exec_counter.clone(),
-            // The session owns its plan cell; a hook that outlives the
-            // statement (a plan context kept for deferred rendering) must
-            // not keep it.
-            plan: Arc::downgrade(&self.process_plan_info),
-            digest: observation.digest.clone(),
-            normalized: observation.normalized.clone(),
-            restricted_sql: self.vars.restricted_sql,
-            statement_started: observation.started,
-            ru_details: Arc::clone(&observation.ru_details),
-            user: self.top_ru_user(),
-            ru_version: self.domain_ru_version(),
-            // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
-            // the process row's `State` is the status the build left.
-            process: self
-                .process
-                .as_ref()
-                .map(tidb_sessmgr::ProcessGuard::statement_state_updater),
-            autocommit: self.is_autocommit(),
-            in_trans_after_build: self.server_status_in_trans_after_build(),
-            top_profiling_registered: std::sync::atomic::AtomicBool::new(false),
-        }))
+        // Go's `ExecStmt` reads its statement's state in place: the previous
+        // statement's hooks are reset in place when nothing holds them.
+        let mut slot = self.statement_handles.statement_hooks.borrow_mut();
+        if let Some(hooks) = slot.as_mut().and_then(Arc::get_mut) {
+            if !hooks.phases.as_ref().is_some_and(|phases| Arc::ptr_eq(phases, &observation.phases)) {
+                hooks.phases = Some(Arc::clone(&observation.phases));
+            }
+            keep_arc(&mut hooks.stats, &self.statement_stats);
+            if hooks.kv_exec_counter != observation.kv_exec_counter {
+                hooks.kv_exec_counter = observation.kv_exec_counter.clone();
+            }
+            if !std::ptr::eq(hooks.plan.as_ptr(), Arc::as_ptr(&self.process_plan_info)) {
+                hooks.plan = Arc::downgrade(&self.process_plan_info);
+            }
+            if hooks.digest != observation.digest {
+                hooks.digest = observation.digest.clone();
+            }
+            keep_arc(&mut hooks.normalized, &observation.normalized);
+            hooks.restricted_sql = self.vars.restricted_sql;
+            hooks.ru_version = self.domain_ru_version();
+            hooks.statement_started = observation.started;
+            keep_arc(&mut hooks.ru_details, &observation.ru_details);
+            let user = self.top_ru_user();
+            match (&hooks.user, &user) {
+                (Some(current), Some(user)) if Arc::ptr_eq(current, user) => {}
+                _ => hooks.user = user,
+            }
+            match (&hooks.process, &self.process) {
+                (Some(updater), Some(process)) if process.updates(updater) => {}
+                _ => hooks.process = self.process.as_ref().map(tidb_sessmgr::ProcessGuard::statement_state_updater),
+            }
+            hooks.autocommit = self.is_autocommit();
+            hooks.in_trans_after_build = self.server_status_in_trans_after_build();
+            *hooks.top_profiling_registered.get_mut() = false;
+        } else {
+            *slot = Some(Arc::new(SessionStatementHooks {
+                phases: Some(Arc::clone(&observation.phases)),
+                stats: Arc::clone(&self.statement_stats),
+                kv_exec_counter: observation.kv_exec_counter.clone(),
+                // The session owns its plan cell; a hook that outlives the
+                // statement (a plan context kept for deferred rendering) must
+                // not keep it.
+                plan: Arc::downgrade(&self.process_plan_info),
+                digest: observation.digest.clone(),
+                normalized: observation.normalized.clone(),
+                restricted_sql: self.vars.restricted_sql,
+                statement_started: observation.started,
+                ru_details: Arc::clone(&observation.ru_details),
+                user: self.top_ru_user(),
+                ru_version: self.domain_ru_version(),
+                // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
+                // the process row's `State` is the status the build left.
+                process: self
+                    .process
+                    .as_ref()
+                    .map(tidb_sessmgr::ProcessGuard::statement_state_updater),
+                autocommit: self.is_autocommit(),
+                in_trans_after_build: self.server_status_in_trans_after_build(),
+                top_profiling_registered: std::sync::atomic::AtomicBool::new(false),
+            }));
+        }
+        slot.clone().map(|hooks| hooks as Arc<dyn tidb_sessionctx::StatementHooks>)
     }
 
     /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
@@ -372,6 +401,7 @@ impl Session {
         }
         // The previous statement's per-statement state, reset in place where
         // nothing else holds it any more.
+        self.release_statement_hooks_phases();
         let mut spent = self.statement_handles.spent_observation.take();
         self.statement_observation = Some(StatementObservation {
             sql: shared_sql,
@@ -499,13 +529,13 @@ impl Session {
         let caller_context = tikv_client::trace::current_trace_context();
         // Every field is the statement's own, assigned in place: a handle
         // the previous statement already published is kept, not recounted.
+        self.statement_kv_context.reset_lock_wait_start();
         self.statement_kv_context.update(|context| {
             let tidb_kv::StatementKvContext {
                 caller_context: context_caller,
                 session_id,
                 killed: context_killed,
                 lock_expired: context_lock_expired,
-                lock_wait_start,
                 max_execution_deadline,
                 ru_details: context_ru,
                 exec_details: context_exec,
@@ -524,7 +554,6 @@ impl Session {
             *session_id = self.vars.connection_id;
             keep_or_set(context_killed, Some(killed));
             keep_or_set(context_lock_expired, lock_expired);
-            *lock_wait_start = None;
             *max_execution_deadline = None;
             keep_or_set(context_ru, Some(ru_details));
             keep_or_set(context_exec, Some(exec_details));
@@ -645,6 +674,11 @@ impl Session {
     #[must_use]
     pub fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         self.statement_kv_context.clone()
+    }
+
+    /// [`Self::statement_kv_context_cell`], lent.
+    pub(crate) fn statement_kv_context_ref(&self) -> &tidb_kv::StatementKvContextCell {
+        &self.statement_kv_context
     }
 
     // SQL-level EXECUTE and the retained body share a result lifecycle. Replace
@@ -965,6 +999,7 @@ impl Session {
             .statement_phases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.release_statement_hooks_phases();
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
@@ -1099,10 +1134,8 @@ impl Session {
     /// when empty.
     #[must_use]
     pub fn get_readable_txn_mode(&self) -> String {
-        match self.vars.get_system("tidb_txn_mode") {
-            Ok(mode) if !mode.is_empty() => mode,
-            _ => "OPTIMISTIC".to_owned(),
-        }
+        // Go `TxnMode` holds the upper-cased value, `ast.Optimistic` when empty.
+        self.vars.txn_mode().as_str().to_ascii_uppercase()
     }
 
     /// The `timestamp` of the dispatch-failure log: `TxnCtx.StartTS`.
@@ -1200,11 +1233,7 @@ impl Session {
             ));
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
-        let txn_mode = self
-            .vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_TXN_MODE)
-            .unwrap_or_default()
-            .to_ascii_uppercase();
+        let txn_mode = self.get_readable_txn_mode();
         let fields = [
             tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
             tidb_log::Field::new(
@@ -1485,8 +1514,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn plan_cache_unqualified(&self) -> String {
         self.statement_plan_cache_unqualified
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .clone()
     }
 
@@ -1577,8 +1605,11 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
 
 
 /// One statement's observation hooks ([`Session::statement_hooks`]).
-struct SessionStatementHooks<P, T> {
-    phases: Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
+pub(crate) struct SessionStatementHooks {
+    /// The statement's phases; `None` once the statement has ended and its
+    /// hooks wait for the next statement, so the session alone holds the
+    /// spent phases and resets them in place.
+    phases: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
     stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     plan: std::sync::Weak<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
@@ -1591,21 +1622,19 @@ struct SessionStatementHooks<P, T> {
     /// Go `domain.GetDomain(sctx).GetRUVersion()` of the session's own
     /// domain (its keyspace's).
     ru_version: tidb_pd_client::rm_client::RuVersion,
-    process: Option<P>,
+    process: Option<tidb_sessmgr::StatementStateUpdater>,
     autocommit: bool,
-    in_trans_after_build: T,
+    in_trans_after_build: crate::txn::InTransAfterBuild,
     /// The once-only latch of [`Self::register_top_profiling`].
     top_profiling_registered: std::sync::atomic::AtomicBool,
 }
 
-impl<P, T> tidb_sessionctx::StatementHooks for SessionStatementHooks<P, T>
-where
-    P: Fn(&str) + Send + Sync,
-    T: Fn() -> bool + Send + Sync,
-{
+impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
     fn phase(&self, phase: tidb_sessionctx::StatementPhase) {
-        let mut phases = self
-            .phases
+        let Some(phases) = &self.phases else {
+            return;
+        };
+        let mut phases = phases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match phase {
@@ -1635,8 +1664,8 @@ where
                 // compile duration from work that has already executed.
                 phases.compile_finished = true;
                 if let Some(update_state) = &self.process {
-                    update_state(crate::txn::server_status_2_str_static(
-                        (self.in_trans_after_build)(),
+                    update_state.update(crate::txn::server_status_2_str_static(
+                        self.in_trans_after_build.get(),
                         self.autocommit,
                     ));
                 }
@@ -1761,6 +1790,13 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
 
 /// Sets `slot` to `value`, keeping the handle it holds when it is the same
 /// one.
+/// `slot` pointing at `value`, its count untouched when it already does.
+fn keep_arc<T: ?Sized>(slot: &mut Arc<T>, value: &Arc<T>) {
+    if !Arc::ptr_eq(slot, value) {
+        *slot = Arc::clone(value);
+    }
+}
+
 fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
     match (slot.as_ref(), value) {
         (Some(current), Some(value)) if Arc::ptr_eq(current, value) => {}
@@ -1780,5 +1816,37 @@ fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
             None => Arc::new(value),
         },
         None => Arc::new(value),
+    }
+}
+
+/// Whether every byte is printable ASCII (`0x20..0x7F`). Each 16-byte block
+/// is checked without a branch per byte, so the check vectorizes: a
+/// statement's text is scanned several times per statement.
+fn is_printable_ascii(bytes: &[u8]) -> bool {
+    let printable = |byte: u8| byte.wrapping_sub(0x20) < 0x5F;
+    let mut blocks = bytes.chunks_exact(16);
+    for block in &mut blocks {
+        if !block.iter().fold(true, |all, &byte| all & printable(byte)) {
+            return false;
+        }
+    }
+    blocks.remainder().iter().all(|&byte| printable(byte))
+}
+
+#[cfg(test)]
+mod printable_ascii_tests {
+    #[test]
+    fn printable_ascii_is_0x20_through_0x7e() {
+        for byte in 0..=u8::MAX {
+            let expected = (0x20..0x7F).contains(&byte);
+            for len in [1, 15, 16, 17, 40] {
+                for at in [0, len - 1] {
+                    let mut text = vec![b'a'; len];
+                    text[at] = byte;
+                    assert_eq!(super::is_printable_ascii(&text), expected, "byte {byte:#x} at {at} of {len}");
+                }
+            }
+        }
+        assert!(super::is_printable_ascii(b""));
     }
 }

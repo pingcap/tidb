@@ -124,16 +124,16 @@ pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 /// Go `StmtNodeCounter` (`pkg/metrics`).
-pub static STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+pub static STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_total", "Counter of StmtNode."),
         &["db", "resource_group", "type"],
     ))
 });
 
 /// Go `DbStmtNodeCounter`.
-pub static DB_STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+pub static DB_STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_db_total", "Counter of StmtNode by Database."),
         &["db", "type"],
     ))

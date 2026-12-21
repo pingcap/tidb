@@ -5213,7 +5213,7 @@ mod reorg_context_tests {
         let zones = [
             SessionTimeZone::utc(),
             SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: ("+08:00".to_owned()).into(),
                 offset_secs: 8 * 3600,
             },
             SessionTimeZone::Named(chrono_tz::America::New_York),

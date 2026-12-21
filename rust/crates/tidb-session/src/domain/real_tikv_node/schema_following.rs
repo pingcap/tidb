@@ -134,13 +134,18 @@ pub(crate) fn current_stats_targets(catalog: &InfoCache) -> Result<Vec<tidb_stat
     stats_targets(&current)
 }
 
-/// [`current_stats_targets`] reused while the published catalog image is the
-/// same one: the targets are a function of that image, so a reload pass
-/// between DDLs reads no table metadata. Go's `StatsCacheImpl.Update` reads
-/// only the in-memory infoschema too.
+/// [`current_stats_targets`] reused while the published catalog is at the
+/// same schema version: the targets are a function of the schema, so a
+/// reload pass between DDLs reads no table metadata. Go's
+/// `StatsCacheImpl.Update` reads only the in-memory infoschema too.
+///
+/// Keyed by the versions, not the image's address: an infoschema V2 reader
+/// gets its own image (its own table pins) on every
+/// [`InfoCache::get_latest`], so an address key missed on every pass and
+/// re-read every table's metadata each statistics lease.
 #[derive(Default)]
 pub(crate) struct StatsTargetsMemo {
-    image: Option<(usize, u64, i64)>,
+    version: Option<(u64, i64)>,
     targets: Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>,
 }
 
@@ -149,15 +154,18 @@ impl StatsTargetsMemo {
         &mut self,
         catalog: &InfoCache,
     ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
-        let current = catalog.get_latest();
-        let image = (
-            Arc::as_ptr(&current) as usize,
-            current.schema_version(),
-            current.schema_meta_version(),
-        );
-        if self.image != Some(image) {
-            self.targets = Arc::new(stats_targets(&current)?);
-            self.image = Some(image);
+        self.get_for(&catalog.get_latest())
+    }
+
+    /// [`Self::get`] for the catalog image `current`.
+    fn get_for(
+        &mut self,
+        current: &SessionExtendedInfoSchema,
+    ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
+        let version = (current.schema_version(), current.schema_meta_version());
+        if self.version != Some(version) {
+            self.targets = Arc::new(stats_targets(current)?);
+            self.version = Some(version);
         }
         Ok(Arc::clone(&self.targets))
     }
@@ -496,6 +504,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(22, vec![202])]
         );
+    }
+
+    /// An infoschema V2 reader gets its own image of the same schema on
+    /// every `get_latest`; the memo still reuses the targets until the
+    /// schema version moves (an address key re-read every table each lease).
+    #[test]
+    fn statistics_reload_targets_memo_reuses_targets_across_images_of_one_version() {
+        let schema = catalog(11, 101);
+        let mut memo = StatsTargetsMemo::default();
+        // Two images alive at once, at two addresses (as two readers hold).
+        let (one, other) = (Box::new(schema.clone()), Box::new(schema.clone()));
+        let first = memo.get_for(&one).unwrap();
+        let again = memo.get_for(&other).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "a second image of the same version re-read the targets");
+        let next = memo.get_for(&catalog(22, 202)).unwrap();
+        assert_eq!(next.iter().map(|target| target.physical_id).collect::<Vec<_>>(), [22]);
     }
 
     #[test]

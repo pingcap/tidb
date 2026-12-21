@@ -71,7 +71,7 @@ fn gen_key_exists_err(
         .and_then(|columns| {
             tidb_tablecodec::render_index_values_from_columns(
                 tidb_datatype::new_collation_enabled(),
-                Some(&tidb_datatype::SessionTimeZone::utc()),
+                Some(tidb_datatype::SessionTimeZone::utc_ref()),
                 &columns,
                 &key,
                 &value,

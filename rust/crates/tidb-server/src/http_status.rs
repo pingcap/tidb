@@ -2149,7 +2149,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
         let values = tidb_tablecodec::decode_table_row_to_map(
             &value_data,
             &columns,
-            Some(&tidb_datatype::SessionTimeZone::utc()),
+            Some(tidb_datatype::SessionTimeZone::utc_ref()),
         )
         .map_err(|error| error.to_string())?;
         let value = values.get(&col_id).cloned().unwrap_or(tidb_datatype::Datum::Null);

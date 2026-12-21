@@ -84,6 +84,20 @@ pub fn client_span_handler(root: Span) -> ClientSpanHandler {
     })
 }
 
+/// [`with_span_ctx`] for the synchronous client-go stack: `run` and the
+/// client calls it makes report under `span`.
+pub fn with_span_ctx_blocking<R>(span: Option<Span>, run: impl FnOnce() -> R) -> R {
+    match span {
+        Some(span) => {
+            let details: tikv_client::trace::ExecutionDetailsTraceHandler = Arc::new(|_, _| {});
+            tikv_client::trace::with_client_spans_blocking(client_span_handler(span), || {
+                tikv_client::trace::with_trace_exec_details_blocking(details, run)
+            })
+        }
+        None => run(),
+    }
+}
+
 /// Go `opentracing.ContextWithSpan(ctx, span)` with
 /// `util.ContextWithTraceExecDetails(ctx)` for one client call: `future`
 /// reports client-go's spans under `span` and the `tikv.*` tree of every

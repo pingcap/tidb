@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 
-use tidb_proto::ExecutorExecutionSummary;
 
 use crate::{RequestSource, StoreType};
 
@@ -117,17 +116,15 @@ use tidb_kv::LimiterWaitStats;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SelectResultRuntimeStats {
     backoff_sleep_ns: BTreeMap<String, u64>,
-    plan_summaries: BTreeMap<isize, Vec<ExecutorExecutionSummary>>,
     /// Request-limiter wait aggregate, equivalent to Go's `limiterWait`.
     pub limiter_wait: LimiterWaitStats,
 }
 
 impl SelectResultRuntimeStats {
-    /// Applies the source `updateCopRuntimeStats` gates and merge order.
-    ///
-    /// Backoff totals are merged once a collector and root plan exist, even
-    /// when summary count mismatches the plan list. Complete summaries are
-    /// recorded only when the lengths match.
+    /// Applies the source `updateCopRuntimeStats` gates to the response's
+    /// backoff totals, merged once a collector and root plan exist. Its
+    /// execution summaries go to the statement's `RuntimeStatsColl`, as Go's
+    /// `RecordOneCopTask` sends them.
     pub fn update(
         &mut self,
         metadata: &SelectResultMetadata,
@@ -135,7 +132,6 @@ impl SelectResultRuntimeStats {
         callee_address: &str,
         request_rpc_stats_present: bool,
         backoff_sleep_ns: impl IntoIterator<Item = (String, u64)>,
-        execution_summaries: &[ExecutorExecutionSummary],
     ) {
         if !collector_enabled
             || metadata.root_plan_id.is_none_or(|plan_id| plan_id <= 0)
@@ -146,59 +142,12 @@ impl SelectResultRuntimeStats {
         for (kind, duration) in backoff_sleep_ns {
             *self.backoff_sleep_ns.entry(kind).or_default() += duration;
         }
-        if execution_summaries.len() != metadata.cop_plan_ids.len() {
-            return;
-        }
-        for (plan_id, summary) in metadata
-            .cop_plan_ids
-            .iter()
-            .copied()
-            .zip(execution_summaries)
-        {
-            if summary.time_processed_ns.is_some()
-                && summary.num_produced_rows.is_some()
-                && summary.num_iterations.is_some()
-            {
-                self.plan_summaries
-                    .entry(plan_id)
-                    .or_default()
-                    .push(summary.clone());
-            }
-        }
     }
 
     /// Returns accumulated sleep for one backoff kind.
     #[must_use]
     pub fn backoff_sleep_ns(&self, kind: &str) -> u64 {
         self.backoff_sleep_ns.get(kind).copied().unwrap_or_default()
-    }
-
-    /// Returns the latest complete task summary recorded for one plan.
-    #[must_use]
-    pub fn plan_summary(&self, plan_id: isize) -> Option<&ExecutorExecutionSummary> {
-        self.plan_summaries
-            .get(&plan_id)
-            .and_then(|summaries| summaries.last())
-    }
-
-    /// Returns all complete task samples recorded for one plan in arrival
-    /// order. Keeping source protobufs distinct avoids fabricating a summary
-    /// whose executor ID or nested TiFlash detail belongs to only one task.
-    #[must_use]
-    pub fn plan_summaries(&self, plan_id: isize) -> &[ExecutorExecutionSummary] {
-        self.plan_summaries.get(&plan_id).map_or(&[], Vec::as_slice)
-    }
-
-    /// Go `RuntimeStatsColl.GetCopCountAndRows`.
-    #[must_use]
-    pub fn get_cop_count_and_rows(&self, plan_id: isize) -> (u64, u64) {
-        let summaries = self.plan_summaries(plan_id);
-        (
-            summaries.len() as u64,
-            summaries.iter().fold(0_u64, |rows, summary| {
-                rows.wrapping_add(summary.num_produced_rows.unwrap_or_default())
-            }),
-        )
     }
 
     /// Records one request-limiter wait from a coprocessor response.
@@ -210,39 +159,6 @@ impl SelectResultRuntimeStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cop_count_and_rows_matches_runtime_stats_collection() {
-        let mut stats = SelectResultRuntimeStats::default();
-        let metadata = SelectResultMetadata {
-            label: "dag",
-            sql_type: None,
-            store_type: StoreType::TiKv,
-            row_len: 1,
-            mem_tracker_bound: false,
-            paging: false,
-            dist_sql_concurrency: 1,
-            cop_plan_ids: vec![7],
-            root_plan_id: Some(9),
-        };
-        for rows in [3, 5] {
-            stats.update(
-                &metadata,
-                true,
-                "store",
-                false,
-                [],
-                &[ExecutorExecutionSummary {
-                    time_processed_ns: Some(1),
-                    num_produced_rows: Some(rows),
-                    num_iterations: Some(1),
-                    ..ExecutorExecutionSummary::default()
-                }],
-            );
-        }
-        assert_eq!(stats.get_cop_count_and_rows(7), (2, 8));
-        assert_eq!(stats.get_cop_count_and_rows(8), (0, 0));
-    }
 
     #[test]
     fn source_mpp_result_preserves_store_and_runtime_plan_metadata() {

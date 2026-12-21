@@ -111,11 +111,6 @@ impl RestoreFlags {
         self.contains(Self::WITHOUT_SCHEMA_NAME)
     }
 
-    /// Returns whether table qualifiers are omitted.
-    pub const fn has_without_table_name(self) -> bool {
-        self.contains(Self::WITHOUT_TABLE_NAME)
-    }
-
     /// Returns whether strings use single quotes.
     pub const fn has_string_single_quotes(self) -> bool {
         self.contains(Self::STRING_SINGLE_QUOTES)
@@ -206,10 +201,6 @@ impl RestoreFlags {
         self.contains(Self::WITH_TTL_ENABLE_OFF)
     }
 
-    /// Returns whether non-prepared plan-cache restore is enabled.
-    pub const fn has_for_non_prep_plan_cache(self) -> bool {
-        self.contains(Self::FOR_NON_PREP_PLAN_CACHE)
-    }
 }
 
 impl BitAnd for RestoreFlags {

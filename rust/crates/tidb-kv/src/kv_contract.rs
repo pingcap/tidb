@@ -316,20 +316,6 @@ impl PartitionedKeyRanges {
         }
     }
 
-    /// Visits every partition and its aligned hints.
-    pub fn try_for_each_partition<E>(
-        &self,
-        mut visit: impl FnMut(&[KeyRange], &[usize]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for (index, ranges) in self.ranges.iter().enumerate() {
-            visit(
-                ranges,
-                self.row_count_hints.get(index).map_or(&[], Vec::as_slice),
-            )?;
-        }
-        Ok(())
-    }
-
     /// Visits every partition.
     pub fn for_each_partition(&self, mut visit: impl FnMut(&[KeyRange])) {
         for ranges in &self.ranges {

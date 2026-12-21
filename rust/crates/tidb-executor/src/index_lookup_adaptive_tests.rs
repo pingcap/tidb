@@ -20,7 +20,6 @@
 use std::sync::atomic::AtomicBool;
 use tidb_goruntime::chan::bounded;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -148,7 +147,6 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         avg_row_size: 0.0,
         finished: AtomicBool::new(false),
         index_scan_plan_id: 0,
-        index_cop_count_and_rows: Mutex::new((0, 0)),
         mem_tracker: tidb_memory::Tracker::new(-1, -1),
         table_reader_meta: int_meta(),
         stats: None,

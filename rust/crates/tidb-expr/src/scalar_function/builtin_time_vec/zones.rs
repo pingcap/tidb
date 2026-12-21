@@ -315,7 +315,7 @@ mod tests {
         let source = format!("1.{}9", "4".repeat(61));
         let (value, error) = MyDecimal::from_string(source.as_bytes());
         assert!(error.is_none());
-        let error = epoch_decimal(&value.to_raw_bytes(), 6, &SessionTimeZone::utc()).unwrap_err();
+        let error = epoch_decimal(&value.to_raw_bytes(), 6, SessionTimeZone::utc_ref()).unwrap_err();
         assert!(matches!(error, EvalError::Conversion(error) if error.code().value() == 1265));
     }
 }

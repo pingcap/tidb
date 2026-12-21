@@ -32,7 +32,7 @@ use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use crate::{txn_mode_for_begin, PESSIMISTIC_TXN_MODE};
+use crate::txn_mode_for_begin;
 use crate::{Session, SessionTxnMode};
 
 /// A persisted schema image and the storage authority's retained timestamp guard.
@@ -78,7 +78,7 @@ pub(crate) struct TxnCtx {
     mode: SessionTxnMode,
     /// Go `TxnCtx.Isolation`: a later `SET SESSION` affects the next
     /// transaction, not this one's provider or missing-key lock policy.
-    isolation: String,
+    isolation: std::borrow::Cow<'static, str>,
     /// Go `StalenessTxnContextProvider`: the as-of timestamp, which is also
     /// the transaction's `StartTS`, and the historical schema and timestamp
     /// hold every statement of the transaction reads (`TxnCtx.InfoSchema`).
@@ -391,7 +391,7 @@ impl Session {
     /// Go `TxnCtx.Isolation` of the open transaction, else
     /// `IsolationLevelForNewTxn`: the level `newProviderWithRequest` picks a
     /// pessimistic provider by.
-    pub fn isolation_for_provider(&self) -> String {
+    pub fn isolation_for_provider(&self) -> std::borrow::Cow<'static, str> {
         self.txn_ctx.as_ref().map_or_else(
             || self.vars.isolation_level_for_new_txn(self.in_transaction()),
             |txn| txn.isolation.clone(),
@@ -450,7 +450,7 @@ impl Session {
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.system_value("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: self.vars.txn_mode().as_str(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
@@ -643,9 +643,7 @@ impl Session {
 
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
-            .is_ok_and(|value| value == "ON")
+        self.vars.foreign_key_check_in_shared_lock()
     }
 
     /// Go `staleread.IsStmtStaleness`.
@@ -903,7 +901,7 @@ impl Session {
         self.txn_ctx = Some(TxnCtx {
             lock_expire: Default::default(),
             mode: SessionTxnMode::Optimistic,
-            isolation: String::new(),
+            isolation: std::borrow::Cow::Borrowed(""),
             stale: Some((ts, read)),
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt: Some(false),
@@ -954,11 +952,7 @@ impl Session {
 
     /// Go `newProviderWithRequest`: `BEGIN <mode>` wins over `@@tidb_txn_mode`.
     fn resolve_begin_txn_mode(&self, mode: tidb_ast::TransactionMode) -> SessionTxnMode {
-        let variable = self
-            .vars
-            .get_system("tidb_txn_mode")
-            .unwrap_or_else(|_| PESSIMISTIC_TXN_MODE.to_owned());
-        txn_mode_for_begin(mode, &variable)
+        txn_mode_for_begin(mode, self.vars.txn_mode().as_str())
     }
 
     /// Applies `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK` or a
@@ -1310,13 +1304,31 @@ impl Session {
     /// Go `ServerStatusInTrans` as it will read once the statement's executor
     /// is built: a `BEGIN` transaction, or the pending one once the build
     /// activated it (published to `CurrentTso`).
-    pub(crate) fn server_status_in_trans_after_build(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+    pub(crate) fn server_status_in_trans_after_build(&self) -> InTransAfterBuild {
         let (has_txn, begin) = self
             .txn_ctx
             .as_ref()
             .map_or((false, false), |txn| (true, txn.begin_stmt.is_some()));
-        let current_tso = self.current_tso();
-        move || has_txn && (begin || current_tso.value() != 0)
+        InTransAfterBuild {
+            has_txn,
+            begin,
+            current_tso: self.current_tso().clone(),
+        }
+    }
+}
+
+/// [`Session::server_status_in_trans_after_build`]: whether the session is
+/// in a transaction once the statement's executor is built (a lazily opened
+/// snapshot sets the shared TSO).
+pub(crate) struct InTransAfterBuild {
+    has_txn: bool,
+    begin: bool,
+    current_tso: tidb_exprctx::CurrentTso,
+}
+
+impl InTransAfterBuild {
+    pub(crate) fn get(&self) -> bool {
+        self.has_txn && (self.begin || self.current_tso.value() != 0)
     }
 }
 

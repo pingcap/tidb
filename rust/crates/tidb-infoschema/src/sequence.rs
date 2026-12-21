@@ -43,6 +43,39 @@ impl SequenceSnapshot {
             pins: Default::default(),
         }
     }
+
+    /// Whether this snapshot is [`Self::new`] of `catalog` and `current_db`
+    /// as they are now: the same schema image (its maps, its v2 version) and
+    /// the same local temporary tables. A session reuses such a snapshot for
+    /// its next statement instead of building one (Go reads the session's
+    /// infoschema in place).
+    #[must_use]
+    pub fn is_for(&self, catalog: &SessionExtendedInfoSchema, current_db: Option<&Arc<str>>) -> bool {
+        let same_v2 = match (&self.v2, catalog.v2()) {
+            (None, None) => true,
+            (Some(kept), Some(now)) => {
+                Arc::ptr_eq(&kept.data, &now.data)
+                    && kept.schema_meta_version == now.schema_meta_version
+                    && kept.ts == now.ts
+                    && Arc::ptr_eq(&kept.loader, &now.loader)
+            }
+            _ => false,
+        };
+        let same_db = match (&self.current_db, current_db) {
+            (None, None) => true,
+            (Some(kept), Some(now)) => Arc::ptr_eq(kept, now) || kept == now,
+            _ => false,
+        };
+        same_v2
+            && same_db
+            && Arc::ptr_eq(&self.databases, &catalog.schema.databases)
+            && self.local_temporary.len() == catalog.local_temporary.len()
+            && self
+                .local_temporary
+                .iter()
+                .zip(&catalog.local_temporary)
+                .all(|((kept_key, kept), (key, now))| kept_key == key && Arc::ptr_eq(kept, now))
+    }
 }
 
 impl tidb_util::misc::SequenceSchema for SequenceSnapshot {

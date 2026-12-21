@@ -29,7 +29,7 @@ fn time_zone_of(zone: SessionTimeZone) -> TimeZone {
     match zone {
         SessionTimeZone::Local => TimeZone::Local,
         SessionTimeZone::Named(zone) => TimeZone::Named(zone),
-        SessionTimeZone::Fixed { name, offset_secs } => TimeZone::Fixed { name, offset_secs },
+        SessionTimeZone::Fixed { name, offset_secs } => TimeZone::Fixed { name: name.into_owned(), offset_secs },
     }
 }
 

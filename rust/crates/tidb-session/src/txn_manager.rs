@@ -34,7 +34,6 @@ use tidb_sessiontxn::isolation::repeatable_read::PessimisticRRTxnContextProvider
 use tidb_sessiontxn::isolation::serializable::PessimisticSerializableTxnContextProvider;
 use tidb_sessiontxn::staleread::provider::StalenessTxnContextProvider;
 use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType, TxnContext, TxnContextProvider, TxnMode};
-use tidb_domain_core::session_transaction::set_options_on_txn_active;
 use std::sync::Arc;
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
@@ -43,7 +42,7 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_transactions::{
-    ClusterTransactions, MaxTsReadTransaction, OpenClusterTransaction,
+    ClusterTransactions, OpenClusterTransaction,
 };
 use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
@@ -56,6 +55,21 @@ use crate::Session;
 pub trait SchemaPins: Send + Sync {
     /// Registers `connection_id` as running at `version` until the guard drops.
     fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send>;
+}
+
+/// Where a statement's [`CommitHooks`] come from: the session's factory and
+/// the schema version the statement runs at. The hooks are built only when a
+/// commit needs them; a read statement, which commits nothing, builds none.
+pub struct CommitHooksSource<'a> {
+    pub(crate) factory: &'a crate::store_session::CommitHooksFactory,
+    pub(crate) schema_version: i64,
+}
+
+impl CommitHooksSource<'_> {
+    /// The statement's hooks.
+    pub(crate) fn build(&self, session: &Session) -> Box<dyn CommitHooks> {
+        (self.factory)(session, self.schema_version)
+    }
 }
 
 /// What a commit reads off the server that owns the session: Go's
@@ -133,10 +147,7 @@ impl ProviderSessionVars for ActivationVars<'_> {
     fn retry_limit(&self) -> i64 {
         self.session
             .vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+            .retry_limit()
     }
     fn snapshot_ts(&self) -> u64 {
         self.session.vars().snapshot_ts()
@@ -427,10 +438,14 @@ impl TxnManager {
         self.txn.as_ref().map(|entered| &*entered.provider)
     }
 
-    /// The provider of the session's transaction (Go
-    /// `sessiontxn.GetTxnManager(sctx).GetContextProvider()`).
-    pub fn provider_mut(&mut self) -> Option<&mut (dyn TxnContextProvider + 'static)> {
-        self.txn.as_mut().map(|entered| &mut *entered.provider)
+    /// The provider of the session's transaction beside the store it opens
+    /// on, which its hooks' `SessionTxnContext` lends (Go reaches both
+    /// through `sctx`).
+    pub(crate) fn provider_and_transactions(
+        &mut self,
+    ) -> Option<(&mut (dyn TxnContextProvider + 'static), &Arc<dyn ClusterTransactions>)> {
+        let transactions = &self.transactions;
+        self.txn.as_mut().map(|entered| (&mut *entered.provider, transactions))
     }
 
     fn set_explicit(&mut self, txn: Box<dyn OpenClusterTransaction>, pessimistic: bool, isolation: &str) {
@@ -517,7 +532,7 @@ impl TxnManager {
     /// `SetOptionsOnTxnActive`'s inputs for an autocommit statement's
     /// implicit transaction.
     fn implicit_statement_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.txn_options_from_vars()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
@@ -566,13 +581,7 @@ impl TxnManager {
         last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
         internal: bool,
     ) {
-        // The default group (nearly every statement's) is not copied.
-        let owned_group = |group: &str| -> std::borrow::Cow<'static, str> {
-            match group {
-                "default" => std::borrow::Cow::Borrowed("default"),
-                group => std::borrow::Cow::Owned(group.to_owned()),
-            }
-        };
+        let owned_group = tidb_kv::resource_group_name_cow;
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
             let resource_group = owned_group(resource_group);
@@ -595,17 +604,10 @@ impl TxnManager {
                 oracle_opener(pending, read_ts, last_commit_ts)
             })
         };
-        let constant: Option<ConstantFuture> = (!pessimistic).then(|| {
-            let transactions = Arc::clone(&self.transactions);
-            let resource_group = owned_group(resource_group);
-            Box::new(move |ts| {
-                Box::new(move |_options| {
-                    debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
-                    read_ts.activate_const_start_ts(ts);
-                    Ok(Box::new(MaxTsReadTransaction::new(transactions, &resource_group))
-                        as Box<dyn OpenClusterTransaction>)
-                }) as TransactionOpener
-            }) as ConstantFuture
+        let constant = (!pessimistic).then(|| ConstantFuture {
+            transactions: Arc::clone(&self.transactions),
+            resource_group: owned_group(resource_group),
+            read_ts,
         });
         let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared_implicit(
             pessimistic,
@@ -708,13 +710,7 @@ impl TxnManager {
     fn is_pessimistic(session: &Session) -> bool {
         match session.txn_mode() {
             Some(mode) => mode.is_pessimistic(),
-            None => tidb_vardef::txn_mode::txn_mode_variable(
-                &session
-                    .vars()
-                    .get_system("tidb_txn_mode")
-                    .unwrap_or_else(|_| "pessimistic".to_owned()),
-            )
-            .is_pessimistic(),
+            None => session.vars().txn_mode().is_pessimistic(),
         }
     }
 
@@ -722,7 +718,7 @@ impl TxnManager {
     /// the statement ctx the transaction's requests report through.
     #[must_use]
     pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        set_options_on_txn_active(session.vars())
+        session.txn_options_from_vars()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
             .with_guarantee_linearizability(session.guarantee_linearizability())
@@ -772,7 +768,7 @@ impl TxnManager {
         // `OnPessimisticStmtStart`.
         let fair_locking = false;
         let transactions = Arc::clone(&self.transactions);
-        let current_tso = session.current_tso();
+        let current_tso = session.current_tso().clone();
         let observer = session.transaction_observer();
         let resource_group = resource_group.to_owned();
         let counters = Arc::clone(session.tso_counters());
@@ -1006,7 +1002,7 @@ impl TxnManager {
     pub fn flush_if_autocommit(
         &mut self,
         session: &mut Session,
-        hooks: &dyn CommitHooks,
+        hooks: &CommitHooksSource<'_>,
     ) -> Result<(), SqlQueryError> {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
@@ -1019,7 +1015,7 @@ impl TxnManager {
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
-    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
+    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &CommitHooksSource<'_>) -> Result<(), SqlQueryError> {
         // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
         // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
         // or one that cannot write (a point read at MaxTS), commits nothing,
@@ -1044,6 +1040,9 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        // Built only now: a statement that commits nothing needs none.
+        let hooks = hooks.build(session);
+        let hooks = hooks.as_ref();
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {

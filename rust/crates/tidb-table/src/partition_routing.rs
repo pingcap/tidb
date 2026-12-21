@@ -206,28 +206,6 @@ pub enum RoutingError {
 }
 
 impl PartitionExpr {
-    /// Updates the type of the expression's dependency column `name`.
-    pub fn update_dependency_type(&mut self, name: &str, field_type: &FieldType) {
-        let Some(index) = self
-            .dependencies
-            .iter()
-            .position(|dependency| dependency.go_lower_eq(name))
-        else {
-            return;
-        };
-        update_expression_dependency_type(&mut self.expr, index, field_type);
-        match &mut self.kind {
-            PartitionKind::RangeColumns { field_types, .. }
-            | PartitionKind::ListColumns { field_types, .. } => {
-                field_types[index] = field_type.clone();
-            }
-            PartitionKind::None
-            | PartitionKind::Hash
-            | PartitionKind::Key
-            | PartitionKind::Range { .. }
-            | PartitionKind::List { .. } => {}
-        }
-    }
 
     /// Go `locatePartitionCommon`: the ordinal, among the `num` definitions
     /// this expression routes over, that `row` belongs in -- the number
@@ -353,27 +331,6 @@ impl PartitionExpr {
         )?;
         let value = row.get(offset).unwrap_or(&Datum::Null);
         Ok(matches!(value, Datum::Int(_) | Datum::UInt(_) | Datum::Null).then_some(value))
-    }
-}
-
-fn update_expression_dependency_type(
-    expression: &mut Expression,
-    index: usize,
-    field_type: &FieldType,
-) {
-    match expression {
-        Expression::Column(column) if column.index == index as i64 => {
-            column.ret_type = Some(tidb_datatype::SharedFieldType::new(field_type.clone()));
-        }
-        Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                update_expression_dependency_type(argument, index, field_type);
-            }
-        }
-        Expression::Column(_)
-        | Expression::Constant(_)
-        | Expression::CorrelatedColumn(_)
-        | Expression::ScalarSubQuery(_) => {}
     }
 }
 
@@ -712,7 +669,7 @@ pub fn locate_hash_partition(value: &Datum, num: u64) -> Result<usize, RoutingEr
                 .convert_to_in_context(
                     &tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                     &tidb_datatype::ConversionContext::strict(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|_| rejected())?;
             if converted.error.is_some() {

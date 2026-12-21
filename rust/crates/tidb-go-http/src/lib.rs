@@ -347,8 +347,15 @@ impl Client {
                     // Go `persistConn.shouldRetryRequest`: a kept-alive
                     // connection the server closed while it sat idle gets the
                     // request again on a new one when nothing was sent, or
-                    // when the method is idempotent.
-                    Err(error) if error.is_canceled() || (idempotent(method) && (error.is_closed() || error.is_incomplete_message())) => {
+                    // when the request is replayable and the connection
+                    // failed under it (`errServerClosedIdle`, or
+                    // `transportReadFromServerError`: a reset the closed
+                    // socket answers the write with included).
+                    Err(error)
+                        if error.is_canceled()
+                            || (idempotent(method)
+                                && (error.is_closed() || error.is_incomplete_message() || failed_on_the_connection(&error))) =>
+                    {
                         let mut sender = self.dial(&host, port, https, proxy.as_ref()).await.map_err(|cause| fail(&cause))?;
                         let response = sender.send_request(build()?).await.map_err(|error| fail(&error))?;
                         (sender, response)
@@ -439,6 +446,19 @@ impl Client {
 /// Go `Request.isReplayable`'s idempotent methods.
 fn idempotent(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
+}
+
+/// The connection's I/O failed under the request (a reset or a broken pipe
+/// from a socket the server closed): Go's `transportReadFromServerError`.
+fn failed_on_the_connection(error: &hyper::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.is::<std::io::Error>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// A connection's byte stream: plain or TLS.

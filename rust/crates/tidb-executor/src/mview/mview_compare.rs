@@ -299,7 +299,7 @@ mod tests {
     fn summary_text_as_go() {
         // 2026-01-01 00:00:00 UTC, logical 7.
         let tso = (1_767_225_600_000u64 << 18) + 7;
-        let zone = tidb_datatype::SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        let zone = tidb_datatype::SessionTimeZone::Fixed { name: ("+08:00".to_owned()).into(), offset_secs: 8 * 3600 };
         assert_eq!(
             format_compare_materialized_view_summary(tso, 3, &zone),
             format!("There are differences result in 3 rows compared to source base tables at timestamp '2026-01-01 08:00:00.000000 +08:00' (TSO: {tso})")

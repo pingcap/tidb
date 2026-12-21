@@ -596,18 +596,6 @@ fn base64_std(bytes: &[u8]) -> String {
     output
 }
 
-/// A process-wide capturing logger for tests that assert client-go's log
-/// lines arrive with their structured fields, the way TiDB's `log` bridge
-/// receives them: `"LEVEL message key=value ..."`. Only one logger can be
-/// installed per process, so every test module shares this one.
-/// Go `log.Fatal`'s effect after it logs its entry: zap syncs the logger and
-/// the process exits with status 1 (`os.Exit(1)`). Go's client takes the whole
-/// process down on these paths, so an embedding TiDB stops exactly as Go's
-/// would; unit tests record the exit instead (see [`exits_for_test`]).
-pub(crate) fn fatal_exit() {
-    log::logger().flush();
-    exit_process(1);
-}
 
 /// Go's runtime on a panic that no goroutine recovers: after printing the
 /// panic (Rust's panic hook has printed it) the process exits with status 2.
@@ -635,6 +623,7 @@ pub(crate) fn exits_for_test() -> Vec<i32> {
     EXITS.lock().unwrap().clone()
 }
 
+#[cfg(test)]
 /// The text of a caught panic's payload (Go's `recover()` value).
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {

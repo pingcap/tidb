@@ -272,11 +272,6 @@ impl<B, S, I> TransactionReadDriver<B, S, I> {
         &self.buffer
     }
 
-    /// Mutably borrows the canonical mutable transaction buffer.
-    pub const fn buffer_mut(&mut self) -> &mut B {
-        &mut self.buffer
-    }
-
     /// Borrows the injected transaction snapshot.
     #[must_use]
     pub const fn snapshot(&self) -> &S {
@@ -297,11 +292,6 @@ impl<B, S, I> TransactionReadDriver<B, S, I> {
             snapshot: self.snapshot,
             interceptor: Some(interceptor),
         }
-    }
-
-    /// Mutably borrows the installed interceptor.
-    pub fn snapshot_interceptor_mut(&mut self) -> Option<&mut I> {
-        self.interceptor.as_mut()
     }
 
     /// Installs, replaces, or clears the snapshot interceptor in place.

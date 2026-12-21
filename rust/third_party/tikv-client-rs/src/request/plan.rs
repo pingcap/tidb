@@ -83,6 +83,14 @@ pub trait Plan: Sized + Clone + Sync + Send + 'static {
         self.execute()
     }
 
+    /// [`Self::execute_attempt`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan). The default waits for the async attempt
+    /// under `ctx`'s scopes; plans on the hot path send synchronously.
+    #[doc(hidden)]
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        crate::go::block_on(ctx.scope(self.execute_attempt()))
+    }
+
     /// [`Self::execute_attempt`] from the point where the request's own
     /// first send has answered with `first`: what the plan's layers do with
     /// a response (resolve the locks it reports and send again). `hints` are
@@ -175,7 +183,7 @@ where
         // error stays in the response for the retry layer above.
         if !response.has_region_error() {
             if let Some(validator) = &self.validator {
-                validator.check_visibility(self.read_timestamp).await?;
+                validator.check_visibility(self.read_timestamp)?;
             }
         }
         Ok(response)
@@ -191,30 +199,13 @@ where
 #[derive(Clone)]
 pub struct Dispatch<Req: KvRequest> {
     pub request: Req,
-    /// Optional hook run once when a logical request is materialized as a
-    /// physical region/batch request. Unlike `request_preparer`, this is not
-    /// repeated for transport retries of the same physical request.
-    pub(crate) request_shard_decorator: Option<Arc<dyn Fn(&mut Req) + Send + Sync + 'static>>,
     /// Identity of the request fields selected by sharding. A retry that
     /// relocates the same batch retains its decoration, while a split that
     /// changes the physical batch runs the decorator again.
     pub(crate) request_shard_identity:
         Option<Arc<dyn Fn(&Req) -> Vec<Vec<u8>> + Send + Sync + 'static>>,
     pub(crate) decorated_shard_identity: Option<Vec<Vec<u8>>>,
-    /// Optional logical-request hook run immediately before every physical
-    /// dispatch, including region and lock-resolution retries.
-    pub(crate) request_preparer:
-        Option<Arc<dyn Fn(&mut Req) -> Result<()> + Send + Sync + 'static>>,
     pub kv_client: Option<Arc<dyn KvClient + Send + Sync>>,
-    /// Optional caller-specific physical RPC deadline. `None` retains the
-    /// client-wide transport timeout.
-    pub request_timeout: Option<Duration>,
-    /// Source snapshot reads use an operation-specific timeout after the
-    /// first retry, even when their initial send used `SetKVReadTimeout`.
-    pub(crate) retry_request_timeout: Option<Duration>,
-    /// Optional client-go read-timestamp validation run before every physical
-    /// dispatch, including sender retries.
-    pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
     /// Address of the current TiKV target, set when the request is assigned to a store.
     pub target: crate::store::StoreAddr,
     /// Logical TiKV target used only when this request is physically sent to
@@ -225,7 +216,6 @@ pub struct Dispatch<Req: KvRequest> {
     /// Unadjusted snapshot selector settings used to recompute client-go's
     /// per-region BatchGet adjustment after sharding and locked-key retries.
     pub(crate) snapshot_replica_read_base_config: Option<ReplicaReadConfig>,
-    pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
     /// Region route retained so a stale read that meets a lock can rebuild a
     /// direct leader request before its next physical send (a shared
     /// region, one pointer).
@@ -243,18 +233,50 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) resource_control_replica_number: i64,
     pub(crate) resource_control_access_location: AccessLocationType,
     pub(crate) predicted_read_bytes: u64,
-    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
     pub(crate) store_token_count: Option<Arc<AtomicI64>>,
     pub(crate) store_token_store_id: StoreId,
-    /// Optional source request-sender statistics shared by every shard and
-    /// retry owned by this logical request.
-    pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     pub(crate) logical_peer_id: Option<u64>,
     pub(crate) logical_store_id: Option<StoreId>,
     pub(crate) request_stale_read: bool,
     pub(crate) request_replica_read: bool,
+    /// Original request invariant retained when a stale read falls back to a
+    /// normal leader read after meeting a lock.
+    pub(crate) network_stale_read: bool,
+    pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
+    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
+    /// The plan-wide handles every shard of this request shares (Go: the
+    /// `RegionRequestSender`'s and the request's pointers), one reference
+    /// for a shard to clone; a shard that changes one copies the bundle.
+    pub(crate) env: Arc<DispatchEnv<Req>>,
+}
+
+/// [`Dispatch::env`]: the handles one request's plan shares across its
+/// shards and attempts.
+pub(crate) struct DispatchEnv<Req: KvRequest> {
+    /// Optional hook run once when a logical request is materialized as a
+    /// physical region/batch request. Unlike `request_preparer`, this is not
+    /// repeated for transport retries of the same physical request.
+    pub(crate) request_shard_decorator: Option<Arc<dyn Fn(&mut Req) + Send + Sync + 'static>>,
+    /// Optional logical-request hook run immediately before every physical
+    /// dispatch, including region and lock-resolution retries.
+    pub(crate) request_preparer:
+        Option<Arc<dyn Fn(&mut Req) -> Result<()> + Send + Sync + 'static>>,
+    /// Optional caller-specific physical RPC deadline. `None` retains the
+    /// client-wide transport timeout.
+    pub(crate) request_timeout: Option<Duration>,
+    /// Source snapshot reads use an operation-specific timeout after the
+    /// first retry, even when their initial send used `SetKVReadTimeout`.
+    pub(crate) retry_request_timeout: Option<Duration>,
+    /// Optional client-go read-timestamp validation run before every physical
+    /// dispatch, including sender retries.
+    pub(crate) read_timestamp_validation: Option<ReadTimestampValidation>,
+    pub(crate) snapshot_replica_read_adjuster: Option<ReplicaReadAdjuster>,
+    pub(crate) ru_details: Option<Arc<crate::RuDetails>>,
+    /// Optional source request-sender statistics shared by every shard and
+    /// retry owned by this logical request.
+    pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     /// Optional transaction-level decorator for this physical RPC.
-    pub interceptor: Option<RpcInterceptorChain>,
+    pub(crate) interceptor: Option<RpcInterceptorChain>,
     /// Task-scoped execution-detail trace sink captured before this dispatch
     /// may move into a fan-out task.
     pub(crate) execution_details_trace_handler: Option<crate::trace::ExecutionDetailsTraceHandler>,
@@ -269,20 +291,71 @@ pub struct Dispatch<Req: KvRequest> {
     /// The `with_exec_details` scope's `ExecDetails` captured when the
     /// request was built, for shards sent from spawned tasks.
     pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
-    /// Original request invariant retained when a stale read falls back to a
-    /// normal leader read after meeting a lock.
-    pub(crate) network_stale_read: bool,
     /// Optional client-go-compatible resource-group controller applied before
     /// the user interceptor and settled after a successful response.
-    pub resource_control: Option<ResourceGroupControllerHandle>,
+    pub(crate) resource_control: Option<ResourceGroupControllerHandle>,
     /// The slot of the store the plan was built over (client-go's
     /// `interceptedClient` interceptor, per store here). Without an explicit
     /// [`Self::resource_control`], each attempt reads it afresh, as Go reads
     /// `ResourceControlInterceptor` and `ResourceControlSwitch` per RPC.
     pub(crate) store_resource_control: Option<crate::resource_control::StoreResourceControl>,
-    pub response_codec: Option<super::keyspace::ApiV2Codec>,
-    pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
-    pub(crate) last_dispatched_target: Option<crate::store::StoreAddr>,
+    pub(crate) response_codec: Option<super::keyspace::ApiV2Codec>,
+}
+
+impl<Req: KvRequest> Clone for DispatchEnv<Req> {
+    fn clone(&self) -> Self {
+        Self {
+            request_shard_decorator: self.request_shard_decorator.clone(),
+            request_preparer: self.request_preparer.clone(),
+            request_timeout: self.request_timeout.clone(),
+            retry_request_timeout: self.retry_request_timeout.clone(),
+            read_timestamp_validation: self.read_timestamp_validation.clone(),
+            snapshot_replica_read_adjuster: self.snapshot_replica_read_adjuster.clone(),
+            ru_details: self.ru_details.clone(),
+            region_request_runtime_stats: self.region_request_runtime_stats.clone(),
+            interceptor: self.interceptor.clone(),
+            execution_details_trace_handler: self.execution_details_trace_handler.clone(),
+            client_span_context: self.client_span_context.clone(),
+            trace_context: self.trace_context.clone(),
+            network_traffic_details: self.network_traffic_details.clone(),
+            exec_details: self.exec_details.clone(),
+            resource_control: self.resource_control.clone(),
+            store_resource_control: self.store_resource_control.clone(),
+            response_codec: self.response_codec.clone(),
+        }
+    }
+}
+
+impl<Req: KvRequest> Default for DispatchEnv<Req> {
+    fn default() -> Self {
+        Self {
+            request_shard_decorator: Default::default(),
+            request_preparer: Default::default(),
+            request_timeout: Default::default(),
+            retry_request_timeout: Default::default(),
+            read_timestamp_validation: Default::default(),
+            snapshot_replica_read_adjuster: Default::default(),
+            ru_details: Default::default(),
+            region_request_runtime_stats: Default::default(),
+            interceptor: Default::default(),
+            execution_details_trace_handler: Default::default(),
+            client_span_context: Default::default(),
+            trace_context: Default::default(),
+            network_traffic_details: Default::default(),
+            exec_details: Default::default(),
+            resource_control: Default::default(),
+            store_resource_control: None,
+            response_codec: Default::default(),
+        }
+    }
+}
+
+impl<Req: KvRequest> Dispatch<Req> {
+    /// The plan-wide handles to change (copied first when a shard shares
+    /// them).
+    pub(crate) fn env_mut(&mut self) -> &mut DispatchEnv<Req> {
+        Arc::make_mut(&mut self.env)
+    }
 }
 
 #[derive(Clone)]
@@ -298,24 +371,24 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// statement's `ExecDetails` in the trace context the request was built
     /// in, else the one current when it was built.
     fn exec_details(&self) -> Option<Arc<crate::util::ExecDetails>> {
-        crate::util::exec_details_from_context(&self.trace_context)
+        crate::util::exec_details_from_context(&self.env.trace_context)
             .cloned()
-            .or_else(|| self.exec_details.clone())
+            .or_else(|| self.env.exec_details.clone())
     }
 
     /// The `RuDetails` this send charges: the plan's own, else the one in its
     /// trace context, as client-go's resource-control interceptor charges the
     /// `util.RUDetailsCtxKey` value of the request's ctx.
     fn ru_details(&self) -> Option<&Arc<crate::RuDetails>> {
-        self.ru_details
+        self.env.ru_details
             .as_ref()
-            .or_else(|| crate::util::ru_details_from_context(&self.trace_context))
+            .or_else(|| crate::util::ru_details_from_context(&self.env.trace_context))
     }
 
     pub(crate) fn refresh_snapshot_replica_read_adjustment(&mut self) {
         let (Some(base), Some(adjuster)) = (
             self.snapshot_replica_read_base_config.as_ref(),
-            self.snapshot_replica_read_adjuster.as_ref(),
+            self.env.snapshot_replica_read_adjuster.as_ref(),
         ) else {
             return;
         };
@@ -433,7 +506,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         lookup: impl Fn(&crate::trace::TraceContext) -> Option<&V>,
         charge: impl FnOnce(&V),
     ) {
-        match lookup(&self.trace_context) {
+        match lookup(&self.env.trace_context) {
             Some(value) => charge(value),
             None => {
                 crate::trace::with_active_trace_context(|context| {
@@ -453,7 +526,7 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
     async fn execute(&self) -> Result<Self::Result> {
         let _store_token = self.acquire_dispatch_token().await?;
         let mut request = self.request.clone();
-        if let Some(prepare) = &self.request_preparer {
+        if let Some(prepare) = &self.env.request_preparer {
             prepare(&mut request)?;
         }
         self.apply_dispatch_context(&mut request);
@@ -468,13 +541,13 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             // sends, in place, before each `SendReq`: the attempt owns the
             // plan, so its request is prepared where it is rather than in a
             // copy. The preparer recomputes every field it writes.
-            if let Some(prepare) = &self.request_preparer {
+            if let Some(prepare) = &self.env.request_preparer {
                 prepare(&mut self.request)?;
             }
             let mut dispatched_target = None;
             let result = {
-                let trace_id = self.trace_context.trace_id().filter(|id| !id.is_empty());
-                let trace_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+                let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
+                let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
                 let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
                 if !own_context && self.request.tikv_context_mut().is_none() {
                     self.send_copy(&mut dispatched_target).await
@@ -515,6 +588,10 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             }
             result
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        Dispatch::execute_attempt_blocking(self, ctx)
     }
 
     fn take_last_dispatched_target(&mut self) -> Option<crate::store::StoreAddr> {
@@ -582,7 +659,7 @@ impl<'a, Req: KvRequest> DispatchContextAttempt<'a, Req> {
 
     fn begin(dispatch: &'a mut Dispatch<Req>, trace_flags: u64) -> Self {
         let trace_id = dispatch
-            .trace_context
+            .env.trace_context
             .trace_id()
             .filter(|id| !id.is_empty())
             .map(<[u8]>::to_vec);
@@ -633,17 +710,32 @@ impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
 
 impl<Req: KvRequest> Dispatch<Req> {
     async fn acquire_dispatch_token(&self) -> Result<Option<crate::store::StoreToken>> {
-        if let Some(validation) = &self.read_timestamp_validation {
-            validation
-                .validator
-                .validate_read_timestamp(
-                    validation.read_timestamp,
-                    validation.stale_read,
-                    &validation.option,
-                )
-                .await
-                .map_err(Error::Oracle)?;
+        if let Some(validation) = &self.env.read_timestamp_validation {
+            match validation.validator.validate_read_timestamp_cached(
+                validation.read_timestamp,
+                validation.stale_read,
+                &validation.option,
+            ) {
+                Some(result) => result,
+                None => {
+                    validation
+                        .validator
+                        .validate_read_timestamp(
+                            validation.read_timestamp,
+                            validation.stale_read,
+                            &validation.option,
+                        )
+                        .await
+                }
+            }
+            .map_err(Error::Oracle)?;
         }
+        self.acquire_store_token()
+    }
+
+    /// The store-token half of [`Self::acquire_dispatch_token`]: client-go's
+    /// store limit, taken without waiting.
+    fn acquire_store_token(&self) -> Result<Option<crate::store::StoreToken>> {
         let store_token_limit = crate::kv::STORE_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         let store_token_addr = if self.forwarded_host.is_empty() {
             self.target.as_str()
@@ -666,14 +758,192 @@ impl<Req: KvRequest> Dispatch<Req> {
             .transpose()
     }
 
+    /// [`Plan::execute_attempt`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): the token, the request's preparation and
+    /// dispatch context, client-go's resource-control interceptor and the
+    /// transport, with no future around them; the transport parks the
+    /// goroutine on the reply. An attempt under a client span, an
+    /// execution-details tracer or an active
+    /// RPC interceptor waits for the async attempt instead (the same steps,
+    /// run as a future), so what it observes is unchanged.
+    pub(crate) fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Req::Response> {
+        if !self.sends_blocking() {
+            return crate::go::block_on(ctx.scope(self.execute_attempt()));
+        }
+        // client-go `SendReqCtx`'s `validateReadTS`: a check against the
+        // oracle's cached timestamp, which parks only when it must ask PD.
+        if let Some(validation) = &self.env.read_timestamp_validation {
+            match validation.validator.validate_read_timestamp_cached(
+                validation.read_timestamp,
+                validation.stale_read,
+                &validation.option,
+            ) {
+                Some(result) => result,
+                None => crate::go::block_on(validation.validator.validate_read_timestamp(
+                    validation.read_timestamp,
+                    validation.stale_read,
+                    &validation.option,
+                )),
+            }
+            .map_err(Error::Oracle)?;
+        }
+        let _store_token = self.acquire_store_token()?;
+        if let Some(prepare) = &self.env.request_preparer {
+            prepare(&mut self.request)?;
+        }
+        let mut dispatched_target = None;
+        let result = {
+            let trace_id = self.env.trace_context.trace_id().filter(|id| !id.is_empty());
+            let trace_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
+            let own_context = self.request.dispatch_context_matches(trace_id, trace_flags);
+            if !own_context && self.request.tikv_context_mut().is_none() {
+                let mut request = self.request.clone();
+                self.apply_dispatch_context(&mut request);
+                self.send_physical_blocking(ctx, &mut request, Some(&mut dispatched_target))
+            } else {
+                let attempt = if own_context {
+                    DispatchContextAttempt::own(self)
+                } else {
+                    DispatchContextAttempt::begin(self, trace_flags)
+                };
+                let dispatch = &mut *attempt.dispatch;
+                let mut admission = dispatch.admit(&dispatch.request);
+                if admission.waits {
+                    crate::go::block_on(ctx.scope(dispatch.admit_wait(&dispatch.request, &mut admission)));
+                }
+                if let Some(patch) = admission.patch.take() {
+                    dispatch.request.apply_resource_control_patch(&patch);
+                    admission.applied = true;
+                }
+                dispatch.send_admitted_blocking(ctx, &dispatch.request, &mut admission, Some(&mut dispatched_target))
+            }
+        };
+        if let Some(target) = dispatched_target {
+            self.last_dispatched_target = Some(target);
+        }
+        result
+    }
+
+    /// Whether [`Self::execute_attempt_blocking`] runs the attempt itself:
+    /// nothing on the send needs the async scopes or the async interceptor.
+    fn sends_blocking(&self) -> bool {
+        self.env.execution_details_trace_handler.is_none()
+            && crate::trace::current_execution_details_trace_handler().is_none()
+            && crate::trace::current_client_span_context().is_none()
+            && self
+                .env.interceptor
+                .as_ref()
+                .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
+            && crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
+                .as_ref()
+                .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
+    }
+
+    /// [`Self::send_physical`] on the caller's goroutine.
+    fn send_physical_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &mut Req,
+        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+    ) -> Result<Req::Response> {
+        let mut admission = self.admit(request);
+        if admission.waits {
+            crate::go::block_on(ctx.scope(self.admit_wait(request, &mut admission)));
+        }
+        if let Some(patch) = admission.patch.take() {
+            request.apply_resource_control_patch(&patch);
+            admission.applied = true;
+        }
+        self.send_admitted_blocking(ctx, request, &mut admission, dispatched_target)
+    }
+
+    /// [`Self::send_admitted`] on the caller's goroutine, for an attempt
+    /// [`Self::sends_blocking`] admits (no active interceptor, no tracer).
+    fn send_admitted_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &Req,
+        admission: &mut Admission,
+        dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
+    ) -> Result<Req::Response> {
+        let admission_result = std::mem::replace(&mut admission.result, Ok(()));
+        let (charged, applied) = (admission.charged, admission.applied);
+        let (trace_kv_request, started_at) = (admission.trace_kv_request, admission.started_at);
+        let controller = match self.env.resource_control.as_ref() {
+            Some(controller) => Some(controller),
+            None => admission.global_rc.as_deref(),
+        };
+        let selected_resource_control = match (charged, controller, request.resource_group_name()) {
+            (Some(charged), Some(controller), Some(name)) => {
+                Some(crate::resource_control::SelectedResourceControl {
+                    resource_group_name: Cow::Borrowed(name),
+                    controller: controller.as_ref(),
+                    request: charged,
+                })
+            }
+            _ => None,
+        };
+        let client = self
+            .kv_client
+            .as_ref()
+            .expect("Unreachable: kv_client has not been initialised in Dispatch");
+        let snapshot_read = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        // client-go `interceptedClient.SendRequest`: the ctx's interceptor
+        // around the send, the transaction's own chained after it.
+        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
+            .filter(|chain| !chain.is_passthrough());
+        let own_interceptor = self.env.interceptor.as_ref().filter(|chain| !chain.is_passthrough());
+        let send = || {
+            let started = snapshot_read.and_then(|hook| hook.start(request));
+            let result = client.send_request_blocking(ctx, request, None, self.env.request_timeout, &self.forwarded_host);
+            if let Some(hook) = snapshot_read {
+                hook.finish(request, started, &result);
+            }
+            result
+        };
+        let result = match admission_result {
+            Ok(()) if ctx_interceptor.is_none() && own_interceptor.is_none() => {
+                if let Some(slot) = dispatched_target {
+                    *slot = Some(self.target.clone());
+                }
+                send()
+            }
+            Ok(()) => {
+                let interceptor = match (ctx_interceptor, own_interceptor) {
+                    (Some(mut chain), Some(own)) => {
+                        chain.link(Arc::new(own.clone()));
+                        chain
+                    }
+                    (Some(chain), None) => chain,
+                    (None, Some(own)) => own.clone(),
+                    (None, None) => unreachable!("an active interceptor was checked above"),
+                };
+                let reached_transport = std::sync::atomic::AtomicBool::new(false);
+                let next = || {
+                    reached_transport.store(true, std::sync::atomic::Ordering::Relaxed);
+                    send()
+                };
+                let result = interceptor.dispatch_blocking(&self.target, request, &next);
+                if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(slot) = dispatched_target {
+                        *slot = Some(self.target.clone());
+                    }
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        self.settle_send(request, result, started_at, &admission.stats, trace_kv_request, applied, selected_resource_control)
+    }
+
     /// The dispatch's trace fields, written into the request's context where
     /// it is.
     fn apply_dispatch_context(&self, request: &mut Req) {
         crate::store::edit_request_context(request, |context| {
-            if let Some(trace_id) = self.trace_context.trace_id().filter(|id| !id.is_empty()) {
+            if let Some(trace_id) = self.env.trace_context.trace_id().filter(|id| !id.is_empty()) {
                 context.trace_id = trace_id.to_vec();
             }
-            context.trace_control_flags = crate::trace::trace_control_flags(&self.trace_context).0;
+            context.trace_control_flags = crate::trace::trace_control_flags(&self.env.trace_context).0;
         });
     }
 
@@ -719,15 +989,15 @@ impl<Req: KvRequest> Dispatch<Req> {
     // stack is theirs for the call, not the attempt's for the whole send.
     #[inline(never)]
     fn admit(&self, request: &Req) -> Admission {
-        let global_rc = match self.resource_control {
+        let global_rc = match self.env.resource_control {
             Some(_) => None,
-            None => self
+            None => self.env
                 .store_resource_control
                 .as_ref()
                 .and_then(crate::resource_control::StoreResourceControl::shared_controller)
                 .or_else(crate::resource_control::global_controller),
         };
-        let resource_control = match self.resource_control.as_ref() {
+        let resource_control = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => global_rc.as_deref(),
         };
@@ -760,7 +1030,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         if trace_kv_request {
             crate::trace::trace_event(
-                &self.trace_context,
+                &self.env.trace_context,
                 crate::trace::Category::KvRequest,
                 "kv.request.send",
                 &request_trace_fields(self, request),
@@ -825,7 +1095,7 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// caller boxes it: a send that waits is not the common one, and the
     /// wait's state would otherwise sit in every send's future.
     async fn admit_wait(&self, request: &Req, admission: &mut Admission) {
-        let controller = match self.resource_control.as_ref() {
+        let controller = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => admission.global_rc.as_deref(),
         };
@@ -853,7 +1123,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             (admission.async_first_send, admission.trace_kv_request, admission.started_at);
         let stats = &admission.stats;
         let request: Cow<'_, Req> = Cow::Borrowed(request);
-        let controller = match self.resource_control.as_ref() {
+        let controller = match self.env.resource_control.as_ref() {
             Some(controller) => Some(controller),
             None => admission.global_rc.as_deref(),
         };
@@ -875,23 +1145,23 @@ impl<Req: KvRequest> Dispatch<Req> {
             .as_ref()
             .expect("Unreachable: kv_client has not been initialised in Dispatch");
         let execution_details_trace_handler = self
-            .execution_details_trace_handler
+            .env.execution_details_trace_handler
             .clone()
             .or_else(crate::trace::current_execution_details_trace_handler);
         // client-go `interceptedClient.SendRequest`: the ctx's interceptor
         // runs around every send, with the transaction's own chained after
         // it (`interceptor.WithRPCInterceptor(ctx, txn.interceptor)`).
-        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.trace_context);
+        let ctx_interceptor = crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context);
         let has_active_interceptor = ctx_interceptor
             .as_ref()
             .is_some_and(|chain| !chain.is_passthrough())
             || self
-                .interceptor
+                .env.interceptor
                 .as_ref()
                 .is_some_and(|chain| !chain.is_passthrough());
         // A snapshot read's accounting, around the transport call (client-go
         // `KVSnapshot.get` inline).
-        let snapshot_read = self.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
+        let snapshot_read = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::snapshot_read);
         let result = match admission_result {
             Ok(()) if !has_active_interceptor => {
                 if let Some(slot) = dispatched_target.as_deref_mut() {
@@ -903,7 +1173,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                     client.dispatch_patched(
                         request.as_ref(),
                         patch,
-                        self.request_timeout,
+                        self.env.request_timeout,
                         &self.forwarded_host,
                     ),
                 );
@@ -917,7 +1187,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 result
             }
             Ok(()) => {
-                let interceptor = match (ctx_interceptor, &self.interceptor) {
+                let interceptor = match (ctx_interceptor, &self.env.interceptor) {
                     (Some(mut chain), Some(own)) => {
                         chain.link(Arc::new(own.clone()));
                         chain
@@ -939,7 +1209,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                             client.dispatch_patched(
                                 request.as_ref(),
                                 patch,
-                                self.request_timeout,
+                                self.env.request_timeout,
                                 &self.forwarded_host,
                             ),
                         );
@@ -965,13 +1235,34 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
             Err(error) => Err(error),
         };
-        if let Some(hook) = self.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
+        self.settle_send(request.as_ref(), result, started_at, stats, trace_kv_request, applied, selected_resource_control)
+    }
+
+    /// What follows a send's transport call, on both the async and the
+    /// synchronous attempt: the prewrite-ambiguity hook, the region request's
+    /// runtime statistics, the statement's KV wait, the transaction's
+    /// details, traffic and resource-control settlement, the KV-request
+    /// trace, the store's slow score, the request's own counter, and the
+    /// typed, decoded response.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_send(
+        &self,
+        request: &Req,
+        result: crate::interceptor::RpcDispatchResult,
+        started_at: Instant,
+        stats: &crate::stats::RequestStats,
+        trace_kv_request: bool,
+        applied: bool,
+        selected_resource_control: Option<crate::resource_control::SelectedResourceControl<'_, '_>>,
+    ) -> Result<Req::Response> {
+        let request: Cow<'_, Req> = Cow::Borrowed(request);
+        if let Some(hook) = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
             hook.observe_response(request.as_ref(), &result);
         }
         // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
         // read once for every account of this send.
         let rpc_duration = started_at.elapsed();
-        if let Some(runtime_stats) = &self.region_request_runtime_stats {
+        if let Some(runtime_stats) = &self.env.region_request_runtime_stats {
             if let Some(command) = CommandType::from_request_label(self.request.label()) {
                 runtime_stats.record_rpc(command, rpc_duration);
             }
@@ -1006,7 +1297,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             endpoint_type: self.physical_endpoint_type,
             exec_details,
             details: self
-                .network_traffic_details
+                .env.network_traffic_details
                 .clone()
                 .or_else(crate::traffic::current_network_traffic_details),
         };
@@ -1094,7 +1385,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 }
             }
             crate::trace::trace_event(
-                &self.trace_context,
+                &self.env.trace_context,
                 crate::trace::Category::KvRequest,
                 "kv.request.result",
                 &fields,
@@ -1116,7 +1407,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                             ),
                         );
                         crate::trace::trace_event(
-                            &self.trace_context,
+                            &self.env.trace_context,
                             crate::trace::Category::KvRequest,
                             "cop.other_error",
                             &fields,
@@ -1153,7 +1444,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                 );
             }
             self.request
-                .decode_response(&mut response, self.response_codec.as_ref())?;
+                .decode_response(&mut response, self.env.response_codec.as_ref())?;
             self.request
                 .decode_v1_response(&mut response, self.v1_response_codec.as_ref())?;
             Ok(response)
@@ -1204,7 +1495,7 @@ fn request_trace_fields<Req: KvRequest>(
     fields.extend(request_route_trace_fields(dispatch));
     fields.push(crate::trace::TraceField::new(
         "timeout",
-        dispatch.request_timeout.unwrap_or_default(),
+        dispatch.env.request_timeout.unwrap_or_default(),
     ));
     if let Some(region) = dispatch.region_with_leader.as_ref() {
         fields.push(crate::trace::TraceField::new(
@@ -1413,7 +1704,7 @@ const SNAPSHOT_MAX_BACKOFF_MS: u64 = crate::transaction::GET_MAX_BACKOFF_MS;
 
 pub(crate) fn new_snapshot_retry_owner(variables: Arc<Variables>) -> Arc<Mutex<RetryBackoffer>> {
     Arc::new(Mutex::new(RetryBackoffer::with_variables(
-        Cancellation::default(),
+        Cancellation::background(),
         SNAPSHOT_MAX_BACKOFF_MS,
         variables,
     )))
@@ -1887,29 +2178,34 @@ enum ShardFirst<T> {
     NotSent,
 }
 
+/// A multi-region fan-out's results while its shards complete.
+struct ShardResults<T, R> {
+    results: Vec<Option<Result<T>>>,
+    snapshot_waits_for_all_shards: bool,
+    selected_error_index: Option<usize>,
+    selected_error_is_assertion: bool,
+    last_forked: Option<R>,
+}
+
 #[allow(private_bounds)]
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> RetryableMultiRegion<P, PdC, R>
 where
     P::Result: HasKeyErrors + HasRegionError,
 {
-    // A plan may involve multiple shards. client-go's sender borrows the
-    // request and Backoffer its caller owns (`SendReqCtx(bo, req, ...)`), so
-    // this handler and the senders below work on the caller's plan and
-    // backoff instead of moving them through every layer.
-    #[allow(clippy::too_many_arguments)]
-    async fn single_plan_handler(
-        pd_client: &Arc<PdC>,
+    /// client-go `doActionOnGroupMutations` over the request's grouping,
+    /// shared by [`Self::single_plan_handler`] and its synchronous twin:
+    /// the grouping observed, a lookup error returned, `one_region`
+    /// applied. Returns the shards, their count, and whether the async
+    /// BatchGet metric is recorded.
+    #[allow(clippy::type_complexity)]
+    fn grouped_shards(
         current_plan: &mut P,
-        backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
-        preserve_region_results: bool,
+        mut shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated_from: Option<crate::region::RegionVerId>,
-    ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        relocated_from: &Option<crate::region::RegionVerId>,
+    ) -> Result<(Vec<Result<(P::Shard, RegionWithLeader)>>, usize, bool)> {
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -1978,6 +2274,150 @@ where
         let shards_len = shards.len();
         let record_async_batch_get_metric =
             snapshot_region_scope.is_some() && snapshot_async_batch_get && shards_len > 1;
+        Ok((shards, shards_len, record_async_batch_get_metric))
+    }
+
+    /// The fan-out's result state before its first shard completes.
+    fn shard_results(shards_len: usize, snapshot_region_scope: Option<bool>) -> ShardResults<<Self as Plan>::Result, R> {
+        ShardResults {
+            results: std::iter::repeat_with(|| None).take(shards_len).collect(),
+            snapshot_waits_for_all_shards: snapshot_region_scope.is_some(),
+            selected_error_index: None,
+            selected_error_is_assertion: false,
+            last_forked: None,
+        }
+    }
+
+    /// One shard's completion: the error it selects and the backoff it
+    /// spent.
+    fn record_shard_result(
+        state: &mut ShardResults<<Self as Plan>::Result, R>,
+        current_plan: &mut P,
+        cancel: &crate::async_util::Cancellation,
+        index: usize,
+        result: Result<<Self as Plan>::Result>,
+        forked: R,
+    ) {
+        let ShardResults {
+            results,
+            snapshot_waits_for_all_shards,
+            selected_error_index,
+            selected_error_is_assertion,
+            last_forked,
+        } = state;
+        let snapshot_waits_for_all_shards = *snapshot_waits_for_all_shards;
+        if let Some(error) = multi_region_shard_error(&result) {
+            if snapshot_waits_for_all_shards {
+                // client-go's synchronous and callback BatchGet fanout
+                // both wait for every region and overwrite the returned
+                // error in completion order.
+                *selected_error_index = Some(index);
+                *selected_error_is_assertion = assertion_only_error(error);
+            } else {
+                let assertion_only = assertion_only_error(error);
+                // Prewrite keeps the first assertion failure while it
+                // waits for a stronger error from another batch. Any
+                // non-assertion failure cancels sibling retries now.
+                if selected_error_index.is_none()
+                    || (*selected_error_is_assertion && !assertion_only)
+                {
+                    *selected_error_index = Some(index);
+                    *selected_error_is_assertion = assertion_only;
+                }
+                if !assertion_only {
+                    cancel.cancel();
+                }
+            }
+        }
+        if let Some((sleep_ms, types)) = forked.sleep_and_types() {
+            current_plan.observe_batch_backoff(sleep_ms, &types);
+        }
+        *last_forked = Some(forked);
+        results[index] = Some(result);
+    }
+
+    /// The fan-out's answer once every shard completed.
+    fn finish_shard_results(
+        state: ShardResults<<Self as Plan>::Result, R>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        cancel: &crate::async_util::Cancellation,
+        preserve_region_results: bool,
+    ) -> Result<<Self as Plan>::Result> {
+        let ShardResults {
+            results,
+            selected_error_index,
+            last_forked,
+            ..
+        } = state;
+        // client-go's 2PC batch executor never merges a batch's forked
+        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
+        // resolver fan-outs).
+        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
+            backoff.update_using_forked(forked);
+        }
+
+        // client-go defers the fork cancellation: snapshot errors must not
+        // cancel in-flight siblings, but the fork is always released after
+        // every region callback or goroutine has completed.
+        cancel.cancel();
+        if preserve_region_results {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            Ok(results
+                .into_iter()
+                .flat_map_ok(|results| results)
+                .map(|result| result.and_then(|result| result))
+                .collect())
+        } else if let Some(error_index) = selected_error_index {
+            let error = into_multi_region_shard_error(
+                results
+                    .into_iter()
+                    .nth(error_index)
+                    .expect("selected shard index must exist")
+                    .expect("completed failing shard must produce a result"),
+            );
+            Err(error)
+        } else {
+            let results = results
+                .into_iter()
+                .map(|result| result.expect("completed shard task must produce a result"))
+                .collect::<Vec<_>>();
+            results
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .map(|results| results.into_iter().flatten().collect())
+        }
+    }
+
+    // A plan may involve multiple shards. client-go's sender borrows the
+    // request and Backoffer its caller owns (`SendReqCtx(bo, req, ...)`), so
+    // this handler and the senders below work on the caller's plan and
+    // backoff instead of moving them through every layer.
+    #[allow(clippy::too_many_arguments)]
+    async fn single_plan_handler(
+        pd_client: &Arc<PdC>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        permits: Option<&Arc<Semaphore>>,
+        concurrency: usize,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        snapshot_async_batch_get: bool,
+        relocated_from: Option<crate::region::RegionVerId>,
+    ) -> Result<<Self as Plan>::Result> {
+        let shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
+        let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
+            current_plan,
+            shards,
+            one_region,
+            snapshot_region_scope,
+            snapshot_async_batch_get,
+            &relocated_from,
+        )?;
         if shards_len == 0 {
             return Ok(Vec::new());
         }
@@ -2089,84 +2529,154 @@ where
             ));
         }
 
-        let mut results = std::iter::repeat_with(|| None)
-            .take(shards_len)
-            .collect::<Vec<Option<Result<<Self as Plan>::Result>>>>();
-        let snapshot_waits_for_all_shards = snapshot_region_scope.is_some();
-        let mut selected_error_index = None;
-        let mut selected_error_is_assertion = false;
-        let mut last_forked = None;
+        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
         while let Some(joined) = join_set.join_next().await {
             let (index, (result, forked)) = joined?;
-            if let Some(error) = multi_region_shard_error(&result) {
-                if snapshot_waits_for_all_shards {
-                    // client-go's synchronous and callback BatchGet fanout
-                    // both wait for every region and overwrite the returned
-                    // error in completion order.
-                    selected_error_index = Some(index);
-                    selected_error_is_assertion = assertion_only_error(error);
-                } else {
-                    let assertion_only = assertion_only_error(error);
-                    // Prewrite keeps the first assertion failure while it
-                    // waits for a stronger error from another batch. Any
-                    // non-assertion failure cancels sibling retries now.
-                    if selected_error_index.is_none()
-                        || (selected_error_is_assertion && !assertion_only)
-                    {
-                        selected_error_index = Some(index);
-                        selected_error_is_assertion = assertion_only;
-                    }
-                    if !assertion_only {
-                        cancel.cancel();
-                    }
-                }
-            }
-            if let Some((sleep_ms, types)) = forked.sleep_and_types() {
-                current_plan.observe_batch_backoff(sleep_ms, &types);
-            }
-            last_forked = Some(forked);
-            results[index] = Some(result);
+            Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
-        // client-go's 2PC batch executor never merges a batch's forked
-        // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
-        // resolver fan-outs).
-        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
-            backoff.update_using_forked(forked);
+        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
+    }
+
+    /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
+    /// `handleSingleBatch` per shard, its first send synchronous; every
+    /// other wait parks the goroutine on its future.
+    #[allow(clippy::too_many_arguments)]
+    fn single_plan_handler_blocking(
+        pd_client: &Arc<PdC>,
+        current_plan: &mut P,
+        backoff: &mut R,
+        permits: Option<&Arc<Semaphore>>,
+        concurrency: usize,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+        snapshot_region_scope: Option<bool>,
+        snapshot_async_batch_get: bool,
+        relocated_from: Option<crate::region::RegionVerId>,
+    ) -> Result<<Self as Plan>::Result> {
+        let shards = current_plan.take_shards_blocking(pd_client);
+        let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
+            current_plan,
+            shards,
+            one_region,
+            snapshot_region_scope,
+            snapshot_async_batch_get,
+            &relocated_from,
+        )?;
+        if shards_len == 0 {
+            return Ok(Vec::new());
+        }
+        if shards_len == 1 {
+            let (shard, region) = shards
+                .pop()
+                .expect("single shard must exist")
+                .expect("all shard lookups were validated before dispatch");
+            // client-go sends a one-region request as the request it built:
+            // the shard goes on the caller's plan in place.
+            let plan = current_plan;
+            plan.apply_shard(shard);
+            plan.set_async_batch_get_metrics(false);
+            if let Some(owner) = backoff.snapshot_retry_owner() {
+                plan.set_snapshot_retry_owner(owner);
+            }
+            // Get, one-region BatchGet, and scanner refills use their owning
+            // backoffer directly in client-go. Forking is fanout-only.
+            let first = match Self::send_shard_first_blocking(pd_client, plan, &region, backoff, permits.map(Arc::as_ref), relocated_from.is_none()) {
+                ShardFirst::Done(result) => return result,
+                ShardFirst::Answered(first) => Some(first),
+                ShardFirst::NotSent => None,
+            };
+            return crate::go::block_on(Self::traced_single_shard_handler(
+                pd_client,
+                plan,
+                region,
+                backoff,
+                permits,
+                concurrency,
+                preserve_region_results,
+                one_region,
+                false,
+                first,
+            ));
+        }
+        let owned_permits;
+        let permits = match permits {
+            Some(permits) => permits,
+            None => {
+                owned_permits = Arc::new(Semaphore::new(concurrency));
+                &owned_permits
+            }
+        };
+        let (forked_backoff, cancel) = backoff.fork();
+        let mut forked_backoff = Some(forked_backoff);
+        let first_pass = relocated_from.is_none();
+        let mut join_set = GoSet::new();
+        for (idx, shard) in shards.into_iter().enumerate() {
+            let (shard, region) = shard.expect("all shard lookups were validated before fanout");
+            let mut clone = current_plan.clone_then_apply_shard(shard);
+            clone.set_async_batch_get_metrics(record_async_batch_get_metric);
+            let pd_client = pd_client.clone();
+            let backoff = if snapshot_region_scope.is_some() {
+                // client-go forks the request backoffer once, clones that
+                // fork for every non-final region batch, and gives the fork
+                // itself to the final batch.
+                if idx + 1 == shards_len {
+                    forked_backoff
+                        .take()
+                        .expect("final snapshot shard must own the forked backoffer")
+                } else {
+                    forked_backoff
+                        .as_ref()
+                        .expect("snapshot backoffer must exist before the final shard")
+                        .clone_for_snapshot_sibling()
+                }
+            } else {
+                forked_backoff
+                    .as_ref()
+                    .expect("raw multi-region parent backoffer must exist")
+                    .fork()
+                    .0
+            };
+            if let Some(owner) = backoff.snapshot_retry_owner() {
+                clone.set_snapshot_retry_owner(owner);
+            }
+            let permits = permits.clone();
+            // The shard's work goes to the heap once, before the context
+            // wrappers and the spawn: each of them moves what it is given,
+            // and by value that was this ~5 KB future four more times per
+            // shard.
+            join_set.spawn(crate::trace::inherit_trace_context(
+                crate::async_util::inherit_background_rpc_context(
+                    crate::trace::inherit_client_spans(Box::pin(async move {
+                        let mut backoff = backoff;
+                        let first = match Self::send_shard_first_blocking(&pd_client, &mut clone, &region, &backoff, Some(&permits), first_pass) {
+                            ShardFirst::Done(result) => return (idx, (result, backoff)),
+                            ShardFirst::Answered(first) => Some(first),
+                            ShardFirst::NotSent => None,
+                        };
+                        let result = crate::go::block_on(Self::traced_single_shard_handler(
+                            &pd_client,
+                            &mut clone,
+                            region,
+                            &mut backoff,
+                            Some(&permits),
+                            concurrency,
+                            preserve_region_results,
+                            one_region,
+                            record_async_batch_get_metric,
+                            first,
+                        ));
+                        (idx, (result, backoff))
+                    })),
+                ),
+            ));
         }
 
-        // client-go defers the fork cancellation: snapshot errors must not
-        // cancel in-flight siblings, but the fork is always released after
-        // every region callback or goroutine has completed.
-        cancel.cancel();
-        if preserve_region_results {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            Ok(results
-                .into_iter()
-                .flat_map_ok(|results| results)
-                .map(|result| result.and_then(|result| result))
-                .collect())
-        } else if let Some(error_index) = selected_error_index {
-            let error = into_multi_region_shard_error(
-                results
-                    .into_iter()
-                    .nth(error_index)
-                    .expect("selected shard index must exist")
-                    .expect("completed failing shard must produce a result"),
-            );
-            Err(error)
-        } else {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            results
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
-                .map(|results| results.into_iter().flatten().collect())
+        let mut state = Self::shard_results(shards_len, snapshot_region_scope);
+        while let Some(joined) = crate::go::block_on(join_set.join_next()) {
+            let (index, (result, forked)) = joined?;
+            Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
+        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
     }
 
     /// client-go's `bo` ctx for this request: the retry state's own
@@ -2259,6 +2769,74 @@ where
         // client-go `replicaSelector.onSendSuccess`.
         if let Some(leader) = region_store.successful_forced_leader_peer() {
             let _ = pd_client.update_leader(region_store.region_with_leader.ver_id(), leader).await;
+        }
+        ShardFirst::Done(Ok(vec![Ok(response)]))
+    }
+
+    /// [`Self::send_shard_first`] on the caller's goroutine (Part F): client-go's
+    /// `handleSingleBatch` per shard, its first send synchronous; every
+    /// other wait parks the goroutine on its future.
+    fn send_shard_first_blocking(
+        pd_client: &Arc<PdC>,
+        plan: &mut P,
+        region: &RegionWithLeader,
+        backoff: &R,
+        permits: Option<&Semaphore>,
+        first_pass: bool,
+    ) -> ShardFirst<P::Result> {
+        if !first_pass
+            || crate::trace::current_client_span_context().is_some()
+            || plan.client_span_context().is_some()
+            || crate::trace::is_category_enabled(crate::trace::Category::TransactionTwoPhaseCommit)
+            || backoff.is_cancelled()
+        {
+            return ShardFirst::NotSent;
+        }
+        // client-go `sendReqState.next`: an interruptible request stops
+        // before each attempt once its query is killed.
+        if plan.is_interruptible() {
+            if let Err(error) = crate::go::block_on(backoff.check_killed()) {
+                return ShardFirst::Done(Err(error));
+            }
+        }
+        let Ok(region_store) = crate::go::block_on(pd_client
+            .map_region_to_store_with_replica(
+                region.clone(),
+                plan.replica_read_config(),
+                plan.replica_selector_state(),
+                plan.is_read_request(),
+            ))
+        else {
+            return ShardFirst::NotSent;
+        };
+        // Every route names its physical store; a forwarded one (a proxy in
+        // front of the target) has a forwarded host.
+        if !region_store.forwarded_host.is_empty() || plan.apply_store(&region_store).is_err() {
+            return ShardFirst::NotSent;
+        }
+        let permit = match permits {
+            Some(permits) => Some(crate::go::block_on(permits.acquire()).unwrap()),
+            None => None,
+        };
+        let started_at = Instant::now();
+        let ctx = match backoff.request_cancellation() {
+            Some(cancellation) => crate::context::Context::background().with_cancellation(cancellation),
+            None => crate::context::Context::background(),
+        };
+        let result = plan.execute_attempt_blocking(&ctx);
+        drop(permit);
+        let mut response = match result {
+            Ok(response) if !response.has_region_error() => response,
+            result => {
+                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at });
+            }
+        };
+        if let Some(errors) = response.key_errors() {
+            return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
+        }
+        // client-go `replicaSelector.onSendSuccess`.
+        if let Some(leader) = region_store.successful_forced_leader_peer() {
+            let _ = crate::go::block_on(pd_client.update_leader(region_store.region_with_leader.ver_id(), leader));
         }
         ShardFirst::Done(Ok(vec![Ok(response)]))
     }
@@ -3537,6 +4115,45 @@ where
         }
     }
 
+    /// [`Self::execute_once`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan): client-go's `doActionOnMutations` with each
+    /// shard's `handleSingleBatch` synchronous. A point request (its own
+    /// first pass is the caller's) and a reported Backoffer span (an async
+    /// client span scope) run as the async call.
+    pub(crate) fn execute_once_blocking(self) -> Result<Vec<Result<P::Result>>> {
+        self.execute_once_with_target_blocking().map(|(responses, _)| responses)
+    }
+
+    /// [`Self::execute_once_with_target`] on the caller's goroutine.
+    pub(crate) fn execute_once_with_target_blocking(
+        mut self,
+    ) -> Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)> {
+        let concurrency = if self.snapshot_region_scope.is_some() {
+            Semaphore::MAX_PERMITS
+        } else {
+            self.concurrency.max(1)
+        };
+        let slot = crate::go::block_on(Self::bo_span_slot(&self.backoff, &self.inner));
+        if self.inner.point_key().is_some() || slot.is_traced() || crate::trace::client_span_scope_present() {
+            return crate::go::block_on(self.execute_once_with_target());
+        }
+        let result = Self::single_plan_handler_blocking(
+            &self.pd_client,
+            &mut self.inner,
+            &mut self.backoff,
+            None,
+            concurrency,
+            self.preserve_region_results,
+            self.one_region,
+            self.snapshot_region_scope,
+            self.snapshot_async_batch_get,
+            None,
+        );
+        crate::go::block_on(self.backoff.record_stats());
+        let target = self.inner.take_last_dispatched_target();
+        result.map(|responses| (responses, target))
+    }
+
     pub(crate) fn execute_once_with_target(
         mut self,
     ) -> impl Future<Output = Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)>> + Send {
@@ -3817,6 +4434,12 @@ pub struct MergeResponse<P: Plan, In, M: Merge<In>> {
 /// Runs an owned one-shot plan without cloning the plan or its request payload.
 pub(crate) trait PlanOnce: Plan {
     fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send;
+
+    /// [`Self::execute_once`] on the caller's goroutine (Part F of the
+    /// go-shaped hot path plan); the default waits for the async run.
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        crate::go::block_on(self.execute_once())
+    }
 }
 
 impl<P: Plan + Shardable, PdC: PdClient, R: RegionRetryState> PlanOnce
@@ -3826,6 +4449,10 @@ where
 {
     fn execute_once(self) -> impl Future<Output = Result<Self::Result>> + Send {
         RetryableMultiRegion::execute_once(self)
+    }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        RetryableMultiRegion::execute_once_blocking(self)
     }
 }
 
@@ -3848,6 +4475,10 @@ impl<In: Clone + Send + Sync + 'static, P: PlanOnce<Result = Vec<Result<In>>>, M
         self.inner
             .execute_once()
             .map(move |result| merge.merge(result?))
+    }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        self.merge.merge(self.inner.execute_once_blocking()?)
     }
 }
 
@@ -3971,18 +4602,8 @@ pub struct DefaultProcessor;
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
     pub inner: P,
     pub timestamp: Timestamp,
-    pub pd_client: Arc<PdC>,
-    pub backoff: Backoff,
     pub keyspace: Keyspace,
-    pub keyspace_name: Option<String>,
-    pub rpc_interceptor: Option<RpcInterceptorChain>,
-    pub resource_group_name: Option<String>,
-    pub resource_control: Option<ResourceGroupControllerHandle>,
-    pub ru_details: Option<Arc<crate::RuDetails>>,
-    pub(crate) resolve_locks_context: ResolveLocksContext,
     pub(crate) read_lock_context: Option<ReadLockContext>,
-    /// Present only for snapshot reads that enabled runtime statistics.
-    pub(crate) snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     /// Snapshot reads own client-go's cumulative `txnLockFast` state.
     pub(crate) snapshot_lock_backoff: Option<SnapshotLockBackoff>,
     /// Leave pair-level locks in the response for scanner-owned point reads.
@@ -3996,9 +4617,37 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
     /// Count the first response of a native concurrent BatchGet shard using
     /// client-go's async callback result labels.
     pub(crate) record_async_batch_get_metric: bool,
+    /// The plan-wide handles every clone of this plan shares; a clone
+    /// that changes one copies the bundle first.
+    pub(crate) env: Arc<ResolveLockEnv<PdC>>,
+}
+
+/// [`ResolveLock::env`]: the handles one request's plan shares across its
+/// shards and attempts.
+pub(crate) struct ResolveLockEnv<PdC: PdClient> {
+    pub(crate) pd_client: Arc<PdC>,
+    pub(crate) backoff: Backoff,
+    pub(crate) keyspace_name: Option<String>,
+    pub(crate) resolve_locks_context: ResolveLocksContext,
+    /// Present only for snapshot reads that enabled runtime statistics.
+    pub(crate) snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     /// Source LockCtx wait/deadline check after a pessimistic conflict.
     pub(crate) pessimistic_lock_wait: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
+
+impl<PdC: PdClient> Clone for ResolveLockEnv<PdC> {
+    fn clone(&self) -> Self {
+        Self {
+            pd_client: self.pd_client.clone(),
+            backoff: self.backoff.clone(),
+            keyspace_name: self.keyspace_name.clone(),
+            resolve_locks_context: self.resolve_locks_context.clone(),
+            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
+            pessimistic_lock_wait: self.pessimistic_lock_wait.clone(),
+        }
+    }
+}
+
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PrewriteLockConflict {
@@ -4020,28 +4669,27 @@ impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
 }
 
 impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
+    /// The plan-wide handles to change (copied first when a clone shares
+    /// them).
+    pub(crate) fn env_mut(&mut self) -> &mut ResolveLockEnv<PdC> {
+        Arc::make_mut(&mut self.env)
+    }
+}
+
+impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     /// This plan around `inner` in place of its own inner plan.
     pub(crate) fn clone_with_inner(&self, inner: P) -> Self {
         ResolveLock {
             inner,
             timestamp: self.timestamp.clone(),
-            pd_client: self.pd_client.clone(),
-            backoff: self.backoff.clone(),
             keyspace: self.keyspace,
-            keyspace_name: self.keyspace_name.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-            resource_group_name: self.resource_group_name.clone(),
-            resource_control: self.resource_control.clone(),
-            ru_details: self.ru_details.clone(),
-            resolve_locks_context: self.resolve_locks_context.clone(),
             read_lock_context: self.read_lock_context.clone(),
-            snapshot_runtime_stats: self.snapshot_runtime_stats.clone(),
             snapshot_lock_backoff: self.snapshot_lock_backoff.clone(),
             response_locks_only: self.response_locks_only,
             prewrite_lock_conflict: self.prewrite_lock_conflict,
             max_timestamp_point_get: self.max_timestamp_point_get,
             record_async_batch_get_metric: self.record_async_batch_get_metric,
-            pessimistic_lock_wait: self.pessimistic_lock_wait.clone(),
+            env: Arc::clone(&self.env),
         }
     }
 }
@@ -4160,6 +4808,37 @@ where
             })
             .await
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        let request_lock_hints = if let Some(read_lock_context) = &self.read_lock_context {
+            let (resolved_locks, committed_locks, hints) = read_lock_context.snapshot_for_request();
+            self.inner.set_read_lock_context(resolved_locks, committed_locks);
+            Some(hints)
+        } else {
+            None
+        };
+        let mut result = match self.inner.execute_attempt_blocking(ctx) {
+            Ok(result) => result,
+            Err(error) => {
+                if self.record_async_batch_get_metric {
+                    crate::stats::increment_async_batch_get("other_error");
+                }
+                return Err(error);
+            }
+        };
+        if self.record_async_batch_get_metric {
+            record_async_batch_get_result(&result);
+        }
+        let locks = self.take_result_locks(&mut result);
+        if locks.is_empty() {
+            return Ok(result);
+        }
+        // Lock resolution, the cold path, as the async call under `ctx`.
+        let this: &Self = self;
+        crate::go::block_on(ctx.scope(crate::async_util::box_built(move || {
+            this.resolve_locks_and_resend(this.clone(), result, locks, request_lock_hints)
+        })))
     }
 
     fn resume_attempt(
@@ -4302,7 +4981,7 @@ where
             // not an orphan-cleanup RPC. Shared-lock wrappers have already
             // been expanded by `HasLocks`, so apply the source threshold to
             // every holder independently.
-            if clone.resolve_locks_context.pessimistic_region_resolve {
+            if clone.env.resolve_locks_context.pessimistic_region_resolve {
                 const SKIP_RESOLVE_THRESHOLD_MS: u64 = 300;
                 let before = locks.len();
                 locks.retain(|lock| {
@@ -4319,7 +4998,7 @@ where
                 }
             }
 
-            if self.backoff.is_none() && clone.pessimistic_lock_wait.is_none() {
+            if self.env.backoff.is_none() && clone.env.pessimistic_lock_wait.is_none() {
                 return Err(Error::ResolveLockError(locks));
             }
 
@@ -4327,7 +5006,7 @@ where
                 guard.update(&locks);
             } else {
                 resolving_locks_guard = Some(ResolvingLocksGuard::new(
-                    self.resolve_locks_context.clone(),
+                    self.env.resolve_locks_context.clone(),
                     &locks,
                     self.timestamp.version(),
                 ));
@@ -4357,9 +5036,9 @@ where
 
             // Only resolve holders retained by the source filters above.
             let resolver_locks = locks.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
-            let pd_client = self.pd_client.clone();
+            let pd_client = self.env.pd_client.clone();
             let charges_detail = resolve_lock_detail_charged();
-            let started = (self.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
+            let started = (self.env.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
             let lock_result = match &self.read_lock_context {
                 // Boxed: lock resolution is the cold path, and inline its
                 // future is most of every request's plan future.
@@ -4369,8 +5048,8 @@ where
                         self.timestamp.clone(),
                         pd_client.clone(),
                         self.keyspace,
-                        self.keyspace_name.as_deref(),
-                        self.resolve_locks_context.clone(),
+                        self.env.keyspace_name.as_deref(),
+                        self.env.resolve_locks_context.clone(),
                         read_lock_context,
                     ))
                     .await
@@ -4378,20 +5057,20 @@ where
                 None => {
                     Box::pin(resolve_locks_with_context_result(
                         resolver_locks,
-                        if clone.pessimistic_lock_wait.is_some() {
+                        if clone.env.pessimistic_lock_wait.is_some() {
                             Timestamp::from_version(0)
                         } else {
                             self.timestamp.clone()
                         },
                         pd_client.clone(),
                         self.keyspace,
-                        self.keyspace_name.as_deref(),
-                        self.resolve_locks_context.clone(),
+                        self.env.keyspace_name.as_deref(),
+                        self.env.resolve_locks_context.clone(),
                     ))
                     .await
                 }
             };
-            if let (Some(stats), Some(started)) = (&self.snapshot_runtime_stats, started) {
+            if let (Some(stats), Some(started)) = (&self.env.snapshot_runtime_stats, started) {
                 stats.record_resolve_lock(started.elapsed());
             }
             if let (true, Some(started)) = (charges_detail, started) {
@@ -4399,7 +5078,7 @@ where
             }
             let lock_result = lock_result?;
             let live_locks = lock_result.live_locks;
-            if clone.pessimistic_lock_wait.is_some() || !live_locks.is_empty() {
+            if clone.env.pessimistic_lock_wait.is_some() || !live_locks.is_empty() {
                 clone
                     .wait_for_lock_retry(
                         Some(lock_result.ms_before_expired),
@@ -4418,7 +5097,7 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     // retry policy. The Go wait callback is installed only for default options;
     // explicit Rust backoffs must retain their attempt limit on every path.
     async fn wait_for_lock_retry(&mut self, ttl_ms: Option<i64>, exhausted: Error) -> Result<()> {
-        if let Some(wait) = &self.pessimistic_lock_wait {
+        if let Some(wait) = &self.env.pessimistic_lock_wait {
             if ttl_ms.is_none_or(|ttl| ttl > 0) {
                 wait()?;
             }
@@ -4432,13 +5111,13 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
                     .await?;
             }
         } else {
-            let delay = self.backoff.next_delay_duration().ok_or(exhausted)?;
+            let delay = self.env_mut().backoff.next_delay_duration().ok_or(exhausted)?;
             let delay = ttl_ms
                 .and_then(|ttl| u64::try_from(ttl).ok())
                 .map(Duration::from_millis)
                 .map_or(delay, |ttl| delay.min(ttl));
             sleep(delay).await;
-            if let Some(stats) = &self.snapshot_runtime_stats {
+            if let Some(stats) = &self.env.snapshot_runtime_stats {
                 stats.record_backoff("txnLockFast", delay);
             }
         }
@@ -4512,7 +5191,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
         if let Some(region) = self.inner.lock_retry_region() {
             let ver_id = region.ver_id();
             let store = match self
-                .pd_client
+                .env.pd_client
                 .map_region_to_store_with_replica(
                     region,
                     self.inner.replica_read_config(),
@@ -4525,7 +5204,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
                 // Source `SendReqCtx` with `rpcCtx == nil`: the region left
                 // the cache meanwhile; the owner re-splits on `EpochNotMatch`.
                 Err(Error::EntryNotFoundInRegionCache) => {
-                    self.pd_client.invalidate_region_cache(ver_id).await;
+                    self.env.pd_client.invalidate_region_cache(ver_id).await;
                     return Err(Error::RegionError(Box::new(errorpb::Error {
                         message: "region missing in cache".to_owned(),
                         epoch_not_match: Some(errorpb::EpochNotMatch::default()),
@@ -4798,6 +5477,10 @@ where
             .execute_once()
             .map(|result| extract_plan_errors(result?))
     }
+
+    fn execute_once_blocking(self) -> Result<Self::Result> {
+        extract_plan_errors(self.inner.execute_once_blocking()?)
+    }
 }
 
 /// When executed, the plan clones the shard and execute its inner plan, then
@@ -4846,6 +5529,16 @@ where
                 .clone();
             Ok(ResponseWithShard(res, shard))
         })
+    }
+
+    fn execute_attempt_blocking(&mut self, ctx: &crate::context::Context) -> Result<Self::Result> {
+        let res = self.inner.execute_attempt_blocking(ctx)?;
+        let shard = self
+            .shard
+            .as_ref()
+            .expect("Unreachable: Shardable::apply_shard() is not called before executing PreserveShard")
+            .clone();
+        Ok(ResponseWithShard(res, shard))
     }
 
     fn resume_attempt(
@@ -4925,9 +5618,8 @@ mod test {
         calls: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl crate::SnapshotVisibilityValidator for VisibilityFailure {
-        async fn check_visibility(&self, _: u64) -> Result<()> {
+        fn check_visibility(&self, _: u64) -> Result<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(Error::StringError("snapshot visibility failed".to_owned()))
         }
@@ -5213,7 +5905,7 @@ mod test {
                 Some(Arc::clone(&validator)),
                 read_timestamp,
                 stale_read,
-                crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+                crate::oracle::GLOBAL_TXN_SCOPE.into(),
             )
             .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
             .await
@@ -5919,9 +6611,11 @@ mod test {
         crate::enable_resource_control();
         plan.execute().await.unwrap();
         assert_eq!(*asked.lock().unwrap(), ["a"]);
-        // (b) So does a controller that replaced the store's.
+        // A shard split before the controller changes must still charge
+        // the replacement on the original store.
+        let shard = plan.clone_then_apply_shard(vec![b"split".to_vec()]);
         slot.set(Some(controller("b")));
-        plan.execute().await.unwrap();
+        shard.execute().await.unwrap();
         assert_eq!(*asked.lock().unwrap(), ["a", "b"]);
         // A removed one is no longer charged, and an explicit per-request
         // controller still takes precedence over the store's.
@@ -7737,7 +8431,7 @@ mod test {
             (BO_REGION_MISS, crate::error::ERR_REGION_UNAVAILABLE),
             (BO_TXN_LOCK_FAST, crate::error::ERR_RESOLVE_LOCK_TIMEOUT),
         ] {
-            let owner = Arc::new(Mutex::new(RetryBackoffer::new(Cancellation::default(), 1)));
+            let owner = Arc::new(Mutex::new(RetryBackoffer::new(Cancellation::background(), 1)));
             let mut region =
                 SnapshotRegionBackoff::with_owner(Backoff::no_jitter_backoff(1, 1, 1), owner);
             region
@@ -7912,23 +8606,21 @@ mod test {
             inner: ResolveLock {
                 inner: ErrPlan,
                 timestamp: Timestamp::default(),
-                backoff: Backoff::no_backoff(),
-                pd_client: Arc::new(MockPdClient::default()),
                 keyspace: Keyspace::Disable,
-                keyspace_name: None,
-                rpc_interceptor: None,
-                resource_group_name: None,
-                resource_control: None,
-                ru_details: None,
-                resolve_locks_context: ResolveLocksContext::default(),
                 read_lock_context: None,
-                snapshot_runtime_stats: None,
                 snapshot_lock_backoff: None,
                 response_locks_only: false,
                 prewrite_lock_conflict: None,
                 max_timestamp_point_get: false,
                 record_async_batch_get_metric: false,
+                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
+                backoff: Backoff::no_backoff(),
+                pd_client: Arc::new(MockPdClient::default()),
+                keyspace_name: None,
+                resolve_locks_context: ResolveLocksContext::default(),
+                snapshot_runtime_stats: None,
                 pessimistic_lock_wait: None,
+                }),
             },
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
@@ -8115,23 +8807,21 @@ mod test {
         let plan = ResolveLock {
             inner: CloneCountingPlan(Arc::clone(&clones)),
             timestamp: Timestamp::default(),
-            backoff: Backoff::no_backoff(),
-            pd_client: Arc::new(MockPdClient::default()),
             keyspace: Keyspace::Disable,
-            keyspace_name: None,
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
-            resolve_locks_context: ResolveLocksContext::default(),
             read_lock_context: None,
-            snapshot_runtime_stats: None,
             snapshot_lock_backoff: None,
             response_locks_only: false,
             prewrite_lock_conflict: None,
             max_timestamp_point_get: false,
             record_async_batch_get_metric: false,
+            env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
+            backoff: Backoff::no_backoff(),
+            pd_client: Arc::new(MockPdClient::default()),
+            keyspace_name: None,
+            resolve_locks_context: ResolveLocksContext::default(),
+            snapshot_runtime_stats: None,
             pessimistic_lock_wait: None,
+            }),
         };
         plan.execute().await.unwrap();
         // The one copy is `execute_inner`'s, which carries the request's
@@ -8531,23 +9221,21 @@ mod test {
         let mut plan = ResolveLock {
             inner: CloneCountingPlan(Arc::clone(&clones)),
             timestamp: Timestamp::default(),
-            backoff: Backoff::no_backoff(),
-            pd_client: Arc::new(MockPdClient::default()),
             keyspace: Keyspace::Disable,
-            keyspace_name: None,
-            rpc_interceptor: None,
-            resource_group_name: None,
-            resource_control: None,
-            ru_details: None,
-            resolve_locks_context: ResolveLocksContext::default(),
             read_lock_context: None,
-            snapshot_runtime_stats: None,
             snapshot_lock_backoff: None,
             response_locks_only: false,
             prewrite_lock_conflict: None,
             max_timestamp_point_get: false,
             record_async_batch_get_metric: false,
+            env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
+            backoff: Backoff::no_backoff(),
+            pd_client: Arc::new(MockPdClient::default()),
+            keyspace_name: None,
+            resolve_locks_context: ResolveLocksContext::default(),
+            snapshot_runtime_stats: None,
             pessimistic_lock_wait: None,
+            }),
         };
         plan.execute_attempt().await.unwrap();
         assert_eq!(
@@ -8589,7 +9277,7 @@ mod test {
         let mut plan = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
             .retry_multi_region(Backoff::no_backoff())
             .plan();
-        plan.inner.trace_context =
+        plan.inner.env_mut().trace_context =
             crate::trace::TraceContext::default().with_trace_id(b"override".to_vec());
         plan.inner.kv_client = Some(Arc::new(client));
         plan.inner.execute_attempt().await.unwrap();
@@ -8680,7 +9368,7 @@ mod test {
             .retry_multi_region(Backoff::no_backoff())
             .plan();
         plan.inner.kv_client = Some(Arc::new(client));
-        plan.inner.resource_control = Some(Arc::new(Admitting));
+        plan.inner.env_mut().resource_control = Some(Arc::new(Admitting));
         plan.inner.execute_attempt().await.unwrap();
         assert_eq!(
             *sent.lock().unwrap(),

@@ -325,7 +325,7 @@ impl PdOracle {
     }
 
     async fn current_timestamp_for_validation(&self, option: OracleOption) -> OracleResult<u64> {
-        let flight_key = option.txn_scope.clone();
+        let flight_key = option.txn_scope.to_string();
         let (flight, sender) = {
             let mut flights = self.state.validation_flights.lock().await;
             if let Some(flight) = flights.get(&flight_key) {
@@ -623,28 +623,10 @@ impl ReadTimestampValidator for PdOracle {
         is_stale_read: bool,
         option: &OracleOption,
     ) -> OracleResult<()> {
-        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
-            return Ok(());
+        if let Some(result) = self.validate_read_timestamp_cached(read_timestamp, is_stale_read, option) {
+            return result;
         }
-        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
-            return Err(Box::new(PdOracleError::InvalidReadTimestamp(
-                read_timestamp,
-            )));
-        }
-        if read_timestamp == u64::MAX {
-            if is_stale_read {
-                return Err(Box::new(super::LatestStaleReadError));
-            }
-            return Ok(());
-        }
-
         let scope = Self::scope(option);
-        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
-            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
-            if global_last > 0 && read_timestamp <= global_last {
-                return Ok(());
-            }
-        }
         let mut retrying = false;
         loop {
             let last = self.last_timestamp(scope);
@@ -685,6 +667,47 @@ impl ReadTimestampValidator for PdOracle {
             return Ok(());
         }
     }
+
+    fn validate_read_timestamp_cached(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        let scope = Self::scope(option);
+        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Some(Ok(()));
+            }
+        }
+        // The first pass of the async loop when the cached timestamp
+        // already covers the read: no PD request.
+        let last = self.last_timestamp(scope)?;
+        if read_timestamp > last.timestamp {
+            return None;
+        }
+        if is_stale_read {
+            if let Ok(estimated_current) = Self::stale_timestamp_from_last(last, 0) {
+                self.adjust_update_interval_for_staleness(read_timestamp, estimated_current, SystemTime::now());
+            }
+        }
+        Some(Ok(()))
+    }
 }
 
 #[async_trait]
@@ -721,7 +744,7 @@ impl Oracle for PdOracle {
             .map(|last| last.timestamp)
             .ok_or_else(|| {
                 Box::new(PdOracleError::InvalidLowResolutionScope(
-                    option.txn_scope.clone(),
+                    option.txn_scope.to_string(),
                 )) as OracleError
             })
     }
@@ -734,7 +757,7 @@ impl Oracle for PdOracle {
             self.last_timestamp(Self::scope(option))
                 .map(|last| last.timestamp)
                 .ok_or_else(|| {
-                    PdOracleError::InvalidLowResolutionAsyncScope(option.txn_scope.clone())
+                    PdOracleError::InvalidLowResolutionAsyncScope(option.txn_scope.to_string())
                 }),
         ))
     }
@@ -768,9 +791,7 @@ impl Oracle for PdOracle {
                     transaction_scope.to_owned(),
                 ));
                 let _ = self
-                    .get_timestamp(&OracleOption {
-                        txn_scope: transaction_scope.to_owned(),
-                    })
+                    .get_timestamp(&OracleOption::of_scope(transaction_scope))
                     .await?;
                 Err(initial)
             }
@@ -1149,15 +1170,6 @@ impl Oracle for MockOracle {
     }
 }
 
-fn add_signed_millis(time: SystemTime, milliseconds: i64) -> SystemTime {
-    let duration = Duration::from_millis(milliseconds.unsigned_abs());
-    if milliseconds >= 0 {
-        time.checked_add(duration)
-    } else {
-        time.checked_sub(duration)
-    }
-    .expect("mock timestamp is outside the range supported by SystemTime")
-}
 
 fn add_wrapping_millis(time: SystemTime, milliseconds: u64) -> SystemTime {
     add_wrapping_nanoseconds(time, (milliseconds as i64).wrapping_mul(1_000_000))
@@ -1555,7 +1567,7 @@ mod tests {
                 lock_timestamp,
                 15,
                 &OracleOption {
-                    txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
                 },
             ),
             25
@@ -1711,7 +1723,7 @@ mod tests {
         assert_eq!(
             oracle
                 .get_low_resolution_timestamp(&OracleOption {
-                    txn_scope: "test-scope".to_owned(),
+                    txn_scope: "test-scope".into(),
                 })
                 .await
                 .unwrap(),
@@ -1721,14 +1733,14 @@ mod tests {
         assert_eq!(oracle.until_expired(fetched, 15, &global), 15);
         assert!(oracle
             .get_low_resolution_timestamp(&OracleOption {
-                txn_scope: "missing".to_owned(),
+                txn_scope: "missing".into(),
             })
             .await
             .is_err());
         assert!(oracle.get_stale_timestamp("missing", 1).await.is_err());
         assert!(oracle
             .get_low_resolution_timestamp(&OracleOption {
-                txn_scope: "missing".to_owned(),
+                txn_scope: "missing".into(),
             })
             .await
             .is_ok());
@@ -2201,7 +2213,7 @@ mod tests {
         .await
         .unwrap();
         let option = OracleOption {
-            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
         };
 
         assert!(oracle
@@ -2257,7 +2269,7 @@ mod tests {
         .await
         .unwrap();
         let option = OracleOption {
-            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
         };
         let timestamp = oracle.get_timestamp(&option).await.unwrap();
         assert!(timestamp >= 1);
@@ -2303,7 +2315,7 @@ mod tests {
             let oracle = oracle.clone();
             tasks.push(tokio::spawn(async move {
                 let option = OracleOption {
-                    txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
                 };
                 for _ in 0..1_000 {
                     let timestamp = oracle.get_timestamp(&option).await.unwrap();
@@ -2429,7 +2441,7 @@ mod tests {
                                 base + read_timestamp,
                                 true,
                                 &OracleOption {
-                                    txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+                                    txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
                                 },
                             )
                             .await
@@ -2574,7 +2586,7 @@ mod tests {
                         read_timestamp,
                         false,
                         &OracleOption {
-                            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+                            txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
                         },
                     )
                     .await
@@ -2773,7 +2785,7 @@ mod tests {
         .await
         .unwrap();
         let missing = OracleOption {
-            txn_scope: "missing".to_owned(),
+            txn_scope: "missing".into(),
         };
         assert_eq!(
             oracle
@@ -2906,7 +2918,7 @@ mod tests {
         // path would ask PD for a timestamp.
         oracle.state.global_last_ts.store(500, Ordering::Release);
         let opt = OracleOption {
-            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
         };
         oracle
             .validate_read_timestamp(500, false, &opt)

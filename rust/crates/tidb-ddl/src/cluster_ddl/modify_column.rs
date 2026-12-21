@@ -1331,7 +1331,7 @@ fn origin_default_fits(col: &tidb_model::ColumnInfo) -> bool {
                 tidb_datatype::ConversionLocation::UTC,
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .is_ok_and(|converted| converted.error.is_none())
 }

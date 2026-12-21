@@ -58,18 +58,6 @@ impl Session {
             .unwrap_or(false)
     }
 
-    /// Runs one internal `INSERT`/`UPDATE`/`DELETE` against the `mysql`
-    /// schema, the way Go's account executors run theirs through the system
-    /// session's `sqlExecutor`. A failure fails the statement, as Go's does;
-    /// callers only reach this once [`Self::user_table_present`] said the
-    /// table exists, so an error here is a real defect rather than a missing
-    /// bootstrap.
-    pub(crate) fn run_user_table_write(&mut self, sql: &str) -> Result<(), DriverError> {
-        if let Some(system) = self.account_sql.as_mut() {
-            return system.execute(sql).map(|_| ());
-        }
-        self.run_internal_write(sql).map(|_| ())
-    }
 
     /// One statement of the internal SQL Go's handlers run against the
     /// `mysql` tables (`util.Exec`), through the session's own DML context:
@@ -133,12 +121,31 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
         Session::user_table_present(self)
     }
 
+    /// Runs one internal `INSERT`/`UPDATE`/`DELETE` against the `mysql`
+    /// schema, the way Go's account executors run theirs through the system
+    /// session's `sqlExecutor`. A failure fails the statement, as Go's does;
+    /// callers only reach this once [`Self::user_table_present`] said the
+    /// table exists, so an error here is a real defect rather than a missing
+    /// bootstrap.
     fn run_user_table_write(&mut self, sql: &str) -> Result<(), DriverError> {
-        Session::run_user_table_write(self, sql)
+        if let Some(system) = self.account_sql.as_mut() {
+            return system.execute(sql).map(|_| ());
+        }
+        self.run_internal_write(sql).map(|_| ())
     }
 
+    /// Go `NotifyUpdatePrivilege(users)` from an account executor: once the
+    /// statement's system session commits ([`Session::with_account_service`]),
+    /// or at once for an executor that writes no system session.
     fn notify_update_privilege(&mut self, users: Vec<String>) -> Result<(), DriverError> {
-        Session::notify_update_privilege(self, users)
+        if self.account_sql.is_some() {
+            self.pending_privilege_users.get_or_insert_with(Vec::new).extend(users);
+            return Ok(());
+        }
+        match self.domain_services.as_ref() {
+            Some(services) => services.accounts.notify_update_privilege(&users),
+            None => Ok(()),
+        }
     }
 
     fn user_table_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {

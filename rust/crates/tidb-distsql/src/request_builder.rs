@@ -505,12 +505,6 @@ impl RequestBuilder {
         self
     }
 
-    /// Clears a tagger, matching Go's ability to pass a nil tag builder.
-    pub fn clear_resource_group_tagger(&mut self) -> &mut Self {
-        self.request.resource_group_tagger = None;
-        self
-    }
-
     /// Attach Go's request adjuster; it runs after region tasks are built.
     pub fn set_closest_replica_read_adjuster(
         &mut self,

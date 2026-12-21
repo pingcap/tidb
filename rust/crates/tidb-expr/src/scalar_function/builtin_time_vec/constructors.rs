@@ -223,7 +223,7 @@ mod tests {
 
             fn time_zone(&self) -> SessionTimeZone {
                 SessionTimeZone::Fixed {
-                    name: "+05:30".to_owned(),
+                    name: "+05:30".into(),
                     offset_secs: 19_800,
                 }
             }

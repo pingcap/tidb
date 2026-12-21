@@ -221,7 +221,8 @@ fn cached_dml_plan<'a>(
             "prepared DML execution received a non-DML physical root",
         ));
     };
-    if !dml.go_operator.eq_ignore_ascii_case(operator) {
+    // Go's type assertion on the cached plan (`*Insert`, `*Update`, `*Delete`).
+    if dml.go_operator != operator {
         return Err(DriverError::unsupported(format!(
             "prepared {operator} execution received a {} physical root",
             dml.go_operator
@@ -645,26 +646,6 @@ impl Session {
             .expect("validated positive scan concurrency")
     }
 
-    /// The catalog `SHOW TABLE STATUS` reads its size columns from (Go runs
-    /// it over every column of `information_schema.tables`): the statement's
-    /// own schema image, with each table's sizes estimated from Go
-    /// `storage.GetTableSizeStats` through the node's provider; the
-    /// in-process store answers from its own table statistics.
-    ///
-    /// Go's reader reads exactly the physical IDs the statement's InfoSchema
-    /// holds, so a table the statement's snapshot holds is sized even when a
-    /// later DDL dropped it.
-    pub(crate) fn table_storage_statistics_catalog(
-        &mut self,
-    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
-        let scratch = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
-        tidb_executor::memtable_retrievers::table_storage_statistics_catalog_of(
-            scratch,
-            &self.stats_handle,
-            self.table_storage_stats.as_deref(),
-            true,
-        )
-    }
 
     /// Parses and runs one statement (Go `session.ExecuteStmt` after `Parse`).
     pub fn execute_statement(&mut self, sql: &str) -> Result<StmtOutput, DriverError> {
@@ -728,8 +709,7 @@ impl Session {
         {
             let mut unqualified = self
                 .statement_plan_cache_unqualified
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .write();
             if unqualified.is_empty() {
                 reason.clone_into(&mut unqualified);
             }
@@ -857,6 +837,7 @@ impl Session {
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
             self.statement_kind = StatementKind::Select;
+            self.statement_read_only = statement.is_read_only(true);
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
             if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {
@@ -1271,9 +1252,7 @@ impl Session {
         }
         // The statement's first table record: the previous statement's
         // tables are not this one's (the funnel clears them again later).
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         let schema_version = self.lock_catalog()?.schema_version();
         if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
             return self.record_mdl_related_tables(template, &names);
@@ -1293,9 +1272,7 @@ impl Session {
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
     fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         self.mdl_statement_locks = if self.in_transaction() {
             crate::MdlStatementLocks::locking(
                 self.vars.restricted_sql,
@@ -1358,8 +1335,8 @@ impl Session {
                     }
                     if !self
                         .mdl_statement_tables
-                        .lock()
-                        .is_ok_and(|mut locked| locked.insert(table_id))
+                        .write()
+                        .insert(table_id)
                     {
                         continue;
                     }
@@ -1695,9 +1672,7 @@ impl Session {
         // A statement locks nothing until its preprocessing decides it does
         // (`record_mdl_related_tables`).
         self.mdl_statement_locks = crate::MdlStatementLocks::Off;
-        if let Ok(mut locked) = self.mdl_statement_tables.lock() {
-            locked.clear();
-        }
+        self.mdl_statement_tables.write().clear();
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
@@ -2090,7 +2065,7 @@ impl Session {
     ) -> Result<crate::OpenedStatement, DriverError> {
         let result = self.begin_statement_execution(sql).and_then(|()| {
             self.warnings.truncate(compiled.warnings_start);
-            self.statement_kind = statement_kind_of(&compiled.stmt);
+            self.classify_statement(&compiled.stmt);
             self.stmt_hints = compiled.stmt_hints.clone();
             // Go `handlePessimisticLockError` builds the executor again
             // (`buildExecutor`'s check), then `ResetForRetry`.
@@ -2132,7 +2107,7 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
             session.warnings.truncate(compiled.warnings_start);
-            session.statement_kind = statement_kind_of(&compiled.stmt);
+            session.classify_statement(&compiled.stmt);
             session.stmt_hints = compiled.stmt_hints.clone();
             // Go `handlePessimisticLockError` builds the executor again
             // (`buildExecutor`'s check), then `ResetForRetry`.
@@ -2343,8 +2318,7 @@ impl Session {
         // statement that FAILS still classifies itself for the next
         // statement's `ROW_COUNT()` (captured: a failed SELECT leaves -1, a
         // failed INSERT leaves 0).
-        self.statement_kind = statement_kind_of(&stmt);
-        self.statement_read_only = stmt.is_read_only(true);
+        self.classify_statement(&stmt);
 
         self.begin_statement_keys_read();
         // Go `buildDo`: DO evaluates its expressions as a Projection over a
@@ -2490,7 +2464,7 @@ impl Session {
         self.vars.statement_insert_id = 0;
         // The Apply channel describes THIS statement's plan.
         self.planned_apply
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .set(false);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.stmt_ctx_shared.set_read_from_table_cache(false);
@@ -2503,8 +2477,7 @@ impl Session {
         // than statements.
         if !self.in_transaction() {
             self.row_id_shards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write()
                 .end_run();
         }
         // With autocommit OFF a read or a write joins a transaction rather
@@ -2978,12 +2951,18 @@ impl Session {
         self.stmt_txn_plan_advisor = None;
         self.stmt_provider_started = false;
         self.stmt_weak_consistency = self.is_weak_consistency_read(stmt);
-        self.stmt_is_read_only = stmt.is_read_only(true);
+    }
+
+    /// Go `ResetContextOfStmt`'s classification of a statement, `EXECUTE`'s
+    /// prepared one included: its `In*Stmt` bits and `StmtCtx.IsReadOnly`.
+    pub(crate) fn classify_statement(&mut self, stmt: &Stmt) {
+        self.statement_kind = statement_kind_of(stmt);
+        self.statement_read_only = stmt.is_read_only(true);
     }
 
     /// Go `ExecStmt.IsReadOnly(vars)`: `vars.StmtCtx.IsReadOnly`.
     pub(crate) const fn stmt_is_read_only(&self) -> bool {
-        self.stmt_is_read_only
+        self.statement_read_only
     }
 
     /// Go `isWeakConsistencyRead`: a user connection's read-only statement
@@ -2991,10 +2970,7 @@ impl Session {
     /// `tidb_read_consistency = 'weak'`.
     fn is_weak_consistency_read(&self, stmt: &Stmt) -> bool {
         self.vars.connection_id.is_some_and(|id| id > 0)
-            && self
-                .vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_READ_CONSISTENCY)
-                .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
+            && self.vars.read_consistency_is_weak()
             && self.is_autocommit()
             && !self.in_transaction()
             && stmt.is_read_only(true)

@@ -1470,6 +1470,32 @@ impl<PdC: PdClient> KvStore<PdC> {
         .await
     }
 
+    /// [`Self::send_req_ctx_with_stats`] on the caller's goroutine.
+    pub fn send_req_ctx_with_stats_blocking<Req>(
+        &self,
+        backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+        mut request: Req,
+        region: &crate::region::RegionVerId,
+        timeout: Duration,
+        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+    where
+        Req: crate::request::KvRequest + crate::request::RegionPinned,
+        Req::Response: crate::store::HasRegionError,
+    {
+        request.pin_region(region);
+        crate::region_request::send_req_ctx_with_stats_blocking(
+            self.pd_client(),
+            self.inner.keyspace(),
+            request,
+            backoffer,
+            timeout,
+            stats,
+            predicted_read_bytes,
+        )
+    }
+
     /// client-go `KVStore.GetTiKVClient().SendRequest(ctx, addr, req,
     /// timeout)`: one request to the TiKV store at `address`, outside any
     /// region routing (store-level commands such as `UnsafeDestroyRange`).
@@ -1690,7 +1716,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         let pd = self.inner.pd_client();
         let mut region_ids = Vec::with_capacity(pending.len());
         let retry_budget = (pending.len() as u64).saturating_mul(20_000).min(120_000);
-        let mut retry = Backoffer::new(Cancellation::default(), retry_budget);
+        let mut retry = Backoffer::new(Cancellation::background(), retry_budget);
         while !pending.is_empty() {
             pending.sort();
             pending.dedup();
@@ -1902,7 +1928,7 @@ impl<PdC: PdClient> KvStore<PdC> {
     }
 
     pub async fn check_region_in_scattering(&self, region_id: u64) -> Result<bool> {
-        let mut retry = Backoffer::new(Cancellation::default(), 20_000);
+        let mut retry = Backoffer::new(Cancellation::background(), 20_000);
         loop {
             match self.inner.pd_client().get_operator(region_id).await {
                 Ok(response) => {
@@ -3236,7 +3262,7 @@ mod tests {
     /// client-go's coprocessor resolves a lock it meets with
     /// `store.GetLockResolver().ResolveLocksWithOpts`: an abandoned lock past
     /// its TTL is rolled back, and the read then sees no value.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_stores_lock_resolver_rolls_back_an_expired_lock() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3371,7 +3397,7 @@ mod tests {
     /// client-go checks the store's txn safe point after a snapshot read
     /// returns (`KVSnapshot.Get`: `s.get(...)`, then `s.store.CheckVisibility`),
     /// so a read below the safe point is sent and then aborted by GC.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_transaction_checks_visibility_after_its_read() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3401,7 +3427,7 @@ mod tests {
         transaction.rollback().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_over_any_pd_client_runs_transactions_and_store_requests() {
         // client-go `NewTestTiKVStore` builds a KVStore over a mock PD client,
         // a mock TiKV client and a mock safe-point KV; this is the same store

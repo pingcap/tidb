@@ -312,7 +312,7 @@ fn source_go_integration_tests_lock_test_TestCleanLock() {
     });
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_lock_test_TestGetTxnStatus() {
@@ -681,7 +681,7 @@ fn source_go_integration_tests_lock_test_TestLockTTL() {
     super::MANAGED_LOCK_TTL.store(old_managed_ttl, Ordering::SeqCst);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_lock_test_TestBatchResolveLocks() {
@@ -906,7 +906,7 @@ fn source_go_integration_tests_lock_test_TestResolveTxnFallenBackFromAsyncCommit
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_lock_test_TestBatchResolveTxnFallenBackFromAsyncCommit() {
@@ -1470,7 +1470,7 @@ fn source_go_integration_tests_lock_with_tikv_test_TestPrewriteCheckForUpdateTS(
     });
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_lock_with_tikv_test_TestCheckTxnStatusSentToSecondary() {
@@ -1571,7 +1571,7 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestCheckTxnStatusSentT
     assert_eq!(reader.get(key1).await.unwrap(), Some(b"v1-1".to_vec()));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[allow(non_snake_case)]
 async fn source_go_integration_tests_lock_with_tikv_test_TestBatchResolveLocks() {

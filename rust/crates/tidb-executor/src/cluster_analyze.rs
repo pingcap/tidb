@@ -607,7 +607,7 @@ mod tests {
         for (hours, expected) in [(0, 10), (5, 15), (-8, 2)] {
             let context = crate::StmtContext::for_query().with_time_zone(
                 tidb_datatype::SessionTimeZone::Fixed {
-                    name: String::new(),
+                    name: String::new().into(),
                     offset_secs: hours * 3600,
                 },
             );

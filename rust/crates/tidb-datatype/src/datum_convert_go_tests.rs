@@ -78,7 +78,7 @@ fn test_convert_time() {
     let zones = [
         SessionTimeZone::utc(),
         SessionTimeZone::Fixed {
-            name: String::new(),
+            name: "".into(),
             offset_secs: 3 * 3_600,
         },
         SessionTimeZone::Local,

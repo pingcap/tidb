@@ -125,19 +125,28 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
     fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt> {
-        Session::bind_statement_hints(self, stmt)
+        self.bind_statement_hints_with_sql(stmt)
+            .map(|(statement, _)| statement)
     }
 
     fn try_add_extra_limit(&self, stmt: &mut Stmt) {
         Session::try_add_extra_limit(self, stmt);
     }
 
+    /// Go `BindingHandle().ExplorePlansForSQL(sctx, sqlOrDigest, analyze)`
+    /// with the session's current database and connection charset.
     fn explore_plans_for_sql(
         &mut self,
         sql_or_digest: &str,
         analyze: bool,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, DriverError> {
-        Session::explore_plans_for_sql(self, sql_or_digest, analyze)
+        let writer = self.global_binding_writer.clone().ok_or_else(|| {
+            DriverError::unsupported("the session's node has no binding handle")
+        })?;
+        let current_db = self.vars.current_db.clone();
+        let (charset, collation) = (self.binding_charset(), self.binding_collation());
+        let redact_log = self.vars.enable_redact_log().to_owned();
+        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
     }
 
     fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

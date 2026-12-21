@@ -31,7 +31,6 @@ use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_kv::ResponseRuntimeStats;
 use tidb_context::Warning;
-use tidb_context::WarningLevel;
 
 /// One already-owned event from a response stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,20 +250,6 @@ impl<T> ResponseChannel<T> {
         self.events
             .push_back(ResponseChannelEvent::Warning(warning));
         Ok(())
-    }
-
-    /// Appends a regular warning while preserving TiDB's warning level.
-    pub fn push_warning_message(
-        &mut self,
-        level: WarningLevel,
-        message: impl Into<String>,
-    ) -> Result<(), ResponseChannelError> {
-        self.push_warning(Warning {
-            level,
-            class: tidb_context::WarningClass::Statement,
-            code: None,
-            message: message.into(),
-        })
     }
 
     /// Records a terminal source error.

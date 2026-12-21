@@ -26,8 +26,10 @@ use crate::async_util::Cancellation;
 use crate::common::Error;
 #[cfg(test)]
 use crate::kv::ReplicaReadType;
+#[cfg(test)]
+use crate::locate::HealthStatusDetail;
 use crate::locate::{
-    HealthStatusDetail, ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
+    ReplicaFlowsType, ReplicaSelectorState, StoreHealthStatus,
 };
 // Embedding clients supply store snapshots to the same native selector.
 #[doc(hidden)]
@@ -1802,8 +1804,36 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: &Key,
         backoffer: Option<&mut RetryBackoffer>,
     ) -> Result<RegionWithLeader> {
-        // Source `searchCachedRegionByKey`: `mu.RLock`; the entry's TTL and
-        // sync flags are atomics.
+        let reload = match self.search_cached_region_by_key(key) {
+            Ok(region) => return Ok(region),
+            Err(reload) => reload,
+        };
+        // client-go `findRegionByKey`: a cached region has answered above.
+        // The PD load (`loadRegion`) is a future of its own behind one box,
+        // so a caller that awaits this lookup inline (every routed request,
+        // every key group) carries a pointer for the load, not its whole
+        // state: the retry budget, the PD call and the cache insert.
+        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+    }
+
+    /// [`Self::get_region_by_key`] on the caller's goroutine: client-go
+    /// `LocateKey` is a plain call, which answers from the cache and loads
+    /// from PD only on a miss (the one wait).
+    pub fn get_region_by_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
+        match self.search_cached_region_by_key(key) {
+            Ok(region) => Ok(region),
+            Err(reload) => crate::go::block_on(Box::pin(self.load_region_by_key(key, reload, None))),
+        }
+    }
+
+    /// Source `searchCachedRegionByKey` (`mu.RLock`; the entry's TTL and
+    /// sync flags are atomics): the cached region of `key`, or what a load
+    /// must reload (`None` when nothing usable is cached).
+    #[allow(clippy::type_complexity)]
+    fn search_cached_region_by_key(
+        &self,
+        key: &Key,
+    ) -> std::result::Result<RegionWithLeader, Option<(RegionVerId, RegionWithLeader)>> {
         let reload = {
             let region_cache_guard = self.read_regions();
             let res = region_cache_guard
@@ -1832,12 +1862,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 None
             }
         };
-        // client-go `findRegionByKey`: a cached region has answered above.
-        // The PD load (`loadRegion`) is a future of its own behind one box,
-        // so a caller that awaits this lookup inline (every routed request,
-        // every key group) carries a pointer for the load, not its whole
-        // state: the retry budget, the PD call and the cache insert.
-        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+        Err(reload)
     }
 
     /// client-go `findRegionByKey`'s miss: load the region from PD, or
@@ -3511,6 +3536,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health(&self, store_id: StoreId) -> Option<HealthStatusDetail> {
         self.store_cache
             .read()
@@ -3519,6 +3545,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .map(|store| store.health_status.detail())
     }
 
+    #[cfg(test)]
     pub(crate) fn store_health_status(&self, store_id: StoreId) -> Option<Arc<StoreHealthStatus>> {
         self.store_cache
             .read()
@@ -3863,6 +3890,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         *self.health_feedback_callback.write().unwrap() = Some(callback);
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_store_health(&self, now: Instant) {
         let health_statuses = self
             .store_cache
@@ -4990,7 +5018,7 @@ mod test {
                 Ok(region_with_leader(42, b"a", b"z")),
             ]);
             let cache = RegionCache::new(client.clone());
-            let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1000);
+            let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             let result = cache
                 .load_region_with_backoff(b"b".to_vec().into(), previous, &mut backoffer)
                 .await
@@ -5009,7 +5037,7 @@ mod test {
     async fn pd_lookup_backoff_exhausts_and_preserves_diagnostics() {
         let client = Arc::new(MockRetryClient::default());
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1);
+        let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1);
         let error = cache
             .read_through_region_by_key_with_backoff(b"a".to_vec().into(), &mut backoffer)
             .await
@@ -5032,7 +5060,7 @@ mod test {
             Ok(region_with_leader(42, b"a", b"b")),
         ]);
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1);
+        let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1);
         assert_eq!(
             cache
                 .get_region_by_key_with_backoff(&b"a".to_vec().into(), &mut backoffer)
@@ -5077,7 +5105,7 @@ mod test {
             };
             client.get_region_responses.lock().await.push_back(response);
             let cache = RegionCache::new(client.clone());
-            let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1000);
+            let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             assert!(cache
                 .read_through_region_by_key_with_backoff(b"a".to_vec().into(), &mut backoffer)
                 .await
@@ -6470,7 +6498,7 @@ mod test {
             .on_my_way_id
             .insert(7, Arc::new(Notify::new()));
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         let index = cache.read_regions();
         assert_eq!(
@@ -8148,14 +8176,14 @@ mod test {
         assert!(cache
             .get_region_by_key_with_backoff(
                 &vec![20].into(),
-                &mut RetryBackoffer::noop(Cancellation::default())
+                &mut RetryBackoffer::noop(Cancellation::background())
             )
             .await
             .is_err());
         assert!(cache
             .get_region_by_key_with_backoff(
                 &vec![25].into(),
-                &mut RetryBackoffer::noop(Cancellation::default())
+                &mut RetryBackoffer::noop(Cancellation::background())
             )
             .await
             .is_err());
@@ -8641,7 +8669,7 @@ mod test {
                     10,
                     true,
                     true,
-                    &mut RetryBackoffer::new(Cancellation::default(), 10_000),
+                    &mut RetryBackoffer::new(Cancellation::background(), 10_000),
                 )
                 .await?;
             assert_eq!(region_ids(&regions), vec![1]);
@@ -8694,7 +8722,7 @@ mod test {
         cache
             .add_region(client.regions.lock().await[&6].clone())
             .await;
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .batch_locate_key_ranges(ranges.clone(), true, true, &mut backoffer)
             .await?;
@@ -8713,7 +8741,7 @@ mod test {
 
         client.batch_scan_unimplemented.store(true, SeqCst);
         let fallback_cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = fallback_cache
             .batch_locate_key_ranges(ranges, false, true, &mut backoffer)
             .await?;
@@ -8739,7 +8767,7 @@ mod test {
 
         let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
         cache.add_region(region_with_leader(1, b"", b"")).await;
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = crate::trace::with_trace_context(
             crate::trace::TraceContext::new().with_trace_id(b"region-trace".to_vec()),
             cache.batch_locate_key_ranges(vec![key_range(b"a", b"z")], false, true, &mut backoffer),
@@ -8821,7 +8849,7 @@ mod test {
         }
         let cache = RegionCache::new(client.clone());
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .batch_load_regions_with_key_range(
                 b"a".to_vec().into(),
@@ -8832,13 +8860,13 @@ mod test {
             .await?;
         assert_eq!(region_ids(&loaded), vec![2, 3]);
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .load_regions_in_key_range(b"a".to_vec().into(), b"d".to_vec().into(), &mut backoffer)
             .await?;
         assert_eq!(region_ids(&loaded), vec![2, 3, 4]);
 
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .locate_key_range(b"a".to_vec().into(), b"d".to_vec().into(), &mut backoffer)
             .await?;
@@ -9372,7 +9400,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         assert_eq!(
             region_ids(
                 &cache
@@ -9412,7 +9440,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client.clone());
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let located = cache
             .batch_locate_key_ranges(vec![key_range(b"a", b"z")], false, true, &mut backoffer)
             .await?;
@@ -9435,7 +9463,7 @@ mod test {
                 .insert(id, region_with_leader(id, start, end));
         }
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         let loaded = cache
             .batch_load_regions_with_key_range(
                 b"a".to_vec().into(),
@@ -9574,7 +9602,7 @@ mod test {
             .await
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         assert!(cache.read_regions()
             .id_to_ver_id
@@ -9595,7 +9623,7 @@ mod test {
             .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client);
         assert!(cache.add_region(region_with_leader(99, b"x", b"z")).await);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         let index = cache.read_regions();
         assert!(index.id_to_ver_id.contains_key(&1));
@@ -9619,11 +9647,11 @@ mod test {
         let second_cache = cache.clone();
         let (first, second) = tokio::join!(
             async move {
-                let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+                let mut backoffer = RetryBackoffer::noop(Cancellation::background());
                 first_cache.refresh_region_index(&mut backoffer).await
             },
             async move {
-                let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+                let mut backoffer = RetryBackoffer::noop(Cancellation::background());
                 second_cache.refresh_region_index(&mut backoffer).await
             }
         );
@@ -9642,7 +9670,7 @@ mod test {
         let expected = region_with_leader(1, b"", b"");
         client.regions.lock().await.insert(1, expected.clone());
         let cache = RegionCache::new(client);
-        let mut backoffer = RetryBackoffer::noop(Cancellation::default());
+        let mut backoffer = RetryBackoffer::noop(Cancellation::background());
         cache.refresh_region_index(&mut backoffer).await?;
         assert_eq!(
             cache.get_region_by_key(&b"key".to_vec().into()).await?,

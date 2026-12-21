@@ -33,7 +33,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use tikv_client::proto::kvrpcpb;
 use tikv_client::tikv::Request;
-use tikv_client::{RpcDispatchResult, RpcInterceptor, RpcNext};
+use tikv_client::{RpcDispatchResult, RpcInterceptor, RpcNext, RpcNextBlocking};
 
 
 /// One page a scan's region answered.
@@ -87,22 +87,21 @@ impl CallSlot {
 
     /// The interceptor that enforces the bound call.
     pub(crate) fn interceptor(&self) -> tikv_client::RpcInterceptorHandle {
-        Arc::new(CallInterceptor(self.clone()))
+        // The shared state is the interceptor: no allocation per call.
+        Arc::clone(&self.0) as tikv_client::RpcInterceptorHandle
     }
 }
-
-struct CallInterceptor(CallSlot);
 
 fn deadline_exceeded() -> tikv_client::Error {
     tikv_client::Error::StringError("context deadline exceeded".to_owned())
 }
 
-impl CallInterceptor {
+impl CallSlotState {
     fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
-        if !self.0.capturing_pages.load(Ordering::Acquire) {
+        if !self.capturing_pages.load(Ordering::Acquire) {
             return;
         }
-        let mut pages = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pages) = pages.as_mut() else {
             return;
         };
@@ -160,16 +159,17 @@ impl CallInterceptor {
     }
 }
 
-impl RpcInterceptor for CallInterceptor {
+/// The interceptor a [`CallSlot`] hands out is its own shared state.
+impl RpcInterceptor for CallSlotState {
     fn name(&self) -> &str {
         "tidb-call-context"
     }
 
     fn is_passthrough(&self) -> bool {
-        if self.0.capturing_pages.load(Ordering::Acquire) {
+        if self.capturing_pages.load(Ordering::Acquire) {
             return false;
         }
-        let guard = self.0.call.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(call) = guard.as_ref() else {
             return true;
         };
@@ -190,7 +190,6 @@ impl RpcInterceptor for CallInterceptor {
     ) -> BoxFuture<'a, RpcDispatchResult> {
         Box::pin(async move {
             let call = self
-                .0
                 .call
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -242,6 +241,66 @@ impl RpcInterceptor for CallInterceptor {
             result
         })
     }
+
+    /// The synchronous form needs every active part synchronous too: the
+    /// statement's own interceptor (TopSQL's KV execution counter) when it
+    /// is not a pass-through.
+    fn supports_blocking(&self) -> bool {
+        let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().is_none_or(|call| {
+            tidb_kv::rpc::get_rpc_interceptor_from_ctx(call)
+                .is_none_or(|interceptor| interceptor.is_passthrough() || interceptor.supports_blocking())
+        })
+    }
+
+    /// [`Self::wrap`] on the caller's goroutine: the call's deadline bounds
+    /// the send through the goroutine's RPC deadline
+    /// ([`tikv_client::go::with_rpc_deadline_blocking`]), whose expiry is the
+    /// same `context deadline exceeded` the async wrap answers.
+    fn wrap_blocking(&self, target: &str, request: &dyn Request, next: RpcNextBlocking<'_>) -> RpcDispatchResult {
+        let call = self
+            .call
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let result = match call {
+            None => next(),
+            Some(call) => {
+                if let Some(err) = call.err() {
+                    return Err(match err {
+                        tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
+                        tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
+                    });
+                }
+                let remaining = tidb_kv::rpc::time_until_deadline(&call);
+                if remaining.is_zero() {
+                    return Err(deadline_exceeded());
+                }
+                let bounded = || match std::time::Instant::now().checked_add(remaining) {
+                    Some(deadline) if remaining != Duration::MAX => {
+                        tikv_client::go::with_rpc_deadline_blocking(deadline, next).map_err(|error| {
+                            if matches!(error, tikv_client::Error::ContextDeadlineExceeded)
+                                && std::time::Instant::now() >= deadline
+                            {
+                                deadline_exceeded()
+                            } else {
+                                error
+                            }
+                        })
+                    }
+                    _ => next(),
+                };
+                match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call)
+                    .filter(|interceptor| !interceptor.is_passthrough())
+                {
+                    None => bounded(),
+                    Some(interceptor) => interceptor.wrap_blocking(target, request, &bounded),
+                }
+            }
+        };
+        self.record_page(request, &result);
+        result
+    }
 }
 
 /// Go's RPC under a context deadline `remaining` away: the call, or
@@ -263,6 +322,36 @@ async fn with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The synchronous form bounds the send by the call's deadline through
+    /// the goroutine's RPC deadline, and answers its expiry as the async
+    /// form does.
+    #[test]
+    fn call_interceptor_bounds_a_synchronous_send_by_the_call_deadline() {
+        let slot = CallSlot::default();
+        let interceptor = slot.interceptor();
+        let request = kvrpcpb::GetRequest::default();
+        let plain = tidb_gocontext::Context::background();
+        slot.set(&plain);
+        assert!(interceptor.supports_blocking());
+        let unbounded = || {
+            assert!(tikv_client::go::rpc_deadline().is_none(), "a call without a deadline bounds nothing");
+            Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn Any>)
+        };
+        assert!(interceptor.wrap_blocking("store", &request, &unbounded).is_ok());
+
+        let (deadline_ctx, _cancel) = tidb_gocontext::Context::with_timeout(&plain, Duration::from_millis(30));
+        slot.set(&deadline_ctx);
+        assert!(interceptor.supports_blocking());
+        let expired = || {
+            assert!(tikv_client::go::rpc_deadline().is_some(), "the call's deadline bounds the send");
+            std::thread::sleep(Duration::from_millis(60));
+            Err(tikv_client::Error::ContextDeadlineExceeded)
+        };
+        let error = interceptor.wrap_blocking("store", &request, &expired).unwrap_err();
+        assert_eq!(error.to_string(), deadline_exceeded().to_string());
+        assert!(tikv_client::go::rpc_deadline().is_none(), "the scope ends with the send");
+    }
 
     #[test]
     fn call_interceptor_passthrough_reacts_to_cancel_deadline_interceptor_and_capture() {

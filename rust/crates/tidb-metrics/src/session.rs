@@ -126,17 +126,17 @@ pub static TXN_STATE_ENTERING_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
 /// `LblInternal` for internal sessions and `LblGeneral` otherwise. The
 /// session tier has no internal-session doors yet, so every current caller
 /// passes `false`.
-static SESSION_PARSE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_PARSE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_PARSE.with_label_values(&["general"]));
-static SESSION_PARSE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_PARSE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_PARSE.with_label_values(&["internal"]));
-static SESSION_COMPILE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_COMPILE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_COMPILE.with_label_values(&["general"]));
-static SESSION_COMPILE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_COMPILE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_COMPILE.with_label_values(&["internal"]));
-static SESSION_EXECUTE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_EXECUTE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["general"]));
-static SESSION_EXECUTE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_EXECUTE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["internal"]));
 
 /// Observes one parse's seconds in Go `SessionExecuteParseDuration`, under the
@@ -210,8 +210,8 @@ pub fn init_dashboard_series() {
 }
 
 /// Go `SessionExecuteParseDuration` (`pkg/metrics`).
-pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+pub static SESSION_PARSE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_parse_duration_seconds",
             "Bucketed histogram of processing time (s) in parse SQL.",
@@ -222,8 +222,8 @@ pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 
 /// Go `SessionExecuteCompileDuration` (`pkg/metrics`).
-pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+pub static SESSION_COMPILE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_compile_duration_seconds",
             "Bucketed histogram of processing time (s) in query optimize.",
@@ -234,8 +234,8 @@ pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 
 /// Go `SessionExecuteRunDuration` (`pkg/metrics`).
-pub static SESSION_EXECUTE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+pub static SESSION_EXECUTE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_execute_duration_seconds",
             "Bucketed histogram of processing time (s) in running executor.",

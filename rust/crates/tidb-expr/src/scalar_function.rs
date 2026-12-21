@@ -1273,7 +1273,7 @@ impl ScalarFunction {
         match value.convert_to_in_context(
             ret_type,
             &tidb_datatype::ConversionContext::default_statement_no_warning(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         ) {
             Ok(converted) if converted.error.is_none() => Ok(converted.value),
             _ => Ok(value),

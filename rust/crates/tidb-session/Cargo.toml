@@ -221,7 +221,7 @@ tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-planner-util = { path = "../tidb-planner-util" }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-session = { path = ".", features = ["failpoints", "testkit"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }

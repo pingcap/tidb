@@ -93,12 +93,6 @@ pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
     into_normal_form_items(on_expr, "and")
 }
 
-/// Owned counterpart of [`split_dnf_items`]: moves conjuncts instead of cloning.
-#[must_use]
-pub fn into_dnf_items(on_expr: Expression) -> Vec<Expression> {
-    into_normal_form_items(on_expr, "or")
-}
-
 /// Go `SplitDNFItems` (`expression.go:945`): the disjuncts of `on_expr`.
 ///
 /// `a OR b OR c` becomes `[a, b, c]`. A non-`OR` expression is a one-element

@@ -35,6 +35,7 @@ pub(crate) struct Request {
     /// Go `requestCtx`: the caller stopped waiting.
     pub(crate) request_ctx: RequestCancel,
     /// Go `start`.
+    #[cfg(test)]
     start: Instant,
 }
 
@@ -56,6 +57,7 @@ impl Request {
                 done: Some(done),
                 client_spans: crate::trace::current_client_span_context(),
                 request_ctx: request_ctx.clone(),
+                #[cfg(test)]
                 start,
             },
             TsFuture {

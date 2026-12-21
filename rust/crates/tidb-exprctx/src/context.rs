@@ -918,7 +918,7 @@ pub trait Columns {
     /// overrides this.
     fn time_zone(&self) -> SessionTimeZone {
         SessionTimeZone::Fixed {
-            name: "UTC+11".to_string(),
+            name: "UTC+11".into(),
             offset_secs: 11 * 3600,
         }
     }

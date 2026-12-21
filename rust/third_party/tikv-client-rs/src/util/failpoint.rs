@@ -48,6 +48,18 @@ pub async fn eval_failpoint_async<R>(
     Ok(fail::eval(&name, action))
 }
 
+/// [`eval_failpoint_async`] on the caller's goroutine: a disabled
+/// failpoint (every production run) answers without a wait.
+pub fn eval_failpoint_blocking<R>(
+    name: &str,
+    action: impl FnOnce(Option<String>) -> R,
+) -> Result<Option<R>, FailpointsDisabled> {
+    if !FAILPOINTS_ENABLED.load(Ordering::Acquire) {
+        return Err(FailpointsDisabled);
+    }
+    crate::go::block_on(eval_failpoint_async(name, action))
+}
+
 /// A failpoint's value as client-go's `EvalFailpoint` returns it.
 pub struct FailpointValue(pub Option<String>);
 

@@ -25,7 +25,7 @@ impl RealTiKvSessionTimeZone {
                 tidb_datatype::SessionTimeZone::Named(zone)
             }
             tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+                tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
             }
         };
         Self { zone }

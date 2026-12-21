@@ -81,19 +81,13 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             pd_client,
             plan: Dispatch {
                 request,
-                request_shard_decorator: None,
                 request_shard_identity: None,
                 decorated_shard_identity: None,
-                request_preparer: None,
                 kv_client: None,
-                request_timeout: None,
-                retry_request_timeout: None,
-                read_timestamp_validation: None,
                 target: crate::store::StoreAddr::default(),
                 forwarded_host: String::new(),
                 replica_read_config: ReplicaReadConfig::default(),
                 snapshot_replica_read_base_config: None,
-                snapshot_replica_read_adjuster: None,
                 region_with_leader: None,
                 replica_selector_state: Default::default(),
                 store_health: None,
@@ -102,14 +96,24 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 resource_control_replica_number: 1,
                 resource_control_access_location: crate::kv::AccessLocationType::Unknown,
                 predicted_read_bytes: 0,
-                ru_details: None,
                 store_token_count: None,
                 store_token_store_id: 0,
-                region_request_runtime_stats: None,
                 logical_peer_id: None,
                 logical_store_id: None,
                 request_stale_read: false,
                 request_replica_read: false,
+                network_stale_read: false,
+                v1_response_codec,
+                last_dispatched_target: None,
+                env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
+                request_shard_decorator: None,
+                request_preparer: None,
+                request_timeout: None,
+                retry_request_timeout: None,
+                read_timestamp_validation: None,
+                snapshot_replica_read_adjuster: None,
+                ru_details: None,
+                region_request_runtime_stats: None,
                 interceptor: None,
                 execution_details_trace_handler:
                     crate::trace::current_execution_details_trace_handler(),
@@ -117,12 +121,11 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 trace_context: crate::trace::current_trace_context(),
                 network_traffic_details: crate::traffic::current_network_traffic_details(),
                 exec_details: crate::util::current_stmt_exec_details(),
-                network_stale_read: false,
                 resource_control: None,
                 store_resource_control,
                 response_codec,
-                v1_response_codec,
-                last_dispatched_target: None,
+                    ..Default::default()
+                }),
             },
             keyspace_name: None,
             rpc_interceptor: None,
@@ -151,7 +154,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     where
         F: Fn(&mut Req) -> Result<()> + Send + Sync + 'static,
     {
-        self.plan.request_preparer = Some(Arc::new(prepare));
+        self.plan.env_mut().request_preparer = Some(Arc::new(prepare));
         self
     }
 
@@ -163,7 +166,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         I: Fn(&Req) -> Vec<Vec<u8>> + Send + Sync + 'static,
         F: Fn(&mut Req) + Send + Sync + 'static,
     {
-        self.plan.request_shard_decorator = Some(Arc::new(decorate));
+        self.plan.env_mut().request_shard_decorator = Some(Arc::new(decorate));
         self.plan.request_shard_identity = Some(Arc::new(identity));
         self
     }
@@ -258,7 +261,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self.plan.snapshot_replica_read_base_config = adjuster
             .as_ref()
             .map(|_| self.plan.replica_read_config.clone());
-        self.plan.snapshot_replica_read_adjuster = adjuster;
+        self.plan.env_mut().snapshot_replica_read_adjuster = adjuster;
         self
     }
 
@@ -268,7 +271,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         mut self,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     ) -> Self {
-        self.plan.region_request_runtime_stats = stats;
+        self.plan.env_mut().region_request_runtime_stats = stats;
         self
     }
 
@@ -282,7 +285,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
 
     /// Override the physical RPC deadline for a non-region request.
     pub(crate) fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.plan.request_timeout = Some(timeout);
+        self.plan.env_mut().request_timeout = Some(timeout);
         self
     }
 
@@ -302,8 +305,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         let timeout = timeout.unwrap_or(retry_timeout);
         let duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.plan.request.set_max_execution_duration_ms(duration_ms);
-        self.plan.request_timeout = Some(timeout);
-        self.plan.retry_request_timeout = Some(retry_timeout);
+        self.plan.env_mut().request_timeout = Some(timeout);
+        self.plan.env_mut().retry_request_timeout = Some(retry_timeout);
     }
 
     /// Validate every physical snapshot read timestamp before dispatch.
@@ -311,7 +314,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub(crate) fn validate_read_timestamp(mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
         read_timestamp: u64,
         stale_read: bool,
-        txn_scope: String) -> Self {
+        txn_scope: std::borrow::Cow<'static, str>) -> Self {
         self.set_validate_read_timestamp(validator, read_timestamp, stale_read, txn_scope);
         self
     }
@@ -321,8 +324,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub(crate) fn set_validate_read_timestamp(&mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
         read_timestamp: u64,
         stale_read: bool,
-        txn_scope: String) {
-        self.plan.read_timestamp_validation =
+        txn_scope: std::borrow::Cow<'static, str>) {
+        self.plan.env_mut().read_timestamp_validation =
             validator.map(|validator| crate::request::plan::ReadTimestampValidation {
                 validator,
                 read_timestamp,
@@ -407,7 +410,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     pub(crate) fn set_rpc_interceptor(&mut self, interceptor: RpcInterceptorChain) {
-        self.plan.interceptor = Some(interceptor.clone());
+        self.plan.env_mut().interceptor = Some(interceptor.clone());
         self.rpc_interceptor = Some(interceptor);
     }
 
@@ -454,7 +457,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     pub(crate) fn set_resource_control(&mut self, controller: ResourceGroupControllerHandle) {
-        self.plan.resource_control = Some(controller.clone());
+        self.plan.env_mut().resource_control = Some(controller.clone());
         self.resource_control = Some(controller);
     }
 
@@ -482,7 +485,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     }
 
     pub(crate) fn set_ru_details(&mut self, ru_details: Arc<crate::RuDetails>) {
-        self.plan.ru_details = Some(ru_details.clone());
+        self.plan.env_mut().ru_details = Some(ru_details.clone());
         self.ru_details = Some(ru_details);
     }
 
@@ -531,6 +534,12 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     /// (client-go `KVSnapshot.get`'s own loop over its request).
     pub(crate) fn plan_mut(&mut self) -> &mut P {
         &mut self.plan
+    }
+
+    /// The PD/KV client beside the plan, borrowed together: a caller that
+    /// drives the plan by hand needs both.
+    pub(crate) fn pd_client_and_plan_mut(&mut self) -> (&Arc<PdC>, &mut P) {
+        (&self.pd_client, &mut self.plan)
     }
 
     /// Attaches this request tree to a shared source-compatible RPC
@@ -588,14 +597,17 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             plan: ResolveLock {
                 inner: self.plan,
                 timestamp,
+                keyspace,
+                read_lock_context: None,
+                snapshot_lock_backoff: None,
+                response_locks_only: false,
+                prewrite_lock_conflict: None,
+                max_timestamp_point_get: false,
+                record_async_batch_get_metric: false,
+                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff,
                 pd_client: self.pd_client,
-                keyspace,
                 keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
                 resolve_locks_context: {
                     resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
                     resolve_locks_context.trace_context = crate::trace::current_trace_context();
@@ -610,14 +622,9 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                     resolve_locks_context.ru_details = self.ru_details.clone();
                     resolve_locks_context
                 },
-                read_lock_context: None,
                 snapshot_runtime_stats: None,
-                snapshot_lock_backoff: None,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
                 pessimistic_lock_wait: None,
+                }),
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -647,7 +654,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         resolve_locks_context.pessimistic_region_resolve = true;
         let mut builder =
             self.resolve_lock_with_context(timestamp, backoff, keyspace, resolve_locks_context);
-        builder.plan.pessimistic_lock_wait = check_wait;
+        builder.plan.env_mut().pessimistic_lock_wait = check_wait;
         builder
     }
 
@@ -676,14 +683,20 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             plan: ResolveLock {
                 inner: self.plan,
                 timestamp,
+                keyspace,
+                read_lock_context: Some(read_lock_context),
+                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(
+                    snapshot_runtime_stats.clone(),
+                    snapshot_variables,
+                )),
+                response_locks_only: false,
+                prewrite_lock_conflict: None,
+                max_timestamp_point_get: false,
+                record_async_batch_get_metric: false,
+                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff,
                 pd_client: self.pd_client,
-                keyspace,
                 keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
                 resolve_locks_context: {
                     resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
                     resolve_locks_context.resource_group_name = self.resource_group_name.clone();
@@ -691,17 +704,9 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                     resolve_locks_context.ru_details = self.ru_details.clone();
                     resolve_locks_context
                 },
-                read_lock_context: Some(read_lock_context),
-                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(
-                    snapshot_runtime_stats.clone(),
-                    snapshot_variables,
-                )),
                 snapshot_runtime_stats,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
                 pessimistic_lock_wait: None,
+                }),
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -739,23 +744,21 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             plan: ResolveLock {
                 inner: self.plan,
                 timestamp,
-                backoff,
-                pd_client: self.pd_client,
                 keyspace,
-                keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
-                resource_control: self.resource_control.clone(),
-                ru_details: self.ru_details.clone(),
-                resolve_locks_context,
                 read_lock_context: None,
                 snapshot_lock_backoff: Some(SnapshotLockBackoff::new(None, snapshot_variables)),
-                snapshot_runtime_stats: None,
                 response_locks_only: true,
                 prewrite_lock_conflict: None,
                 max_timestamp_point_get: false,
                 record_async_batch_get_metric: false,
+                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
+                backoff,
+                pd_client: self.pd_client,
+                keyspace_name: self.keyspace_name.clone(),
+                resolve_locks_context,
+                snapshot_runtime_stats: None,
                 pessimistic_lock_wait: None,
+                }),
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
@@ -936,7 +939,7 @@ where
     /// In place [`Self::force_lite_lock_resolution`]: a builder configured in place is not
     /// moved (its plan is about a kilobyte) at every step.
     pub(crate) fn set_force_lite_lock_resolution(&mut self) {
-        self.plan.resolve_locks_context.force_lite = true;
+        self.plan.env_mut().resolve_locks_context.force_lite = true;
     }
 
     /// Apply client-go's prewrite-only lock policy before generic resolution.
@@ -1442,9 +1445,9 @@ mod tests {
         )
         .snapshot_read_timeout(Some(timeout), Duration::from_secs(30));
 
-        assert_eq!(builder.plan.request_timeout, Some(timeout));
+        assert_eq!(builder.plan.env.request_timeout, Some(timeout));
         assert_eq!(
-            builder.plan.retry_request_timeout,
+            builder.plan.env.retry_request_timeout,
             Some(Duration::from_secs(30))
         );
         assert_eq!(
@@ -1464,9 +1467,9 @@ mod tests {
             kvrpcpb::GetRequest::default(),
         )
         .snapshot_read_timeout(None, Duration::from_secs(30));
-        assert_eq!(disabled.plan.request_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(disabled.plan.env.request_timeout, Some(Duration::from_secs(30)));
         assert_eq!(
-            disabled.plan.retry_request_timeout,
+            disabled.plan.env.retry_request_timeout,
             Some(Duration::from_secs(30))
         );
         assert_eq!(
@@ -1482,7 +1485,7 @@ mod tests {
 
         let mut retried = builder.plan;
         retried.mark_retry_request();
-        assert_eq!(retried.request_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(retried.env.request_timeout, Some(Duration::from_secs(30)));
         assert_eq!(
             retried
                 .request
@@ -1569,7 +1572,7 @@ mod tests {
         .ru_details(details.clone());
 
         assert!(Arc::ptr_eq(
-            builder.plan.ru_details.as_ref().unwrap(),
+            builder.plan.env.ru_details.as_ref().unwrap(),
             &details
         ));
     }
@@ -1590,7 +1593,7 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(
-            builder.plan.ru_details.as_ref().unwrap(),
+            builder.plan.env.resolve_locks_context.ru_details.as_ref().unwrap(),
             &details
         ));
     }
@@ -1615,10 +1618,10 @@ mod tests {
         assert!(
             builder
                 .plan
-                .resolve_locks_context
+                .env.resolve_locks_context
                 .pessimistic_region_resolve
         );
-        assert!(builder.plan.resolve_locks_context.force_lite);
+        assert!(builder.plan.env.resolve_locks_context.force_lite);
         assert!(!shared.pessimistic_region_resolve);
         assert!(!shared.force_lite);
     }
@@ -1638,7 +1641,7 @@ mod tests {
             Keyspace::Disable,
         );
         assert_eq!(
-            builder.plan.resolve_locks_context.request_source,
+            builder.plan.env.resolve_locks_context.request_source,
             "external_sql"
         );
     }
@@ -1658,11 +1661,11 @@ mod tests {
         );
         let v1 = PlanBuilder::new(pd, Keyspace::Disable, kvrpcpb::GetRequest::default());
 
-        assert!(numeric_v2.plan.response_codec.is_some());
+        assert!(numeric_v2.plan.env.response_codec.is_some());
         assert!(numeric_v2.plan.v1_response_codec.is_none());
-        assert!(no_prefix.plan.response_codec.is_none());
+        assert!(no_prefix.plan.env.response_codec.is_none());
         assert!(no_prefix.plan.v1_response_codec.is_none());
-        assert!(v1.plan.response_codec.is_none());
+        assert!(v1.plan.env.response_codec.is_none());
         assert!(v1.plan.v1_response_codec.is_some());
     }
 }

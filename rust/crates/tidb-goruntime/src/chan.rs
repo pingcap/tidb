@@ -774,15 +774,6 @@ impl<T> Receiver<T> {
         case.take().map_err(|RecvError| RecvTimeoutError::Disconnected)
     }
 
-    /// [`Self::recv_timeout`] until `deadline`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::recv_timeout`].
-    pub fn recv_deadline(&self, deadline: Instant) -> Result<T, RecvTimeoutError> {
-        self.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    }
-
     /// Go `select { case v := <-ch: default: }`.
     ///
     /// # Errors

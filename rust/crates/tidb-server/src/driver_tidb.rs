@@ -175,15 +175,6 @@ impl QuerySession for Session {
         self.finish_txn_write_throughput(cost);
     }
 
-    /// The session's own `tidb_slow_log_threshold`, in milliseconds.
-    fn slow_log_threshold(&self) -> Option<Duration> {
-        static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-            tidb_variable::sysvar::StaticSysVarIndex::new("tidb_slow_log_threshold");
-        let raw = self.vars().system_value_at(IDX.get()).ok()?;
-        let millis: u64 = raw.parse().ok()?;
-        Some(Duration::from_millis(millis))
-    }
-
     fn set_connection_attributes(
         &mut self,
         attributes: std::collections::BTreeMap<String, String>,

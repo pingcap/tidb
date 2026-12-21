@@ -1043,24 +1043,6 @@ impl Chunk {
         self.num_virtual_rows += end - begin;
     }
 
-    /// Appends a contiguous physical range into a column suffix. This is the
-    /// join-side counterpart to [`Self::append_range_from`] when probe and
-    /// build columns are assembled separately but share one row order.
-    pub fn append_partial_range_from(
-        &mut self,
-        col_off: usize,
-        other: &Chunk,
-        begin: usize,
-        end: usize,
-    ) {
-        assert!(begin <= end && end <= other.physical_num_rows());
-        assert!(col_off + other.num_cols() <= self.num_cols());
-        self.append_sel_range(col_off, end - begin);
-        for (destination, source) in self.columns[col_off..].iter_mut().zip(&other.columns) {
-            destination.append_range_from(source, begin, end);
-        }
-    }
-
     /// Appends one source column into a destination column range. The helper
     /// is used by equality joins whose unique build key is also present in the
     /// probe chunk, allowing the build-side key output to reuse one contiguous
@@ -2756,7 +2738,7 @@ fn go_test_get_decimal_datum() {
         .convert_to_in_context(
             &dec_type,
             &tidb_datatype::ConversionContext::strict(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .expect("decimal conversion succeeds")
         .value;

@@ -51,7 +51,7 @@ pub trait KvTableReader {
     /// Origin defaults use the exact former `DEFAULT_STATEMENT_FLAGS` behavior.
     fn get_row_by_handle(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         zone: &SessionTimeZone,
     ) -> Result<Option<Vec<Datum>>, KvTableError>;
@@ -90,7 +90,7 @@ pub trait KvTableReader {
     /// a caller may hold it across chunk boundaries.
     fn row_cursor_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<RowCursor, KvTableError>;
 
@@ -102,7 +102,7 @@ pub trait KvTableReader {
     /// `None` reads the whole table.
     fn row_cursor_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keep: Option<&[usize]>,
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
@@ -113,7 +113,7 @@ pub trait KvTableReader {
     /// local half of Go's `desc` table scan.
     fn row_cursor_projected_directed_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keep: Option<&[usize]>,
         handle_ranges: Option<&[Range]>,
         descending: bool,
@@ -126,7 +126,7 @@ pub trait KvTableReader {
     /// order and use `None` for an index entry whose record disappeared.
     fn get_rows_by_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         keep: Option<&[usize]>,
         context: &RowDecodeContext,
@@ -136,7 +136,7 @@ pub trait KvTableReader {
     /// partition IDs come from the index entry, not from probing for a match.
     fn get_rows_by_routed_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         routes: Option<&[i64]>,
         keep: Option<&[usize]>,
@@ -149,7 +149,7 @@ pub trait KvTableReader {
     /// for in every partition. A slot with no row has no physical id.
     fn get_located_rows_by_routed_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         routes: Option<&[i64]>,
         keep: Option<&[usize]>,
@@ -160,7 +160,7 @@ pub trait KvTableReader {
     /// (the whole table when `None`), decoding each row with `decoder`.
     fn row_cursor_with_decoder(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         decoder: RowDecoder,
         handle_ranges: Option<&[Range]>,
         descending: bool,
@@ -227,7 +227,7 @@ pub trait KvTableReader {
     #[cfg(test)]
     fn scan_rows_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<Vec<Vec<Datum>>, KvTableError>;
 
@@ -241,7 +241,7 @@ pub trait KvTableReader {
     #[cfg(test)]
     fn scan_rows_with_handles_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError>;
 
@@ -260,7 +260,7 @@ pub trait KvTableReader {
     #[cfg(test)]
     fn scan_rows_with_handles_in_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError>;
@@ -271,7 +271,7 @@ pub trait KvTableReader {
     /// sample's order, decoded with generated columns recomputed.
     fn first_snapshot_row_in_range(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         start: &[u8],
         end: &[u8],
         context: &RowDecodeContext,
@@ -287,7 +287,7 @@ pub trait KvTableReader {
     /// each entry.
     fn scan_index_range(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -297,7 +297,7 @@ pub trait KvTableReader {
     /// form of [`TableCommon::scan_index_range`].
     fn index_range_cursor(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -307,7 +307,7 @@ pub trait KvTableReader {
     /// on `PhysicalIndexScan`.
     fn index_range_cursor_with_direction(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -322,7 +322,7 @@ pub trait KvTableReader {
     /// scan direction Go put on `PhysicalIndexScan`.
     fn index_ranges_cursor_for_physical_ids(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         ranges: &[Range],
         zone: &SessionTimeZone,
@@ -335,7 +335,7 @@ pub trait KvTableReader {
 impl KvTableReader for TableCommon {
     fn get_row_by_handle(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         zone: &SessionTimeZone,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
@@ -376,7 +376,7 @@ impl KvTableReader for TableCommon {
 
     fn row_cursor_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<RowCursor, KvTableError> {
         self.row_cursor_projected_with_context(store, None, None, context)
@@ -384,7 +384,7 @@ impl KvTableReader for TableCommon {
 
     fn row_cursor_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keep: Option<&[usize]>,
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
@@ -394,7 +394,7 @@ impl KvTableReader for TableCommon {
 
     fn row_cursor_projected_directed_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         keep: Option<&[usize]>,
         handle_ranges: Option<&[Range]>,
         descending: bool,
@@ -407,7 +407,7 @@ impl KvTableReader for TableCommon {
 
     fn get_rows_by_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         keep: Option<&[usize]>,
         context: &RowDecodeContext,
@@ -417,7 +417,7 @@ impl KvTableReader for TableCommon {
 
     fn get_rows_by_routed_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         routes: Option<&[i64]>,
         keep: Option<&[usize]>,
@@ -431,7 +431,7 @@ impl KvTableReader for TableCommon {
 
     fn get_located_rows_by_routed_handles_projected_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         routes: Option<&[i64]>,
         keep: Option<&[usize]>,
@@ -497,7 +497,7 @@ impl KvTableReader for TableCommon {
 
     fn row_cursor_with_decoder(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         decoder: RowDecoder,
         handle_ranges: Option<&[Range]>,
         descending: bool,
@@ -664,7 +664,7 @@ impl KvTableReader for TableCommon {
     #[cfg(test)]
     fn scan_rows_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<Vec<Vec<Datum>>, KvTableError> {
         Ok(self
@@ -677,7 +677,7 @@ impl KvTableReader for TableCommon {
     #[cfg(test)]
     fn scan_rows_with_handles_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError> {
         self.scan_rows_with_handles_in_with_context(store, None, context)
@@ -688,7 +688,7 @@ impl KvTableReader for TableCommon {
     #[cfg(test)]
     fn scan_rows_with_handles_in_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError> {
@@ -705,7 +705,7 @@ impl KvTableReader for TableCommon {
 
     fn first_snapshot_row_in_range(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         start: &[u8],
         end: &[u8],
         context: &RowDecodeContext,
@@ -724,7 +724,7 @@ impl KvTableReader for TableCommon {
 
     fn scan_index_range(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -739,7 +739,7 @@ impl KvTableReader for TableCommon {
 
     fn index_range_cursor(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -751,7 +751,7 @@ impl KvTableReader for TableCommon {
 
     fn index_range_cursor_with_direction(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         range: &Range,
         zone: &SessionTimeZone,
@@ -773,7 +773,7 @@ impl KvTableReader for TableCommon {
 
     fn index_ranges_cursor_for_physical_ids(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         index_id: i64,
         ranges: &[Range],
         zone: &SessionTimeZone,

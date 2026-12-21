@@ -70,12 +70,12 @@ impl<T> GoField<T> {
     }
 
     /// Reads the field.
-    pub fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, T> {
+    pub fn read(&self) -> tidb_hack::go_plain::GoRef<'_, T> {
         self.0.read()
     }
 
     /// Mutates the field in place.
-    pub fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, T> {
+    pub fn write(&self) -> tidb_hack::go_plain::GoMut<'_, T> {
         self.0.write()
     }
 

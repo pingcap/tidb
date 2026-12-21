@@ -160,6 +160,7 @@ impl Cli {
         self.core.schedule_update_tso_connection_ctxs();
     }
 
+    #[cfg(test)]
     /// Go `getLeaderURL`.
     pub(crate) fn leader_url(&self) -> String {
         self.core.leader_url()
@@ -251,11 +252,6 @@ impl Cli {
     #[cfg(test)]
     pub(crate) fn close_gate_for_test(&self) -> &tokio::sync::Mutex<()> {
         &self.close_gate
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dispatcher_for_test(&self) -> Option<Arc<TsoDispatcher>> {
-        self.dispatcher.get().cloned()
     }
 
     #[cfg(test)]

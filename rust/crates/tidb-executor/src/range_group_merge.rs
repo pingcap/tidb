@@ -137,11 +137,6 @@ where
         self
     }
 
-    /// Go `selectResult`: the inputs, whose runtime stats their reader reads.
-    pub fn select_results(&self) -> &[R] {
-        &self.children
-    }
-
     fn consume(&self, bytes: i64) {
         if let Some(tracker) = &self.mem_tracker {
             let _ = tracker.consume(bytes);
@@ -305,14 +300,6 @@ pub(crate) enum ReaderResult {
 }
 
 impl ReaderResult {
-    /// The requests' results, whose runtime stats the reader reads.
-    pub(crate) fn select_results(&self) -> &[tidb_distsql::select_response::SelectResponseIter] {
-        match self {
-            Self::One(result) => std::slice::from_ref(result),
-            Self::Sorted(merged) => merged.select_results(),
-        }
-    }
-
     pub(crate) fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         match self {
             Self::One(result) => SelectResult::next(result, req),

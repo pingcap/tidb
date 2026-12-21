@@ -78,18 +78,6 @@ impl StagedWrites {
             .insert(StagedKey::from_slice(key));
     }
 
-    /// Marks `table_id` dirty with no specific key -- DDL that rewrites a
-    /// table's rows or partition layout in place (a partition rehash,
-    /// COALESCE/ADD/DROP PARTITION) rather than staging individual record
-    /// keys.
-    pub fn mark_dirty(&self, table_id: i64) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(table_id)
-            .or_default();
-    }
-
     /// Every table id this transaction has staged anything under, in order.
     #[must_use]
     pub fn dirty_table_ids(&self) -> Vec<i64> {

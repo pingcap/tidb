@@ -70,7 +70,7 @@ tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest", "jemall
 tidb-dxf-scheduler = { path = ".", features = ["failpoints", "mock"] }
 tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
-tidb-goruntime = { path = "../tidb-goruntime", features = ["lock-count"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }

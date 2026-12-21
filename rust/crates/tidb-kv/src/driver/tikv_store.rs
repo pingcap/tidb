@@ -208,12 +208,32 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // within one poll.
             scopes::install();
             warn_ignored_io_runtime_workers();
-            // Generic IoRuntime waits may create Tokio timers or tasks. Keep
-            // their handle current only while polling. The client-only fast
-            // path in block_on_client polls without entering the runtime.
+            // The client's synchronous reads and writes wait in place on a
+            // goroutine, in no tokio runtime: the client's waits use the
+            // goroutine timers, the tasks it starts go to its task runtime,
+            // and the few operations that need tokio's reactor enter it
+            // themselves (`tikv_client::go::in_task_runtime`). Entering here
+            // counted on the runtime's handle, which every connection
+            // shares, for each call and again whenever a worker switched
+            // between a goroutine inside the runtime and one outside it.
+            // The client's clock is the goroutine runtime's (refused if the
+            // client read its clock already: the server installs it first).
+            tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
             tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
                 applies: tidb_goruntime::proc::is_goroutine,
-                run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+                // Generic I/O futures can use Tokio timers and tasks. The scheduler
+                // restores their runtime on resume, including parks inside a poll.
+                run_in: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+                run: |future| tidb_goruntime::proc::block_on(future),
+            });
+            // The client's synchronous scopes (Go's ctx values) live on the
+            // goroutine that carries the call, not on the worker's thread.
+            tidb_goruntime::goroutine_local! {
+                static CLIENT_SCOPES: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
+                    std::cell::RefCell::new(None);
+            }
+            tikv_client::go::set_goroutine_local_slot(tikv_client::go::GoroutineLocalSlot {
+                with: |f| CLIENT_SCOPES.with(|slot| f(&mut slot.borrow_mut())),
             });
             tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool
@@ -784,7 +804,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         let _runtime = self.io.handle().enter();
         StoreTimestampFuture {
@@ -808,7 +828,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].
     pub fn get_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         // The request is handed to the TSO dispatcher here; a retry's timer
         // belongs to the store runtime.
@@ -1003,6 +1023,39 @@ mod goroutine_wait_tests {
             .unwrap();
             assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(7), "{name} parked the worker");
         }
+    }
+}
+
+#[cfg(test)]
+mod goroutine_scope_tests {
+    use std::time::Duration;
+
+    /// Go's `ctx` is the call's: a goroutine that parks inside a scoped
+    /// client future (the synchronous client-go stack under a shard's or a
+    /// commit's trace scope) keeps that scope to itself. A tokio task-local
+    /// left it in the worker thread's slot, where the next goroutine on that
+    /// worker read it as its own and every commit wrapped another layer
+    /// around it.
+    #[test]
+    fn a_parked_goroutine_keeps_its_client_scope_from_the_workers_other_goroutines() {
+        super::store_runtime().unwrap();
+        let seen = tidb_goruntime::proc::spawn(1 << 20, || {
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, || {
+                tidb_goruntime::proc::sleep(Duration::from_millis(20));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            })
+            .unwrap();
+            let scoped = tikv_client::trace::TraceContext::new().with_trace_id(b"scoped".to_vec());
+            let inside = tidb_goruntime::proc::block_on(tikv_client::trace::with_trace_context(scoped, async {
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            }));
+            (reader.join().unwrap(), inside)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(seen, (None, Some(b"scoped".to_vec())));
     }
 }
 

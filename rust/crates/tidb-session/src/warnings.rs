@@ -524,8 +524,7 @@ impl Session {
     /// they keep its warnings.
     pub(crate) fn reset_plan_cache_tracker(&mut self) {
         self.statement_plan_cache_unqualified
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .clear();
     }
 
@@ -556,11 +555,6 @@ impl Session {
         self.vars.sys_warning_count
     }
 
-    /// Go's matching hook on `error_count`, `s.SysErrorCount`.
-    #[must_use]
-    pub(crate) fn sys_error_count(&self) -> usize {
-        self.vars.sys_error_count
-    }
 
     /// Go `clientConn.initResultEncoder`'s read:
     /// `GetSessionOrGlobalSystemVar(CharacterSetResults)`, the charset every

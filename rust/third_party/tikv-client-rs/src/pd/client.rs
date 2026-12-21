@@ -105,6 +105,42 @@ pub trait PdClient: Send + Sync + 'static {
     /// In transactional API, the key and returned region are both decoded (keys in raw format).
     fn region_for_key(&self, key: &Key) -> impl Future<Output = Result<RegionWithLeader>> + Send;
 
+    /// [`Self::region_for_key`] on the caller's goroutine (client-go
+    /// `LocateKey`, a plain call): a cached region answers without a wait.
+    fn region_for_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
+        crate::go::block_on(self.region_for_key(key))
+    }
+
+    /// [`Self::group_keys_by_region`] on the caller's goroutine (client-go
+    /// `GroupSortedMutationsByRegion`, a region-cache walk): the keys, in
+    /// order, grouped by the region holding them. Like the stream, it ends
+    /// at the first lookup that fails.
+    fn group_keys_by_region_blocking<K, K2>(
+        &self,
+        keys: impl Iterator<Item = K>,
+    ) -> Vec<Result<(Vec<K2>, RegionWithLeader)>>
+    where
+        K: AsRef<Key> + Into<K2>,
+    {
+        let mut groups = Vec::new();
+        let mut keys = keys.peekable();
+        while let Some(key) = keys.next() {
+            let region = match self.region_for_key_blocking(key.as_ref()) {
+                Ok(region) => region,
+                Err(error) => {
+                    groups.push(Err(error));
+                    break;
+                }
+            };
+            let mut grouped = vec![key.into()];
+            while let Some(key) = keys.next_if(|key| region.contains(key.as_ref())) {
+                grouped.push(key.into());
+            }
+            groups.push(Ok((grouped, region)));
+        }
+        groups
+    }
+
     /// Locate the region using an inclusive end key, matching client-go's
     /// `LocateEndKey` reverse-scan routing semantics.
     async fn region_for_end_key(&self, _key: &Key) -> Result<RegionWithLeader> {
@@ -1932,6 +1968,10 @@ where
         self.region_cache.get_region_by_key(key)
     }
 
+    fn region_for_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
+        self.region_cache.get_region_by_key_blocking(key)
+    }
+
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
         self.region_cache.get_region_by_end_key(key).await
     }
@@ -2815,7 +2855,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
     {
         if enable_preload {
             let mut backoffer =
-                RetryBackoffer::new(crate::async_util::Cancellation::default(), 20_000);
+                RetryBackoffer::new(crate::async_util::Cancellation::background(), 20_000);
             log::info!("preload region index start");
             if let Err(error) = self.region_cache.refresh_region_index(&mut backoffer).await {
                 log::error!(error:% = error; "refresh region index failed");
@@ -3024,6 +3064,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         Ok((client, shared))
     }
 
+    #[cfg(test)]
     async fn invalidate_kv_client_cache(&self, address: &str) {
         self.close_cached_kv_client_addr_ver(address, u64::MAX)
             .await;

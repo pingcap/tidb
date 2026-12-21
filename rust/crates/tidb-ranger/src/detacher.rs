@@ -178,20 +178,6 @@ pub fn remove_conditions(
         .collect()
 }
 
-/// [`remove_conditions`] for a caller that owns its conditions: the survivors
-/// are MOVED rather than cloned. Go's conditions are interface pointers, so
-/// its filter-and-collect copies a word per condition; here each survivor is a
-/// whole expression tree, and the detacher's own call sites all own their
-/// input.
-#[must_use]
-pub fn retain_conditions_not_in(
-    mut conditions: Vec<Expression>,
-    conds_to_remove: &[Expression],
-) -> Vec<Expression> {
-    conditions.retain(|cond| !contains(conds_to_remove, cond));
-    conditions
-}
-
 /// Go `AppendConditionsIfNotExist`.
 #[must_use]
 pub fn append_conditions_if_not_exist(

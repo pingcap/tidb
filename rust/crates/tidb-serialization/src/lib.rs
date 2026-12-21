@@ -308,11 +308,6 @@ impl<'a> Cursor<'a> {
         isize::from_ne_bytes(self.read_array())
     }
 
-    /// Reads one signed byte.
-    pub fn read_i8(&mut self) -> i8 {
-        i8::from_ne_bytes(self.read_array())
-    }
-
     /// Reads one unsigned byte.
     pub fn read_u8(&mut self) -> u8 {
         self.read_byte()

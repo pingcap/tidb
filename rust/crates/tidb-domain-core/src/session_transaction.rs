@@ -59,14 +59,8 @@ fn options_from_getter<V: AsRef<str>>(
 pub fn assertion_level_on_txn_active(
     vars: &tidb_variable::SessionVars,
 ) -> tidb_proto::KvrpcAssertionLevel {
-    use tidb_variable::sysvar::StaticSysVarIndex;
-    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
-    static IDX_ASSERTION_LEVEL: StaticSysVarIndex =
-        StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_TXN_ASSERTION_LEVEL);
-    let raw = vars
-        .system_value_at(IDX_ASSERTION_LEVEL.get())
-        .expect("transaction options are registered");
-    match tidb_opt_assertion_level(raw.as_ref()) {
+    use tidb_variable::varsutil::AssertionLevel;
+    match vars.assertion_level() {
         AssertionLevel::Off => tidb_proto::KvrpcAssertionLevel::Off,
         AssertionLevel::Fast => tidb_proto::KvrpcAssertionLevel::Fast,
         AssertionLevel::Strict => tidb_proto::KvrpcAssertionLevel::Strict,
@@ -170,12 +164,3 @@ pub fn options_from_values(
     }
 }
 
-/// The global `innodb_lock_wait_timeout`.
-pub fn global_lock_wait_timeout(vars: &tidb_domain::global_sysvars::GlobalSysvars) -> std::time::Duration {
-    let seconds = vars
-        .get("innodb_lock_wait_timeout")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(tidb_vardef::defaults::DEF_INNODB_LOCK_WAIT_TIMEOUT as u64);
-    std::time::Duration::from_secs(seconds)
-}

@@ -239,7 +239,7 @@ impl RawChunk<'_> {
         &self,
         field_types: &[FieldType],
     ) -> Result<Vec<Vec<Datum>>, ChunkDecodeError> {
-        self.decode_default_datums_in_timezone(field_types, &SessionTimeZone::utc())
+        self.decode_default_datums_in_timezone(field_types, SessionTimeZone::utc_ref())
     }
 
     /// Materializes source `TypeDefault` rows with Go's field-aware decoder.

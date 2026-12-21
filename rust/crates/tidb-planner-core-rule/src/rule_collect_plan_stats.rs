@@ -215,11 +215,6 @@ struct InterestingColumnPruner {
     kept_index_ids: HashMap<i64, HashSet<i64>>,
 }
 
-/// Recompute Go's asked-group NDVs after attaching a loaded table histogram.
-pub fn refresh_source_group_ndvs(source: &mut DataSource) {
-    refresh_source_group_ndvs_with_scale_ratio(source, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO);
-}
-
 /// Refresh loaded group profiles with the statement's NDV scale blend.
 pub fn refresh_source_group_ndvs_with_scale_ratio(source: &mut DataSource, ratio: f64) {
     InterestingColumnPruner::refresh_group_ndvs(source, ratio);

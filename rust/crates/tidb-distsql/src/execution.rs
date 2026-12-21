@@ -158,12 +158,6 @@ impl ExecutionState {
             .map(|counter| counter.load(Ordering::Acquire))
     }
 
-    /// Increments the max-keys-read accumulator when it is enabled.
-    pub fn add_keys_read(&self, amount: u64) {
-        if let Some(counter) = &self.max_keys_read_counter {
-            counter.fetch_add(amount, Ordering::AcqRel);
-        }
-    }
 }
 
 impl Default for ExecutionState {

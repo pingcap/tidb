@@ -708,7 +708,8 @@ fn consecutive_statements_reuse_cached_stmt_ctx_trackers_with_process_registry()
         .borrow()
         .as_ref()
         .unwrap()
-        .statement_memory();
+        .statement_memory()
+        .clone();
     let s5 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
     assert_eq!(s5, s1, "slot 0 remains reusable while slot 1 is held");
     let s6 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");

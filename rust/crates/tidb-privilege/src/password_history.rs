@@ -103,24 +103,6 @@ impl PrivilegeRegistry {
             .unwrap_or_default()
     }
 
-    /// Apply only options explicitly present on this statement.
-    pub fn set_password_reuse_policy(
-        &self,
-        user: &str,
-        host: &str,
-        count: Option<Option<i64>>,
-        days: Option<Option<i64>>,
-    ) {
-        if let Some(record) = self.lock().get_mut(&(user.into(), host.into())) {
-            if let Some(count) = count {
-                record.password_reuse_history = count;
-            }
-            if let Some(days) = days {
-                record.password_reuse_time = days;
-            }
-        }
-    }
-
     /// Complete attributes used by the durable bridge and the local table mirror.
     pub fn user_attributes(&self, user: &str, host: &str) -> Option<String> {
         self.lock()

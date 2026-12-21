@@ -78,7 +78,7 @@ pub fn point_get_value(column: &FieldType, value: &Datum) -> Option<Datum> {
         .convert_to_in_context(
             column,
             &tidb_datatype::ConversionContext::strict(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         // The best-effort value even beside an error: the equality check
         // below decides.

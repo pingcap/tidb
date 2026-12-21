@@ -276,7 +276,7 @@ pub(crate) fn eval_binary_full(
                 .convert_to_in_context(
                     &vector_type,
                     &tidb_datatype::ConversionContext::strict(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|error| EvalError::Vector(error.to_string()))
                 .and_then(|converted| match converted.error {
@@ -1581,7 +1581,7 @@ mod tests {
     fn time_comparison_uses_statement_timezone_for_offset_text() {
         let utc = tidb_datatype::SessionTimeZone::utc();
         let plus_two = tidb_datatype::SessionTimeZone::Fixed {
-            name: "+02:00".to_owned(),
+            name: "+02:00".into(),
             offset_secs: 2 * 60 * 60,
         };
         let left = Datum::new_time(

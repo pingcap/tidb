@@ -246,6 +246,7 @@ impl DomainSessions for Domain {
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError> {
+        let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
         // Go's `GetSnapshotWithStmtReadTS` beside the for-update snapshot:
@@ -308,8 +309,9 @@ impl DomainSessions for Domain {
                     schema_validator: self.schema_validator.clone(),
                     schema_pins: Arc::clone(&self.schema_pins),
                     connection_id,
+                    catalog: std::sync::OnceLock::new(),
                 });
-                move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, session.shared_catalog())
+                move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
             }),
             buffer: buffer.clone(),
             connection_id: connection_id,

@@ -23,7 +23,6 @@
 
 use chrono::{DateTime, FixedOffset};
 use std::ops::{Deref, DerefMut};
-use tidb_goruntime::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tidb_ast::{
     CiString, ColumnChoice, TableLockType, ViewAlgorithm, ViewCheckOption, ViewSecurity,
 };
@@ -959,7 +958,7 @@ pub enum FieldTypeRef<'a> {
     /// The column's inline field type.
     Inline(&'a FieldType),
     /// The online-DDL field type behind its shared Go pointer.
-    Changing(RwLockReadGuard<'a, FieldType>),
+    Changing(tidb_hack::go_plain::GoRef<'a, FieldType>),
 }
 
 impl Deref for FieldTypeRef<'_> {
@@ -978,7 +977,7 @@ pub enum FieldTypeMut<'a> {
     /// The column's inline field type.
     Inline(&'a mut FieldType),
     /// The online-DDL field type behind its shared Go pointer.
-    Changing(RwLockWriteGuard<'a, FieldType>),
+    Changing(tidb_hack::go_plain::GoMut<'a, FieldType>),
 }
 
 impl Deref for FieldTypeMut<'_> {

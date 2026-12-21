@@ -793,7 +793,7 @@ mod tests {
     fn compare_with_context_uses_statement_timezone() {
         let utc = SessionTimeZone::utc();
         let plus_two = SessionTimeZone::Fixed {
-            name: "+02:00".to_owned(),
+            name: "+02:00".into(),
             offset_secs: 2 * 60 * 60,
         };
         let left = Datum::new_time(

@@ -825,6 +825,7 @@ pub(crate) fn go_time_local() -> chrono_tz::Tz {
     })
 }
 
+#[cfg(test)]
 fn civil_date_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let shifted = days_since_epoch + 719_468;
     let era = shifted.div_euclid(146_097);

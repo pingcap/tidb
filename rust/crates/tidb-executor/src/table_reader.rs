@@ -1031,15 +1031,11 @@ fn update_executor_table_id(dag: &mut tipb::DagRequest, pids: &[i64]) -> Result<
         .map_err(|error| ExecError::Internal(error.into()))
 }
 
-/// Go `RuntimeStatsColl.GetCopCountAndRows(e.plans[0].ID())`, which the
-/// reader's index usage report reads.
+/// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
+/// reads.
 impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecutor {
-    fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
-        let scan_id = *self.plan_ids.first()?;
-        Some(self.results.iter().flat_map(ReaderResult::select_results).fold((0, 0), |(requests, rows), result| {
-            let (more_requests, more_rows) = result.runtime_stats().get_cop_count_and_rows(scan_id);
-            (requests + more_requests, rows + more_rows)
-        }))
+    fn index_usage_plan_id(&self) -> Option<i64> {
+        self.plan_ids.first().map(|&plan_id| plan_id as i64)
     }
 }
 

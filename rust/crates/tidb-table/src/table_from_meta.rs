@@ -686,7 +686,7 @@ fn table_from_meta_impl(
                     column.generated_stored,
                     names,
                     types,
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|error| {
                     format!("its generated column {name} cannot be built: {error:?}")
@@ -769,7 +769,7 @@ fn table_from_meta_impl(
         .collect::<Vec<_>>();
     if !constraints.is_empty() || table.max_constraint_id < 0 {
         kv_table
-            .set_check_constraint_infos(constraints, &tidb_datatype::SessionTimeZone::utc(), b'\\')
+            .set_check_constraint_infos(constraints, tidb_datatype::SessionTimeZone::utc_ref(), b'\\')
             .map_err(|error| format!("its check constraints cannot be built: {error:?}"))?;
     }
     // The AUTO_INCREMENT column and the counter that feeds it. Both halves
@@ -886,7 +886,7 @@ fn table_from_meta_impl(
                         index.id,
                         index.name.original(),
                         &condition,
-                        &tidb_datatype::SessionTimeZone::utc(),
+                        tidb_datatype::SessionTimeZone::utc_ref(),
                         b'\\',
                     )
                     .map_err(|error| {
@@ -921,7 +921,7 @@ fn table_from_meta_impl(
                     index.id,
                     index.name.original(),
                     &condition,
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                     b'\\',
                 )
                 .map_err(|error| {

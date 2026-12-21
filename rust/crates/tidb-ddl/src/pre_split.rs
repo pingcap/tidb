@@ -129,7 +129,7 @@ pub fn system_session_zone() -> tidb_datatype::SessionTimeZone {
         tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }
@@ -598,7 +598,7 @@ mod tests {
         .unwrap();
         for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)] {
             let store = FakeSplitStore::default();
-            split_partition_table_region(&store, &table, &[p0, p1], scope, &SessionTimeZone::utc());
+            split_partition_table_region(&store, &table, &[p0, p1], scope, SessionTimeZone::utc_ref());
             let mut key_table_ids = Vec::new();
             let mut index_keys = Vec::new();
             for (i, (keys, scatter, group_id)) in store.calls.lock().unwrap().iter().enumerate() {
@@ -669,14 +669,14 @@ mod tests {
 
     fn calls_of(info: &TableInfo) -> Vec<Vec<Vec<u8>>> {
         let store = FakeSplitStore::default();
-        split_table_region(&store, info, "", &SessionTimeZone::utc());
+        split_table_region(&store, info, "", SessionTimeZone::utc_ref());
         let calls = store.calls.lock().unwrap().iter().map(|(keys, _, _)| keys.clone()).collect();
         calls
     }
 
     fn normalize_error(create_sql: &str) -> u16 {
         let (mut info, create) = build_split_policy_test_table_info(create_sql);
-        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, &SessionTimeZone::utc())
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, SessionTimeZone::utc_ref())
             .expect_err("the policy is refused")
             .to_mysql_error()
             .code
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(calls_of(&info).len(), 1);
 
         // timestamp policy keeps defining time zone, literal and expression
-        let plus8 = SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        let plus8 = SessionTimeZone::Fixed { name: ("+08:00".to_owned()).into(), offset_secs: 8 * 3600 };
         for create_sql in [
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between ('2020-01-01 00:00:00') and ('2020-01-02 00:00:00') regions 4",
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between (from_unixtime(1577836800)) and (from_unixtime(1577923200)) regions 4",
@@ -804,7 +804,7 @@ mod tests {
         local.write().region_split_policy = Some(policy("0", "10000", 2));
         global.write().region_split_policy = Some(policy("0", "10000", 2));
         let store = FakeSplitStore::default();
-        split_partition_table_region(&store, &info, &[p0, p1], "", &SessionTimeZone::utc());
+        split_partition_table_region(&store, &info, &[p0, p1], "", SessionTimeZone::utc_ref());
         let (mut records, mut globals, mut locals) = (Vec::new(), Vec::new(), Vec::new());
         for (keys, _, _) in store.calls.lock().unwrap().iter() {
             assert!(!keys.is_empty());

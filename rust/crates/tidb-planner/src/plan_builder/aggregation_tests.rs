@@ -1794,7 +1794,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
             false,
             &names,
             &types,
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         )
         .unwrap(),
     );

@@ -829,6 +829,12 @@ impl Tracker {
     /// Releases this statement's arbitrator budget before the tracker leaves
     /// the session tree.
     pub fn detach_mem_arbitrator(&self, exception: bool) -> bool {
+        // Go `if m := t.MemArbitrator; m == nil { return false }`: the flag
+        // is set with the registration, under its lock, by the statement's
+        // own setup; without one there is nothing to take or finish.
+        if !self.has_arbitration.load(SeqCst) {
+            return false;
+        }
         let registration = {
             let mut active = lock_unpoison(&self.arbitration);
             let registration = active.take();

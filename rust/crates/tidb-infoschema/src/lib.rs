@@ -441,6 +441,10 @@ pub struct InfoSchema {
     memory_planner_part: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
 }
 
+/// [`SessionExtendedInfoSchema::name_resolution_image`]'s identity: compare
+/// with [`Arc::ptr_eq`]; holding one keeps its address from being reused.
+pub type CatalogImage = Arc<tidb_goruntime::sync::OnceLock<Arc<PlannerSchemaView>>>;
+
 /// Go `infoschema.SessionExtendedInfoSchema`: the shared [`InfoSchema`] with
 /// the session's LOCAL temporary tables attached for a statement, and the
 /// lookup indexes built over both. Every statement plans and executes
@@ -603,6 +607,9 @@ impl SessionExtendedInfoSchema {
 
     /// The image for writing: copied first while another reader shares it.
     pub(crate) fn schema_mut(&mut self) -> &mut InfoSchema {
+        // A changed image is a new image: its planner view and the names
+        // resolved in it ([`Self::name_resolution_image`]) start over.
+        self.planner_view = Arc::default();
         let schema = Arc::make_mut(&mut self.schema);
         schema.read_only_schemas = ImageMemo::default();
         schema
@@ -2132,6 +2139,16 @@ impl SessionExtendedInfoSchema {
     #[inline]
     pub fn get_by_key(&self, key: &CatalogTableKey) -> Option<&TableEntry> {
         self.table_handle_ref(key).map(|entry| &**entry)
+    }
+
+    /// This catalog image's identity for name resolution: the same cell for
+    /// every clone of one image, a fresh one from every mutator that moves
+    /// the version or the metadata epoch. `None` while LOCAL temporary
+    /// tables are attached, whose names resolve before the image's: a name
+    /// may then resolve differently at the same image.
+    #[must_use]
+    pub fn name_resolution_image(&self) -> Option<&CatalogImage> {
+        self.local_temporary.is_empty().then_some(&self.planner_view)
     }
 
     /// [`Self::table_handle_by_key`] by names, lowercased without a copy

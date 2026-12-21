@@ -47,25 +47,6 @@ impl Session {
         self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
-    /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
-    /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
-    /// `mysql` table the parser names, refused as the `SHOW` command.
-    pub(crate) fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError> {
-        if self.has_scoped_privilege("mysql", table, tidb_mysql::SelectPriv) {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                "SHOW".into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                table.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// The account table plus this session's authenticated identity -- what
     /// every privilege gate needs, and `None` for a session that is
@@ -203,7 +184,7 @@ impl Session {
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
         let identity = self.vars.current_user.as_deref();
         let roles = self.active_roles();
-        let mut cached = self.privilege_extras.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = self.privilege_extras.checks.write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_deref() == identity
                 && cached.bypassed == self.privilege_bypassed
@@ -360,26 +341,6 @@ impl Session {
         registry.db_is_visible_with_roles(user, host, self.active_roles(), database)
     }
 
-    /// The `ErrDBaccessDenied` (1044) gate Go's `executeUse`,
-    /// `fetchShowTables`, `fetchShowTableStatus` and
-    /// `fetchShowCreateDatabase` all apply BEFORE they look the schema up --
-    /// which is why naming a schema that does not exist reports 1044 and not
-    /// `ErrBadDB` for an account that could not have seen it either way
-    /// (measured: `SHOW TABLES IN nosuchdb` as an unprivileged user is
-    /// 1044).
-    pub(crate) fn require_visible_database(&self, database: &str) -> Result<(), DriverError> {
-        if self.database_is_visible(database) {
-            return Ok(());
-        }
-        let (user, host) = self.current_identity().unwrap_or_default();
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
-                user.to_owned().into(),
-                host.to_owned().into(),
-                database.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// Go `RequestDynamicVerification(activeRoles, name, grantable)`. The
     /// registry's own SUPER fallback is part of this, which is why Go's
@@ -724,7 +685,7 @@ impl Session {
         // Go `ResetContextOfStmt` classifies the statement before `Compile`:
         // one this build refuses (a missing table's 1146) still sets what
         // the next `ROW_COUNT()` reads.
-        self.statement_kind = crate::classify::statement_kind_of(stmt);
+        self.classify_statement(stmt);
         // Go `Compile`'s one preprocessor walk, whose statement and answers
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
@@ -1115,8 +1076,7 @@ impl Session {
         let mut cached = self
             .privilege_extras
             .plan_check
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_deref() == identity
                 && cached.bypassed == self.privilege_bypassed
@@ -1836,27 +1796,6 @@ fn dynamic_privilege(
 }
 
 impl Session {
-    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
-    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
-    /// replica-writer bypass, for the statement context.
-    pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        // The flags are read when the statement context is built: evaluation
-        // runs under the session's catalog lock.
-        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
-        if read_only.is_empty() {
-            return None;
-        }
-        let can_write = self.schema_read_only_write_check();
-        Some(std::sync::Arc::new(move |db: &str| {
-            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
-                return Ok(());
-            };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
-                return Ok(());
-            }
-            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
-        }))
-    }
 }
 
 /// Go `privilege.ReplicaWriterAdminPriv` (bf712cf67f6): the dynamic
@@ -2019,9 +1958,9 @@ pub(crate) struct PrivilegeExtras {
     /// databases a trusted internal operation may write while read-only
     /// (`WithInternalSchemaReadOnlyBypass`).
     pub(crate) schema_read_only_bypass: Vec<String>,
-    checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+    checks: tidb_hack::go_plain::GoPlain<Option<CachedPrivilegeChecks>>,
     /// The plan privilege check last built ([`Session::plan_privilege_check_any`]).
-    plan_check: tidb_goruntime::sync::Mutex<Option<CachedPlanPrivilegeCheck>>,
+    plan_check: tidb_hack::go_plain::GoPlain<Option<CachedPlanPrivilegeCheck>>,
     /// The running statement's observation, which the kept plan privilege
     /// check files the tables it checked with.
     pub(crate) statement_phases: Arc<
@@ -2034,14 +1973,14 @@ pub(crate) struct PrivilegeExtras {
 impl PrivilegeExtras {
     pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
         self.access_checks = checks;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
 
     pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
         self.auth_plugin = plugin;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.plan_check.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
 }
 

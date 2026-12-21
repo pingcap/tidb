@@ -43,6 +43,10 @@ fn main() -> ExitCode {
     tidb_worker_stack::install_as_default_thread_stack();
     // Go's runtime records its start, which `time.Now()` measures from.
     tidb_monotime::mark_process_start();
+    // One monotonic clock for TiDB and its client, before either reads it:
+    // the goroutine runtime's (the time-stamp counter where the kernel keeps
+    // time by it).
+    tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
     // Go's package `init`s, which run before `main`.
     tidb_planner::init();
     // Go failpoint's package `init`: a bad `GO_FAILPOINTS` prints and exits 1.

@@ -513,7 +513,11 @@ impl tidb_kv::Client for TiDbMemCopClient {
                 .as_ref()
                 .map(|tagger| tagger.encode_tag_with_key(&tagger_key))
                 .unwrap_or_default(),
-            request_source: tidb_copr::cop_paging::request_source(&metadata.request_source),
+            request_source: tikv_client::util::build_request_source(
+                metadata.request_source.internal,
+                &metadata.request_source.source_type,
+                &metadata.request_source.explicit_source_type,
+            ),
             resource_control_context: Some(tidb_proto::kvrpcpb::ResourceControlContext {
                 resource_group_name: metadata.resource_group_name.clone(),
                 ..Default::default()

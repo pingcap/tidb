@@ -130,6 +130,65 @@ impl<S: PdClient> TikvTxn<S> {
         Self::new_opened_with(store, start_ts, read_only, None, authority_id)
     }
 
+    /// Go `store.GetSnapshot(kv.MaxVersion).Get(ctx, key)` for an autocommit
+    /// point read at MaxTS: one `KVSnapshot` with the reads' settings and the
+    /// statement ctx, read on the calling goroutine (no union store, reader
+    /// wrapper or settings lock around it). Returns the value and the Get
+    /// RPCs the read sent.
+    pub(crate) fn max_ts_point_get(
+        store: &TikvStore<S>,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        Self::point_get_at(store, u64::MAX, options, resource_group_name, key, call)
+    }
+
+    pub(super) fn point_get_at(
+        store: &TikvStore<S>,
+        read_ts: u64,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
+        let mut snapshot = store.store().kv_snapshot(Timestamp::from_version(read_ts));
+        let calls = CallSlot::default();
+        let mut chain = tikv_client::RpcInterceptorChain::new();
+        chain.link(calls.interceptor());
+        snapshot.set_rpc_interceptor_chain(Some(chain));
+        Self::apply_snapshot_read_options(&mut snapshot, options);
+        let stats = options
+            .runtime_stats
+            .as_ref()
+            .map(|stats| Arc::clone(&stats.0))
+            .unwrap_or_else(|| Arc::new(tikv_client::SnapshotRuntimeStats::default()));
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        // A transaction's `set_resource_group_name` drops the read options'
+        // interceptor along with the options it last applied.
+        let interceptor = match resource_group_name {
+            Some(name) => {
+                snapshot.set_resource_group_name(name);
+                tidb_kv::RpcInterceptorOption::default()
+            }
+            None => options.rpc_interceptor.clone(),
+        };
+        calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        super::snapshot::apply_statement_kv_context(&snapshot, options.kv_context.as_ref());
+        let before = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+        let span = tidb_tracing::current_span();
+        let value = tikv_client::transaction::in_runtime_unless_goroutine(store.runtime(), || {
+            tidb_kv::rpc::trace::with_span_ctx_blocking(span, || snapshot.get_blocking(key.to_vec(), &[]))
+        })
+        .map_err(Self::client_read_error)?;
+        let rpc_count = stats.rpc_count(tikv_client::SnapshotRpcCommand::Get).saturating_sub(before);
+        // The snapshot served this one read; it is freed after the response,
+        // as Go's collector frees it.
+        tidb_goruntime::deferred_drop::defer_drop(snapshot);
+        Ok((value.map(|entry| entry.value), rpc_count))
+    }
+
     /// Go `store.GetSnapshot(kv.MaxVersion)` for an autocommit read at MaxTS:
     /// a snapshot carrying the reads' settings, not a transaction (whose
     /// MemDB, commit state and interceptor chain a read never uses).
@@ -660,15 +719,6 @@ impl<S: PdClient> TikvTxn<S> {
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot.get(key, call)
     }
-    /// Reads at a statement timestamp.
-    pub fn snapshot_get_at(
-        &mut self,
-        key: &[u8],
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
-        self.snapshot_at(read_ts, call)?.get(key, call)
-    }
     /// Reads keys through the native union store at the start timestamp.
     pub fn snapshot_batch_get(
         &self,
@@ -1055,12 +1105,11 @@ impl<S: PdClient> TikvTxn<S> {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Vec<u8>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.run(|transaction| {
-            let lock_ctx = &mut *lock_ctx;
-            let keys = keys.to_vec();
-            async move { transaction.lock_keys_with_context(lock_ctx, keys).await }
-        })
-        .map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
+        // client-go's `LockKeys` runs on the statement's goroutine: without
+        // a trace span to carry into the client, the lock chain runs
+        // synchronously and parks the goroutine on its sends.
+        let result = self.run(|transaction| transaction.lock_keys_with_context_blocking(lock_ctx, keys.to_vec()));
+        result.map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
     }
     /// Cancels the active statement, then [`Self::rollback`].

@@ -155,6 +155,15 @@ fn add_table_name_in_table_id_field(
 /// implementation is [`RealClusterTransactions`]; the tests drive the same
 /// lifecycle against an in-memory committed store.
 pub trait ClusterTransactions: Send + Sync {
+    /// This store's handle for one session, which its statements open their
+    /// snapshots and transactions through: Go's session holds the store
+    /// pointer, so taking it costs nothing; a session-owned handle keeps each
+    /// statement's count off the node-wide one every core shares. `None`
+    /// shares this one.
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        None
+    }
+
     /// Go `IngestConcurrencyHandler`'s metadata transaction. `None` reads;
     /// `Some` persists a value, with retry on the write transaction.
     fn ingest_parameter(&self, _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, _value: Option<f64>) -> Result<Option<f64>, String> {
@@ -620,7 +629,7 @@ pub trait TxnFuturePreparer: Send + Sync {
 /// ([`ClusterTransactions::open_max_ts_snapshot`]).
 pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
-    resource_group: Mutex<String>,
+    resource_group: Mutex<std::borrow::Cow<'static, str>>,
     opened_at: std::time::Instant,
     statements: std::sync::atomic::AtomicU64,
 }
@@ -628,10 +637,10 @@ pub struct MaxTsReadTransaction {
 impl MaxTsReadTransaction {
     /// The transaction, reading through `transactions` as `resource_group`.
     #[must_use]
-    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: &str) -> Self {
+    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: std::borrow::Cow<'static, str>) -> Self {
         Self {
             transactions,
-            resource_group: Mutex::new(resource_group.to_owned()),
+            resource_group: Mutex::new(resource_group),
             opened_at: std::time::Instant::now(),
             statements: std::sync::atomic::AtomicU64::new(0),
         }
@@ -662,7 +671,8 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
-        name.clone_into(&mut self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tidb_kv::resource_group_name_cow(name);
         Ok(())
     }
 
@@ -974,6 +984,14 @@ impl<S> ClusterTransactions for RealClusterTransactions<S>
 where
     S: StoreClient,
 {
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        Some(Arc::new(Self {
+            opener: Arc::new(TikvStorage::clone(&self.opener)),
+            timeout: self.timeout,
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        }))
+    }
+
     /// Go `kv.Storage.GetCodec().GetKeyspaceID` from the opened store.
     fn keyspace_id(&self) -> u32 {
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
@@ -1553,7 +1571,7 @@ impl fmt::Debug for ClusterKvStorage {
 impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_txn(
         &self,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         // Go's internal transactions run in the default resource group.
         let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
@@ -1567,7 +1585,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_write_txn(
         &self,
         source_type: &str,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {

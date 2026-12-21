@@ -263,9 +263,12 @@ pub static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     ))
 });
 
+/// The per-thread histogram the hot per-statement series use.
+pub use tikv_client::metrics::ShardedHistogram;
+
 /// Go `metrics.GetTokenDurationHistogram`.
-pub static GET_TOKEN_DURATION_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+pub static GET_TOKEN_DURATION_SECONDS: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_server_get_token_duration_seconds",
             "Duration (us) for getting token, it should be small until concurrency limit is reached.",
@@ -872,9 +875,9 @@ pub static PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER: LazyLock<GaugeVec> = LazyLock::
 });
 
 /// Go `metrics.PlanCacheProcessDuration` (1ms ~ 1.5days exponential buckets).
-pub static PLAN_CACHE_PROCESS_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+pub static PLAN_CACHE_PROCESS_DURATION: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
     register_once(
-        HistogramVec::new(
+        tikv_client::metrics::ShardedHistogramVec::new(
             HistogramOpts::new(
                 "plan_cache_process_duration_seconds",
                 "Bucketed histogram of processing time (s) of plan cache operations.",

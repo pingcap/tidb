@@ -83,11 +83,11 @@ struct Mirror {
 }
 
 impl TableStorage for Mirror {
-    fn get(&mut self, key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get(&self, key: &Key) -> Result<Vec<u8>, StorageError> {
         self.inner.get(key)
     }
 
-    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+    fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         self.written
             .lock()
             .unwrap()
@@ -95,13 +95,13 @@ impl TableStorage for Mirror {
         self.inner.set(key, value)
     }
 
-    fn delete(&mut self, key: Key) -> Result<(), StorageError> {
+    fn delete(&self, key: Key) -> Result<(), StorageError> {
         self.written.lock().unwrap().remove(key.as_bytes());
         self.inner.delete(key)
     }
 
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -112,7 +112,7 @@ impl TableStorage for Mirror {
         self.inner.key_count()
     }
 
-    fn clear(&mut self) {
+    fn clear(&self) {
         self.written.lock().unwrap().clear();
         self.inner.clear();
     }

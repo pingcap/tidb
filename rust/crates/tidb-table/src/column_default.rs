@@ -841,7 +841,7 @@ pub(crate) fn system_location_as_session_zone() -> SessionTimeZone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name, offset_secs }
+            SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }
@@ -1080,7 +1080,7 @@ mod tests {
 
     fn fixed_zone(name: &str, offset_secs: i32) -> SessionTimeZone {
         SessionTimeZone::Fixed {
-            name: name.to_owned(),
+            name: name.to_owned().into(),
             offset_secs,
         }
     }
@@ -1148,8 +1148,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_plus_eight.clone(),
         )
         .unwrap();
@@ -1248,8 +1248,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap();
@@ -1280,8 +1280,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap_err();

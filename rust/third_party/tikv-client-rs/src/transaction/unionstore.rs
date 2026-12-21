@@ -341,26 +341,6 @@ impl MemDb {
         }
     }
 
-    pub(crate) fn managed_batch_get_cached_value(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.pipelined()
-            .and_then(|state| state.batch_get_cache.get(key).cloned())
-    }
-
-    pub(crate) fn cache_managed_batch_get(
-        &self,
-        keys: impl IntoIterator<Item = Vec<u8>>,
-        values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ) {
-        let Some(mut state) = self.pipelined() else {
-            return;
-        };
-        for key in keys {
-            state
-                .batch_get_cache
-                .insert(key.clone(), values.get(&key).cloned());
-        }
-    }
-
     pub(crate) fn set_managed_write_throttle_ratio(&self, ratio: f64) {
         if let Some(mut state) = self.pipelined() {
             state.write_throttle_ratio = ratio;
