@@ -38,7 +38,12 @@ static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 /// `madvise`, 14 CPUs, sysbench at 256 threads) one server binary did
 /// read-only 4,469 -> 4,579 TPS and write-only 9,375 -> 9,990 TPS with it.
 /// Per-CPU arenas on top gave read-only 4,686 but write-only only 9,629, so
-/// they stay off.
+/// they stay off. Larger thread caches (up to 1000 small and 100 large
+/// objects a bin, twice the default fill): statements free on other
+/// threads than allocated, and each refill or flush goes to an arena; on
+/// another binary write-only 9,760 -> 10,029 TPS, read-only 4,692 -> 4,704.
+/// A background purging thread (with or without longer decay) cost both
+/// (write-only 9,308 and 9,182), so purging stays inline.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod malloc_conf {
@@ -47,7 +52,10 @@ mod malloc_conf {
     #[unsafe(export_name = "_rjem_malloc_conf")]
     static MALLOC_CONF: Option<&std::ffi::c_char> =
         // SAFETY: a pointer to the first byte of a static NUL-terminated string.
-        Some(unsafe { &*c"thp:always,metadata_thp:always".as_ptr() });
+        Some(unsafe {
+            &*c"thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100"
+                .as_ptr()
+        });
 }
 
 #[cfg(feature = "count-allocations")]
