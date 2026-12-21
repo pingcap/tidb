@@ -82,7 +82,7 @@ type bindingAuto struct {
 func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 	return &bindingAuto{
 		sPool:              sPool,
-		planGenerator:      &planGenerator{sPool: sPool},
+		planGenerator:      &planGenerator{},
 		ruleBasedPredictor: new(ruleBasedPlanPerfPredictor),
 		llmPredictor:       new(llmBasedPlanPerfPredictor),
 	}
@@ -100,7 +100,11 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
+	sctx, ok := stmtSCtx.(sessionctx.Context)
+	if !ok {
+		return nil, errors.New("the current PlanContext cannot be converted to sessionctx.Context")
+	}
+	generatedPlans, err := ba.planGenerator.Generate(sctx, currentDB, sqlOrDigest, charset, collation)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +116,7 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 	}
 
 	planCandidates := append(historicalPlans, generatedPlans...)
-	ok, err := ba.fillRecommendation(planCandidates, ba.ruleBasedPredictor, "rule-based")
+	ok, err = ba.fillRecommendation(planCandidates, ba.ruleBasedPredictor, "rule-based")
 	if err != nil || ok { // error or hit any rule
 		return planCandidates, err
 	}
