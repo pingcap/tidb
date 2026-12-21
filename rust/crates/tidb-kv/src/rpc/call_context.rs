@@ -37,9 +37,8 @@ pub fn with_rpc_interceptor(ctx: &Context, interceptor: crate::option::RpcInterc
 
 /// client-go `interceptor.GetRPCInterceptorFromCtx`.
 #[must_use]
-pub fn get_rpc_interceptor_from_ctx(ctx: &Context) -> Option<tikv_client::RpcInterceptorHandle> {
+pub fn get_rpc_interceptor_from_ctx(ctx: &Context) -> Option<&tikv_client::RpcInterceptorHandle> {
     ctx.value::<RpcInterceptorCtxKey, tikv_client::RpcInterceptorHandle>()
-        .cloned()
 }
 
 /// Go `time.Until(deadline)` of `ctx.Deadline()`: the call's remaining
@@ -120,6 +119,6 @@ mod tests {
         );
         let (call, _cancel) = Context::with_timeout(&bound, Duration::from_secs(1));
         let found = get_rpc_interceptor_from_ctx(&call).expect("bound interceptor");
-        assert!(std::sync::Arc::ptr_eq(&found, &interceptor));
+        assert!(std::sync::Arc::ptr_eq(found, &interceptor));
     }
 }
