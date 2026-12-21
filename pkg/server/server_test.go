@@ -484,7 +484,7 @@ func TestNewConnAuthSalt(t *testing.T) {
 			byteCounts[b]++
 		}
 		seen[string(cc.salt)] = struct{}{}
-		require.NoError(t, serverConn.Close())
+		require.NoError(t, cc.Close())
 		require.NoError(t, peerConn.Close())
 	}
 	require.Len(t, seen, numConns, "auth salts must not repeat")
