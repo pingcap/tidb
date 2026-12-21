@@ -1404,6 +1404,13 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe left join build on probe.a = build.a order by probe.b limit 3000",
 		},
 		{
+			// The join cannot spill, so it is not offered when the build side (40 rows)
+			// is estimated not to fit in the memory quota.
+			name: "build side over the memory quota",
+			prep: "set @@tidb_mem_quota_query = 100",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
+		},
+		{
 			// Without a limit the probe side is read to the end anyway, so there is
 			// nothing to gain from giving up probe parallelism.
 			name: "no limit",
@@ -1419,6 +1426,10 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			plan := tk.MustQuery("explain " + tc.sql).String()
 			require.NotContainsf(t, plan, "keep probe order:true",
 				"%s must not be planned as an order-preserving hash join, got:\n%s", tc.name, plan)
+			if strings.Contains(tc.prep, "tidb_mem_quota_query") {
+				// Only the plan is of interest: no plan runs within such a quota.
+				return
+			}
 			requireOrderedBy(t, tk.MustQuery(tc.sql).Rows(), 0)
 		})
 	}
@@ -1512,7 +1523,7 @@ func TestOrderPreservingHashJoinErrorPaths(t *testing.T) {
 
 // TestOrderPreservingHashJoinMemQuota checks the memory quota behavior of an
 // order-preserving join, which never installs the spill action: with temporary storage
-// enabled and a quota the build side exceeds, CANCEL returns the quota error, and LOG
+// enabled and a quota the statement exceeds, CANCEL returns the quota error, and LOG
 // returns the complete ordered result without spilling the join.
 func TestOrderPreservingHashJoinMemQuota(t *testing.T) {
 	store := testkit.CreateMockStore(t)
@@ -1531,7 +1542,11 @@ func TestOrderPreservingHashJoinMemQuota(t *testing.T) {
 	defer tk.MustExec(fmt.Sprintf("set global tidb_enable_tmp_storage_on_oom=%s", tmpStorage))
 	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
 	defer tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action='%s'", oomAction))
-	tk.MustExec("set tidb_mem_quota_query=1")
+	// The planner only offers the plan while the build side is estimated to fit in the
+	// quota, so use a quota the 40 build rows fit in and the statement as a whole exceeds.
+	tk.MustExec("set tidb_mem_quota_query=8192")
+	plan = tk.MustQuery("explain " + q).String()
+	require.Containsf(t, plan, "keep probe order:true", "%s", plan)
 
 	tk.MustExec("set global tidb_mem_oom_action='CANCEL'")
 	err := tk.QueryToErr(q)

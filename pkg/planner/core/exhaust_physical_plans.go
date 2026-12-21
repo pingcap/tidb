@@ -281,7 +281,7 @@ func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logic
 	default:
 		return false, false
 	}
-	_, _, leftSchema, rightSchema := getJoinChildStatsAndSchema(ge, super)
+	leftStats, rightStats, leftSchema, rightSchema := getJoinChildStatsAndSchema(ge, super)
 	if leftSchema == nil || rightSchema == nil {
 		return false, false
 	}
@@ -299,6 +299,18 @@ func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logic
 	}
 	if fromLeft == fromRight {
 		// The order either spans both children or came from neither of them.
+		return false, false
+	}
+	// An order-preserving join cannot spill, because spilled partitions are probed after
+	// the rest. Where an ordinary hash join would spill and finish, this one exceeds the
+	// memory quota. So it is not offered when the build side alone is estimated not to
+	// fit in the quota.
+	buildStats, buildSchema := rightStats, rightSchema
+	if !fromLeft {
+		buildStats, buildSchema = leftStats, leftSchema
+	}
+	if quota := sessVars.MemQuotaQuery; quota > 0 && buildStats != nil &&
+		buildStats.RowCount*getAvgRowSize(buildStats, buildSchema.Columns) > float64(quota) {
 		return false, false
 	}
 	return true, fromLeft
