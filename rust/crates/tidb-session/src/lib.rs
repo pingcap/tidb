@@ -933,10 +933,6 @@ pub struct Session {
     /// Go `StmtCtx.WeakConsistency`, decided at statement start
     /// (`ResetContextOfStmt`'s `isWeakConsistencyRead`).
     stmt_weak_consistency: bool,
-    /// Go `StmtCtx.IsReadOnly` (`plannercore.IsReadOnly(stmtNode, vars)`,
-    /// set as the statement starts), which `execStmtResult.TryDetach` reads
-    /// through `ExecStmt.IsReadOnly`.
-    stmt_is_read_only: bool,
     /// Go `SessionVars.RowIDShardGenerator`: retains one random shard for
     /// `@@tidb_shard_allocate_step` generated IDs across statement contexts.
     row_id_shards: Arc<tidb_hack::go_plain::GoPlain<tidb_sessionctx::RowIdShardGenerator>>,
@@ -1334,7 +1330,6 @@ impl Session {
             stmt_provider_started: false,
             last_commit_ts_cell: std::sync::Arc::default(),
             stmt_weak_consistency: false,
-            stmt_is_read_only: false,
             row_id_shards: Arc::default(),
             non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache::default(),
             plan_cache_rebuild: tidb_executor::SessionPlanCache::default(),

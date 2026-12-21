@@ -938,6 +938,7 @@ impl Session {
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
             self.statement_kind = StatementKind::Select;
+            self.statement_read_only = statement.is_read_only(true);
             // Go `GetPlanFromPlanCache` step 3: a table changed since the
             // transaction began makes the cached plan stale, which replans.
             if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {
@@ -2186,7 +2187,7 @@ impl Session {
     ) -> Result<crate::OpenedStatement, DriverError> {
         let result = self.begin_statement_execution(sql).and_then(|()| {
             self.warnings.truncate(compiled.warnings_start);
-            self.statement_kind = statement_kind_of(&compiled.stmt);
+            self.classify_statement(&compiled.stmt);
             self.stmt_hints = compiled.stmt_hints.clone();
             // Go `handlePessimisticLockError` builds the executor again
             // (`buildExecutor`'s check), then `ResetForRetry`.
@@ -2228,7 +2229,7 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
             session.warnings.truncate(compiled.warnings_start);
-            session.statement_kind = statement_kind_of(&compiled.stmt);
+            session.classify_statement(&compiled.stmt);
             session.stmt_hints = compiled.stmt_hints.clone();
             // Go `handlePessimisticLockError` builds the executor again
             // (`buildExecutor`'s check), then `ResetForRetry`.
@@ -2439,8 +2440,7 @@ impl Session {
         // statement that FAILS still classifies itself for the next
         // statement's `ROW_COUNT()` (captured: a failed SELECT leaves -1, a
         // failed INSERT leaves 0).
-        self.statement_kind = statement_kind_of(&stmt);
-        self.statement_read_only = stmt.is_read_only(true);
+        self.classify_statement(&stmt);
 
         self.begin_statement_keys_read();
         // Go `buildDo`: DO evaluates its expressions as a Projection over a
@@ -3220,12 +3220,18 @@ impl Session {
         self.stmt_txn_plan_advisor = None;
         self.stmt_provider_started = false;
         self.stmt_weak_consistency = self.is_weak_consistency_read(stmt);
-        self.stmt_is_read_only = stmt.is_read_only(true);
+    }
+
+    /// Go `ResetContextOfStmt`'s classification of a statement, `EXECUTE`'s
+    /// prepared one included: its `In*Stmt` bits and `StmtCtx.IsReadOnly`.
+    pub(crate) fn classify_statement(&mut self, stmt: &Stmt) {
+        self.statement_kind = statement_kind_of(stmt);
+        self.statement_read_only = stmt.is_read_only(true);
     }
 
     /// Go `ExecStmt.IsReadOnly(vars)`: `vars.StmtCtx.IsReadOnly`.
     pub(crate) const fn stmt_is_read_only(&self) -> bool {
-        self.stmt_is_read_only
+        self.statement_read_only
     }
 
     /// Go `isWeakConsistencyRead`: a user connection's read-only statement

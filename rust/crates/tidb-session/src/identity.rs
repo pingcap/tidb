@@ -724,7 +724,7 @@ impl Session {
         // Go `ResetContextOfStmt` classifies the statement before `Compile`:
         // one this build refuses (a missing table's 1146) still sets what
         // the next `ROW_COUNT()` reads.
-        self.statement_kind = crate::classify::statement_kind_of(stmt);
+        self.classify_statement(stmt);
         // Go `Compile`'s one preprocessor walk, whose statement and answers
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();

@@ -1266,3 +1266,27 @@ fn with_a_stats_lease_the_plan_cache_hits_after_the_sync_load_settles() {
     let loaded: Vec<_> = tk.must_query(global).rows().iter().map(|row| row[3].clone()).collect();
     assert_eq!(loaded, ["hired"]);
 }
+
+/// Go `ResetContextOfStmt` sets `StmtCtx.IsReadOnly` for every statement,
+/// an `EXECUTE`'s prepared one included: a prepared statement is read-only
+/// as its own text is, whatever the statement before it was (the pipelined
+/// DML decision and RU observation read it).
+#[test]
+fn a_prepared_statement_classifies_its_own_read_only() {
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c1 int)").unwrap();
+    session.run("insert into t values (1, 1)").unwrap();
+    let select = session.prepare_stmt("select c1 from t where id = ?").unwrap();
+    let update = session.prepare_stmt("update t set c1 = c1 + 1 where id = ?").unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(1)];
+
+    session.run("insert into t values (2, 2)").unwrap();
+    assert!(!session.statement_read_only);
+    drop(session.execute_prepared_stmt(&select, &values).unwrap());
+    assert!(session.statement_read_only, "a prepared SELECT after an INSERT is read-only");
+
+    session.run("select 1").unwrap();
+    assert!(session.statement_read_only);
+    drop(session.execute_prepared_stmt(&update, &values).unwrap());
+    assert!(!session.statement_read_only, "a prepared UPDATE after a SELECT is not read-only");
+}
