@@ -151,7 +151,7 @@ func applyMViewRefreshOutOfPlaceCutover(b *Builder, m meta.Reader, diff *model.S
 		if tableIDIsValid(newTableID) {
 			allocs, _ := allocByID(b, newTableID)
 			var err error
-			tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, nil, allocs, diff.Type, tblIDs, diff.Version)
+			tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -180,7 +180,7 @@ func applyMViewRefreshOutOfPlaceCutover(b *Builder, m meta.Reader, diff *model.S
 			allocs = oldAllocs
 		}
 		var err error
-		tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, nil, allocs, diff.Type, tblIDs, diff.Version)
+		tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -668,9 +668,8 @@ func (b *Builder) updateBundleForTableUpdate(diff *model.SchemaDiff, newTableID,
 	}
 }
 
-func dropTableForUpdate(b *Builder, newTableID, oldTableID int64, dbInfo *model.DBInfo, diff *model.SchemaDiff) ([]int64, *model.TableInfo, autoid.Allocators, error) {
+func dropTableForUpdate(b *Builder, newTableID, oldTableID int64, dbInfo *model.DBInfo, diff *model.SchemaDiff) ([]int64, autoid.Allocators, error) {
 	tblIDs := make([]int64, 0, 2)
-	var oldTblInfo *model.TableInfo
 	var keptAllocs autoid.Allocators
 	// We try to reuse the old allocator, so the cached auto ID can be reused.
 	if tableIDIsValid(oldTableID) {
@@ -689,17 +688,15 @@ func dropTableForUpdate(b *Builder, newTableID, oldTableID int64, dbInfo *model.
 			// TODO: Check how this would work with ADD/REMOVE Partitioning,
 			// which may have AutoID not connected to tableID
 			// TODO: can there be _tidb_rowid AutoID per partition?
-			if oldTbl, ok := tableByID(b, oldTableID); ok {
-				oldTblInfo = oldTbl.Meta()
-				keptAllocs = getKeptAllocators(diff, oldTbl.Allocators(nil))
-			}
+			oldAllocs, _ := allocByID(b, oldTableID)
+			keptAllocs = getKeptAllocators(diff, oldAllocs)
 		}
 
 		tmpIDs := tblIDs
 		if (diff.Type == model.ActionRenameTable || diff.Type == model.ActionRenameTables) && diff.OldSchemaID != diff.SchemaID {
 			oldDBInfo, ok := oldSchemaInfo(b, diff)
 			if !ok {
-				return nil, nil, keptAllocs, ErrDatabaseNotExists.GenWithStackByArgs(
+				return nil, keptAllocs, ErrDatabaseNotExists.GenWithStackByArgs(
 					fmt.Sprintf("(Schema ID %d)", diff.OldSchemaID),
 				)
 			}
@@ -713,7 +710,7 @@ func dropTableForUpdate(b *Builder, newTableID, oldTableID int64, dbInfo *model.
 			tblIDs = tmpIDs
 		}
 	}
-	return tblIDs, oldTblInfo, keptAllocs, nil
+	return tblIDs, keptAllocs, nil
 }
 
 func (b *Builder) applyTableUpdate(m meta.Reader, diff *model.SchemaDiff) ([]int64, error) {
@@ -731,7 +728,7 @@ func (b *Builder) applyTableUpdate(m meta.Reader, diff *model.SchemaDiff) ([]int
 	b.updateBundleForTableUpdate(diff, newTableID, oldTableID)
 	b.copySortedTables(oldTableID, newTableID)
 
-	tblIDs, oldTblInfo, allocs, err := dropTableForUpdate(b, newTableID, oldTableID, dbInfo, diff)
+	tblIDs, allocs, err := dropTableForUpdate(b, newTableID, oldTableID, dbInfo, diff)
 	if err != nil {
 		return nil, err
 	}
@@ -739,7 +736,7 @@ func (b *Builder) applyTableUpdate(m meta.Reader, diff *model.SchemaDiff) ([]int
 	if tableIDIsValid(newTableID) {
 		// All types except DropTableOrView.
 		var err error
-		tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, oldTblInfo, allocs, diff.Type, tblIDs, diff.Version)
+		tblIDs, err = applyCreateTable(b, m, dbInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -948,7 +945,7 @@ func (b *Builder) copySortedTablesBucket(bucketIdx int) {
 	b.infoSchema.sortedTablesBuckets[bucketIdx] = newSortedTables
 }
 
-func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID int64, oldTblInfo *model.TableInfo, allocs autoid.Allocators, tp model.ActionType, affected []int64, schemaVersion int64) ([]int64, error) {
+func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID int64, allocs autoid.Allocators, tp model.ActionType, affected []int64, schemaVersion int64) ([]int64, error) {
 	tblInfo, err := m.GetTable(dbInfo.ID, tableID)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -985,7 +982,7 @@ func applyCreateTable(b *Builder, m meta.Reader, dbInfo *model.DBInfo, tableID i
 			return nil, errors.Trace(err)
 		}
 	}
-	allocs = autoid.ReconcileAllocators(b.Requirement, dbInfo.ID, oldTblInfo, tblInfo, allocs)
+	allocs = autoid.ReconcileAllocators(b.Requirement, dbInfo.ID, tblInfo, allocs)
 
 	tbl, err := tableFromMeta(allocs, b.factory, tblInfo)
 	if err != nil {

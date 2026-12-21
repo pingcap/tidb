@@ -22,6 +22,7 @@ import (
 
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/infoschema/internal"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -360,7 +361,7 @@ func TestBuildAllocsForCreateTableReconcile(t *testing.T) {
 				newTbl := makeTestAutoIDTableInfo(tid, "t_conv", cache, false, true, unsigned, false, false)
 				oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, oldTbl)
 
-				got := autoid.ReconcileAllocators(re, db.ID, oldTbl, newTbl, oldAllocs)
+				got := autoid.ReconcileAllocators(re, db.ID, newTbl, oldAllocs)
 				require.Equal(t, newTbl.SepAutoInc(), got.SepAutoInc)
 				require.Equal(t, []autoid.AllocatorType{autoid.AutoRandomType}, allocatorTypes(got))
 				randAlloc := got.Get(autoid.AutoRandomType)
@@ -392,7 +393,7 @@ func TestBuildAllocsForCreateTableReconcile(t *testing.T) {
 			}, oldAllocs)
 			require.Equal(t, []autoid.AllocatorType{autoid.AutoRandomType}, allocatorTypes(kept))
 
-			got := autoid.ReconcileAllocators(re, db.ID, tbl, tbl, kept)
+			got := autoid.ReconcileAllocators(re, db.ID, tbl, kept)
 			require.Equal(t, tbl.SepAutoInc(), got.SepAutoInc)
 			expectedIncType := autoid.RowIDAllocType
 			if cache == 1 {
@@ -415,7 +416,7 @@ func TestBuildAllocsForCreateTableReconcile(t *testing.T) {
 			Type:           model.ActionMultiSchemaChange,
 			SubActionTypes: []model.ActionType{model.ActionAddColumn},
 		}, oldAllocs)
-		got := autoid.ReconcileAllocators(re, db.ID, tbl, tbl, kept)
+		got := autoid.ReconcileAllocators(re, db.ID, tbl, kept)
 		require.True(t, got.SepAutoInc)
 		require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType}, allocatorTypes(got))
 		require.Same(t, oldAllocs.Get(autoid.RowIDAllocType), got.Get(autoid.RowIDAllocType))
@@ -424,22 +425,29 @@ func TestBuildAllocsForCreateTableReconcile(t *testing.T) {
 		// Removing AUTO_INCREMENT keeps RowIDAllocType and drops AutoIncrementType.
 		noIncTbl := makeTestAutoIDTableInfo(120, "t_nonclustered", 1, false, false, false, false, false)
 		noIncTbl.PKIsHandle = false
-		gotNoInc := autoid.ReconcileAllocators(re, db.ID, tbl, noIncTbl, oldAllocs)
+		gotNoInc := autoid.ReconcileAllocators(re, db.ID, noIncTbl, oldAllocs)
 		require.True(t, gotNoInc.SepAutoInc)
 		require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType}, allocatorTypes(gotNoInc))
 		require.Same(t, oldAllocs.Get(autoid.RowIDAllocType), gotNoInc.Get(autoid.RowIDAllocType))
 	})
 
-	t.Run("signedness_change_rebuilds_inc_only", func(t *testing.T) {
-		for _, cache := range []int64{0, 1} {
-			oldTbl := makeTestAutoIDTableInfo(130+cache, "t_sign", cache, false, true, false, true, false)
-			newTbl := makeTestAutoIDTableInfo(130+cache, "t_sign", cache, false, true, false, true, true)
-			oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, oldTbl)
+	t.Run("legacy_table_v4_cache_1_keeps_shared_rowid_allocator", func(t *testing.T) {
+		tbl := makeTestAutoIDTableInfo(130, "t_v4", 1, false, true, false, true, false)
+		tbl.Version = model.TableInfoVersion4
+		require.False(t, tbl.SepAutoInc())
 
-			got := autoid.ReconcileAllocators(re, db.ID, oldTbl, newTbl, oldAllocs)
-			require.Same(t, oldAllocs.Get(autoid.AutoRandomType), got.Get(autoid.AutoRandomType))
-			require.NotSame(t, oldAllocs.Get(autoid.AutoIncrementType), got.Get(autoid.AutoIncrementType))
-		}
+		oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, tbl)
+		require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoRandomType}, allocatorTypes(oldAllocs))
+
+		kept := getKeptAllocators(&model.SchemaDiff{
+			Type:           model.ActionMultiSchemaChange,
+			SubActionTypes: []model.ActionType{model.ActionRebaseAutoID, model.ActionAddColumn},
+		}, oldAllocs)
+		got := autoid.ReconcileAllocators(re, db.ID, tbl, kept)
+		require.False(t, got.SepAutoInc)
+		require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoRandomType}, allocatorTypes(got))
+		require.Same(t, oldAllocs.Get(autoid.AutoRandomType), got.Get(autoid.AutoRandomType))
+		require.NotSame(t, oldAllocs.Get(autoid.AutoIncrementType), got.Get(autoid.AutoIncrementType))
 	})
 
 	t.Run("remove_auto_inc_drops_stale_allocator", func(t *testing.T) {
@@ -447,19 +455,46 @@ func TestBuildAllocsForCreateTableReconcile(t *testing.T) {
 		newTbl := makeTestAutoIDTableInfo(140, "t_rm", 0, false, false, false, false, false)
 		oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, oldTbl)
 
-		got := autoid.ReconcileAllocators(re, db.ID, oldTbl, newTbl, oldAllocs)
+		got := autoid.ReconcileAllocators(re, db.ID, newTbl, oldAllocs)
 		require.Equal(t, newTbl.SepAutoInc(), got.SepAutoInc)
 		require.Empty(t, got.Allocs)
 	})
 
-	t.Run("auto_id_cache_change_rebuilds_all_allocators", func(t *testing.T) {
+	t.Run("auto_id_cache_change_action_rebuilds_all_allocators", func(t *testing.T) {
 		oldTbl := makeTestAutoIDTableInfo(150, "t_cache", 100, false, true, false, true, false)
 		newTbl := makeTestAutoIDTableInfo(150, "t_cache", 10, false, true, false, true, false)
 		oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, oldTbl)
 
-		got := autoid.ReconcileAllocators(re, db.ID, oldTbl, newTbl, oldAllocs)
+		kept := getKeptAllocators(&model.SchemaDiff{Type: model.ActionModifyTableAutoIDCache}, oldAllocs)
+		require.Empty(t, kept.Allocs)
+		got := autoid.ReconcileAllocators(re, db.ID, newTbl, kept)
 		require.NotSame(t, oldAllocs.Get(autoid.AutoRandomType), got.Get(autoid.AutoRandomType))
 		require.NotSame(t, oldAllocs.Get(autoid.AutoIncrementType), got.Get(autoid.AutoIncrementType))
+	})
+
+	t.Run("sequence_reused_when_kept_and_rebuilt_when_dropped", func(t *testing.T) {
+		seqTbl := &model.TableInfo{
+			ID:      160,
+			Name:    ast.NewCIStr("seq1"),
+			Version: model.TableInfoVersion5,
+			State:   model.StatePublic,
+			Sequence: &model.SequenceInfo{
+				Start:      1,
+				Increment:  1,
+				MinValue:   1,
+				MaxValue:   1000,
+				Cache:      true,
+				CacheValue: 10,
+			},
+		}
+		oldAllocs := autoid.NewAllocatorsFromTblInfo(re, db.ID, seqTbl)
+		require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType, autoid.SequenceType}, allocatorTypes(oldAllocs))
+
+		reused := autoid.ReconcileAllocators(re, db.ID, seqTbl, oldAllocs)
+		require.Same(t, oldAllocs.Get(autoid.SequenceType), reused.Get(autoid.SequenceType))
+
+		rebuilt := autoid.ReconcileAllocators(re, db.ID, seqTbl, autoid.Allocators{})
+		require.NotSame(t, oldAllocs.Get(autoid.SequenceType), rebuilt.Get(autoid.SequenceType))
 	})
 }
 
@@ -472,49 +507,71 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 			}
 
 			t.Run("multi_schema_convert_with_and_without_sub_actions", func(t *testing.T) {
-				for _, subActions := range [][]model.ActionType{
-					{model.ActionModifyColumn, model.ActionAddColumn},
-					nil,
-				} {
-					re := internal.CreateAutoIDRequirement(t)
-					t.Cleanup(func() { require.NoError(t, re.Store().Close()) })
-					db := internal.MockDBInfo(t, re.Store(), "test")
-					oldTbl := makeTestAutoIDTableInfo(201, "t_conv", 1, true, false, false, false, false)
-					db.Deprecated.Tables = []*model.TableInfo{oldTbl}
-					internal.AddDB(t, re.Store(), db)
-					internal.AddTable(t, re.Store(), db.ID, oldTbl)
+				evictModes := []bool{false}
+				if useV2 {
+					evictModes = append(evictModes, true)
+				}
+				for _, evictBeforeDiff := range evictModes {
+					for _, subActions := range [][]model.ActionType{
+						{model.ActionModifyColumn, model.ActionAddColumn},
+						nil,
+					} {
+						re := internal.CreateAutoIDRequirement(t)
+						t.Cleanup(func() { require.NoError(t, re.Store().Close()) })
+						db := internal.MockDBInfo(t, re.Store(), "test")
+						oldTbl := makeTestAutoIDTableInfo(201, "t_conv", 1, true, false, false, false, false)
+						db.Deprecated.Tables = []*model.TableInfo{oldTbl}
+						internal.AddDB(t, re.Store(), db)
+						internal.AddTable(t, re.Store(), db.ID, oldTbl)
 
-					data := NewData()
-					builder := NewBuilder(re, schemaCacheSize, nil, data, useV2)
-					require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, nil, 1))
-					oldIS := builder.Build(math.MaxUint64)
-					if useV2 {
-						_, hit := data.tableCache.Get(tableCacheKey{tableID: oldTbl.ID, schemaVersion: 1})
-						require.True(t, hit, "table must be warm in InfoSchema v2 cache")
+						oldVer, err := re.Store().CurrentVersion(kv.GlobalTxnScope)
+						require.NoError(t, err)
+						data := NewData()
+						builder := NewBuilder(re, schemaCacheSize, nil, data, useV2)
+						require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, nil, 1))
+						oldIS := builder.Build(oldVer.Ver)
+						if useV2 {
+							_, hit := data.tableCache.Peek(tableCacheKey{tableID: oldTbl.ID, schemaVersion: 1})
+							require.True(t, hit, "table must be warm in InfoSchema v2 cache")
+							if evictBeforeDiff {
+								require.True(t, data.tableCache.Remove(tableCacheKey{tableID: oldTbl.ID, schemaVersion: 1}))
+								_, hit = data.tableCache.Peek(tableCacheKey{tableID: oldTbl.ID, schemaVersion: 1})
+								require.False(t, hit)
+							}
+						}
+
+						newTbl := makeTestAutoIDTableInfo(201, "t_conv", 1, false, true, false, false, false)
+						internal.UpdateTable(t, re.Store(), db, newTbl)
+						txn, err := re.Store().Begin()
+						require.NoError(t, err)
+						defer func() { require.NoError(t, txn.Rollback()) }()
+
+						builder = NewBuilder(re, schemaCacheSize, nil, data, useV2)
+						require.NoError(t, builder.InitWithOldInfoSchema(oldIS))
+						_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
+							Type:           model.ActionMultiSchemaChange,
+							SubActionTypes: subActions,
+							SchemaID:       db.ID,
+							TableID:        oldTbl.ID,
+							Version:        2,
+						})
+						require.NoError(t, err)
+						newVer, err := re.Store().CurrentVersion(kv.GlobalTxnScope)
+						require.NoError(t, err)
+						newIS := builder.Build(newVer.Ver)
+						var allocs autoid.Allocators
+						if useV2 {
+							cachedTbl, hit := data.tableCache.Peek(tableCacheKey{tableID: oldTbl.ID, schemaVersion: 2})
+							require.True(t, hit, "incremental ApplyDiff must populate version 2 in v2 tableCache")
+							allocs = cachedTbl.Allocators(nil)
+						} else {
+							tbl, ok := newIS.TableByID(context.Background(), oldTbl.ID)
+							require.True(t, ok)
+							allocs = tbl.Allocators(nil)
+						}
+						require.Equal(t, []autoid.AllocatorType{autoid.AutoRandomType}, allocatorTypes(allocs))
+						require.True(t, allocs.SepAutoInc)
 					}
-
-					newTbl := makeTestAutoIDTableInfo(201, "t_conv", 1, false, true, false, false, false)
-					internal.UpdateTable(t, re.Store(), db, newTbl)
-					txn, err := re.Store().Begin()
-					require.NoError(t, err)
-					defer func() { require.NoError(t, txn.Rollback()) }()
-
-					builder = NewBuilder(re, schemaCacheSize, nil, data, useV2)
-					require.NoError(t, builder.InitWithOldInfoSchema(oldIS))
-					_, err = builder.ApplyDiff(meta.NewMutator(txn), &model.SchemaDiff{
-						Type:           model.ActionMultiSchemaChange,
-						SubActionTypes: subActions,
-						SchemaID:       db.ID,
-						TableID:        oldTbl.ID,
-						Version:        2,
-					})
-					require.NoError(t, err)
-					newIS := builder.Build(math.MaxUint64)
-					tbl, ok := newIS.TableByID(context.Background(), oldTbl.ID)
-					require.True(t, ok)
-					allocs := tbl.Allocators(nil)
-					require.Equal(t, []autoid.AllocatorType{autoid.AutoRandomType}, allocatorTypes(allocs))
-					require.True(t, allocs.SepAutoInc)
 				}
 			})
 
@@ -527,10 +584,12 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 				internal.AddDB(t, re.Store(), db)
 				internal.AddTable(t, re.Store(), db.ID, tblInfo)
 
+				oldVer, err := re.Store().CurrentVersion(kv.GlobalTxnScope)
+				require.NoError(t, err)
 				data := NewData()
 				builder := NewBuilder(re, schemaCacheSize, nil, data, useV2)
 				require.NoError(t, builder.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, nil, 1))
-				oldIS := builder.Build(math.MaxUint64)
+				oldIS := builder.Build(oldVer.Ver)
 				oldTbl, ok := oldIS.TableByID(context.Background(), tblInfo.ID)
 				require.True(t, ok)
 				oldAutoRand := oldTbl.Allocators(nil).Get(autoid.AutoRandomType)
@@ -550,10 +609,19 @@ func TestApplyDiffWarmAllocatorReconcileV1V2(t *testing.T) {
 					Version:        2,
 				})
 				require.NoError(t, err)
-				newIS := builder.Build(math.MaxUint64)
-				newTbl, ok := newIS.TableByID(context.Background(), tblInfo.ID)
-				require.True(t, ok)
-				allocs := newTbl.Allocators(nil)
+				newVer, err := re.Store().CurrentVersion(kv.GlobalTxnScope)
+				require.NoError(t, err)
+				newIS := builder.Build(newVer.Ver)
+				var allocs autoid.Allocators
+				if useV2 {
+					cachedTbl, hit := data.tableCache.Peek(tableCacheKey{tableID: tblInfo.ID, schemaVersion: 2})
+					require.True(t, hit)
+					allocs = cachedTbl.Allocators(nil)
+				} else {
+					newTbl, ok := newIS.TableByID(context.Background(), tblInfo.ID)
+					require.True(t, ok)
+					allocs = newTbl.Allocators(nil)
+				}
 				require.Equal(t, []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoRandomType}, allocatorTypes(allocs))
 				require.Same(t, oldAutoRand, allocs.Get(autoid.AutoRandomType))
 				require.NotSame(t, oldAutoInc, allocs.Get(autoid.AutoIncrementType))

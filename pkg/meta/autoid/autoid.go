@@ -682,53 +682,22 @@ func NewSequenceAllocator(store kv.Storage, dbID, tbID int64, info *model.Sequen
 
 // NewAllocatorsFromTblInfo creates an array of allocators of different types with the information of model.TableInfo.
 func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo) Allocators {
-	return newAllocatorsFromTblInfo(r, dbID, tblInfo, nil)
+	return ReconcileAllocators(r, dbID, tblInfo, Allocators{})
 }
 
 // ReconcileAllocators reconciles kept cached allocators against tblInfo using
-// the same construction rules as NewAllocatorsFromTblInfo. Compatible cached
-// allocators are reused lazily; obsolete or metadata-changed allocators are
-// dropped and missing required allocators are newly constructed.
-func ReconcileAllocators(r Requirement, dbID int64, oldTblInfo, tblInfo *model.TableInfo, kept Allocators) Allocators {
-	if len(kept.Allocs) == 0 {
-		return newAllocatorsFromTblInfo(r, dbID, tblInfo, nil)
-	}
-	sameBase := oldTblInfo == nil || (oldTblInfo.Version == tblInfo.Version && oldTblInfo.AutoIDCache == tblInfo.AutoIDCache)
-	canReuse := func(tp AllocatorType) bool {
-		if oldTblInfo == nil {
-			return true
-		}
-		switch tp {
-		case RowIDAllocType, AutoIncrementType:
-			return sameBase && oldTblInfo.IsAutoIncColUnsigned() == tblInfo.IsAutoIncColUnsigned()
-		case AutoRandomType:
-			return sameBase && oldTblInfo.IsAutoRandomBitColUnsigned() == tblInfo.IsAutoRandomBitColUnsigned()
-		case SequenceType:
-			return oldTblInfo.Sequence != nil && tblInfo.Sequence != nil && *oldTblInfo.Sequence == *tblInfo.Sequence
-		default:
-			return false
-		}
-	}
-	return newAllocatorsFromTblInfo(r, dbID, tblInfo, func(tp AllocatorType) Allocator {
-		if !canReuse(tp) {
-			return nil
-		}
+// the same construction rules as NewAllocatorsFromTblInfo. Callers must first
+// drop any allocators invalidated by the DDL action (such as rebase,
+// AUTO_ID_CACHE, or sequence changes); remaining kept allocators are matched by
+// physical AllocatorType and reused lazily, obsolete allocators are dropped,
+// and missing required allocators are constructed from tblInfo.
+func ReconcileAllocators(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+	reuseOrNew := func(tp AllocatorType, makeNew func() Allocator) Allocator {
 		// Match physical AllocatorType directly because Allocators.Get aliases
 		// AutoIncrementType to RowIDAllocType when SepAutoInc is false.
 		for _, a := range kept.Allocs {
 			if a.GetType() == tp {
 				return a
-			}
-		}
-		return nil
-	})
-}
-
-func newAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo, reuse func(AllocatorType) Allocator) Allocators {
-	reuseOrNew := func(tp AllocatorType, makeNew func() Allocator) Allocator {
-		if reuse != nil {
-			if existing := reuse(tp); existing != nil {
-				return existing
 			}
 		}
 		return makeNew()

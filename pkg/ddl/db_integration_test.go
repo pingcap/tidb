@@ -2986,6 +2986,7 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 				subTK.MustExec("insert into t1 values ()")
 				randAlloc := afterAllocs.Get(autoid.AutoRandomType)
 				require.NotNil(t, randAlloc)
+				require.Positive(t, randAlloc.Base())
 				require.Equal(t, randAlloc.Base(), randAlloc.End(), "rebase auto_random_base must preserve auto_id_cache=1")
 				subTK.MustQuery(fmt.Sprintf("select max(a & %d), max(b) from t1", autoRand5Mask)).Check(testkit.Rows("3000000 2"))
 
@@ -3003,21 +3004,34 @@ func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
 				subTK.MustExec("admin check table t2")
 			})
 
-			t.Run("modify_auto_inc_signedness", func(t *testing.T) {
+			t.Run("narrow_auto_inc_signedness_preserves_cache", func(t *testing.T) {
 				subTK := testkit.NewTestKit(t, store)
 				subTK.MustExec("use test")
-				subTK.MustExec("create table t (id int primary key, b bigint auto_increment unique)")
+				subTK.MustExec("create table t (id int primary key clustered, b tinyint auto_increment unique) auto_id_cache=300")
 				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
 				subTK.MustExec("insert into t(id) values (1)")
 				beforeAlloc := external.GetTableByName(t, subTK, "test", "t").
 					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
-				subTK.MustExec("alter table t modify column b bigint unsigned auto_increment, add column x int")
+				subTK.MustExec("alter table t modify column b tinyint unsigned auto_increment")
 				afterAlloc := external.GetTableByName(t, subTK, "test", "t").
 					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
-				require.NotSame(t, beforeAlloc, afterAlloc)
-				subTK.MustExec("insert into t(id, b, x) values (2, 9223372036854775808, 10)")
-				subTK.MustExec("insert into t(id, x) values (3, 20)")
-				subTK.MustQuery("select b from t where id = 3").Check(testkit.Rows("9223372036854775809"))
+				require.Same(t, beforeAlloc, afterAlloc)
+				subTK.MustExec("insert into t(id) values (2)")
+				subTK.MustQuery("select id, b from t order by id").Check(testkit.Rows("1 1", "2 2"))
+				subTK.MustExec("admin check table t")
+			})
+
+			t.Run("remove_large_unsigned_auto_inc_keeps_rowid_working", func(t *testing.T) {
+				subTK := testkit.NewTestKit(t, store)
+				subTK.MustExec("use test")
+				subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
+				subTK.MustExec("create table t (a bigint unsigned auto_increment unique)")
+				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+				subTK.MustExec("alter table t auto_increment = 12345678901234567890")
+				subTK.MustExec("insert into t values ()")
+				subTK.MustExec("alter table t modify column a bigint unsigned not null")
+				subTK.MustExec("insert into t values (7)")
+				subTK.MustQuery("select a from t order by a").Check(testkit.Rows("7", "12345678901234567890"))
 				subTK.MustExec("admin check table t")
 			})
 		})
