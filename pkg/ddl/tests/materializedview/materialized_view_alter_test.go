@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 )
 
 func TestAlterMaterializedViewRefreshDisableScheduleIgnoresAlertDeleteFailure(t *testing.T) {
@@ -730,6 +731,8 @@ func TestMaterializedViewSchemaInferenceWithReadStaleness(t *testing.T) {
 	tk.MustExec("create materialized view log on t_stale (k, v)")
 	tk.MustExec("create materialized view mv_stale (k, lo, cnt) as select k, min(v), count(1) from t_stale group by k")
 
+	fixedNow := oracle.GetTimeFromTS(beforeCreate.Ver).Add(30 * time.Second)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", fmt.Sprintf("return(%d)", fixedNow.Unix()))
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectSafeTS", fmt.Sprintf("return(%d)", beforeCreate.Ver))
 	tk.MustExec("set tidb_read_staleness = -60")
 	tk.MustExec("alter table t_stale modify column v bigint not null")
