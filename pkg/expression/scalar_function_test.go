@@ -277,7 +277,7 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 	}
 }
 
-func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {
+func TestFTSQueryPBMatchesScoringExpr(t *testing.T) {
 	newMatch := func(query string) *tipb.Expr {
 		clause, err := json.Marshal(QueryClause{
 			Version:   FTSQueryClauseVersion,
@@ -294,13 +294,34 @@ func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {
 	}
 
 	root := newMatch("foo")
-	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, newMatch("foo"))
-	require.True(t, ok)
-	require.Equal(t, 1, matchCount)
+	require.True(t, FTSQueryPBMatchesScoringExpr(root, *newMatch("foo")))
+	require.False(t, FTSQueryPBMatchesScoringExpr(root, *newMatch("bar")))
 
-	matchCount, ok = matchFTSQueryPBAndMarkFilters(root, newMatch("bar"))
-	require.True(t, ok)
-	require.Zero(t, matchCount)
+	and := func(left, right *tipb.Expr) *tipb.Expr {
+		return &tipb.Expr{Sig: tipb.ScalarFuncSig_LogicalAnd, Children: []*tipb.Expr{left, right}}
+	}
+	for name, tree := range map[string]*tipb.Expr{
+		"no match":  and(newMatch("bar"), newMatch("baz")),
+		"ambiguous": and(newMatch("foo"), and(newMatch("bar"), newMatch("foo"))),
+		"malformed": and(newMatch("foo"), and(newMatch("bar"), &tipb.Expr{Sig: tipb.ScalarFuncSig_FTSMatchWord})),
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, err := tree.Marshal()
+			require.NoError(t, err)
+			require.False(t, FTSQueryPBMatchesScoringExpr(tree, *newMatch("foo")))
+			after, err := tree.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, before, after, "failed score probes must leave the bound query intact")
+		})
+	}
+	t.Run("retry after mismatch", func(t *testing.T) {
+		tree := and(newMatch("foo"), newMatch("bar"))
+		require.False(t, FTSQueryPBMatchesScoringExpr(tree, *newMatch("other")))
+		require.True(t, FTSQueryPBMatchesScoringExpr(tree, *newMatch("foo")))
+		filter, err := DecodeFTSQueryClause(*tree.Children[1])
+		require.NoError(t, err)
+		require.Equal(t, FtsScoreModeFilter, filter.ScoreMode)
+	})
 }
 
 func TestIssue23309(t *testing.T) {

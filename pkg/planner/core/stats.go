@@ -261,14 +261,7 @@ func deriveFullTextIndexStats(ds *logicalop.DataSource, path *util.AccessPath) e
 	// The inverted library has no additional selection after access.
 	path.CountAfterIndex = path.CountAfterAccess
 	path.IndexFilters = nil
-	path.TableFilters = nil
-	for _, cond := range handle.RemainedConds {
-		if !slices.ContainsFunc(path.AccessConds, func(indexCond expression.Expression) bool {
-			return indexCond.Equal(ds.SCtx().GetExprCtx().GetEvalCtx(), cond)
-		}) {
-			path.TableFilters = append(path.TableFilters, cond)
-		}
-	}
+	path.SetFTSTableFilters(ds.SCtx().GetExprCtx().GetEvalCtx(), handle.RemainedConds)
 	path.IsSingleScan = true
 	return nil
 }

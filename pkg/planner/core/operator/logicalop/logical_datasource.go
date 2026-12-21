@@ -155,9 +155,8 @@ type DataSource struct {
 	// index pruning early in the planning phase - which is an approximate heuristic.
 	InterestingColumns []*expression.Column
 
-	// ftsResolveErr is recorded at the DataSource-local predicate-pushdown
-	// boundary and reported by the final FTS rejection rule.
-	ftsResolveErr error
+	// fts records the last local binding result, if this source uses FTS.
+	fts *ftsResolution
 }
 
 // Init initializes DataSource.
@@ -208,7 +207,7 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 	}
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
 	if ds.SCtx().GetSessionVars().StmtCtx.FTSFunctionIsUsed {
-		ds.ftsResolveErr = ds.resolveFTSWherePredicate()
+		ds.resolveFTSWherePredicate()
 	}
 	return predicates, ds, nil
 }
@@ -216,7 +215,10 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 // FTSResolveError returns an error captured while resolving the local FTS
 // predicate after ordinary predicate pushdown.
 func (ds *DataSource) FTSResolveError() error {
-	return ds.ftsResolveErr
+	if ds.fts == nil {
+		return nil
+	}
+	return ds.fts.err
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
@@ -370,9 +372,9 @@ func (ds *DataSource) PredicateSimplification() base.LogicalPlan {
 	p.PushedDownConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.PushedDownConds, true, nil)
 	p.AllConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), p.AllConds, true, nil)
 	if p.FTSQueryInfo() != nil {
-		path := p.PossibleAccessPaths[0]
-		path.AccessConds = ruleutil.ApplyPredicateSimplification(p.SCtx(), path.AccessConds, true, nil)
-		p.ftsResolveErr = p.resolveFTSWherePredicate()
+		// Reconcile the simplified SQL with the bound query. Simplifying access
+		// conditions alone would leave the encoded index query out of sync.
+		p.resolveFTSWherePredicate()
 	}
 	return p
 }
