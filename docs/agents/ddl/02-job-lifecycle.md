@@ -78,9 +78,8 @@ Affinity groups follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
   `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
-  `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
-  `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
-  out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
+  `transitOneJobStep`. `DROP TABLE`, `DROP DATABASE`, `TRUNCATE TABLE`, and
+  `TRUNCATE PARTITION` defer deletion until `GCWorker.doGCAffinityGroups` runs
   after the GC safe point. Single-table jobs rebuild group IDs from the finished
   job's table and partition metadata. `DROP DATABASE` records tri-state
   `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
@@ -102,7 +101,7 @@ Affinity groups follow two rules:
   behind in PD (as well as active groups missing in PD) are later reconciled by
   the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
   Groups that this reconciler creates use the default balance policy.
-- When a CREATE TABLE, materialized view shadow creation, batch create,
+- When a CREATE TABLE, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It
   deletes groups identified by the job arguments that the metadata in that
