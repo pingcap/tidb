@@ -1842,14 +1842,19 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`.
-                let checks = std::sync::Arc::clone(&guard.masking_policy_checks);
-                if !checks.is_empty() {
+                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`,
+                // read under the entry's lock (the entry is shared by every
+                // session: no count is taken on its checks).
+                if !guard.masking_policy_checks.is_empty() {
                     let Some(ctx) = ctx else {
                         return Ok(None);
                     };
-                    crate::masking_policy_restrict::check_cached_masking_policy_access(catalog, ctx, &checks)
-                        .map_err(crate::optimize::planner_error_to_driver)?;
+                    crate::masking_policy_restrict::check_cached_masking_policy_access(
+                        catalog,
+                        ctx,
+                        &guard.masking_policy_checks,
+                    )
+                    .map_err(crate::optimize::planner_error_to_driver)?;
                 }
                 let generation = guard.bind(values, ctx);
                 drop(guard);
