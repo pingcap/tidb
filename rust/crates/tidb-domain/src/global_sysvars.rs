@@ -1050,7 +1050,7 @@ impl GlobalSysvars {
         // Go `validateScope` (`variable.go:265`): `SET GLOBAL` is admitted by
         // `sv.HasGlobalScope() || sv.HasInstanceScope()`, so `SET GLOBAL
         // tidb_general_log = 1` is legal and lands in the instance tier.
-        self.set_with_time_zone(name, value, &tidb_datatype::SessionTimeZone::utc())
+        self.set_with_time_zone(name, value, tidb_datatype::SessionTimeZone::utc_ref())
     }
 
     /// `SET GLOBAL` with the issuing session's time zone.

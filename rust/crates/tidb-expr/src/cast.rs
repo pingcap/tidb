@@ -603,7 +603,7 @@ pub(crate) fn cast_as_vector_float32(
         .convert_to_in_context(
             target,
             &tidb_datatype::ConversionContext::strict(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .map_err(|error| EvalError::Vector(error.to_string()))?;
     match converted.error {
@@ -771,7 +771,7 @@ fn eval_cast_value(
             let source_name = source
                 .map(|field_type| tidb_datatype::type_str(field_type.code()))
                 .unwrap_or("unspecified");
-            v.convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+            v.convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
                 .map_err(|error| match error {
                     DatumValueError::Unsupported(_, _) => {
                         EvalError::Vector(format!("cannot cast from {source_name} to vector"))
@@ -1018,7 +1018,7 @@ pub(crate) fn to_i64_signed(v: &Datum) -> i64 {
     match v {
         Datum::Int(value) => *value,
         Datum::UInt(value) => *value as i64,
-        _ => to_i64_signed_in(v, &tidb_datatype::SessionTimeZone::utc()),
+        _ => to_i64_signed_in(v, tidb_datatype::SessionTimeZone::utc_ref()),
     }
 }
 

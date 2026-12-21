@@ -302,7 +302,7 @@ fn the_converter_refuses_the_signatures_no_store_lists() {
         let converted = crate::expr_to_pb::PbConverter::new(
             &MockContext,
             false,
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .expr_to_pb(&function);
         if converted.is_none() != want_refused {

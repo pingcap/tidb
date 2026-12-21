@@ -2081,7 +2081,7 @@ mod statistics_initialization_tests {
                     false,
                     &plan_ids,
                     &column_ids,
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 );
                 if bound {
                     let plan = optimized.expect("bound parameter plans");

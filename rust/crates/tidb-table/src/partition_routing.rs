@@ -712,7 +712,7 @@ pub fn locate_hash_partition(value: &Datum, num: u64) -> Result<usize, RoutingEr
                 .convert_to_in_context(
                     &tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                     &tidb_datatype::ConversionContext::strict(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|_| rejected())?;
             if converted.error.is_some() {

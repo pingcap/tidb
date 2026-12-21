@@ -304,16 +304,10 @@ impl SqlKiller {
         *lock_unpoison(&self.finish) = None;
     }
 
-    /// Installs the connection-liveness probe and returns its registration.
+    /// Go `IsConnectionAlive.Store(&fn)`: installs the connection's
+    /// liveness probe (built once per connection) and returns its
+    /// registration.
     pub fn set_is_connection_alive(
-        &self,
-        f: Box<dyn Fn() -> bool + Send + Sync>,
-    ) -> ConnectionAliveRegistration {
-        self.set_is_connection_alive_arc(Arc::from(f))
-    }
-
-    /// Installs a pre-allocated shared liveness probe without per-statement boxing.
-    pub fn set_is_connection_alive_arc(
         &self,
         callback: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> ConnectionAliveRegistration {
@@ -580,8 +574,8 @@ mod kill_event_channel_tests {
     #[test]
     fn stale_liveness_registration_cannot_clear_the_active_probe() {
         let killer = SqlKiller::default();
-        let replaced = killer.set_is_connection_alive(Box::new(|| true));
-        let active = killer.set_is_connection_alive(Box::new(|| false));
+        let replaced = killer.set_is_connection_alive(Arc::new(|| true));
+        let active = killer.set_is_connection_alive(Arc::new(|| false));
         assert!(!killer.clear_is_connection_alive(replaced));
         killer.check_connection_alive();
         assert_eq!(killer.get_kill_signal(), KillSignal::QueryInterrupted);

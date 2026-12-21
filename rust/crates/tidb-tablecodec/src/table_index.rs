@@ -2376,7 +2376,7 @@ mod source_tests {
             primary: false,
         };
         let encoded_handle = Encoder::new(true)
-            .encode_key_in_timezone(&SessionTimeZone::utc(), &[Datum::Int(42)])
+            .encode_key_in_timezone(SessionTimeZone::utc_ref(), &[Datum::Int(42)])
             .unwrap();
         let handle: Handle = CommonHandle::new(encoded_handle).unwrap().into();
         let indexed_values = vec![Datum::new_collation_string_datum(

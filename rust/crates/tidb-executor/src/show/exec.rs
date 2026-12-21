@@ -2026,7 +2026,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 false,
                 true,
                 false,
-                &tidb_datatype::SessionTimeZone::utc(),
+                tidb_datatype::SessionTimeZone::utc_ref(),
             )
             .map_or(Datum::Null, |parsed| Datum::Time(parsed.time))
         };

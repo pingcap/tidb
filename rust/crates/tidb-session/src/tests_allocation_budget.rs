@@ -428,8 +428,8 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((276, 34_400), (317, 43_400))),
-        ("select * from t where id = 3", budget((327, 50_600), (370, 60_600))),
+        ("select c1 from t where id = 3", budget((270, 29_100), (317, 43_400))),
+        ("select * from t where id = 3", budget((322, 46_100), (370, 60_600))),
         ("select c1 from t where c2 = 3", budget((1010, 220_400), (1086, 246_600))),
         ("select count(*) from t where c2 between 1 and 4", budget((1631, 368_100), (1738, 398_800))),
         ("select * from w where id = 1", budget((790, 198_700), (833, 215_800))),
@@ -449,12 +449,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((147, 18_100), (208, 29_600)),
+            budget((139, 12_500), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((445, 85_400), (768, 171_600)),
+            budget((426, 64_000), (768, 171_600)),
         ),
         (
             // A re-executed range read rebuilds its cached plan in place (Go
@@ -492,7 +492,7 @@ fn statements_stay_within_their_allocation_budgets() {
         insert(&mut session);
     }
     let (count, bytes) = measure(20, || insert(&mut session));
-    let (budget, byte_budget) = budget((462, 79_400), (620, 104_000));
+    let (budget, byte_budget) = budget((448, 63_900), (620, 104_000));
     check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");

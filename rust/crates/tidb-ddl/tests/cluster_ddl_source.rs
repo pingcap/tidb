@@ -3398,7 +3398,7 @@ fn parsed_binary_enum_default_reaches_the_shared_normalizer_losslessly() {
         value,
         &field_type,
         &column.name,
-        &tidb_datatype::SessionTimeZone::utc(),
+        tidb_datatype::SessionTimeZone::utc_ref(),
     )
     .expect("the parsed raw member passes final strict validation");
     assert_eq!(value.sql_bytes().unwrap(), [0xff]);

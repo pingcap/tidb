@@ -1148,8 +1148,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_plus_eight.clone(),
         )
         .unwrap();
@@ -1248,8 +1248,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap();
@@ -1280,8 +1280,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap_err();

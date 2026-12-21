@@ -988,7 +988,7 @@ fn convert_bound_from_blob(blob: Vec<u8>, tp: &FieldType) -> Result<Datum, SqlEx
                 tidb_datatype::ConversionLocation::UTC,
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .map_err(boxed)?;
     match converted.error {

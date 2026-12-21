@@ -110,7 +110,7 @@ impl TableCommon {
         match value.convert_to_in_context(
             changing,
             &tidb_datatype::ConversionContext::strict(),
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         ) {
             Ok(converted) if converted.error.is_none() => Some(converted.value),
             _ => None,
@@ -173,7 +173,7 @@ impl TableCommon {
                 None => match data.convert_to_in_context(
                     changing,
                     &tidb_datatype::ConversionContext::strict(),
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 ) {
                     Ok(converted) if converted.error.is_none() => converted.value,
                     _ => {

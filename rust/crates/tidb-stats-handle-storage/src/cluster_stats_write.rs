@@ -296,7 +296,7 @@ pub fn predicate_time_value(
         .field_type
         .clone();
     Datum::Time(value)
-        .convert_to_in_context(&field_type, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(&field_type, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|error| StatsWriteError::PredicateTime(format!("{value:?}: {error}")))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),
@@ -406,7 +406,7 @@ pub fn convert_bound_to_blob(bound: &Datum) -> Result<Datum, StatsWriteError> {
     }
     let blob = FieldType::new(FieldTypeCode::Blob).with_flen(UNSPECIFIED_LENGTH);
     bound
-        .convert_to_in_context(&blob, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(&blob, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|error| StatsWriteError::Bound(error.to_string()))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),

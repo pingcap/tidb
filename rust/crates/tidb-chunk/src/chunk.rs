@@ -2756,7 +2756,7 @@ fn go_test_get_decimal_datum() {
         .convert_to_in_context(
             &dec_type,
             &tidb_datatype::ConversionContext::strict(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .expect("decimal conversion succeeds")
         .value;

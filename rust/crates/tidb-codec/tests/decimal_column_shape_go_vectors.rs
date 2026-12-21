@@ -129,7 +129,7 @@ fn column_value(literal: &str, flen: i64, decimal: i64) -> Datum {
         .convert_to_in_context(
             &decimal_type(flen, decimal),
             &tidb_datatype::ConversionContext::default_statement_no_warning(),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .unwrap()
         .value

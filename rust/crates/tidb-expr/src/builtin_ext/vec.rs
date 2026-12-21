@@ -24,7 +24,7 @@ fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> {
     }
     let target = FieldType::new(FieldTypeCode::VectorFloat32);
     match value
-        .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|error| EvalError::Vector(error.to_string()))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),

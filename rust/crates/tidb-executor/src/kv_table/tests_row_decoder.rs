@@ -79,7 +79,7 @@ fn check_generated_matching(code: tidb_datatype::FieldTypeCode, mode: bool, expe
                 false,
                 &[],
                 &[],
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
             )
             .unwrap(),
         );

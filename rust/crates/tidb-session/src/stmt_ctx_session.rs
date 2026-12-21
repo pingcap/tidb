@@ -687,7 +687,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn breakpoint_notify_func(&self) -> Option<Arc<dyn Fn(String) + Send + Sync + 'static>> {
-        Session::breakpoint_notify_func(self)
+        self.context_values
+            .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
+            .and_then(|value| value.downcast_ref::<Arc<dyn Fn(String) + Send + Sync + 'static>>())
+            .cloned()
     }
 
     fn observe_parse_duration(&self, seconds: f64, internal: bool) {

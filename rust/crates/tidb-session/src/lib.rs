@@ -1389,13 +1389,6 @@ impl Session {
         }
     }
 
-    fn breakpoint_notify_func(&self) -> Option<Arc<dyn Fn(String) + Send + Sync + 'static>> {
-        self.context_values
-            .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
-            .and_then(|value| value.downcast_ref::<Arc<dyn Fn(String) + Send + Sync + 'static>>())
-            .cloned()
-    }
-
     fn reset_mpp_query_info(&mut self) {
         if let Some(info) = Arc::get_mut(&mut self.mpp_query_info) {
             info.reset();

@@ -1669,7 +1669,7 @@ fn tables_rows(
                 false,
                 true,
                 false,
-                &tidb_datatype::SessionTimeZone::utc(),
+                tidb_datatype::SessionTimeZone::utc_ref(),
             )
             .map(|parsed| tidb_datatype::Datum::Time(parsed.time))
             .unwrap_or(tidb_datatype::Datum::Null)

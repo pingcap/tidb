@@ -167,7 +167,7 @@ fn pb_codec_literal(
                     .map_err(|err| format!("invalid time literal: {err:?}"))?;
             if kind == tidb_datatype::TimeType::Timestamp && !zone.is_utc() {
                 value
-                    .convert_time_zone(&tidb_datatype::SessionTimeZone::utc(), zone)
+                    .convert_time_zone(tidb_datatype::SessionTimeZone::utc_ref(), zone)
                     .map_err(|err| format!("invalid time literal: {err:?}"))?;
             }
             Ok(constant(Datum::Time(value), field_type))
@@ -208,7 +208,7 @@ fn pb_column(expr: &tipb::Expr, column_types: &[FieldType]) -> Result<Expression
 /// A malformed literal, an out-of-range column, or a signature TiDB does not
 /// push (Go `getSignatureByPB`'s `default:` arm).
 pub fn pb_to_expr(expr: &tipb::Expr, column_types: &[FieldType]) -> Result<Expression, String> {
-    pb_to_expr_in(expr, column_types, &tidb_datatype::SessionTimeZone::utc())
+    pb_to_expr_in(expr, column_types, tidb_datatype::SessionTimeZone::utc_ref())
 }
 
 /// Decode using the request timezone, including UTC TIMESTAMP wire literals.
@@ -634,7 +634,7 @@ mod tests {
             )
         );
         let constant = constant(Datum::Float32(1.25), FieldType::new(FieldTypeCode::Double));
-        let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+        let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&constant)
             .unwrap();
         assert_eq!(pb.tp(), tipb::ExprType::Float32);
@@ -656,7 +656,7 @@ mod tests {
         ];
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         for literal in literals {
-            let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
                 .expr_to_pb(&literal)
                 .unwrap();
             let decoded = pb_to_expr(&pb, &[]).unwrap();
@@ -672,7 +672,7 @@ mod tests {
     fn json_literals_follow_go_admission_and_decoder_kind_checks() {
         let value = tidb_datatype::BinaryJSON::parse("{\"a\":1}").unwrap();
         let literal = constant(Datum::Json(value), FieldType::new(FieldTypeCode::Json));
-        assert!(crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+        assert!(crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&literal)
             .is_none());
         let pb = tipb::Expr {
@@ -706,7 +706,7 @@ mod tests {
     fn protobuf_unary_not_and_week_with_mode_decode_in_their_own_domain() {
         use tipb::ScalarFuncSig::*;
         let value = |expression: &Expression| {
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
                 .expr_to_pb(expression)
                 .unwrap()
         };
@@ -794,7 +794,7 @@ mod tests {
             FieldType::new(FieldTypeCode::Duration),
         );
         let value = |expression: &Expression| {
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
                 .expr_to_pb(expression)
                 .unwrap()
         };

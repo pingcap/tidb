@@ -345,7 +345,7 @@ mod tests {
             EvalType::Int,
             true,
             tidb_datatype::STRICT_FLAGS,
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
             &Strict,
         )
         .unwrap_err()

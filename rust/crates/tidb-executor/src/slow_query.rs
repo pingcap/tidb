@@ -1482,7 +1482,7 @@ mod tests {
         let read = retrieve_slow_query_rows(
             &columns,
             &checker,
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
             path.to_str().unwrap(),
             Some(&tracker),
             0,
@@ -1530,7 +1530,7 @@ mod tests {
             let error = retrieve_slow_query_rows(
                 &columns,
                 &checker,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 path.to_str().unwrap(),
                 Some(&tracker),
                 limit,
@@ -1616,7 +1616,7 @@ mod tests {
             ..Default::default()
         };
         let read = |limit| {
-            retrieve_slow_query_rows(&columns, &checker, &SessionTimeZone::utc(), path.to_str().unwrap(), None, limit, false, 4)
+            retrieve_slow_query_rows(&columns, &checker, SessionTimeZone::utc_ref(), path.to_str().unwrap(), None, limit, false, 4)
                 .unwrap()
                 .rows
                 .len()
@@ -1749,7 +1749,7 @@ mod tests {
             let read = retrieve_slow_query_rows(
                 &columns,
                 checker,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 path.to_str().unwrap(),
                 None,
                 limit,
@@ -1818,7 +1818,7 @@ mod tests {
             let read = retrieve_slow_query_rows(
                 &columns,
                 &checker,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 path.to_str().unwrap(),
                 None,
                 0,

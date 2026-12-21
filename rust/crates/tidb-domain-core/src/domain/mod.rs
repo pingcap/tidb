@@ -2628,7 +2628,7 @@ impl ClusterStatsReadWriter {
                 let col_stats_usage =
                     tidb_stats_handle_usage_predicatecolumn::predicate_column::load_column_stats_usage_for_table(
                         sctx,
-                        &tidb_datatype::SessionTimeZone::utc(),
+                        tidb_datatype::SessionTimeZone::utc_ref(),
                         physical_id,
                     )?;
                 let predicate_columns = col_stats_usage

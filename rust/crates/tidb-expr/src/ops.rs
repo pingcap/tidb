@@ -276,7 +276,7 @@ pub(crate) fn eval_binary_full(
                 .convert_to_in_context(
                     &vector_type,
                     &tidb_datatype::ConversionContext::strict(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|error| EvalError::Vector(error.to_string()))
                 .and_then(|converted| match converted.error {

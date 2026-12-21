@@ -1990,7 +1990,7 @@ fn set_sql_killer_connection_alive<S: QuerySession>(
     probe: &ConnectionAliveFn,
 ) -> Option<ConnectionAliveGuard> {
     let killer = engine.sql_killer()?;
-    let registration = killer.set_is_connection_alive_arc(Arc::clone(probe));
+    let registration = killer.set_is_connection_alive(Arc::clone(probe));
     Some(ConnectionAliveGuard {
         killer,
         registration: Some(registration),

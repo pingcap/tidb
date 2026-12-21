@@ -615,7 +615,7 @@ fn an_index_value_mismatch_reports_the_column_and_both_values() {
                     &row,
                     &tidb_table::tables::TableHandle::Int(2),
                     table.table_id(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .expect("wrong index key")
                 .remove(0);
@@ -826,7 +826,7 @@ fn admin_check_detects_generated_column_index_corruption_like_go() {
             let table_id = table.table_id();
             let wrong_row = [Datum::Int(2), Datum::Int(5), Datum::Int(5)];
             let (wrong_key, _) = table
-                .index_keys_for_check(&index, &wrong_row, &handle, table_id, &tidb_datatype::SessionTimeZone::utc())
+                .index_keys_for_check(&index, &wrong_row, &handle, table_id, tidb_datatype::SessionTimeZone::utc_ref())
                 .expect("the wrong entry's key")
                 .remove(0);
             Ok((entries[0].0.clone(), wrong_key))

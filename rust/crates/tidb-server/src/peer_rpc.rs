@@ -614,7 +614,7 @@ mod tests {
                     .local_cluster_table_rows(
                         "CLUSTER_TIDB_TRX",
                         Some(&processes),
-                        &SessionTimeZone::utc(),
+                        SessionTimeZone::utc_ref(),
                     )
                     .unwrap();
                 vec![vec![rows[0][4].clone()]]
@@ -1119,7 +1119,7 @@ mod tests {
             .local_cluster_table_rows(
                 "CLUSTER_TIDB_TRX",
                 Some(&processes),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
             )
             .unwrap();
         assert_eq!(rows[0][4], Datum::Null);
@@ -1588,7 +1588,7 @@ mod tests {
                 &columns,
                 Some(("diagnostic_alice", "127.0.0.1")),
                 &tidb_sessionctx::StmtContext::for_query(),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 1,
             )?;
             assert!(rows.warnings.is_empty(), "{:?}", rows.warnings);
@@ -1801,7 +1801,7 @@ mod tests {
                     &columns,
                     Some(("summary_alice", "127.0.0.1")),
                     &tidb_sessionctx::StmtContext::for_query(),
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                     2,
                 )
                 .unwrap();
@@ -1848,7 +1848,7 @@ mod tests {
                             &[digest, text],
                             None,
                             &tidb_sessionctx::StmtContext::for_query(),
-                            &SessionTimeZone::utc(),
+                            SessionTimeZone::utc_ref(),
                             2,
                             Some(&[value, "00".into()].into_iter().collect()),
                         )
@@ -1927,7 +1927,7 @@ mod tests {
                 &columns,
                 Some(("summary_alice", "127.0.0.1")),
                 &tidb_sessionctx::StmtContext::for_query(),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 1,
             )
         };
@@ -2052,7 +2052,7 @@ mod tests {
                 .local_cluster_table_rows(
                     "CLUSTER_STATEMENTS_SUMMARY_EVICTED",
                     None,
-                    &SessionTimeZone::utc()
+                    SessionTimeZone::utc_ref()
                 )
                 .unwrap(),
             Vec::<Vec<Datum>>::new()
@@ -2295,7 +2295,7 @@ mod tests {
                 &columns,
                 Some(("bob", "127.0.0.1")),
                 &context,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 2,
             )
             .unwrap();
@@ -2315,7 +2315,7 @@ mod tests {
             Some(target.clone()),
         );
         outbound
-            .kill(&[info], global_id, true, &context, &SessionTimeZone::utc())
+            .kill(&[info], global_id, true, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(target.queries.load(Ordering::SeqCst), 2);
         drop(outbound);

@@ -152,7 +152,7 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnco
                 tidb_datatype::ConversionLocation::UTC,
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .ok()
         .filter(|converted| converted.error.is_none())

@@ -1575,7 +1575,7 @@ fn test_ttl_task_statements() {
     let range_start = [Datum::new_int(1)];
     let range_end = [Datum::new_int(2)];
     let (sql, args) = insert_into_ttl_task(
-        &SessionTimeZone::utc(),
+        SessionTimeZone::utc_ref(),
         "test-job",
         1,
         7,

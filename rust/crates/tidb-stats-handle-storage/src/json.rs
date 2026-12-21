@@ -481,7 +481,7 @@ fn column_from_json(
                             tidb_datatype::ConversionLocation::UTC,
                             &tidb_context::IGNORE_CONVERSION_WARNINGS,
                         ),
-                        &SessionTimeZone::utc(),
+                        SessionTimeZone::utc_ref(),
                     )
                     .map_err(|error| {
                         LoadStatsError::Convert(format!("column `{}`: {error:?}", column.name.original()))

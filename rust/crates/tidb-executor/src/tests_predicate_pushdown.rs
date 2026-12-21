@@ -167,7 +167,7 @@ mod tests {
             if !tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(&condition)) {
                 continue;
             }
-            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), &tidb_datatype::SessionTimeZone::utc()).is_none() {
+            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), tidb_datatype::SessionTimeZone::utc_ref()).is_none() {
                 refused.push(*sql);
             }
         }

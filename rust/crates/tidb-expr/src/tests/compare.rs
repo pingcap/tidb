@@ -145,7 +145,7 @@ fn eval_over_date_column(sql: &str, code: tidb_datatype::FieldTypeCode, literal:
         false,
         true,
         false,
-        &tidb_datatype::SessionTimeZone::utc(),
+        tidb_datatype::SessionTimeZone::utc_ref(),
     )
     .expect("date literal");
 
