@@ -18,6 +18,8 @@
 //! sessionless context and hands the warnings over through this per-thread
 //! buffer, which the statement drains (`StmtContext::drain_fold_warnings`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 tidb_goruntime::goroutine_local! {
     /// Warnings the constant-fold evaluation raised, stashed for the caller
     /// that owns the statement's warning buffer. The fold evaluates
@@ -41,12 +43,27 @@ pub fn record_fold_warning(code: u16, message: &str) {
 /// Records one fold-time warning, error and all, into this thread's stash.
 pub fn record_fold_sql_warn(warning: crate::SqlWarn) {
     FOLD_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning));
+    PENDING.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The warnings stashed on every goroutine together: never zero while any
+/// goroutine holds one (each adds its own before and removes its own after),
+/// so a zero read lets a statement with nothing stashed -- every cached
+/// execution -- skip the goroutine-local lookup. A goroutine that ends with
+/// warnings stashed leaves the count high, which only costs the lookup.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+fn none_pending() -> bool {
+    PENDING.load(Ordering::Relaxed) == 0
 }
 
 /// The current stash depth, so a failed fold attempt can roll its own
 /// diagnostics back ([`truncate_fold_warnings`]).
 #[must_use]
 pub fn fold_warnings_len() -> usize {
+    if none_pending() {
+        return 0;
+    }
     FOLD_WARNINGS.with(|warnings| warnings.borrow().len())
 }
 
@@ -56,7 +73,14 @@ pub fn fold_warnings_len() -> usize {
 /// exactly once. Keeping the failed attempt's warnings multiplied every
 /// statement-error warning (fold + scalar exec + chunk exec).
 pub fn truncate_fold_warnings(len: usize) {
-    FOLD_WARNINGS.with(|warnings| warnings.borrow_mut().truncate(len));
+    if none_pending() {
+        return;
+    }
+    FOLD_WARNINGS.with(|warnings| {
+        let mut warnings = warnings.borrow_mut();
+        PENDING.fetch_sub(warnings.len().saturating_sub(len), Ordering::Relaxed);
+        warnings.truncate(len);
+    });
 }
 
 /// Drains this thread's fold warnings. The statement driver calls this right
@@ -64,7 +88,11 @@ pub fn truncate_fold_warnings(len: usize) {
 /// so `SHOW WARNINGS` and the OK packet's count see them.
 #[must_use]
 pub fn take_fold_warnings() -> Vec<crate::SqlWarn> {
+    if none_pending() {
+        return Vec::new();
+    }
     let taken = FOLD_WARNINGS.with(std::cell::RefCell::take);
+    PENDING.fetch_sub(taken.len(), Ordering::Relaxed);
     taken
 }
 
@@ -74,5 +102,12 @@ pub fn take_fold_warnings() -> Vec<crate::SqlWarn> {
 /// it must neither drain the outer statement's fold warnings nor leave its
 /// own for the outer statement to report.
 pub fn restore_fold_warnings(saved: Vec<crate::SqlWarn>) {
-    FOLD_WARNINGS.with(|warnings| *warnings.borrow_mut() = saved);
+    if saved.is_empty() && none_pending() {
+        return;
+    }
+    let added = saved.len();
+    let removed = FOLD_WARNINGS.with(|warnings| std::mem::replace(&mut *warnings.borrow_mut(), saved).len());
+    // Add before removing: the count never drops below what is stashed.
+    PENDING.fetch_add(added, Ordering::Relaxed);
+    PENDING.fetch_sub(removed, Ordering::Relaxed);
 }

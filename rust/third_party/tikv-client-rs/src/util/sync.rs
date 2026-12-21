@@ -46,3 +46,59 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
         self.0.fmt(formatter)
     }
 }
+
+/// `Arc::get_mut` decided by two loads: a holder of `&mut Arc<T>` whose
+/// allocation has one strong reference and no `Weak` is its only holder, and
+/// no other can appear (a clone or a downgrade needs a reference this one
+/// excludes). `Arc::get_mut` proves the same with a compare-and-swap on the
+/// weak count; allocations that do have a `Weak` take it.
+pub(crate) fn unique_mut<T: ?Sized>(arc: &mut std::sync::Arc<T>) -> Option<&mut T> {
+    if std::sync::Arc::strong_count(arc) == 1 && std::sync::Arc::weak_count(arc) == 0 {
+        // The last other holder's drop (a release decrement) happens before
+        // this holder's writes, as `Arc::get_mut`'s acquire orders it.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        debug_assert!(std::sync::Arc::get_mut(arc).is_some(), "unique_mut on a shared Arc");
+        // SAFETY: the counts above make `arc` the allocation's only
+        // reference, strong or weak, and the `&mut` borrow keeps it so.
+        return Some(unsafe { &mut *std::sync::Arc::as_ptr(arc).cast_mut() });
+    }
+    std::sync::Arc::get_mut(arc)
+}
+
+/// `Arc::make_mut` decided by [`unique_mut`]'s two loads: a sole holder
+/// writes in place with no compare-and-swap on the shared counts; a shared
+/// value is cloned by `Arc::make_mut`.
+pub(crate) fn make_mut<T: Clone>(arc: &mut std::sync::Arc<T>) -> &mut T {
+    if std::sync::Arc::strong_count(arc) == 1 && std::sync::Arc::weak_count(arc) == 0 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        debug_assert!(std::sync::Arc::get_mut(arc).is_some(), "make_mut on a shared Arc");
+        // SAFETY: as in `unique_mut`.
+        return unsafe { &mut *std::sync::Arc::as_ptr(arc).cast_mut() };
+    }
+    std::sync::Arc::make_mut(arc)
+}
+
+#[cfg(test)]
+mod unique_tests {
+    use std::sync::Arc;
+
+    /// A sole holder writes in place; a shared value is copied first (the
+    /// other holder keeps the old one) and one with a `Weak` too, as std.
+    #[test]
+    fn writes_in_place_alone_and_copies_when_shared() {
+        let mut only = Arc::new(vec![1]);
+        let before = Arc::as_ptr(&only);
+        super::make_mut(&mut only).push(2);
+        assert_eq!(Arc::as_ptr(&only), before);
+        let other = Arc::clone(&only);
+        assert!(super::unique_mut(&mut only).is_none());
+        super::make_mut(&mut only).push(3);
+        assert_eq!(*other, vec![1, 2]);
+        assert_eq!(*only, vec![1, 2, 3]);
+        let weak = Arc::downgrade(&only);
+        assert!(super::unique_mut(&mut only).is_none());
+        super::make_mut(&mut only).push(4);
+        assert!(weak.upgrade().is_none());
+        assert!(super::unique_mut(&mut only).is_some());
+    }
+}

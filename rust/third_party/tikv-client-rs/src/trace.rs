@@ -1134,7 +1134,7 @@ impl<V: ?Sized> Drop for ContextValue<V> {
         // Arc::drop. A shared parent still belongs to another context.
         let mut parent = self.parent.take();
         while let Some(mut node) = parent {
-            parent = Arc::get_mut(&mut node).and_then(|node| node.parent.take());
+            parent = crate::util::sync::unique_mut(&mut node).and_then(|node| node.parent.take());
         }
     }
 }

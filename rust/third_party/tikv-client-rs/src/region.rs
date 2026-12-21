@@ -105,7 +105,7 @@ impl std::ops::Deref for RegionWithLeader {
 
 impl std::ops::DerefMut for RegionWithLeader {
     fn deref_mut(&mut self) -> &mut RegionWithLeaderData {
-        std::sync::Arc::make_mut(&mut self.0)
+        crate::util::sync::make_mut(&mut self.0)
     }
 }
 

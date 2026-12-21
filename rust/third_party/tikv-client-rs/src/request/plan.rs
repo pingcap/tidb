@@ -347,7 +347,7 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// The plan-wide handles to change (copied first when a shard shares
     /// them).
     pub(crate) fn env_mut(&mut self) -> &mut DispatchEnv<Req> {
-        Arc::make_mut(&mut self.env)
+        crate::util::sync::make_mut(&mut self.env)
     }
 }
 
@@ -4631,7 +4631,7 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     /// The plan-wide handles to change (copied first when a clone shares
     /// them).
     pub(crate) fn env_mut(&mut self) -> &mut ResolveLockEnv<PdC> {
-        Arc::make_mut(&mut self.env)
+        crate::util::sync::make_mut(&mut self.env)
     }
 }
 

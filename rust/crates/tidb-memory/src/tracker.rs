@@ -581,6 +581,10 @@ pub struct Tracker {
     arbitration: Mutex<Option<Arc<TrackerArbitration>>>,
     /// Go `t.MemArbitrator.AwaitAlloc` of the last `InitMemArbitrator`.
     await_alloc: Mutex<Option<Arc<AwaitAlloc>>>,
+    /// Set once `await_alloc` is: a statement that never met the arbitrator
+    /// (every one without a memory quota arbitration) reads its arbitration
+    /// time and allocation attempt without the lock.
+    has_await_alloc: AtomicBool,
 }
 
 // std's mutexes were unwind-safe and every lock here ignores poisoning, so
@@ -631,6 +635,7 @@ impl Tracker {
             has_arbitration: AtomicBool::new(false),
             arbitration: Mutex::new(None),
             await_alloc: Mutex::new(None),
+            has_await_alloc: AtomicBool::new(false),
         }
     }
 
@@ -803,6 +808,7 @@ impl Tracker {
             await_alloc: Arc::new(AwaitAlloc::default()),
         });
         *lock_unpoison(&self.await_alloc) = Some(Arc::clone(&registration.await_alloc));
+        self.has_await_alloc.store(true, SeqCst);
 
         let previous = {
             let mut active = lock_unpoison(&self.arbitration);
@@ -851,6 +857,9 @@ impl Tracker {
     /// Go `MemArbitration` returns the time cost of memory arbitration.
     #[must_use]
     pub fn mem_arbitration(&self) -> std::time::Duration {
+        if !self.has_await_alloc.load(SeqCst) {
+            return std::time::Duration::ZERO;
+        }
         lock_unpoison(&self.await_alloc).as_ref().map_or(std::time::Duration::ZERO, |await_alloc| {
             std::time::Duration::from_nanos(await_alloc.total_dur.load(SeqCst).max(0) as u64)
         })
@@ -860,6 +869,9 @@ impl Tracker {
     /// of the allocation attempt in progress.
     #[must_use]
     pub fn wait_arbitrate(&self) -> (i64, i64) {
+        if !self.has_await_alloc.load(SeqCst) {
+            return (0, 0);
+        }
         lock_unpoison(&self.await_alloc).as_ref().map_or((0, 0), |await_alloc| {
             (await_alloc.start_utime.load(SeqCst), await_alloc.size.load(SeqCst))
         })
