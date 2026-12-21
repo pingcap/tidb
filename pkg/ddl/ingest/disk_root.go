@@ -59,10 +59,11 @@ const (
 
 // diskRootImpl implements DiskRoot interface.
 type diskRootImpl struct {
-	path     string
-	capacity uint64
-	used     uint64
-	bcUsed   uint64
+	getStorageSize func(string) (lcom.StorageSize, error)
+	path           string
+	capacity       uint64
+	used           uint64
+	bcUsed         uint64
 	// bcPending estimates the disk space needed to flush buffered writes.
 	bcPending uint64
 	mu        sync.RWMutex
@@ -73,8 +74,9 @@ type diskRootImpl struct {
 // NewDiskRootImpl creates a new DiskRoot.
 func NewDiskRootImpl(path string) DiskRoot {
 	return &diskRootImpl{
-		path:  path,
-		items: make(map[int64]ResourceTracker),
+		getStorageSize: lcom.GetStorageSize,
+		path:           path,
+		items:          make(map[int64]ResourceTracker),
 	}
 }
 
@@ -109,21 +111,28 @@ func (d *diskRootImpl) UpdateUsage() {
 	if !d.updating.CompareAndSwap(false, true) {
 		return
 	}
-	var capacity, used uint64
-	sz, err := lcom.GetStorageSize(d.path)
-	if err != nil {
-		logutil.DDLIngestLogger().Error(LitErrGetStorageQuota, zap.Error(err))
-	} else {
-		capacity, used = sz.Capacity, sz.Capacity-sz.Available
-	}
-	d.updating.Store(false)
-	d.mu.Lock()
+	defer d.updating.Store(false)
+
+	// Sample buffers before the filesystem so an SST flushed between the
+	// two reads is counted at least once. Keep the probe outside the lock.
+	d.mu.RLock()
 	var totalUsage, totalPending uint64
 	for _, tracker := range d.items {
 		diskSize, memSize := tracker.GetDiskUsage()
 		totalUsage += diskSize
 		totalPending += memSize
 	}
+	d.mu.RUnlock()
+
+	var capacity, used uint64
+	sz, err := d.getStorageSize(d.path)
+	if err != nil {
+		logutil.DDLIngestLogger().Error(LitErrGetStorageQuota, zap.Error(err))
+	} else {
+		capacity, used = sz.Capacity, sz.Capacity-sz.Available
+	}
+
+	d.mu.Lock()
 	d.bcUsed = totalUsage
 	d.bcPending = totalPending
 	d.capacity = capacity
@@ -179,14 +188,14 @@ func (d *diskRootImpl) PreCheckUsage() error {
 	if err != nil {
 		return dbterror.ErrIngestCheckEnvFailed.FastGenByArgs(err.Error())
 	}
-	sz, err := lcom.GetStorageSize(d.path)
+	sz, err := d.getStorageSize(d.path)
 	if err != nil {
 		return dbterror.ErrIngestCheckEnvFailed.FastGenByArgs(err.Error())
 	}
 	if riskOfDiskFull(sz.Available, sz.Capacity) {
 		logutil.DDLIngestLogger().Warn("available disk space is less than 10%, cannot use ingest mode",
 			zap.String("sort path", d.path),
-			zap.String("usage", d.usageInfo()))
+			zap.String("usage", d.UsageInfo()))
 		if runtime.GOOS == "darwin" {
 			// darwin's disk is too expensive and we only use it in the development environment. so we ignore the error.
 			return nil
@@ -199,7 +208,7 @@ func (d *diskRootImpl) PreCheckUsage() error {
 
 // StartupCheck implements DiskRoot interface.
 func (d *diskRootImpl) StartupCheck() error {
-	sz, err := lcom.GetStorageSize(d.path)
+	sz, err := d.getStorageSize(d.path)
 	if err != nil {
 		return errors.Trace(err)
 	}

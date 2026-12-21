@@ -18,6 +18,8 @@ import (
 	"context"
 	"math"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -95,7 +97,17 @@ func TestDiskRootBufferedUsage(t *testing.T) {
 	})
 
 	vardef.DDLDiskQuota.Store(math.MaxUint64)
-	require.NoError(t, b.FlushEngine(ctx, engineID))
+	d.getStorageSize = func(string) (common.StorageSize, error) {
+		// The filesystem snapshot predates the flush, but the writer has
+		// cleared its estimate by the time the probe returns.
+		sz := common.StorageSize{Capacity: 1000, Available: 101}
+		require.NoError(t, b.FlushEngine(ctx, engineID))
+		return sz, nil
+	}
+	d.UpdateUsage()
+	require.True(t, d.ShouldImport())
+	d.getStorageSize = common.GetStorageSize
+
 	_, _, diskSize, memSize = ingestctrl.CheckDiskQuota(b, math.MaxInt64)
 	require.Greater(t, diskSize, int64(1))
 	require.Zero(t, memSize)
@@ -145,6 +157,25 @@ func TestDiskRootAggregatesBufferedUsage(t *testing.T) {
 	require.False(t, d.ShouldImport())
 	vardef.DDLDiskQuota.Store(109)
 	require.True(t, d.ShouldImport())
+}
+
+func TestDiskRootConcurrentPreCheck(t *testing.T) {
+	d, ok := NewDiskRootImpl(t.TempDir()).(*diskRootImpl)
+	require.True(t, ok)
+	d.getStorageSize = func(string) (common.StorageSize, error) {
+		return common.StorageSize{Capacity: 1000, Available: 99}, nil
+	}
+
+	// Exercise the low-disk warning while another job updates the counters.
+	var wg sync.WaitGroup
+	wg.Go(d.UpdateUsage)
+	err := d.PreCheckUsage()
+	wg.Wait()
+	if runtime.GOOS == "darwin" {
+		require.NoError(t, err)
+	} else {
+		require.True(t, dbterror.ErrIngestCheckEnvFailed.Equal(err))
+	}
 }
 
 func TestRiskOfDiskFull(t *testing.T) {
