@@ -552,6 +552,42 @@ func TestResetStmtCtx(t *testing.T) {
 	require.Equal(t, errctx.NewContextWithLevels(levels, sc.EvalWarnAppender()), sc.ErrCtx())
 }
 
+func TestResetPreservesReferences(t *testing.T) {
+	preservedFields := []string{
+		"CTEStorageMap", "LockTableIDs", "TableStats", "RelatedTableIDs", "TblInfo2UnionScan",
+		"WarnHandler", "ExtraWarnHandler", "IndexUsageCollector", "mu", "stmtCache", "StaleTSOProvider",
+	}
+	for _, name := range preservedFields {
+		t.Run(name, func(t *testing.T) {
+			sc := stmtctx.NewStmtCtx()
+			field := reflect.ValueOf(sc).Elem().FieldByName(name)
+			require.True(t, field.IsValid(), "unknown StatementContext field %q", name)
+			// Use the constructor's reference when it supplies one.
+			if field.IsNil() {
+				switch field.Kind() {
+				case reflect.Map:
+					field.Set(reflect.MakeMap(field.Type()))
+				case reflect.Pointer:
+					field.Set(reflect.New(field.Type().Elem()))
+				case reflect.Interface:
+					field.Set(reflect.ValueOf(new(int)))
+				}
+			}
+			reference := func() reflect.Value {
+				if field.Kind() == reflect.Interface {
+					return field.Elem()
+				}
+				return field
+			}
+			require.False(t, field.IsNil())
+			want := reference().UnsafePointer()
+			require.True(t, sc.Reset())
+			require.False(t, field.IsNil())
+			require.Equal(t, want, reference().UnsafePointer())
+		})
+	}
+}
+
 func TestStmtCtxID(t *testing.T) {
 	sc := stmtctx.NewStmtCtx()
 	currentID := sc.CtxID()
