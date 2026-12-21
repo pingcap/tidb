@@ -3086,7 +3086,9 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		// Index type is not compatible
 		if sourceIdx.Tp != compatIdx.Tp ||
 			sourceIdx.Unique != compatIdx.Unique ||
-			sourceIdx.Primary != compatIdx.Primary {
+			sourceIdx.Primary != compatIdx.Primary ||
+			sourceIdx.HasCondition() ||
+			compatIdx.HasCondition() {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		// The index column
