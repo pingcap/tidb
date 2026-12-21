@@ -119,7 +119,7 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 	if ds.StatsInfo() != nil {
 		// Just reload the GroupNDVs.
 		selectivity := ds.StatsInfo().RowCount / ds.TableStats.RowCount
-		ds.SetStats(ds.TableStats.Scale(lp.SCtx().GetSessionVars(), selectivity))
+		ds.SetStats(setNDVsOfReducedKeys(ds, ds.TableStats.Scale(lp.SCtx().GetSessionVars(), selectivity)))
 		return ds.StatsInfo(), false, nil
 	}
 	// two preprocess here.
@@ -154,7 +154,7 @@ func deriveStats4DataSource(lp base.LogicalPlan) (*property.StatsInfo, bool, err
 	}
 	// TODO: Can we move ds.deriveStatsByFilter after pruning by heuristics? In this way some computation can be avoided
 	// when ds.PossibleAccessPaths are pruned.
-	ds.SetStats(deriveStatsByFilter(ds, selectivityConds, filledPaths))
+	ds.SetStats(setNDVsOfReducedKeys(ds, deriveStatsByFilter(ds, selectivityConds, filledPaths)))
 	if hasFTSPushDown {
 		path := ds.PossibleAccessPaths[0]
 		if err := deriveFullTextIndexStats(ds, path); err != nil {
@@ -670,6 +670,52 @@ func getGeneralAttributesFromPaths(paths []*util.AccessPath, totalRowCount float
 		}
 	}
 	return minSelectivity, indexForce
+}
+
+// setNDVsOfReducedKeys corrects the NDVs in stats, the stats of the rows that
+// ds returns, for the keys that hold because the conditions of ds fix the other
+// columns of a unique key to constants, see DataSource.KeysWithoutConstCols.
+// The returned rows have one row per value of such a key, so its NDV is their
+// row count. The key is not unique in the whole table, where one value repeats
+// for each combination of the fixed columns, so scaling the NDV of the whole
+// table by the selectivity gives too small a number. A parent that removed its
+// aggregation on the key, or a join on the key, would underestimate with it.
+//
+// stats must be the stats after all pushed down conditions: such a key does not
+// hold for the rows that pass only the access conditions of one path.
+func setNDVsOfReducedKeys(ds *logicalop.DataSource, stats *property.StatsInfo) *property.StatsInfo {
+	keys := ds.KeysWithoutConstCols(ds.PushedDownConds)
+	if len(keys) == 0 {
+		return stats
+	}
+	for _, key := range keys {
+		if len(key) == 1 {
+			if _, ok := stats.ColNDVs[key[0].UniqueID]; ok {
+				stats.ColNDVs[key[0].UniqueID] = stats.RowCount
+			}
+		}
+	}
+	// A column group that contains every column of a key is a key as well.
+	for _, group := range ds.AskedColumnGroup {
+		if len(group) < 2 || !slices.ContainsFunc(keys, func(key expression.KeyInfo) bool {
+			return len(key) <= len(group) && !slices.ContainsFunc(key, func(keyCol *expression.Column) bool {
+				return !slices.ContainsFunc(group, func(col *expression.Column) bool { return col.UniqueID == keyCol.UniqueID })
+			})
+		}) {
+			continue
+		}
+		// AskedColumnGroup and GroupNDV.Cols are both sorted by UniqueID.
+		cols := make([]int64, len(group))
+		for i, col := range group {
+			cols[i] = col.UniqueID
+		}
+		if i := slices.IndexFunc(stats.GroupNDVs, func(g property.GroupNDV) bool { return slices.Equal(g.Cols, cols) }); i >= 0 {
+			stats.GroupNDVs[i].NDV = stats.RowCount
+		} else {
+			stats.GroupNDVs = append(stats.GroupNDVs, property.GroupNDV{Cols: cols, NDV: stats.RowCount})
+		}
+	}
+	return stats
 }
 
 func getGroupNDVs(ds *logicalop.DataSource) []property.GroupNDV {

@@ -184,12 +184,22 @@ func TestFilteredCompositeKeyGroupNDV(t *testing.T) {
 		"n from triples where b=1", // NULL can occur twice.
 		"a from triples where b=1 and c in (1,2)",
 		"a from triples where (b=1 and c=1) or b=2",
-		"row_id % 2 from cells where col_id=1",
 	} {
 		input := tk.MustQuery("explain format='brief' select " + query).Rows()
 		grouped := tk.MustQuery("explain format='brief' select distinct " + query).Rows()
 		require.NotEqual(t, input[0][1], grouped[0][1], query)
 	}
+	// row_id is a key of the filtered rows, an expression on it is not: the
+	// aggregation has to stay.
+	hasAgg := func(rows [][]any) bool {
+		for _, row := range rows {
+			if strings.Contains(row[0].(string), "Agg") {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, hasAgg(tk.MustQuery("explain format='brief' select distinct row_id % 2 from cells where col_id=1").Rows()))
 
 	// 'ß' and 'ss' compare equal under this collation, but their one-character
 	// prefixes differ. The prefix index permits both values for the same id.
@@ -239,13 +249,16 @@ func TestFilteredCompositeKeyGroupNDV(t *testing.T) {
 		estimate  string
 		operators []string
 	}{
-		{"select distinct item_key" + filtered, binaryEstimate, []string{"Agg"}},
-		{"select id from items where id in (select item_key" + filtered + ")", binaryEstimate, []string{"Agg", "Join"}},
-		{"select distinct row_id from cells where col_id=1", "1000.00", []string{"Agg", "IndexRangeScan"}},
-		{"select id from headers where id in (select row_id from cells where col_id=1)", "1000.00", []string{"Agg", "Join"}},
+		{"select distinct item_key" + filtered, binaryEstimate, []string{"IndexReader"}},
+		{"select id from items where id in (select item_key" + filtered + ")", binaryEstimate, []string{"Join"}},
+		{"select distinct row_id from cells where col_id=1", "1000.00", []string{"IndexReader", "IndexRangeScan"}},
+		{"select id from headers where id in (select row_id from cells where col_id=1)", "1000.00", []string{"Join"}},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			rows := tk.MustQuery("explain analyze format='brief' " + tc.sql).Rows()
+			// The other key columns are fixed, so the rows are already distinct
+			// and the aggregation is removed. Its input estimate must survive.
+			require.False(t, hasAgg(rows), "%v", rows)
 			for _, op := range tc.operators {
 				found := false
 				for _, row := range rows {

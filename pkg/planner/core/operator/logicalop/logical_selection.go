@@ -159,6 +159,12 @@ func (p *LogicalSelection) BuildKeyInfo(selfSchema *expression.Schema, childSche
 		}
 	}
 	p.SetMaxOneRow(ruleutil.CheckMaxOneRowCond(eqCols, childSchema[0]))
+	if ds, ok := p.Children()[0].(*DataSource); ok && !p.MaxOneRow() {
+		// Before predicate push down the conditions on a table are still in
+		// this Selection. It shares the schema of the DataSource, which has no
+		// other parent, so nothing reads these keys without the conditions.
+		ds.AppendKeysWithoutConstCols(selfSchema, p.Conditions)
+	}
 }
 
 // PushDownTopN inherits BaseLogicalPlan.<5th> implementation.

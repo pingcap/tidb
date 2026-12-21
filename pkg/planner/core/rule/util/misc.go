@@ -19,8 +19,11 @@ import (
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
 )
@@ -160,6 +163,131 @@ func CheckMaxOneRowCond(eqColIDs map[int64]struct{}, childSchema *expression.Sch
 		}
 	}
 	return false
+}
+
+// AppendKeysWithoutConstCols returns keys extended with each key of reducible
+// without the columns that conds fix to a constant. Among the rows that pass
+// conds such a column has a single value, so the remaining columns of the key
+// are unique on their own. For example, with the primary key (a, b, c) and the
+// conditions a = 1 and b = 2, c alone is a key.
+// A key whose columns are all fixed is left alone: it means at most one row,
+// which CheckMaxOneRowCond reports.
+//
+// reducible must only hold keys of indexes without prefix columns. An index
+// such as (a, s(1)) allows two rows whose s values are equal under the
+// collation but differ in the indexed prefix, so neither `a = 1` makes s
+// unique nor `s = 'x'` makes a unique.
+func AppendKeysWithoutConstCols(keys, reducible []expression.KeyInfo, conds []expression.Expression) []expression.KeyInfo {
+	if len(reducible) == 0 {
+		return keys
+	}
+	var constCols map[int64]struct{}
+	for _, cond := range conds {
+		if col := columnFixedToConst(cond); col != nil {
+			if constCols == nil {
+				constCols = make(map[int64]struct{}, len(conds))
+			}
+			constCols[col.UniqueID] = struct{}{}
+		}
+	}
+	if len(constCols) == 0 {
+		return keys
+	}
+	for _, key := range reducible {
+		var reduced expression.KeyInfo
+		for i, col := range key {
+			if _, ok := constCols[col.UniqueID]; !ok {
+				if reduced != nil {
+					reduced = append(reduced, col)
+				}
+				continue
+			}
+			if reduced == nil {
+				reduced = make(expression.KeyInfo, i, len(key)-1)
+				copy(reduced, key[:i])
+			}
+		}
+		if len(reduced) == 0 || slices.ContainsFunc(keys, func(k expression.KeyInfo) bool { return sameKeyColumns(k, reduced) }) {
+			continue
+		}
+		keys = append(keys, reduced)
+	}
+	return keys
+}
+
+func sameKeyColumns(a, b expression.KeyInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].UniqueID != b[i].UniqueID {
+			return false
+		}
+	}
+	return true
+}
+
+// columnFixedToConst returns the column of a condition `column = constant` when
+// every row that passes the condition has the same value of the column, as an
+// index on the column sees it. That requires the comparison to use the column's
+// own type and collation: a string column compared as a number, or under
+// another collation, can match several distinct stored values.
+func columnFixedToConst(cond expression.Expression) *expression.Column {
+	sf, ok := cond.(*expression.ScalarFunction)
+	if !ok || sf.FuncName.L != ast.EQ {
+		return nil
+	}
+	args := sf.GetArgs()
+	col, isCol := args[0].(*expression.Column)
+	con, isCon := args[1].(*expression.Constant)
+	if !isCol || !isCon {
+		col, isCol = args[1].(*expression.Column)
+		con, isCon = args[0].(*expression.Constant)
+		if !isCol || !isCon {
+			return nil
+		}
+	}
+	// A deferred constant, such as a non-deterministic function kept for the
+	// plan cache, is evaluated again for each row and fixes nothing.
+	if con.DeferredExpr != nil {
+		return nil
+	}
+	colType, conType := col.RetType, con.RetType
+	if colType == nil || conType == nil {
+		return nil
+	}
+	switch colType.GetType() {
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
+		if conType.EvalType() != types.ETInt {
+			return nil
+		}
+	case mysql.TypeNewDecimal:
+		if et := conType.EvalType(); et != types.ETInt && et != types.ETDecimal {
+			return nil
+		}
+	// A TIMESTAMP column is left out: it is compared in the session time zone,
+	// where two stored instants can show the same local time (the repeated hour
+	// at the end of daylight saving time) and so both equal one constant.
+	case mysql.TypeDate, mysql.TypeDatetime:
+		if conType.EvalType() != types.ETDatetime {
+			return nil
+		}
+	case mysql.TypeDuration:
+		if conType.EvalType() != types.ETDuration {
+			return nil
+		}
+	case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
+		mysql.TypeTinyBlob, mysql.TypeBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
+		if conType.EvalType() != types.ETString {
+			return nil
+		}
+		if _, collation := sf.CharsetAndCollation(); !collate.CompatibleCollate(colType.GetCollate(), collation) {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return col
 }
 
 // CheckIndexCanBeKey checks whether an Index can be a Key in schema.
