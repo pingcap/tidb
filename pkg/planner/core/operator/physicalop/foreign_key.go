@@ -220,6 +220,34 @@ func (p *Insert) buildOnDuplicateUpdateColumns() map[string]struct{} {
 	for _, assign := range p.OnDuplicate {
 		m[assign.ColName.L] = struct{}{}
 	}
+	if len(m) > 0 {
+		var onUpdateNowCols map[string]struct{}
+		for _, col := range p.Table.WritableCols() {
+			if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+				if onUpdateNowCols == nil {
+					onUpdateNowCols = make(map[string]struct{})
+				}
+				m[col.Name.L] = struct{}{}
+				onUpdateNowCols[col.Name.L] = struct{}{}
+			}
+		}
+		if len(onUpdateNowCols) > 0 {
+			for _, col := range p.Table.WritableCols() {
+				if !col.IsGenerated() {
+					continue
+				}
+				for depCol := range col.Dependences {
+					if _, ok := onUpdateNowCols[depCol]; ok {
+						onUpdateNowCols[col.Name.L] = struct{}{}
+						if col.GeneratedStored {
+							m[col.Name.L] = struct{}{}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 	return m
 }
 
@@ -375,7 +403,11 @@ func GetUpdateColumnsInfo(tblID2Table map[int64]table.Table, tblColPosInfos TblC
 func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 	colsInfo := GetUpdateColumnsInfo(updt.TblID2Table, updt.TblColPosInfos, len(updt.SelectPlan.Schema().Columns))
 	tblID2UpdateColumns := make(map[int64]map[string]struct{})
-	for _, assign := range updt.OrderedList {
+	explicitAssigns := updt.OrderedList
+	if updt.VirtualAssignmentsOffset > 0 && updt.VirtualAssignmentsOffset <= len(updt.OrderedList) {
+		explicitAssigns = updt.OrderedList[:updt.VirtualAssignmentsOffset]
+	}
+	for _, assign := range explicitAssigns {
 		col := colsInfo[assign.Col.Index]
 		for _, content := range updt.TblColPosInfos {
 			if assign.Col.Index >= content.Start && assign.Col.Index < content.End {
@@ -393,12 +425,18 @@ func (updt *Update) buildTbl2UpdateColumns() map[int64]map[string]struct{} {
 			continue
 		}
 		for _, col := range tbl.WritableCols() {
-			if !col.IsGenerated() || !col.GeneratedStored {
+			if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+				updateCols[col.Name.L] = struct{}{}
+			}
+		}
+		for _, col := range tbl.WritableCols() {
+			if !col.IsGenerated() {
 				continue
 			}
 			for depCol := range col.Dependences {
 				if _, ok := updateCols[depCol]; ok {
-					tblID2UpdateColumns[tid][col.Name.L] = struct{}{}
+					updateCols[col.Name.L] = struct{}{}
+					break
 				}
 			}
 		}
