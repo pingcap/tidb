@@ -107,7 +107,7 @@ impl Session {
     pub fn statement_text<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
         // ASCII without control characters is the common case: it decodes to
         // itself under every client and holds no non-printable literal.
-        if sql.bytes().all(|byte| (0x20..0x7F).contains(&byte)) {
+        if is_printable_ascii(sql.as_bytes()) {
             return std::borrow::Cow::Borrowed(sql);
         }
         statement_text_in(sql, self.vars.build_parser_config().charset_client)
@@ -1784,5 +1784,37 @@ fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
             None => Arc::new(value),
         },
         None => Arc::new(value),
+    }
+}
+
+/// Whether every byte is printable ASCII (`0x20..0x7F`). Each 16-byte block
+/// is checked without a branch per byte, so the check vectorizes: a
+/// statement's text is scanned several times per statement.
+fn is_printable_ascii(bytes: &[u8]) -> bool {
+    let printable = |byte: u8| byte.wrapping_sub(0x20) < 0x5F;
+    let mut blocks = bytes.chunks_exact(16);
+    for block in &mut blocks {
+        if !block.iter().fold(true, |all, &byte| all & printable(byte)) {
+            return false;
+        }
+    }
+    blocks.remainder().iter().all(|&byte| printable(byte))
+}
+
+#[cfg(test)]
+mod printable_ascii_tests {
+    #[test]
+    fn printable_ascii_is_0x20_through_0x7e() {
+        for byte in 0..=u8::MAX {
+            let expected = (0x20..0x7F).contains(&byte);
+            for len in [1, 15, 16, 17, 40] {
+                for at in [0, len - 1] {
+                    let mut text = vec![b'a'; len];
+                    text[at] = byte;
+                    assert_eq!(super::is_printable_ascii(&text), expected, "byte {byte:#x} at {at} of {len}");
+                }
+            }
+        }
+        assert!(super::is_printable_ascii(b""));
     }
 }

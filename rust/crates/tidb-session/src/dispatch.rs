@@ -306,7 +306,8 @@ fn cached_dml_plan<'a>(
             "prepared DML execution received a non-DML physical root",
         ));
     };
-    if !dml.go_operator.eq_ignore_ascii_case(operator) {
+    // Go's type assertion on the cached plan (`*Insert`, `*Update`, `*Delete`).
+    if dml.go_operator != operator {
         return Err(DriverError::unsupported(format!(
             "prepared {operator} execution received a {} physical root",
             dml.go_operator
