@@ -1310,6 +1310,15 @@ impl Default for SessionVars {
 /// this process holds, which `max_prepared_stmt_count` bounds.
 pub static PREPARED_STMT_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// An isolation level's name, without a copy for Go's four levels
+/// (`ast.ReadCommitted` and its siblings): a transaction keeps it.
+fn static_isolation_name(level: &str) -> Cow<'static, str> {
+    ["REPEATABLE-READ", "READ-COMMITTED", "READ-UNCOMMITTED", "SERIALIZABLE"]
+        .into_iter()
+        .find(|name| *name == level)
+        .map_or_else(|| Cow::Owned(level.to_owned()), Cow::Borrowed)
+}
+
 impl SessionVars {
     /// Returns this session's cached statement-context pool (Go
     /// `SessionVars.cachedStmtCtx`), initializing it once on first use.
@@ -1411,7 +1420,7 @@ impl SessionVars {
     /// entered now runs at -- a `SET TRANSACTION ISOLATION LEVEL` level
     /// (just set inside a transaction, or waiting outside one), else
     /// `transaction_isolation`.
-    pub fn isolation_level_for_new_txn(&self, in_txn: bool) -> String {
+    pub fn isolation_level_for_new_txn(&self, in_txn: bool) -> Cow<'static, str> {
         let (state, value) = &self.txn_isolation_level_one_shot;
         let pending = if in_txn {
             TxnIsolationLevelOneShotState::Set
@@ -1419,11 +1428,11 @@ impl SessionVars {
             TxnIsolationLevelOneShotState::Use
         };
         if *state == pending && !value.is_empty() {
-            return value.clone();
+            return static_isolation_name(value);
         }
         static IDX: crate::sysvar::StaticSysVarIndex =
             crate::sysvar::StaticSysVarIndex::new("transaction_isolation");
-        self.system_value_at(IDX.get()).map(Cow::into_owned).unwrap_or_default()
+        self.system_value_at(IDX.get()).map_or(Cow::Borrowed(""), |value| static_isolation_name(&value))
     }
 
     /// The `SET TRANSACTION ISOLATION LEVEL` level Go `IsIsolation` adopts

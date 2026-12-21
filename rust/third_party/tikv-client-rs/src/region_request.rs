@@ -445,7 +445,9 @@ impl fmt::Display for ReplicaAccessStats {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RegionRequestRuntimeStatsInner {
-    rpc_stats: Vec<RpcRuntimeStats>,
+    /// client-go `RPCStatsList`: "in most cases, only one kind of rpc
+    /// request is sent at a time" -- held inline, no allocation for it.
+    rpc_stats: smallvec::SmallVec<[RpcRuntimeStats; 1]>,
     errors: RequestErrorStats,
     replica_access: ReplicaAccessStatsInner,
 }
@@ -528,7 +530,7 @@ impl RegionRequestRuntimeStats {
             .lock()
             .expect("region request stats lock poisoned")
             .rpc_stats
-            .clone()
+            .to_vec()
     }
 
     pub fn record_error(&self, error: impl Into<String>) {

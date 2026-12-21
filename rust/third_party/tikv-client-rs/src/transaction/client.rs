@@ -152,9 +152,8 @@ struct PdReadTimestampValidator {
 /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check.
 struct StoreVisibility(Arc<crate::tikv::TxnSafePointCache>);
 
-#[async_trait]
 impl crate::SnapshotVisibilityValidator for StoreVisibility {
-    async fn check_visibility(&self, start_timestamp: u64) -> Result<()> {
+    fn check_visibility(&self, start_timestamp: u64) -> Result<()> {
         self.0.check_visibility(start_timestamp)
     }
 }
@@ -188,6 +187,18 @@ impl ReadTimestampValidator for PdReadTimestampValidator {
             }
         }
         Ok(())
+    }
+
+    fn validate_read_timestamp_cached(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<std::result::Result<(), OracleError>> {
+        match self.store_oracle.installed() {
+            Some(oracle) => oracle.validate_read_timestamp_cached(read_timestamp, is_stale_read, option),
+            None => self.oracle.validate_read_timestamp_cached(read_timestamp, is_stale_read, option),
+        }
     }
 }
 

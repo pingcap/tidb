@@ -183,7 +183,7 @@ where
         // error stays in the response for the retry layer above.
         if !response.has_region_error() {
             if let Some(validator) = &self.validator {
-                validator.check_visibility(self.read_timestamp).await?;
+                validator.check_visibility(self.read_timestamp)?;
             }
         }
         Ok(response)
@@ -704,15 +704,24 @@ impl<Req: KvRequest> Drop for DispatchContextAttempt<'_, Req> {
 impl<Req: KvRequest> Dispatch<Req> {
     async fn acquire_dispatch_token(&self) -> Result<Option<crate::store::StoreToken>> {
         if let Some(validation) = &self.env.read_timestamp_validation {
-            validation
-                .validator
-                .validate_read_timestamp(
-                    validation.read_timestamp,
-                    validation.stale_read,
-                    &validation.option,
-                )
-                .await
-                .map_err(Error::Oracle)?;
+            match validation.validator.validate_read_timestamp_cached(
+                validation.read_timestamp,
+                validation.stale_read,
+                &validation.option,
+            ) {
+                Some(result) => result,
+                None => {
+                    validation
+                        .validator
+                        .validate_read_timestamp(
+                            validation.read_timestamp,
+                            validation.stale_read,
+                            &validation.option,
+                        )
+                        .await
+                }
+            }
+            .map_err(Error::Oracle)?;
         }
         self.acquire_store_token()
     }
@@ -757,11 +766,18 @@ impl<Req: KvRequest> Dispatch<Req> {
         // client-go `SendReqCtx`'s `validateReadTS`: a check against the
         // oracle's cached timestamp, which parks only when it must ask PD.
         if let Some(validation) = &self.env.read_timestamp_validation {
-            crate::go::block_on(validation.validator.validate_read_timestamp(
+            match validation.validator.validate_read_timestamp_cached(
                 validation.read_timestamp,
                 validation.stale_read,
                 &validation.option,
-            ))
+            ) {
+                Some(result) => result,
+                None => crate::go::block_on(validation.validator.validate_read_timestamp(
+                    validation.read_timestamp,
+                    validation.stale_read,
+                    &validation.option,
+                )),
+            }
             .map_err(Error::Oracle)?;
         }
         let _store_token = self.acquire_store_token()?;
@@ -5561,9 +5577,8 @@ mod test {
         calls: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl crate::SnapshotVisibilityValidator for VisibilityFailure {
-        async fn check_visibility(&self, _: u64) -> Result<()> {
+        fn check_visibility(&self, _: u64) -> Result<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(Error::StringError("snapshot visibility failed".to_owned()))
         }

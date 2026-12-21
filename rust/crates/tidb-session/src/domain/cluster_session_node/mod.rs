@@ -781,8 +781,11 @@ impl<'s> ClusterServerSession<'s> {
 
     /// The statement lifecycle over this session and its node.
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
-        let hooks = self.commit_hooks();
         let node = &mut *self.node;
+        let hooks = crate::txn_manager::CommitHooksSource {
+            factory: &node.commit_hooks,
+            schema_version: node.follower.schema_version(),
+        };
         StatementLifecycle {
             session: &mut self.session,
             txn: &mut node.txn,

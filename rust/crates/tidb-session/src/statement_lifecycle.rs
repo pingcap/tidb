@@ -38,7 +38,7 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, SwappableSnapshot
 use tidb_domain_core::cluster_transactions as transactions;
 use crate::txn_manager::SessionTxnContext;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use crate::txn_manager::{CommitHooks, TxnManager};
+use crate::txn_manager::TxnManager;
 use crate::Session;
 use tidb_executor::adapter::PessimisticDmlSession as _;
 
@@ -100,8 +100,8 @@ pub struct StatementLifecycle<'a> {
     pub slot: &'a Arc<SwappableSnapshot>,
     /// The catalog the connection follows.
     pub follower: &'a mut dyn CatalogFollowing,
-    /// What a commit reads off the server.
-    pub hooks: Box<dyn CommitHooks>,
+    /// What a commit reads off the server, built when a commit needs it.
+    pub hooks: crate::txn_manager::CommitHooksSource<'a>,
 }
 
 impl StatementLifecycle<'_> {
@@ -788,7 +788,7 @@ impl StatementLifecycle<'_> {
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
     pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
-        self.txn.flush_if_autocommit(self.session, self.hooks.as_ref())
+        self.txn.flush_if_autocommit(self.session, &self.hooks)
     }
 
     /// Ends the explicit transaction by publishing its buffer at its own start
@@ -827,7 +827,8 @@ impl StatementLifecycle<'_> {
         let group = self.session.active_resource_group().to_owned();
         self.set_explicit_txn_resource_group(&group)?;
         self.finish_snapshot()?;
-        self.txn.commit(self.session, self.hooks.as_ref())
+        let hooks = self.hooks.build(self.session);
+        self.txn.commit(self.session, hooks.as_ref())
     }
 
     /// Drops the explicit transaction without publishing anything, along with

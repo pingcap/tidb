@@ -42,7 +42,7 @@ use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
 use tidb_domain_core::cluster_transactions::{
-    ClusterTransactions, MaxTsReadTransaction, OpenClusterTransaction,
+    ClusterTransactions, OpenClusterTransaction,
 };
 use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
@@ -55,6 +55,21 @@ use crate::Session;
 pub trait SchemaPins: Send + Sync {
     /// Registers `connection_id` as running at `version` until the guard drops.
     fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send>;
+}
+
+/// Where a statement's [`CommitHooks`] come from: the session's factory and
+/// the schema version the statement runs at. The hooks are built only when a
+/// commit needs them; a read statement, which commits nothing, builds none.
+pub struct CommitHooksSource<'a> {
+    pub(crate) factory: &'a crate::store_session::CommitHooksFactory,
+    pub(crate) schema_version: i64,
+}
+
+impl CommitHooksSource<'_> {
+    /// The statement's hooks.
+    pub(crate) fn build(&self, session: &Session) -> Box<dyn CommitHooks> {
+        (self.factory)(session, self.schema_version)
+    }
 }
 
 /// What a commit reads off the server that owns the session: Go's
@@ -601,17 +616,10 @@ impl TxnManager {
                 oracle_opener(pending, read_ts, last_commit_ts)
             })
         };
-        let constant: Option<ConstantFuture> = (!pessimistic).then(|| {
-            let transactions = Arc::clone(&self.transactions);
-            let resource_group = owned_group(resource_group);
-            Box::new(move |ts| {
-                Box::new(move |_options| {
-                    debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
-                    read_ts.activate_const_start_ts(ts);
-                    Ok(Box::new(MaxTsReadTransaction::new(transactions, &resource_group))
-                        as Box<dyn OpenClusterTransaction>)
-                }) as TransactionOpener
-            }) as ConstantFuture
+        let constant = (!pessimistic).then(|| ConstantFuture {
+            transactions: Arc::clone(&self.transactions),
+            resource_group: owned_group(resource_group),
+            read_ts,
         });
         let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared_implicit(
             pessimistic,
@@ -1006,7 +1014,7 @@ impl TxnManager {
     pub fn flush_if_autocommit(
         &mut self,
         session: &mut Session,
-        hooks: &dyn CommitHooks,
+        hooks: &CommitHooksSource<'_>,
     ) -> Result<(), SqlQueryError> {
         if self.explicit().is_some() || session.in_transaction() {
             return Ok(());
@@ -1019,7 +1027,7 @@ impl TxnManager {
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
-    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &dyn CommitHooks) -> Result<(), SqlQueryError> {
+    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &CommitHooksSource<'_>) -> Result<(), SqlQueryError> {
         // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
         // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
         // or one that cannot write (a point read at MaxTS), commits nothing,
@@ -1044,6 +1052,9 @@ impl TxnManager {
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        // Built only now: a statement that commits nothing needs none.
+        let hooks = hooks.build(session);
+        let hooks = hooks.as_ref();
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {

@@ -623,28 +623,10 @@ impl ReadTimestampValidator for PdOracle {
         is_stale_read: bool,
         option: &OracleOption,
     ) -> OracleResult<()> {
-        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
-            return Ok(());
+        if let Some(result) = self.validate_read_timestamp_cached(read_timestamp, is_stale_read, option) {
+            return result;
         }
-        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
-            return Err(Box::new(PdOracleError::InvalidReadTimestamp(
-                read_timestamp,
-            )));
-        }
-        if read_timestamp == u64::MAX {
-            if is_stale_read {
-                return Err(Box::new(super::LatestStaleReadError));
-            }
-            return Ok(());
-        }
-
         let scope = Self::scope(option);
-        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
-            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
-            if global_last > 0 && read_timestamp <= global_last {
-                return Ok(());
-            }
-        }
         let mut retrying = false;
         loop {
             let last = self.last_timestamp(scope);
@@ -684,6 +666,47 @@ impl ReadTimestampValidator for PdOracle {
             }
             return Ok(());
         }
+    }
+
+    fn validate_read_timestamp_cached(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        if !ENABLE_TS_VALIDATION.load(Ordering::Acquire) {
+            return Some(Ok(()));
+        }
+        if read_timestamp >= i64::MAX as u64 && read_timestamp < u64::MAX {
+            return Some(Err(Box::new(PdOracleError::InvalidReadTimestamp(
+                read_timestamp,
+            ))));
+        }
+        if read_timestamp == u64::MAX {
+            if is_stale_read {
+                return Some(Err(Box::new(super::LatestStaleReadError)));
+            }
+            return Some(Ok(()));
+        }
+        let scope = Self::scope(option);
+        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Some(Ok(()));
+            }
+        }
+        // The first pass of the async loop when the cached timestamp
+        // already covers the read: no PD request.
+        let last = self.last_timestamp(scope)?;
+        if read_timestamp > last.timestamp {
+            return None;
+        }
+        if is_stale_read {
+            if let Ok(estimated_current) = Self::stale_timestamp_from_last(last, 0) {
+                self.adjust_update_interval_for_staleness(read_timestamp, estimated_current, SystemTime::now());
+            }
+        }
+        Some(Ok(()))
     }
 }
 

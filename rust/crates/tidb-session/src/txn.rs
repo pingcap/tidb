@@ -78,7 +78,7 @@ pub(crate) struct TxnCtx {
     mode: SessionTxnMode,
     /// Go `TxnCtx.Isolation`: a later `SET SESSION` affects the next
     /// transaction, not this one's provider or missing-key lock policy.
-    isolation: String,
+    isolation: std::borrow::Cow<'static, str>,
     /// Go `StalenessTxnContextProvider`: the as-of timestamp, which is also
     /// the transaction's `StartTS`, and the historical schema and timestamp
     /// hold every statement of the transaction reads (`TxnCtx.InfoSchema`).
@@ -391,7 +391,7 @@ impl Session {
     /// Go `TxnCtx.Isolation` of the open transaction, else
     /// `IsolationLevelForNewTxn`: the level `newProviderWithRequest` picks a
     /// pessimistic provider by.
-    pub fn isolation_for_provider(&self) -> String {
+    pub fn isolation_for_provider(&self) -> std::borrow::Cow<'static, str> {
         self.txn_ctx.as_ref().map_or_else(
             || self.vars.isolation_level_for_new_txn(self.in_transaction()),
             |txn| txn.isolation.clone(),
@@ -901,7 +901,7 @@ impl Session {
         self.txn_ctx = Some(TxnCtx {
             lock_expire: Default::default(),
             mode: SessionTxnMode::Optimistic,
-            isolation: String::new(),
+            isolation: std::borrow::Cow::Borrowed(""),
             stale: Some((ts, read)),
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt: Some(false),

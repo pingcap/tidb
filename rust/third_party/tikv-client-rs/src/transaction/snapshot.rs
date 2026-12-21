@@ -33,9 +33,10 @@ pub const GET_MAX_BACKOFF_MS: u64 = 20_000;
 /// contract. Keeping it injectable preserves that package boundary: the
 /// snapshot owns the call sites, while the root store owns GC safe-point
 /// tracking.
-#[async_trait::async_trait]
+/// client-go `KVStore.CheckVisibility`: a check against the cached safe
+/// point, which never waits.
 pub trait SnapshotVisibilityValidator: Send + Sync {
-    async fn check_visibility(&self, start_timestamp: u64) -> Result<()>;
+    fn check_visibility(&self, start_timestamp: u64) -> Result<()>;
 }
 
 /// A read-only transaction which reads at the given timestamp.

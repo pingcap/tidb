@@ -61,13 +61,41 @@ pub type OracleFuture =
     Box<dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>) -> TransactionOpener + Send>;
 
 /// Go `sessiontxn.ConstantFuture(ts)`: the opener of a transaction valid at
-/// `ts` without a timestamp request.
-pub type ConstantFuture = Box<dyn FnOnce(u64) -> TransactionOpener + Send>;
+/// `ts` without a timestamp request -- the autocommit point get's read-only
+/// transaction at `MaxUint64`. Plain data, as Go's is a `uint64`.
+pub struct ConstantFuture {
+    /// What the transaction reads through.
+    pub transactions: Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    /// The resource group it reads as.
+    pub resource_group: std::borrow::Cow<'static, str>,
+    /// Where the statement's read timestamp is published.
+    pub read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
+}
+
+impl ConstantFuture {
+    /// Opens the read-only transaction valid at `ts`.
+    fn open(self, ts: u64) -> Box<dyn OpenClusterTransaction> {
+        debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
+        self.read_ts.activate_const_start_ts(ts);
+        Box::new(tidb_domain_core::cluster_transactions::MaxTsReadTransaction::new(
+            self.transactions,
+            self.resource_group,
+        ))
+    }
+}
+
+/// The prepared future of a pending transaction (Go `isTxnPrepared`).
+enum Opener {
+    /// An oracle (or other) future.
+    Future(TransactionOpener),
+    /// Go `ConstantFuture`: valid at the timestamp, opening without a wait.
+    Constant(ConstantFuture, u64),
+}
 
 struct Pending {
     /// The prepared future (Go `isTxnPrepared`); `None` until `prepareTxn`
     /// or `forcePrepareConstStartTS` for a transaction entered unprepared.
-    opener: Option<TransactionOpener>,
+    opener: Option<Opener>,
     oracle_future: Option<OracleFuture>,
     constant_future: Option<ConstantFuture>,
     options: SessionTransactionOptions,
@@ -123,7 +151,11 @@ impl Shared {
         if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
         }
-        match opener(state.options.clone()) {
+        let opened = match opener {
+            Opener::Future(opener) => opener(state.options.clone()),
+            Opener::Constant(constant, ts) => Ok(constant.open(ts)),
+        };
+        match opened {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
@@ -176,10 +208,10 @@ impl Shared {
             // Go `PrepareTSFuture`: the failpoint swaps the future for
             // `txnFailFuture`, whose `Wait` fails.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
-                state.opener = Some(Box::new(|_| Err("mock get timestamp fail".to_owned())));
+                state.opener = Some(Opener::Future(Box::new(|_| Err("mock get timestamp fail".to_owned()))));
                 return;
             }
-            state.opener = Some(oracle(pipelined()));
+            state.opener = Some(Opener::Future(oracle(pipelined())));
         }
     }
 
@@ -222,7 +254,7 @@ impl TxnFuturePreparer for Shared {
             return Err("the transaction's start timestamp cannot be a constant".to_owned());
         };
         state.oracle_future = None;
-        state.opener = Some(constant(ts));
+        state.opener = Some(Opener::Constant(constant, ts));
         Ok(())
     }
 }
@@ -254,7 +286,7 @@ impl LazyClusterTransaction {
                 created_at: Instant::now(),
                 statements: std::sync::atomic::AtomicU64::new(0),
                 state: Mutex::new(Pending {
-                    opener: Some(opener),
+                    opener: Some(Opener::Future(opener)),
                     oracle_future: None,
                     constant_future: None,
                     options,

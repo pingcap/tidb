@@ -1402,7 +1402,7 @@ pub struct StatementRunaway {
     normalized_sql: Arc<str>,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
-    plan_digest: std::sync::OnceLock<String>,
+    plan_digest: std::sync::OnceLock<Arc<str>>,
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
@@ -7787,7 +7787,7 @@ impl StmtContext {
         self.runaway
             .plan_digest
             .get()
-            .map(String::as_str)
+            .map(|digest| &**digest)
             .or_else(|| self.cached_plan_digest()?.get().map(|facts| &*facts.plan_digest))
             .unwrap_or("")
     }
@@ -7798,11 +7798,11 @@ impl StmtContext {
     ///
     /// # Errors
     /// The quarantine error of a KILL watch.
-    pub fn check_runaway_before_executor(&self, plan_digest: &str) -> Result<(), tidb_terror::TerrorError> {
+    pub fn check_runaway_before_executor(&self, plan_digest: &Arc<str>) -> Result<(), tidb_terror::TerrorError> {
         let Some(deriver) = &self.runaway.deriver else {
             return Ok(());
         };
-        let _ = self.runaway.plan_digest.set(plan_digest.to_owned());
+        let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
         let checker = self
             .runaway
             .checker
@@ -7891,10 +7891,15 @@ impl StmtContext {
     /// [`Self::read_replica_scope`], borrowing the `global` scope.
     #[must_use]
     pub fn read_replica_scope_cow(&self) -> std::borrow::Cow<'static, str> {
+        // Go's global scope (`kv.GlobalTxnScope`), the common one, is
+        // static text: no copy per statement.
+        let global = |scope: &str| scope == "global";
         match &self.read_replica_scope {
+            Some(scope) if global(scope) => std::borrow::Cow::Borrowed("global"),
             Some(scope) => std::borrow::Cow::Owned(scope.clone()),
             None if self.replica_read.is_closest_read() => {
-                std::borrow::Cow::Owned(tidb_config::config_tree::config::get_txn_scope_from_config())
+                let scope = tidb_config::config_tree::config::get_txn_scope_from_config();
+                if global(&scope) { std::borrow::Cow::Borrowed("global") } else { std::borrow::Cow::Owned(scope) }
             }
             None => std::borrow::Cow::Borrowed("global"),
         }
@@ -9672,13 +9677,13 @@ mod tests {
         assert_eq!(ctx.resource_group_name(), "rg1");
         // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
-        ctx.check_runaway_before_executor("pd").unwrap();
+        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", "pd"));
         assert_eq!(ctx.resource_group_name(), "rg2");
         assert!(ctx.runaway_checker().is_some());
         assert_eq!(*derived.lock().unwrap(), [("rg1".to_owned(), "pd".to_owned())]);
         let ctx = context(Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_QUARANTINE.clone()));
-        assert!(ctx.check_runaway_before_executor("pd").is_err());
+        assert!(ctx.check_runaway_before_executor(&Arc::from("pd")).is_err());
         assert_eq!(ctx.resource_group_name(), "rg1");
 
         // Without a checker (resource control off, or no runaway manager) Go
@@ -9693,7 +9698,7 @@ mod tests {
             )
         };
         let ctx = no_checker();
-        ctx.check_runaway_before_executor("pd").unwrap();
+        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
         let cached = Arc::new(std::sync::OnceLock::new());
         let ctx = no_checker().with_cached_plan_digest(Arc::clone(&cached));

@@ -48,6 +48,20 @@ pub trait ReadTimestampValidator: Send + Sync {
         is_stale_read: bool,
         option: &OracleOption,
     ) -> OracleResult<()>;
+
+    /// client-go `ValidateReadTS`'s answers that need no wait -- a
+    /// `MaxUint64` read, a timestamp at or under the cached last one --
+    /// without the boxed future of [`Self::validate_read_timestamp`];
+    /// `None` when only that can tell.
+    fn validate_read_timestamp_cached(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<OracleResult<()>> {
+        let _ = (read_timestamp, is_stale_read, option);
+        None
+    }
 }
 
 /// Provides strictly ascending timestamps.
@@ -116,6 +130,10 @@ impl ReadTimestampValidator for NoopReadTimestampValidator {
         _option: &OracleOption,
     ) -> OracleResult<()> {
         Ok(())
+    }
+
+    fn validate_read_timestamp_cached(&self, _: u64, _: bool, _: &OracleOption) -> Option<OracleResult<()>> {
+        Some(Ok(()))
     }
 }
 

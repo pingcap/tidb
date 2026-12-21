@@ -626,7 +626,7 @@ pub trait TxnFuturePreparer: Send + Sync {
 /// ([`ClusterTransactions::open_max_ts_snapshot`]).
 pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
-    resource_group: Mutex<String>,
+    resource_group: Mutex<std::borrow::Cow<'static, str>>,
     opened_at: std::time::Instant,
     statements: std::sync::atomic::AtomicU64,
 }
@@ -634,10 +634,10 @@ pub struct MaxTsReadTransaction {
 impl MaxTsReadTransaction {
     /// The transaction, reading through `transactions` as `resource_group`.
     #[must_use]
-    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: &str) -> Self {
+    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: std::borrow::Cow<'static, str>) -> Self {
         Self {
             transactions,
-            resource_group: Mutex::new(resource_group.to_owned()),
+            resource_group: Mutex::new(resource_group),
             opened_at: std::time::Instant::now(),
             statements: std::sync::atomic::AtomicU64::new(0),
         }
@@ -668,7 +668,11 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
-        name.clone_into(&mut self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // The default group (nearly every statement's) is not copied.
+        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = match name {
+            "default" => std::borrow::Cow::Borrowed("default"),
+            name => std::borrow::Cow::Owned(name.to_owned()),
+        };
         Ok(())
     }
 

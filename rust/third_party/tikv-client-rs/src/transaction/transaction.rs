@@ -1472,7 +1472,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
                 let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
             }
             if let Some(validator) = visibility_validator {
-                crate::go::block_on(validator.check_visibility(snapshot_version))?;
+                validator.check_visibility(snapshot_version)?;
             }
             Ok(DirectGet::Done(
                 (!response.not_found && !response.value.is_empty())
@@ -1523,7 +1523,7 @@ impl<PdC: PdClient> DirectGetResume<PdC> {
         async move {
             let response = CollectSingle.merge(send.await?)?;
             if let Some(validator) = visibility_validator {
-                validator.check_visibility(snapshot_version).await?;
+                validator.check_visibility(snapshot_version)?;
             }
             Ok((!response.not_found && !response.value.is_empty())
                 .then(|| ValueEntry::new(response.value, response.commit_ts)))
@@ -1576,7 +1576,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             let value = DefaultProcessor
                 .process(responses.and_then(|responses| CollectSingle.merge(responses)))?;
             if let Some(validator) = visibility_validator {
-                validator.check_visibility(snapshot_version).await?;
+                validator.check_visibility(snapshot_version)?;
             }
             Ok(value)
         }
@@ -1594,7 +1594,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         async move {
             let response = CollectSingle.merge(self.send(key, need_commit_ts).await?)?;
             if let Some(validator) = visibility_validator {
-                validator.check_visibility(snapshot_version).await?;
+                validator.check_visibility(snapshot_version)?;
             }
             Ok((!response.not_found && !response.value.is_empty())
                 .then(|| ValueEntry::new(response.value, response.commit_ts)))
@@ -1701,7 +1701,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         async move {
             let response = CollectSingle.merge(send_fut.await?)?;
             if let Some(validator) = visibility_validator {
-                validator.check_visibility(snapshot_version).await?;
+                validator.check_visibility(snapshot_version)?;
             }
             Ok((!response.not_found && !response.value.is_empty())
                 .then(|| ValueEntry::new(response.value, response.commit_ts)))
@@ -2221,7 +2221,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         .plan();
         let responses = plan.execute_once_blocking()?;
         if let Some(validator) = settings.visibility_validator {
-            crate::go::block_on(validator.check_visibility(snapshot_version))?;
+            validator.check_visibility(snapshot_version)?;
         }
         let responses = responses.into_iter().collect::<Result<Vec<_>>>()?;
         let entries: BTreeMap<_, _> = responses
@@ -2303,7 +2303,7 @@ impl<PdC: PdClient> BatchGet<PdC> {
         .plan();
         let pairs = plan.execute_once().await?;
         if let Some(validator) = settings.visibility_validator {
-            validator.check_visibility(snapshot_version).await?;
+            validator.check_visibility(snapshot_version)?;
         }
         Ok(pairs
             .into_iter()
@@ -3213,7 +3213,6 @@ impl<PdC: PdClient> Transaction<PdC> {
                         if let Some(validator) = snapshot_visibility_validator {
                             validator
                                 .check_visibility(snapshot_version)
-                                .await
                                 .map_err(|_| crate::error::StaticError::Unknown)?;
                         }
                         Ok(pairs
@@ -3839,7 +3838,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         .plan();
         let pairs = plan.execute_once().await?;
         if let Some(validator) = snapshot_visibility_validator {
-            validator.check_visibility(snapshot_version).await?;
+            validator.check_visibility(snapshot_version)?;
         }
         Ok(pairs
             .into_iter()
@@ -15340,9 +15339,8 @@ mod tests {
         error: Option<&'static str>,
     }
 
-    #[async_trait::async_trait]
     impl crate::SnapshotVisibilityValidator for RecordingSnapshotVisibilityValidator {
-        async fn check_visibility(&self, start_timestamp: u64) -> crate::Result<()> {
+        fn check_visibility(&self, start_timestamp: u64) -> crate::Result<()> {
             self.calls.lock().unwrap().push(start_timestamp);
             match self.error {
                 Some(error) => Err(Error::StringError(error.to_owned())),
@@ -18583,9 +18581,8 @@ mod tests {
     async fn source_go_integration_tests_safepoint_test_TestSafePoint() {
         struct SafePointValidator(Arc<crate::tikv::TxnSafePointCache>);
 
-        #[async_trait::async_trait]
         impl crate::SnapshotVisibilityValidator for SafePointValidator {
-            async fn check_visibility(&self, start_timestamp: u64) -> crate::Result<()> {
+            fn check_visibility(&self, start_timestamp: u64) -> crate::Result<()> {
                 self.0.check_visibility(start_timestamp)
             }
         }

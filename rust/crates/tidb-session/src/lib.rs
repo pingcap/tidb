@@ -3456,8 +3456,8 @@ impl Session {
         if let Some(guard) = &self.process {
             let digest = normalized
                 .as_ref()
-                .map(|(_, digest)| digest.to_string())
-                .or_else(|| observation.map(|(_, digest)| digest.to_string()));
+                .map(|(_, digest)| digest.as_str())
+                .or_else(|| observation.map(|(_, digest)| digest.as_str()));
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
@@ -3466,7 +3466,7 @@ impl Session {
             guard.publish_statement_start_with_metadata(
                 self.routed_statement_observation_depth == 0,
                 &text,
-                digest.as_deref(),
+                digest,
                 self.server_status_2_str_static(),
                 u64::try_from(self.current_tso().value()).unwrap_or_default(),
                 &self.active_resource_group,

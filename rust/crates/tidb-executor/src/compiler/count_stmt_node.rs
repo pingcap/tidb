@@ -52,7 +52,7 @@ pub fn count_stmt_node(
 #[derive(Debug)]
 pub struct StmtNodeCount {
     type_label: &'static str,
-    resource_group: String,
+    resource_group: std::borrow::Cow<'static, str>,
     /// Go `getStmtDbLabel`, when `status.record-qps-by-db` or
     /// `status.record-db-label` asks for it.
     db_labels: Option<BTreeSet<String>>,
@@ -72,7 +72,11 @@ pub fn stmt_node_count(
     let status = &tidb_config::config_tree::config::get_global_config().status;
     Some(StmtNodeCount {
         type_label: stmt.label(),
-        resource_group: resource_group.to_owned(),
+        // The default group (nearly every statement's) is not copied.
+        resource_group: match resource_group {
+            "default" => std::borrow::Cow::Borrowed("default"),
+            group => std::borrow::Cow::Owned(group.to_owned()),
+        },
         db_labels: (status.record_qps_by_db || status.record_db_label)
             .then(|| get_stmt_db_label(stmt, current_db, table_exists)),
     })

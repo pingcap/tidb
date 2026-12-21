@@ -87,11 +87,13 @@ impl CallSlot {
 
     /// The interceptor that enforces the bound call.
     pub(crate) fn interceptor(&self) -> tikv_client::RpcInterceptorHandle {
-        Arc::new(CallInterceptor(self.clone()))
+        // The shared state is the interceptor: no allocation per call.
+        Arc::clone(&self.0) as tikv_client::RpcInterceptorHandle
     }
 }
 
-struct CallInterceptor(CallSlot);
+/// The interceptor a [`CallSlot`] hands out: its own shared state.
+type CallInterceptor = CallSlotState;
 
 fn deadline_exceeded() -> tikv_client::Error {
     tikv_client::Error::StringError("context deadline exceeded".to_owned())
@@ -99,10 +101,10 @@ fn deadline_exceeded() -> tikv_client::Error {
 
 impl CallInterceptor {
     fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
-        if !self.0.capturing_pages.load(Ordering::Acquire) {
+        if !self.capturing_pages.load(Ordering::Acquire) {
             return;
         }
-        let mut pages = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pages) = pages.as_mut() else {
             return;
         };
@@ -166,10 +168,10 @@ impl RpcInterceptor for CallInterceptor {
     }
 
     fn is_passthrough(&self) -> bool {
-        if self.0.capturing_pages.load(Ordering::Acquire) {
+        if self.capturing_pages.load(Ordering::Acquire) {
             return false;
         }
-        let guard = self.0.call.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(call) = guard.as_ref() else {
             return true;
         };
@@ -190,7 +192,6 @@ impl RpcInterceptor for CallInterceptor {
     ) -> BoxFuture<'a, RpcDispatchResult> {
         Box::pin(async move {
             let call = self
-                .0
                 .call
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -247,7 +248,7 @@ impl RpcInterceptor for CallInterceptor {
     /// statement's own interceptor (TopSQL's KV execution counter) when it
     /// is not a pass-through.
     fn supports_blocking(&self) -> bool {
-        let guard = self.0.call.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().is_none_or(|call| {
             tidb_kv::rpc::get_rpc_interceptor_from_ctx(call)
                 .is_none_or(|interceptor| interceptor.is_passthrough() || interceptor.supports_blocking())
@@ -260,7 +261,6 @@ impl RpcInterceptor for CallInterceptor {
     /// same `context deadline exceeded` the async wrap answers.
     fn wrap_blocking(&self, target: &str, request: &dyn Request, next: RpcNextBlocking<'_>) -> RpcDispatchResult {
         let call = self
-            .0
             .call
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

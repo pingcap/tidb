@@ -250,8 +250,10 @@ pub fn get_rpc_interceptor_from_ctx(
 pub struct RpcInterceptorChain {
     /// Shared by clones (a transaction and its snapshot each hold the
     /// chain) and copied on a change; `None` is the empty chain.
-    /// One allocation: a link builds the next list at its exact length.
-    interceptors: Option<Arc<[RpcInterceptorHandle]>>,
+    /// A lone interceptor -- a read's own call slot, the common chain -- is
+    /// held inline; a longer list is one allocation, built at its exact
+    /// length by each link.
+    interceptors: Links,
     /// A snapshot read's per-RPC accounting, run by the sender around the
     /// transport call (inside every linked interceptor); not an interceptor,
     /// so it neither counts in [`Self::len`] nor stops the chain being a
@@ -263,6 +265,15 @@ pub struct RpcInterceptorChain {
     prewrite_ambiguity: Option<crate::transaction::PrewriteAmbiguityHook>,
 }
 
+/// [`RpcInterceptorChain`]'s linked interceptors, in link order.
+#[derive(Clone, Default)]
+enum Links {
+    #[default]
+    None,
+    One(RpcInterceptorHandle),
+    Many(Arc<[RpcInterceptorHandle]>),
+}
+
 impl RpcInterceptorChain {
     /// Create an empty chain.
     pub fn new() -> Self {
@@ -271,10 +282,12 @@ impl RpcInterceptorChain {
 
     /// The linked interceptors, in link order.
     fn interceptors(&self) -> &[RpcInterceptorHandle] {
-        self.interceptors.as_deref().unwrap_or(&[])
+        match &self.interceptors {
+            Links::None => &[],
+            Links::One(interceptor) => std::slice::from_ref(interceptor),
+            Links::Many(interceptors) => interceptors,
+        }
     }
-
-    /// The linked interceptors for a change, copied first if shared.
 
     /// Number of linked interceptors.
     pub fn len(&self) -> usize {
@@ -318,6 +331,10 @@ impl RpcInterceptorChain {
         // A same-named interceptor is replaced: it leaves its place and the
         // new one goes last.
         let current = self.interceptors();
+        if current.is_empty() {
+            self.interceptors = Links::One(interceptor);
+            return self;
+        }
         let next: Arc<[RpcInterceptorHandle]> =
             if current.iter().any(|existing| existing.name() == interceptor.name()) {
                 let name = interceptor.name().to_owned();
@@ -332,7 +349,10 @@ impl RpcInterceptorChain {
                 // Exact-size: `Arc::from_iter` allocates the list once.
                 current.iter().cloned().chain(std::iter::once(interceptor)).collect()
             };
-        self.interceptors = Some(next);
+        self.interceptors = match next.len() {
+            1 => Links::One(Arc::clone(&next[0])),
+            _ => Links::Many(next),
+        };
         self
     }
 
