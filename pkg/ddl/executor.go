@@ -1924,6 +1924,14 @@ func checkAlterTableOnlyNonRenamingModifyOrChangeColumns(specs []*ast.AlterTable
 					"CHANGE COLUMN on base table with materialized view dependencies does not support renaming",
 				)
 			}
+		case ast.AlterTableRenameColumn:
+			if spec.OldColumnName == nil || spec.NewColumnName == nil ||
+				spec.OldColumnName.Name.L != spec.NewColumnName.Name.L ||
+				spec.OldColumnName.Name.O == spec.NewColumnName.Name.O {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+					"RENAME COLUMN on base table with materialized view dependencies does not support renaming",
+				)
+			}
 		default:
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 				fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes", op),
@@ -2008,6 +2016,12 @@ func checkAlterTableBaseTableMLogColumnConstraints(
 			)
 		}
 		if spec.Tp == ast.AlterTableModifyColumn || spec.Tp == ast.AlterTableChangeColumn {
+			continue
+		}
+		if spec.Tp == ast.AlterTableRenameColumn &&
+			spec.OldColumnName != nil && spec.NewColumnName != nil &&
+			spec.OldColumnName.Name.L == spec.NewColumnName.Name.L &&
+			spec.OldColumnName.Name.O != spec.NewColumnName.Name.O {
 			continue
 		}
 		for _, colName := range collectAlterTableSpecAffectedColumns(spec) {

@@ -555,7 +555,9 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 	oldCol *model.ColumnInfo,
 	newCol *model.ColumnInfo,
 ) ([]schemaIDAndTableInfo, error) {
-	if baseTblInfo.MaterializedViewBase == nil || isColumnCommentOnlyChange(oldCol, newCol) {
+	if baseTblInfo.MaterializedViewBase == nil ||
+		isColumnCommentOnlyChange(oldCol, newCol) ||
+		isCaseOnlyColumnRename(oldCol, newCol) {
 		return nil, nil
 	}
 
