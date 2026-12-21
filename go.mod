@@ -130,7 +130,7 @@ require (
 	github.com/tiancaiamao/appdash v0.0.0-20181126055449-889f96f722a2
 	github.com/tiancaiamao/gp v0.0.0-20221230034425-4025bc8a4d4a
 	github.com/tikv/client-go/v2 v2.0.8-0.20261214142058-02f38d90a8c0
-	github.com/tikv/pd/client v0.0.0-20261203155748-209b9643634f
+	github.com/tikv/pd/client v0.0.0-20261221053727-ccd99f5f7def
 	github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c
 	github.com/twmb/murmur3 v1.1.6
 	github.com/uber/jaeger-client-go v2.22.1+incompatible
