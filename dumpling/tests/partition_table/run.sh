@@ -25,3 +25,28 @@ for file_path in "$DUMPLING_BASE_NAME"/data/*; do
   diff "$DUMPLING_BASE_NAME/result/$table_name.sql" "$DUMPLING_OUTPUT_DIR/partition_table.$table_name.000000000.sql"
   diff "$DUMPLING_BASE_NAME/result/$table_name-schema.sql" "$DUMPLING_OUTPUT_DIR/partition_table.$table_name-schema.sql"
 done
+
+# Each partition supplies a sample key. The prefixes 'A' and 'a' compare equal in TiDB.
+export DUMPLING_TEST_DATABASE=""
+run_sql "drop database if exists partition_table_ci"
+run_sql "create database partition_table_ci"
+export DUMPLING_TEST_DATABASE=partition_table_ci
+run_sql "create table t (
+  k varchar(8) character set utf8mb4 collate utf8mb4_general_ci not null,
+  id int not null, v int, primary key (k, id) clustered
+) partition by hash(id) partitions 2"
+run_sql "insert into t values ('A',1,10),('a',2,30)"
+
+rm -rf "$DUMPLING_OUTPUT_DIR"
+run_dumpling --rows 1 --column-filter '{ matcher = ["partition_table_ci.t"], columns = ["id","v"] }'
+
+set -- "$DUMPLING_OUTPUT_DIR"/partition_table_ci.t.[0-9]*.sql
+[ "$#" -eq 2 ]
+awk '/^INSERT INTO|^\(/' "$@" > "$DUMPLING_OUTPUT_DIR/actual"
+diff -u - "$DUMPLING_OUTPUT_DIR/actual" <<'EOF'
+INSERT INTO `t` (`id`,`v`) VALUES
+(1,10);
+INSERT INTO `t` (`id`,`v`) VALUES
+(2,30);
+EOF
+run_sql "drop database partition_table_ci"

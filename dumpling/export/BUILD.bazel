@@ -60,6 +60,7 @@ go_library(
         "//pkg/tablecodec",
         "//pkg/util",
         "//pkg/util/codec",
+        "//pkg/util/collate",
         "//pkg/util/dbutil",
         "//pkg/util/promutil",
         "//pkg/util/table-filter",
