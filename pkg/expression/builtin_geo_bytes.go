@@ -119,11 +119,10 @@ func (b *builtinGeometryToBareSig) evalString(ctx EvalContext, row chunk.Row) (s
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	bare, err := geocodec.StoredToBare(hack.Slice(s))
-	if err != nil {
+	if _, err := geocodec.StoredToBare(hack.Slice(s)); err != nil {
 		return "", false, types.ErrCantCreateGeometryObject.GenWithStackByArgs()
 	}
-	return s[len(s)-len(bare):], false, nil
+	return s[1:], false, nil
 }
 
 func (b *builtinGeometryToBareSig) vectorized() bool {
