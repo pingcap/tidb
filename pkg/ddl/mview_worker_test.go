@@ -194,38 +194,65 @@ func TestInitCreateMaterializedViewBuildSessionReadOnlyAuthorization(t *testing.
 	}
 }
 
-func TestAnalyzeMVColumnUsageGroupByAlias(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a as k, count(1) from t group by k", 0)
-	require.NoError(t, err)
-
-	usage := analyzeMVColumnUsage(sel)
-	require.True(t, usage["a"].isGroupKey)
-}
-
-func TestAnalyzeMVColumnUsageWhereReference(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a, count(c), count(1) from t where b > 0 and a > 0 group by a", 0)
-	require.NoError(t, err)
-
-	usage := analyzeMVColumnUsage(sel)
-	require.True(t, usage["a"].isGroupKey)
-	for _, name := range []string{"b", "c"} {
-		require.Contains(t, usage, name)
-		require.False(t, usage[name].isGroupKey)
+func TestAnalyzeMVColumnUsageGroupKeys(t *testing.T) {
+	oldCol := &model.ColumnInfo{Name: ast.NewCIStr("a"), FieldType: *parser_types.NewFieldType(mysql.TypeLong)}
+	oldCol.AddFlag(mysql.NotNullFlag)
+	newCol := oldCol.Clone()
+	newCol.DelFlag(mysql.NotNullFlag)
+	for _, sql := range []string{
+		"select a as k, count(1) from t group by k",
+		"select a, count(1) from t group by 1",
+		"select a, count(c), count(1) from t where b > 0 and a > 0 group by a",
+	} {
+		sel, err := parseSelectFromSQL(sql, 0)
+		require.NoError(t, err)
+		checker := mvExprChangeChecker{changes: map[string]*mvColumnChange{"a": {oldCol: oldCol, newCol: newCol}}}
+		require.ErrorContains(t, checker.checkSelect(sel), "nullability of group keys", sql)
 	}
-	require.NotContains(t, usage, "unused")
 }
 
 func TestAnalyzeMVColumnUsageScalarExpressions(t *testing.T) {
+	const query = "select a, count(c), count(1) from t where b > 0 and a > 0 group by a"
 	// Exercise expression positions independently of CREATE MV's current syntax restrictions.
-	sel, err := parseSelectFromSQL("select sum(abs(b)), count(1) from t where c > 0 and d > '0' group by length(a)", 0)
-	require.NoError(t, err)
-	usage := analyzeMVColumnUsage(sel)
-	oldCol := &model.ColumnInfo{FieldType: *parser_types.NewFieldType(mysql.TypeLong)}
-	newCol := &model.ColumnInfo{FieldType: *parser_types.NewFieldType(mysql.TypeLonglong)}
-	require.False(t, usage["a"].allowsTypeChange(oldCol, newCol))
-	require.False(t, usage["b"].allowsTypeChange(oldCol, newCol))
-	require.True(t, usage["c"].allowsTypeChange(oldCol, newCol))
-	require.False(t, usage["d"].allowsTypeChange(oldCol, newCol))
+	const expressions = "select sum(abs(b)), count(1) from t where c > 0 and d > '0' group by length(a)"
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		columns   []string
+		affected  bool
+		rejectCol string
+	}{
+		{"unreferenced", query, []string{"unused"}, false, ""},
+		{"filter", query, []string{"b"}, true, ""},
+		{"aggregate", query, []string{"c"}, true, ""},
+		{"multiple_columns", query, []string{"a", "b", "c"}, true, ""},
+		{"group_expression", expressions, []string{"a"}, true, "a"},
+		{"aggregate_expression", expressions, []string{"b"}, true, "b"},
+		{"unrelated_expressions", expressions, []string{"c"}, true, ""},
+		{"mixed_comparisons", expressions, []string{"c", "d"}, true, "d"},
+		{"column_comparison", "select count(1) from t where a > b group by k", []string{"b"}, true, "b"},
+		{"bare_predicate", "select count(1) from t where b group by k", []string{"b"}, true, "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel, err := parseSelectFromSQL(tc.sql, 0)
+			require.NoError(t, err)
+			changes := make(map[string]*mvColumnChange, len(tc.columns))
+			for _, name := range tc.columns {
+				changes[name] = &mvColumnChange{
+					oldCol: &model.ColumnInfo{Name: ast.NewCIStr(name), FieldType: *parser_types.NewFieldType(mysql.TypeLong)},
+					newCol: &model.ColumnInfo{Name: ast.NewCIStr(name), FieldType: *parser_types.NewFieldType(mysql.TypeLonglong)},
+				}
+			}
+			checker := mvExprChangeChecker{changes: changes, op: "MODIFY COLUMN", viewName: "mv"}
+			err = checker.checkSelect(sel)
+			if tc.rejectCol != "" {
+				require.ErrorContains(t, err, "on column "+tc.rejectCol+" may change")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.affected, checker.affected)
+		})
+	}
 }
 
 func TestFieldTypeForMVRelatedColumnClearsBaseOnlyFlags(t *testing.T) {
@@ -246,14 +273,6 @@ func TestFieldTypeForMVRelatedColumnClearsBaseOnlyFlags(t *testing.T) {
 	require.False(t, mysql.HasOnUpdateNowFlag(newFieldType.GetFlag()))
 	require.False(t, mysql.HasPreventNullInsertFlag(newFieldType.GetFlag()))
 	require.Zero(t, newFieldType.GetFlag()&mysql.GeneratedColumnFlag)
-}
-
-func TestAnalyzeMVColumnUsageGroupByOrdinal(t *testing.T) {
-	sel, err := parseSelectFromSQL("select a, count(1) from t group by 1", 0)
-	require.NoError(t, err)
-
-	usage := analyzeMVColumnUsage(sel)
-	require.True(t, usage["a"].isGroupKey)
 }
 
 func TestUpdateMaterializedViewBaseInfoOnCreateMissingBaseTable(t *testing.T) {

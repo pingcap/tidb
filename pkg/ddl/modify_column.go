@@ -630,12 +630,19 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 			return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: base table has no materialized view log")
 		}
 
+		if len(baseInfo.MViewIDs) == 0 {
+			return nil
+		}
+		changesByName := make(map[string]*mvColumnChange, len(changes))
+		for i := range changes {
+			changesByName[changes[i].oldCol.Name.L] = &changes[i]
+		}
 		for _, mviewID := range baseInfo.MViewIDs {
 			mviewInfo, err := loadTable(mviewID, "dependent materialized view")
 			if err != nil {
 				return err
 			}
-			outputChanges, err := updateDependentMaterializedViewColumns(ctx, sctx, is, op, base, mlogColumns, mviewInfo.tblInfo, changes)
+			outputChanges, err := updateDependentMaterializedViewColumns(ctx, sctx, is, op, base, mlogColumns, mviewInfo.tblInfo, changesByName)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -707,7 +714,7 @@ func updateDependentMaterializedViewColumns(
 	base *model.TableInfo,
 	mlogColumns []ast.CIStr,
 	mview *model.TableInfo,
-	changes []mvColumnChange,
+	changes map[string]*mvColumnChange,
 ) ([]mvColumnChange, error) {
 	if mview == nil || mview.MaterializedView == nil || len(mview.MaterializedView.SQLContent) == 0 {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: invalid materialized view metadata")
@@ -719,27 +726,11 @@ func updateDependentMaterializedViewColumns(
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	usage := analyzeMVColumnUsage(sel)
-	affected := false
-	for _, change := range changes {
-		oldCol, newCol := change.oldCol, change.newCol
-		columnUsage, referenced := usage[oldCol.Name.L]
-		if !referenced {
-			continue
-		}
-		affected = true
-		comparisonChanged := oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
-		if columnUsage.isGroupKey && (comparisonChanged || mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", op)
-		}
-		if comparisonChanged {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", op)
-		}
-		if !columnUsage.allowsTypeChange(oldCol, newCol) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", op, oldCol.Name.O, mview.Name.O)
-		}
+	checker := mvExprChangeChecker{changes: changes, op: op, viewName: mview.Name.O}
+	if err := checker.checkSelect(sel); err != nil {
+		return nil, err
 	}
-	if !affected {
+	if !checker.affected {
 		return nil, nil
 	}
 
@@ -851,112 +842,102 @@ func parseSelectFromSQL(sql string, sqlMode mysql.SQLMode) (*ast.SelectStmt, err
 	return sel, nil
 }
 
-type mvColumnUsage struct {
-	isGroupKey        bool
-	integerComparison bool
-	stringComparison  bool
-	unsupportedExpr   bool
+// A metadata-only change can still alter existing expression results, e.g.
+// LENGTH(dt) after increasing DATETIME precision. Check each use in its AST
+// context before deciding whether an unchanged MV schema stops propagation.
+type mvExprChangeChecker struct {
+	changes  map[string]*mvColumnChange
+	op       string
+	viewName string
+	affected bool
 }
 
-// A metadata-only change can still change the value of an expression for
-// existing rows, e.g. LENGTH(dt) after increasing DATETIME precision. Every
-// use of the column must preserve its result, even if the MV schema is unchanged.
-func (u *mvColumnUsage) allowsTypeChange(oldCol, newCol *model.ColumnInfo) bool {
-	// Changing a column default does not affect the values of existing rows.
+func (c *mvExprChangeChecker) checkSelect(sel *ast.SelectStmt) error {
+	// Direct SELECT columns are group keys even when GROUP BY uses an alias or ordinal.
+	for _, field := range sel.Fields.Fields {
+		if err := c.checkValue(field.Expr, true); err != nil {
+			return err
+		}
+	}
+	if sel.GroupBy != nil {
+		for _, item := range sel.GroupBy.Items {
+			if err := c.checkValue(item.Expr, true); err != nil {
+				return err
+			}
+		}
+	}
+	return c.checkExpr(sel.Where)
+}
+
+// Direct group keys and aggregate inputs have separate result-column checks.
+// In a predicate even a bare column may undergo implicit conversion.
+func (c *mvExprChangeChecker) checkValue(expr ast.ExprNode, groupKey bool) error {
+	if col, ok := unwrapParentheses(expr).(*ast.ColumnNameExpr); ok {
+		_, err := c.checkColumn(col.Name, groupKey)
+		return err
+	}
+	return c.checkExpr(expr)
+}
+
+// checkColumn records the dependency and returns a change only if scalar
+// expressions using the column need to be checked.
+func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (*mvColumnChange, error) {
+	change := c.changes[name.Name.L]
+	if change == nil {
+		return nil, nil
+	}
+	c.affected = true
+	oldCol, newCol := change.oldCol, change.newCol
+	comparisonChanged := oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
+	if groupKey && (comparisonChanged || mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", c.op)
+	}
+	if comparisonChanged {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", c.op)
+	}
+	// Changing a default does not affect the values of existing rows.
 	oldType, newType := oldCol.FieldType, newCol.FieldType
 	oldType.DelFlag(mysql.NoDefaultValueFlag)
 	newType.DelFlag(mysql.NoDefaultValueFlag)
 	if oldType.Equals(&newType) {
-		return true
+		return nil, nil
 	}
-	if u.unsupportedExpr {
-		return false
-	}
-	if u.integerComparison && (!isIntegerTypeWidening(oldCol, newCol) ||
-		mysql.HasUnsignedFlag(oldCol.GetFlag()) != mysql.HasUnsignedFlag(newCol.GetFlag())) {
-		return false
-	}
-	// Charset and collation changes have already been rejected for all referenced columns.
-	if u.stringComparison && (oldCol.GetType() != mysql.TypeVarchar || !isStringLengthExtension(oldCol, newCol)) {
-		return false
-	}
-	return true
+	return change, nil
 }
 
-type mvColumnUsages map[string]*mvColumnUsage
-
-func (usage mvColumnUsages) column(name string) *mvColumnUsage {
-	if usage[name] == nil {
-		usage[name] = &mvColumnUsage{}
-	}
-	return usage[name]
-}
-
-func analyzeMVColumnUsage(sel *ast.SelectStmt) mvColumnUsages {
-	usage := make(mvColumnUsages)
-	// Direct group keys and aggregate inputs have their own compatibility
-	// checks. Apply the same scalar expression rules in all other positions.
-	collectValue := func(expr ast.ExprNode, groupKey bool) {
-		if col, ok := unwrapParentheses(expr).(*ast.ColumnNameExpr); ok {
-			u := usage.column(col.Name.Name.L)
-			u.isGroupKey = u.isGroupKey || groupKey
-		} else if expr != nil {
-			usage.collectExpr(expr)
-		}
-	}
-	for _, field := range sel.Fields.Fields {
-		if agg, ok := field.Expr.(*ast.AggregateFuncExpr); ok {
-			switch strings.ToLower(agg.F) {
-			case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
-				for _, arg := range agg.Args {
-					collectValue(arg, false)
-				}
-				continue
-			}
-		}
-		collectValue(field.Expr, true)
-	}
-	if sel.GroupBy != nil {
-		for _, item := range sel.GroupBy.Items {
-			collectValue(item.Expr, true)
-		}
-	}
-	if sel.Where != nil {
-		usage.collectExpr(sel.Where)
-	}
-	return usage
-}
-
-func (usage mvColumnUsages) collectExpr(expr ast.ExprNode) {
+func (c *mvExprChangeChecker) checkExpr(expr ast.ExprNode) error {
 	switch e := unwrapParentheses(expr).(type) {
-	case ast.ValueExpr:
-		return
+	case nil, ast.ValueExpr:
+		return nil
+	case *ast.AggregateFuncExpr:
+		switch strings.ToLower(e.F) {
+		case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
+			for _, arg := range e.Args {
+				if err := c.checkValue(arg, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	case *ast.UnaryOperationExpr:
 		if e.Op == opcode.Not || e.Op == opcode.Not2 {
-			usage.collectExpr(e.V)
-			return
+			return c.checkExpr(e.V)
 		}
 	case *ast.BinaryOperationExpr:
 		switch e.Op {
 		case opcode.LogicAnd, opcode.LogicOr:
-			usage.collectExpr(e.L)
-			usage.collectExpr(e.R)
-			return
-		case opcode.EQ, opcode.NE, opcode.LT, opcode.LE, opcode.GT, opcode.GE, opcode.NullEQ:
-			if usage.collectLiteralComparison(e) {
-				return
+			if err := c.checkExpr(e.L); err != nil {
+				return err
 			}
+			return c.checkExpr(e.R)
+		case opcode.EQ, opcode.NE, opcode.LT, opcode.LE, opcode.GT, opcode.GE, opcode.NullEQ:
+			return c.checkComparison(e)
 		}
 	}
-	// Only constrain the columns used by this subtree. A sibling predicate
-	// may still be safe to change.
-	for _, col := range collectColumnNamesInExpr(expr) {
-		usage.column(col.Name.L).unsupportedExpr = true
-	}
+	return c.checkUnsupportedExpr(expr)
 }
 
-// Only direct column-to-literal comparisons can use the widening rules.
-func (usage mvColumnUsages) collectLiteralComparison(expr *ast.BinaryOperationExpr) bool {
+func (c *mvExprChangeChecker) checkComparison(expr *ast.BinaryOperationExpr) error {
 	left, right := unwrapParentheses(expr.L), unwrapParentheses(expr.R)
 	if _, ok := left.(ast.ValueExpr); ok {
 		left, right = right, left
@@ -964,18 +945,43 @@ func (usage mvColumnUsages) collectLiteralComparison(expr *ast.BinaryOperationEx
 	col, isCol := left.(*ast.ColumnNameExpr)
 	lit, isLit := right.(ast.ValueExpr)
 	if !isCol || !isLit {
-		return false
+		return c.checkUnsupportedExpr(expr)
 	}
-	u := usage.column(col.Name.Name.L)
+	change, err := c.checkColumn(col.Name, false)
+	if err != nil || change == nil {
+		return err
+	}
+
+	oldCol, newCol := change.oldCol, change.newCol
 	switch lit.GetValue().(type) {
 	case int64, uint64:
-		u.integerComparison = true
+		if isIntegerTypeWidening(oldCol, newCol) && mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag()) {
+			return nil
+		}
 	case string:
-		u.stringComparison = true
-	default:
-		u.unsupportedExpr = true
+		if oldCol.GetType() == mysql.TypeVarchar && isStringLengthExtension(oldCol, newCol) {
+			return nil
+		}
 	}
-	return true
+	return c.unsupportedChange(change)
+}
+
+// An unknown subtree only constrains its own inputs, not sibling expressions.
+func (c *mvExprChangeChecker) checkUnsupportedExpr(expr ast.ExprNode) error {
+	for _, name := range collectColumnNamesInExpr(expr) {
+		change, err := c.checkColumn(name, false)
+		if err != nil {
+			return err
+		}
+		if change != nil {
+			return c.unsupportedChange(change)
+		}
+	}
+	return nil
+}
+
+func (c *mvExprChangeChecker) unsupportedChange(change *mvColumnChange) error {
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", c.op, change.oldCol.Name.O, c.viewName)
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.
