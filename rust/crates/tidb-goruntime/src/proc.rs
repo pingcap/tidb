@@ -3111,6 +3111,11 @@ fn sysmon(workers: &[Arc<Shared>]) {
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
+            let (zero, waiting) = netpoll::take_poll_counts();
+            if crate::sched_latency::on() {
+                // Over the last 1000 sysmon ticks (10 s).
+                eprintln!("goroutine-netpoll zero_time={zero} waiting={waiting}");
+            }
         }
         for (index, (shared, seen)) in workers.iter().zip(&mut seen).enumerate() {
             let Some(thread) = shared.thread.get() else { continue };
