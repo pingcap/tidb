@@ -17,8 +17,8 @@
 //! This owner keeps the synchronized process-global set, minimum selection,
 //! timestamp conversion, and long-running diagnostic side effect together.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -94,57 +94,84 @@ impl InnerTxnStartTsBox {
     }
 }
 
+/// How many shards [`ActiveStartTs`] spreads its holders over.
+const START_TS_SHARDS: usize = 32;
+
+/// One shard's held timestamps with their holder counts, on cache lines of
+/// its own. A handful of entries: a linear scan, no tree nodes to allocate.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct StartTsShard(Mutex<Vec<(u64, usize)>>);
+
 /// Physical transactions and retained cursor snapshots that still own reads.
 /// Reference counts preserve overlapping snapshots opened at the same TSO.
+///
+/// Every transaction holds its start timestamp here and releases it at its
+/// end, from every connection at once; the registry is read only by the
+/// periodic `ReportMinStartTS`. One lock for all was a line every core
+/// wrote twice per transaction, so holders take their thread's shard and
+/// the report merges the shards (Go reads each session's start time).
 #[derive(Debug, Default)]
 pub struct ActiveStartTs {
-    timestamps: Arc<Mutex<BTreeMap<u64, usize>>>,
+    shards: [StartTsShard; START_TS_SHARDS],
 }
 
 /// Removes a timestamp only when its last actual owner retires.
 #[derive(Debug)]
 pub struct StartTsGuard {
-    timestamps: Arc<Mutex<BTreeMap<u64, usize>>>,
+    shard: &'static StartTsShard,
     start_ts: u64,
+}
+
+fn start_ts_shard_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % START_TS_SHARDS;
+    }
+    SHARD.with(|shard| *shard)
 }
 
 impl ActiveStartTs {
     /// Pins an actual transaction or cursor snapshot until the returned guard drops.
     #[must_use]
-    pub fn hold(&self, start_ts: u64) -> StartTsGuard {
+    pub fn hold(&'static self, start_ts: u64) -> StartTsGuard {
+        let shard = &self.shards[start_ts_shard_index()];
         if start_ts != 0 && start_ts != u64::MAX {
-            *self
-                .timestamps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(start_ts)
-                .or_default() += 1;
+            let mut held = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+            match held.iter_mut().find(|(ts, _)| *ts == start_ts) {
+                Some((_, count)) => *count += 1,
+                None => held.push((start_ts, 1)),
+            }
         }
-        StartTsGuard {
-            timestamps: Arc::clone(&self.timestamps),
-            start_ts,
-        }
+        StartTsGuard { shard, start_ts }
     }
 
     /// Snapshot before requesting the current PD version, as in ReportMinStartTS.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u64> {
-        self.timestamps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        let mut timestamps: Vec<u64> = self
+            .shards
+            .iter()
+            .flat_map(|shard| {
+                shard.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ts, _)| *ts).collect::<Vec<_>>()
+            })
+            .collect();
+        timestamps.sort_unstable();
+        timestamps.dedup();
+        timestamps
     }
 }
 
 impl Drop for StartTsGuard {
     fn drop(&mut self) {
-        let mut timestamps = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = timestamps.get_mut(&self.start_ts) {
-            *count -= 1;
-            if *count == 0 {
-                timestamps.remove(&self.start_ts);
+        if self.start_ts == 0 || self.start_ts == u64::MAX {
+            return;
+        }
+        let mut held = self.shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = held.iter().position(|(ts, _)| *ts == self.start_ts) {
+            held[index].1 -= 1;
+            if held[index].1 == 0 {
+                held.swap_remove(index);
             }
         }
     }
@@ -276,6 +303,30 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
+    /// Holds of the same timestamps from many threads (spread over the
+    /// shards) are listed once while any holder lives and gone when the
+    /// last one drops; 0 and MaxUint64 are never listed.
+    #[test]
+    fn sharded_holds_list_each_held_timestamp_until_its_last_guard_drops() {
+        static REGISTRY: LazyLock<ActiveStartTs> = LazyLock::new(ActiveStartTs::default);
+        let guards: Vec<StartTsGuard> = std::thread::scope(|scope| {
+            (0..64)
+                .map(|thread| scope.spawn(move || REGISTRY.hold(1000 + thread % 4)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        let zero = REGISTRY.hold(0);
+        let max = REGISTRY.hold(u64::MAX);
+        assert_eq!(REGISTRY.snapshot(), vec![1000, 1001, 1002, 1003]);
+        let (keep, release): (Vec<_>, Vec<_>) = guards.into_iter().partition(|guard| guard.start_ts == 1002);
+        drop(release);
+        assert_eq!(REGISTRY.snapshot(), vec![1002]);
+        drop((keep, zero, max));
+        assert!(REGISTRY.snapshot().is_empty());
+    }
+
     /// Points the global logger at a fresh file and returns the file.
     fn capture_log(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -318,7 +369,7 @@ mod tests {
 
     #[test]
     fn cluster_lifecycle_batch_snapshot_guards_share_tso_and_retire_independently() {
-        let active = ActiveStartTs::default();
+        let active: &'static ActiveStartTs = Box::leak(Box::default());
         let first = active.hold(7);
         let second = active.hold(7);
         let _zero = active.hold(0);
