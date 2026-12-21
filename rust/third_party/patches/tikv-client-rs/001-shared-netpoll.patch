@@ -14481,13 +14481,15 @@ index fd722e9..1d4ea90 100644
          let manager = crate::MockInterceptorManager::new();
          let (pd_client, _) = recording_store();
 diff --git a/src/transaction/mod.rs b/src/transaction/mod.rs
-index 61151d1..6c7601e 100644
+index 61151d1..22f4f7e 100644
 --- a/src/transaction/mod.rs
 +++ b/src/transaction/mod.rs
-@@ -29,6 +29,7 @@ pub(crate) use snapshot_stats::SnapshotReadHook;
+@@ -28,7 +28,8 @@ pub use snapshot_stats::SnapshotTimeDetail;
+ pub(crate) use snapshot_stats::SnapshotReadHook;
  pub(crate) use transaction::PrewriteAmbiguityHook;
  pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};
- pub use sync_client::{set_blocking_bridge, BlockingBridge, SyncTransactionClient};
+-pub use sync_client::{set_blocking_bridge, BlockingBridge, SyncTransactionClient};
++pub use sync_client::{in_runtime_unless_goroutine, set_blocking_bridge, BlockingBridge, SyncTransactionClient};
 +pub(crate) use sync_client::{block_on_bridged, run_sync};
  pub use sync_snapshot::SyncSnapshot;
  pub use sync_snapshot::SyncSnapshotIterator;
@@ -14552,7 +14554,7 @@ index 127b948..34016c4 100644
      type Out = Vec<kvrpcpb::KvPair>;
  
 diff --git a/src/transaction/sync_client.rs b/src/transaction/sync_client.rs
-index 96836cf..4fe0638 100644
+index 96836cf..d085e0c 100644
 --- a/src/transaction/sync_client.rs
 +++ b/src/transaction/sync_client.rs
 @@ -42,7 +42,7 @@ pub struct BlockingBridge {
@@ -14579,7 +14581,7 @@ index 96836cf..4fe0638 100644
 +/// its waits park through the bridge and need no tokio context, and a
 +/// runtime guard held across a park would be dropped out of order once
 +/// another goroutine on the same thread entered its own.
-+pub(crate) fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
++pub fn in_runtime_unless_goroutine<R>(runtime: &tokio::runtime::Runtime, run: impl FnOnce() -> R) -> R {
 +    if on_bridged_goroutine() {
 +        return run();
 +    }
