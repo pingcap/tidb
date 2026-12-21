@@ -1556,7 +1556,7 @@ pub(crate) struct PointGet<PdC: PdClient> {
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) read_timestamp_validator: Option<Arc<dyn ReadTimestampValidator>>,
     pub(crate) visibility_validator: Option<Arc<dyn SnapshotVisibilityValidator>>,
-    pub(crate) read_replica_scope: String,
+    pub(crate) read_replica_scope: std::borrow::Cow<'static, str>,
     pub(crate) replica_read_config: ReplicaReadConfig,
     pub(crate) read_lock_context: ReadLockContext,
     pub(crate) lock_resolver_context: ResolveLocksContext,
@@ -1648,9 +1648,9 @@ impl<PdC: PdClient> PointGet<PdC> {
         );
         let stale_read = replica_read_config.stale_read;
         let txn_scope = if read_timestamp_validator.is_some() {
-            read_replica_scope.to_owned()
+            crate::oracle::txn_scope_of(read_replica_scope)
         } else {
-            String::new()
+            std::borrow::Cow::Borrowed("")
         };
         // Configured in place: each by-value builder step moves the plan.
         let mut plan = plan_with_keyspace_name(
@@ -1758,9 +1758,9 @@ impl<PdC: PdClient> PointGet<PdC> {
         );
         let stale_read = replica_read_config.stale_read;
         let txn_scope = if read_timestamp_validator.is_some() {
-            read_replica_scope.to_owned()
+            crate::oracle::txn_scope_of(read_replica_scope)
         } else {
-            String::new()
+            std::borrow::Cow::Borrowed("")
         };
         let mut plan = plan_with_keyspace_name(
             rpc,
@@ -1967,7 +1967,7 @@ impl<PdC: PdClient> SnapshotScan<PdC> {
                 read_timestamp_validator.clone(),
                 timestamp.version(),
                 replica_read_config.stale_read,
-                String::new(),
+                std::borrow::Cow::Borrowed(""),
             )
             .validate_snapshot_visibility(
                 snapshot_visibility_validator.clone(),
@@ -2922,7 +2922,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     /// Set read-timestamp validation scope for transaction snapshot reads.
-    pub fn set_read_replica_scope(&mut self, scope: impl Into<String>) {
+    pub fn set_read_replica_scope(&mut self, scope: impl AsRef<str>) {
         self.snapshot.set_read_replica_scope(scope);
     }
 
@@ -5180,7 +5180,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
         // client-go `KVTxn.Commit`: mockCommitError fails the commit once,
         // while mockCommitErrorOpt is enabled, and disables that.
-        if crate::go::block_on(crate::util::eval_failpoint_async("mockCommitError", |value| value))
+        if crate::util::eval_failpoint_blocking("mockCommitError", |value| value)
             .ok()
             .flatten()
             .flatten()
@@ -5249,7 +5249,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let has_any_constraint_check = built.has_any_constraint_check;
         let extra_presume_key_not_exists_keys = built.extra_presume_key_not_exists_keys;
         let skip_assertion_check_from_lock =
-            crate::go::block_on(crate::util::eval_failpoint_async("assertionSkipCheckFromLock", |_| ()))
+            crate::util::eval_failpoint_blocking("assertionSkipCheckFromLock", |_| ())
                 .ok()
                 .flatten()
                 .is_some();
@@ -5635,7 +5635,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
         // Go `KVTxn.Rollback`: this test hook leaves only pessimistic locks behind.
         if matches!(self.options.kind, TransactionKind::Pessimistic(_)) && !prewritten {
-            if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async("onRollback", crate::util::FailpointValue)).ok().flatten() {
+            if let Some(value) = crate::util::eval_failpoint_blocking("onRollback", crate::util::FailpointValue).ok().flatten() {
                 if value.as_string() == Some("skipRollbackPessimisticLock") {
                     self.set_status(TransactionStatus::Rolledback);
                     return Ok(());
@@ -6119,7 +6119,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 read_timestamp_validator.clone(),
                 timestamp.version(),
                 replica_read_config.stale_read,
-                String::new(),
+                std::borrow::Cow::Borrowed(""),
             )
             .validate_snapshot_visibility(snapshot_visibility_validator.clone(), snapshot_version)
             .resolve_response_lock_for_scan(
@@ -6780,7 +6780,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         // Go `twoPhaseCommitter.pessimisticLockMutations`.
         if self.commit_settings.session_id > 0 {
             if let Some(value) =
-                crate::go::block_on(crate::util::eval_failpoint_async("beforePessimisticLock", crate::util::FailpointValue)).ok().flatten()
+                crate::util::eval_failpoint_blocking("beforePessimisticLock", crate::util::FailpointValue).ok().flatten()
             {
                 if let Some(actions) = value.as_string() {
                     for action in actions.split(',') {
@@ -6850,7 +6850,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             },
         };
         // Go `actionPessimisticLock.handleSingleBatch`: injected conflict before sending.
-        if crate::go::block_on(crate::util::eval_failpoint_async("PessimisticLockErrWriteConflict", crate::util::FailpointValue)).ok().flatten().is_some() {
+        if crate::util::eval_failpoint_blocking("PessimisticLockErrWriteConflict", crate::util::FailpointValue).ok().flatten().is_some() {
             crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(300))));
             return Err(crate::error::new_write_conflict(kvrpcpb::WriteConflict::default()).into());
         }
@@ -6914,7 +6914,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         let primary_batch = if request.mutations.len() <= 1 {
             if let Some(first) = request.mutations.first() {
                 let key: &Key = (&first.key).into();
-                located = Some(crate::go::block_on(self.store.rpc.region_for_key(key))?);
+                located = Some(self.store.rpc.region_for_key_blocking(key)?);
             }
             let region_num = request.mutations.len() as i32;
             crate::trace::with_active_trace_context(|context| {
@@ -6927,7 +6927,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             // Locate first so the batch containing the primary can complete before
             // any secondary batch starts. This is the ordering contract enforced by
             // client-go's `doActionOnGroupMutations` for pessimistic locks.
-            let located_shards = crate::go::block_on(Box::pin(request.shards(&self.store.rpc).collect::<Vec<_>>()))
+            let located_shards = request
+                .clone()
+                .take_shards_blocking(&self.store.rpc)
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             // client-go `doActionOnGroupMutations`: a pessimistic lock sets
@@ -7312,7 +7314,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
 
         // Go `KVTxn.asyncPessimisticRollback`.
-        if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async("beforeAsyncPessimisticRollback", crate::util::FailpointValue)).ok().flatten() {
+        if let Some(value) = crate::util::eval_failpoint_blocking("beforeAsyncPessimisticRollback", crate::util::FailpointValue).ok().flatten() {
             match value.as_string() {
                 Some("skip") => return Ok(()),
                 Some("delay") => crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 2000)))),
@@ -9070,7 +9072,7 @@ impl<PdC: PdClient> Committer<PdC> {
         // Go `twoPhaseCommitter.execute`: after calculateMaxCommitTS, before prewrite starts.
         #[cfg(any(test, feature = "failpoints"))]
         if self.settings.session_id > 0 {
-            crate::go::block_on(crate::util::eval_failpoint_async("beforePrewrite", |_| ())).ok();
+            crate::util::eval_failpoint_blocking("beforePrewrite", |_| ()).ok();
         }
         if self.mutations.len()
             >= PRE_SPLIT_DETECT_THRESHOLD.load(atomic::Ordering::Relaxed) as usize
@@ -9200,7 +9202,7 @@ impl<PdC: PdClient> Committer<PdC> {
         }
         // client-go `go func() { ... commitSecondaries }`.
         crate::go::go_sync(move || {
-            let skip_async_commit = crate::go::block_on(crate::util::eval_failpoint_async("asyncCommitDoNothing", |_| ()))
+            let skip_async_commit = crate::util::eval_failpoint_blocking("asyncCommitDoNothing", |_| ())
                 .ok()
                 .flatten()
                 .is_some();
@@ -11170,7 +11172,7 @@ impl<PdC: PdClient> Committer<PdC> {
             lock_ttl = lock_ttl.max(safe_ttl);
         }
         // Go `actionPrewrite.handleSingleBatch` applies this after the async-commit TTL bound.
-        if self.settings.session_id > 0 && crate::go::block_on(crate::util::eval_failpoint_async("twoPCShortLockTTL", crate::util::FailpointValue)).ok().flatten().is_some() {
+        if self.settings.session_id > 0 && crate::util::eval_failpoint_blocking("twoPCShortLockTTL", crate::util::FailpointValue).ok().flatten().is_some() {
             lock_ttl = 1;
         }
         let pessimistic_for_update_ts = match &self.options.kind {
@@ -11221,7 +11223,7 @@ impl<PdC: PdClient> Committer<PdC> {
         request.use_async_commit = self.options.async_commit;
         request.try_one_pc = self.options.try_one_pc;
         let skip_assertion_check_from_prewrite =
-            crate::go::block_on(crate::util::eval_failpoint_async("assertionSkipCheckFromPrewrite", |_| ()))
+            crate::util::eval_failpoint_blocking("assertionSkipCheckFromPrewrite", |_| ())
                 .ok()
                 .flatten()
                 .is_some();
@@ -11469,7 +11471,7 @@ impl<PdC: PdClient> Committer<PdC> {
         self.validate_commit_timestamp(&commit_version)?;
         // Go `twoPhaseCommitter.execute`'s beforeCommit test actions.
         if self.settings.session_id > 0 {
-            if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async("beforeCommit", crate::util::FailpointValue)).ok().flatten() {
+            if let Some(value) = crate::util::eval_failpoint_blocking("beforeCommit", crate::util::FailpointValue).ok().flatten() {
                 if let Some(actions) = value.as_string() {
                     for action in actions.split(',') {
                         if action == "fail" && !self.options.async_commit {
@@ -11833,10 +11835,10 @@ impl<PdC: PdClient> Committer<PdC> {
     fn commit_secondaries_blocking(mut self, commit_version: Timestamp) -> Result<()> {
         // Go `doActionOnMutations`: only ordinary 2PC secondaries use this hook.
         if self.settings.session_id > 0 && !self.options.async_commit {
-            if let Some(value) = crate::go::block_on(crate::util::eval_failpoint_async(
+            if let Some(value) = crate::util::eval_failpoint_blocking(
                 "beforeCommitSecondaries",
                 crate::util::FailpointValue,
-            ))
+            )
             .ok()
             .flatten()
             {
@@ -15326,7 +15328,7 @@ mod tests {
             self.calls
                 .lock()
                 .unwrap()
-                .push((read_timestamp, stale_read, option.txn_scope.clone()));
+                .push((read_timestamp, stale_read, option.txn_scope.to_string()));
             match self.error {
                 Some(error) => Err(Box::new(io::Error::other(error)) as OracleError),
                 None => Ok(()),

@@ -2542,7 +2542,7 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let shards = crate::go::block_on(current_plan.take_shards(pd_client).collect::<Vec<_>>());
+        let shards = current_plan.take_shards_blocking(pd_client);
         let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
             current_plan,
             shards,
@@ -5864,7 +5864,7 @@ mod test {
                 Some(Arc::clone(&validator)),
                 read_timestamp,
                 stale_read,
-                crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+                crate::oracle::GLOBAL_TXN_SCOPE.into(),
             )
             .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
             .await

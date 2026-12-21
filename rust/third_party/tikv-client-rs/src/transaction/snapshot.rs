@@ -325,13 +325,13 @@ impl<PdC: PdClient> Snapshot<PdC> {
     /// Set the transaction and replica-read scope used by subsequent Get and
     /// BatchGet read-timestamp validation. This is the native counterpart of
     /// both client-go `SetTxnScope` and `SetReadReplicaScope`.
-    pub fn set_read_replica_scope(&mut self, scope: impl Into<String>) {
+    pub fn set_read_replica_scope(&mut self, scope: impl AsRef<str>) {
         self.transaction.set_read_replica_scope(scope);
     }
 
     /// Alias for [`Self::set_read_replica_scope`], retained for client-go API
     /// compatibility.
-    pub fn set_txn_scope(&mut self, scope: impl Into<String>) {
+    pub fn set_txn_scope(&mut self, scope: impl AsRef<str>) {
         self.set_read_replica_scope(scope);
     }
 

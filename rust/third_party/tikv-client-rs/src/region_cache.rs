@@ -1804,8 +1804,36 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: &Key,
         backoffer: Option<&mut RetryBackoffer>,
     ) -> Result<RegionWithLeader> {
-        // Source `searchCachedRegionByKey`: `mu.RLock`; the entry's TTL and
-        // sync flags are atomics.
+        let reload = match self.search_cached_region_by_key(key) {
+            Ok(region) => return Ok(region),
+            Err(reload) => reload,
+        };
+        // client-go `findRegionByKey`: a cached region has answered above.
+        // The PD load (`loadRegion`) is a future of its own behind one box,
+        // so a caller that awaits this lookup inline (every routed request,
+        // every key group) carries a pointer for the load, not its whole
+        // state: the retry budget, the PD call and the cache insert.
+        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+    }
+
+    /// [`Self::get_region_by_key`] on the caller's goroutine: client-go
+    /// `LocateKey` is a plain call, which answers from the cache and loads
+    /// from PD only on a miss (the one wait).
+    pub fn get_region_by_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
+        match self.search_cached_region_by_key(key) {
+            Ok(region) => Ok(region),
+            Err(reload) => crate::go::block_on(Box::pin(self.load_region_by_key(key, reload, None))),
+        }
+    }
+
+    /// Source `searchCachedRegionByKey` (`mu.RLock`; the entry's TTL and
+    /// sync flags are atomics): the cached region of `key`, or what a load
+    /// must reload (`None` when nothing usable is cached).
+    #[allow(clippy::type_complexity)]
+    fn search_cached_region_by_key(
+        &self,
+        key: &Key,
+    ) -> std::result::Result<RegionWithLeader, Option<(RegionVerId, RegionWithLeader)>> {
         let reload = {
             let region_cache_guard = self.read_regions();
             let res = region_cache_guard
@@ -1834,12 +1862,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 None
             }
         };
-        // client-go `findRegionByKey`: a cached region has answered above.
-        // The PD load (`loadRegion`) is a future of its own behind one box,
-        // so a caller that awaits this lookup inline (every routed request,
-        // every key group) carries a pointer for the load, not its whole
-        // state: the retry budget, the PD call and the cache insert.
-        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+        Err(reload)
     }
 
     /// client-go `findRegionByKey`'s miss: load the region from PD, or

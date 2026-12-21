@@ -21,8 +21,27 @@ pub const GLOBAL_TXN_SCOPE: &str = "global";
 /// Options applied to a timestamp-oracle operation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OracleOption {
-    /// Transaction scope used to select the timestamp stream.
-    pub txn_scope: String,
+    /// Transaction scope used to select the timestamp stream; the global
+    /// scope (nearly every request's) is static text, as Go's string is free
+    /// to copy.
+    pub txn_scope: std::borrow::Cow<'static, str>,
+}
+
+impl OracleOption {
+    /// The option of transaction scope `scope`.
+    pub fn of_scope(scope: &str) -> Self {
+        Self { txn_scope: txn_scope_of(scope) }
+    }
+}
+
+/// A transaction scope as a setting keeps it: the global and empty scopes
+/// (nearly every request's) are static text, not a copy.
+pub fn txn_scope_of(scope: &str) -> std::borrow::Cow<'static, str> {
+    match scope {
+        GLOBAL_TXN_SCOPE => std::borrow::Cow::Borrowed(GLOBAL_TXN_SCOPE),
+        "" => std::borrow::Cow::Borrowed(""),
+        scope => std::borrow::Cow::Owned(scope.to_owned()),
+    }
 }
 
 /// A dynamically typed error returned by an oracle implementation.
@@ -304,7 +323,7 @@ mod tests {
     async fn noop_validator_always_succeeds() {
         let validator = NoopReadTimestampValidator;
         let option = OracleOption {
-            txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: GLOBAL_TXN_SCOPE.into(),
         };
         validator
             .validate_read_timestamp(u64::MAX, true, &option)
@@ -393,7 +412,7 @@ impl StoreOracle {
         match self.installed().or_else(|| self.pd_oracle.clone()) {
             Some(oracle) => oracle
                 .get_low_resolution_timestamp(&OracleOption {
-                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: GLOBAL_TXN_SCOPE.into(),
                 })
                 .await
                 .map_err(|error| match error.downcast::<crate::Error>() {
@@ -433,7 +452,7 @@ impl StoreOracle {
                 lock_timestamp,
                 ttl,
                 &OracleOption {
-                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: GLOBAL_TXN_SCOPE.into(),
                 },
             ),
             None => self.last_ts().is_none_or(|last| {
@@ -451,7 +470,7 @@ impl StoreOracle {
                 lock_timestamp,
                 ttl,
                 &OracleOption {
-                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: GLOBAL_TXN_SCOPE.into(),
                 },
             ),
             None => self.last_ts().map_or(0, |last| {
@@ -522,7 +541,7 @@ impl StoreOracle {
         match self.installed().or_else(|| self.pd_oracle.clone()) {
             Some(oracle) => oracle
                 .get_timestamp(&OracleOption {
-                    txn_scope: GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: GLOBAL_TXN_SCOPE.into(),
                 })
                 .await
                 .map(crate::Timestamp::from_version)

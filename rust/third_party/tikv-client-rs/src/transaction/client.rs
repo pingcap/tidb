@@ -1138,7 +1138,7 @@ mod latch_config_tests {
             .await
             .unwrap();
         let global = crate::oracle::OracleOption {
-            txn_scope: crate::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: crate::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         for _ in 0..3 {
             let timestamp = client.current_timestamp().await.unwrap().version();

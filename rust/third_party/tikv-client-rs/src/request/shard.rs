@@ -46,6 +46,13 @@ macro_rules! impl_inner_shardable {
             self.inner.take_shards(pd_client)
         }
 
+        fn take_shards_blocking(
+            &mut self,
+            pd_client: &Arc<impl PdClient>,
+        ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
+            self.inner.take_shards_blocking(pd_client)
+        }
+
         fn apply_shard(&mut self, shard: Self::Shard) {
             self.inner.apply_shard(shard);
         }
@@ -222,6 +229,17 @@ pub trait Shardable {
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.shards(pd_client)
+    }
+
+    /// [`Self::take_shards`] on the caller's goroutine: client-go groups a
+    /// request's keys by region with a plain region-cache walk
+    /// (`GroupSortedMutationsByRegion`). The default waits for the stream;
+    /// the requests the synchronous 2PC sends group without it.
+    fn take_shards_blocking(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
+        crate::go::block_on(futures::StreamExt::collect(self.take_shards(pd_client)))
     }
 
     fn apply_shard(&mut self, shard: Self::Shard);
@@ -548,6 +566,13 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.request.take_shards(pd_client)
+    }
+
+    fn take_shards_blocking(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
+        self.request.take_shards_blocking(pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
@@ -907,6 +932,13 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.take_shards(pd_client)
     }
 
+    fn take_shards_blocking(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
+        self.inner.take_shards_blocking(pd_client)
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.shard = Some(shard.clone());
         self.inner.apply_shard(shard)
@@ -1077,6 +1109,13 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
         self.inner.take_shards(pd_client)
+    }
+
+    fn take_shards_blocking(
+        &mut self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
+        self.inner.take_shards_blocking(pd_client)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {

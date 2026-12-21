@@ -89,7 +89,7 @@ struct KvSnapshotMu {
     resource_group_tagger: Option<SnapshotResourceGroupTagger>,
     transaction_resource_group_tagger: Option<TransactionResourceGroupTagger>,
     read_timeout: Option<Duration>,
-    read_replica_scope: String,
+    read_replica_scope: std::borrow::Cow<'static, str>,
     read_lock_context: ReadLockContext,
     request_source: RequestSource,
     /// `request_source`'s context value, encoded on the first read after a
@@ -290,7 +290,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 resource_group_tagger: None,
                 transaction_resource_group_tagger: None,
                 read_timeout: None,
-                read_replica_scope: String::new(),
+                read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context: ReadLockContext::default(),
                 request_source: RequestSource::default(),
                 cached_request_source: std::sync::OnceLock::new(),
@@ -363,7 +363,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 resource_group_tagger: None,
                 transaction_resource_group_tagger: None,
                 read_timeout: None,
-                read_replica_scope: String::new(),
+                read_replica_scope: std::borrow::Cow::Borrowed(""),
                 read_lock_context,
                 request_source: RequestSource::default(),
                 cached_request_source: std::sync::OnceLock::new(),
@@ -1187,9 +1187,9 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     /// See [`crate::Transaction::set_read_replica_scope`].
-    pub fn set_read_replica_scope(&self, scope: impl Into<String>) {
+    pub fn set_read_replica_scope(&self, scope: impl AsRef<str>) {
         let mut mu = self.write_mu();
-        mu.read_replica_scope = scope.into();
+        mu.read_replica_scope = crate::oracle::txn_scope_of(scope.as_ref());
     }
 
     /// See [`crate::Transaction::set_snapshot_read_timeout`].

@@ -722,7 +722,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         let _runtime = self.runtime.enter();
         StoreTimestampFuture {
@@ -746,7 +746,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].
     pub fn get_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         // The request is handed to the TSO dispatcher here; a retry's timer
         // belongs to the store runtime.

@@ -813,7 +813,7 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
             }
             if let Some(lock) = mvcc_resp.info.as_ref().and_then(|info| info.lock.as_ref()).filter(|_| start_ts > 0) {
                 let latest = self.block_on(self.store.store().get_oracle().get_low_resolution_timestamp(&tikv_client::oracle::OracleOption {
-                    txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+                    txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
                 })).map_err(|error| error.to_string())?;
                 if start_ts > latest {
                     return Err(format!("Snapshot ts={start_ts} is larger than latest allocated ts={latest}, lock could not be resolved"));

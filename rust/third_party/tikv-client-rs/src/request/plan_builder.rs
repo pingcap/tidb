@@ -309,7 +309,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub(crate) fn validate_read_timestamp(mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
         read_timestamp: u64,
         stale_read: bool,
-        txn_scope: String) -> Self {
+        txn_scope: std::borrow::Cow<'static, str>) -> Self {
         self.set_validate_read_timestamp(validator, read_timestamp, stale_read, txn_scope);
         self
     }
@@ -319,7 +319,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     pub(crate) fn set_validate_read_timestamp(&mut self, validator: Option<Arc<dyn crate::oracle::ReadTimestampValidator>>,
         read_timestamp: u64,
         stale_read: bool,
-        txn_scope: String) {
+        txn_scope: std::borrow::Cow<'static, str>) {
         self.plan.env_mut().read_timestamp_validation =
             validator.map(|validator| crate::request::plan::ReadTimestampValidation {
                 validator,

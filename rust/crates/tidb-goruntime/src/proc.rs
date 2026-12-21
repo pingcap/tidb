@@ -662,11 +662,11 @@ pub fn sleep_on_worker(wait: std::time::Duration) -> Pin<Box<dyn Future<Output =
     Box::pin(WorkerSleep::new(wait))
 }
 
-type TimerKey = (u64, u64);
+use timer_heap::{TimerHeap, TimerKey};
 
 #[derive(Default)]
 struct Timers {
-    queue: parking_lot::Mutex<std::collections::BTreeMap<TimerKey, Waker>>,
+    queue: parking_lot::Mutex<TimerHeap>,
     // Zero for the empty queue. A scheduler turn usually needs just this load.
     first: AtomicU64,
     /// Tells apart timers of one queue that share a deadline. Per queue, not
@@ -676,8 +676,8 @@ struct Timers {
 }
 
 impl Timers {
-    fn update(&self, queue: &std::collections::BTreeMap<TimerKey, Waker>) {
-        self.first.store(queue.first_key_value().map_or(0, |(key, _)| key.0), Ordering::Release);
+    fn update(&self, queue: &TimerHeap) {
+        self.first.store(queue.first_deadline().unwrap_or(0), Ordering::Release);
     }
 
     fn remaining(&self) -> Option<std::time::Duration> {
@@ -688,10 +688,9 @@ impl Timers {
     fn fire(&self) {
         while self.remaining() == Some(std::time::Duration::ZERO) {
             let mut queue = self.queue.lock();
-            if queue.first_key_value().is_none_or(|(key, _)| key.0 > nanotime()) {
+            let Some(waker) = queue.pop_due(nanotime()) else {
                 return;
-            }
-            let (_, waker) = queue.pop_first().unwrap();
+            };
             self.update(&queue);
             drop(queue);
             waker.wake();
@@ -730,7 +729,7 @@ impl Future for WorkerSleep {
         }
         if let Some((timers, key)) = &self.registration {
             let mut queue = timers.queue.lock();
-            let Some(waker) = queue.get_mut(key) else { return Poll::Ready(()) };
+            let Some(waker) = queue.get_mut(*key) else { return Poll::Ready(()) };
             if !waker.will_wake(cx.waker()) {
                 let old = std::mem::replace(waker, cx.waker().clone());
                 drop(queue);
@@ -740,9 +739,9 @@ impl Future for WorkerSleep {
             let index = WORKER.with(|w| w.get().map(|w| w.shared.index));
             let owner: &'static Arc<Shared> = &workers().shared[index.unwrap_or(0)];
             let timers: &'static Timers = &owner.timers;
-            let key = (self.deadline, timers.next.fetch_add(1, Ordering::Relaxed));
+            let seq = timers.next.fetch_add(1, Ordering::Relaxed);
             let mut queue = timers.queue.lock();
-            queue.insert(key, cx.waker().clone());
+            let key = queue.insert(self.deadline, seq, cx.waker().clone());
             timers.update(&queue);
             drop(queue);
             self.registration = Some((timers, key));
@@ -758,7 +757,7 @@ impl Drop for WorkerSleep {
     fn drop(&mut self) {
         if let Some((timers, key)) = self.registration.take() {
             let mut queue = timers.queue.lock();
-            let removed = queue.remove(&key);
+            let removed = queue.remove(key);
             timers.update(&queue);
             drop(queue);
             drop(removed);
@@ -984,6 +983,7 @@ pub enum Interest {
 
 mod config;
 mod netpoll;
+mod timer_heap;
 
 pub use netpoll::{Fd, TcpStream};
 
