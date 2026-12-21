@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	parsermysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/helper"
@@ -71,8 +70,6 @@ type Dumper struct {
 
 	tidbPDClientForGC             pd.Client
 	newCollationEnabled           *bool
-	characterSetResults           string
-	skipStringKeySamples          bool
 	tidbUseKeyspaceGC             bool
 	tidbKeyspaceName              string
 	tidbKeyspaceID                uint32
@@ -326,43 +323,9 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 		}
 	}()
 
-	// Sample values become SQL literals on the writers. Keep generated SQL in
-	// UTF-8 without changing the result charset of the exported rows.
-	params := conf.SessionParams
-	customCharset := params["character_set_client"] != nil || params["character_set_connection"] != nil ||
-		params["character_set_results"] != nil || params["collation_connection"] != nil
-	sampling := customCharset && conf.SQL == "" && !conf.NoData && conf.ServerInfo.ServerType == version.ServerTypeTiDB &&
-		conf.ServerInfo.ServerVersion != nil && conf.ServerInfo.ServerVersion.Compare(*tableSampleVersion) >= 0
-	var metaCharset, writerCharset string
-	if sampling && conf.Where == "" {
-		metaCharset = "SET NAMES utf8mb4"
-		writerCharset = "SET character_set_client=utf8mb4, character_set_connection=utf8mb4"
-	}
-	openConn := func(ctx context.Context, setup string) (*sql.Conn, error) {
-		c, err := createConnWithConsistency(ctx, pool, repeatableRead)
-		if err != nil || setup == "" {
-			return c, err
-		}
-		if _, err = c.ExecContext(ctx, setup); err != nil {
-			_ = c.Close()
-			return nil, errors.Trace(err)
-		}
-		return c, nil
-	}
-	metaConn, err = openConn(tctx, metaCharset)
+	metaConn, err = createConnWithConsistency(tctx, pool, repeatableRead)
 	if err != nil {
 		return nil, err
-	}
-	if sampling && conf.Where != "" {
-		// A user predicate must run with its original charset. Avoid mixing
-		// differently encoded sample literals into that same statement.
-		const query = "SELECT @@character_set_client, @@character_set_results"
-		var client string
-		var results sql.NullString
-		if err = metaConn.QueryRowContext(tctx, query).Scan(&client, &results); err != nil {
-			return nil, errors.Trace(err)
-		}
-		d.skipStringKeySamples = client != results.String && !(parsermysql.IsUTF8Charset(client) && parsermysql.IsUTF8Charset(results.String))
 	}
 	// for consistency lock, we can write snapshot info after all tables are locked.
 	// the binlog pos may changed because there is still possible write between we lock tables and write master status.
@@ -395,14 +358,14 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 
 	atomic.StoreInt64(&d.totalTables, int64(calculateTableCount(conf.Tables)))
 
-	rebuild := func(conn *sql.Conn, updateMeta bool, setup string) (*sql.Conn, error) {
+	rebuildMetaConn := func(conn *sql.Conn, updateMeta bool) (*sql.Conn, error) {
 		_ = conn.Raw(func(any) error {
 			// return an `ErrBadConn` to ensure close the connection, but do not put it back to the pool.
 			// if we choose to use `Close`, it will always put the connection back to the pool.
 			return driver.ErrBadConn
 		})
 
-		newConn, err1 := openConn(tctx, setup)
+		newConn, err1 := createConnWithConsistency(tctx, pool, repeatableRead)
 		if err1 != nil {
 			return conn, errors.Trace(err1)
 		}
@@ -423,15 +386,13 @@ func (d *Dumper) prepareSQLDump(m *globalMetadata) (_ *dumpSource, prepareErr er
 		if err1 != nil {
 			return conn, errors.Trace(err1)
 		}
-		return rebuild(conn, updateMeta, writerCharset)
+		return rebuildMetaConn(conn, updateMeta)
 	}
 
-	baseConn = newBaseConn(metaConn, true, func(conn *sql.Conn, updateMeta bool) (*sql.Conn, error) {
-		return rebuild(conn, updateMeta, metaCharset)
-	})
+	baseConn = newBaseConn(metaConn, true, rebuildMetaConn)
 	return &dumpSource{
 		newWriter: func(writerCtx *tcontext.Context, id int64) (*Writer, error) {
-			conn, err := openConn(writerCtx, writerCharset)
+			conn, err := createConnWithConsistency(writerCtx, pool, repeatableRead)
 			if err != nil {
 				return nil, err
 			}
@@ -1356,65 +1317,56 @@ func (d *Dumper) L() log.Logger {
 
 type samplePrefixCollator struct {
 	collate.Collator
-	encoding charset.Encoding
 	previous string
 }
 
 // samplePrefixCollators returns collators for key columns that can precede a range bound.
-func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields []string) ([]samplePrefixCollator, error) {
-	tm, ok := meta.(*tableMeta)
-	if !ok || len(pkFields) < 2 || len(tm.pkCollations) == 0 {
+func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, pkFields []string, pkCollations map[string]string) ([]samplePrefixCollator, error) {
+	if len(pkFields) < 2 || len(pkCollations) == 0 {
 		return nil, nil
 	}
 	var collators []samplePrefixCollator
 	for i, field := range pkFields[:len(pkFields)-1] {
-		name := tm.pkCollations[field]
+		name := pkCollations[field]
 		if name == "" {
 			continue
 		}
 		if d.newCollationEnabled == nil {
 			// Probe the source once without requiring SELECT on mysql.tidb.
-			const query = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a', @@character_set_results"
+			const query = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'"
 			var enabled bool
-			var results sql.NullString
-			if err := conn.DBConn.QueryRowContext(tctx, query).Scan(&enabled, &results); err != nil {
+			err := conn.QuerySQL(tctx, func(rows *sql.Rows) error {
+				return rows.Scan(&enabled)
+			}, func() {}, query)
+			if err != nil {
 				return nil, errors.Trace(err)
 			}
 			d.newCollationEnabled = &enabled
-			d.characterSetResults = results.String
 		}
 		if !*d.newCollationEnabled {
 			return nil, nil
 		}
-		col, err := collate.GetCollationByName(name)
-		if err != nil {
+		if _, err := collate.GetCollationByName(name); err != nil {
 			return nil, errors.Trace(err)
-		}
-		// TiDB sends the column's own encoding for NULL or binary results.
-		chs := d.characterSetResults
-		if chs == "" || chs == charset.CharsetBin || col.CharsetName == charset.CharsetBin {
-			chs = col.CharsetName
 		}
 		if collators == nil {
 			collators = make([]samplePrefixCollator, len(pkFields))
 		}
-		collators[i] = samplePrefixCollator{
-			Collator: collate.GetCollatorWithCollate(true, name),
-			encoding: charset.FindEncodingTakeUTF8AsNoop(chs),
-		}
+		collators[i].Collator = collate.GetCollatorWithCollate(true, name)
 	}
 	return collators, nil
 }
 
 func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partitions ...string) ([][]string, error) {
-	if tm, ok := meta.(*tableMeta); d.skipStringKeySamples && ok && len(tm.pkCollations) > 0 && !meta.HasImplicitRowID() {
-		return nil, nil
+	var pkCollations map[string]string
+	if tm, ok := meta.(*tableMeta); ok {
+		pkCollations = tm.pkCollations
 	}
-	collators, err := d.samplePrefixCollators(tctx, conn, meta, pkFields)
+	collators, err := d.samplePrefixCollators(tctx, conn, pkFields, pkCollations)
 	if err != nil {
 		return nil, err
 	}
-	query := buildTiDBTableSampleQuery(pkFields, meta.DatabaseName(), meta.TableName(), partitions...)
+	query := buildTiDBTableSampleQuery(pkFields, pkCollations, meta.DatabaseName(), meta.TableName(), partitions...)
 	pkValNum := len(pkFields)
 	var iter SQLRowIter
 	rowRec := MakeRowReceiver(pkColTypes)
@@ -1438,20 +1390,20 @@ func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, m
 		rawRow = rowRec.appendRawBytes(rawRow[:0])
 		pkValRow := make([]string, 0, pkValNum)
 		for i, raw := range rawRow {
-			// Collators expect UTF-8. Keep the wire bytes for SQL literals.
 			if collators != nil && collators[i].Collator != nil {
 				c := &collators[i]
-				decoded, err := c.encoding.Transform(nil, raw, charset.OpDecode)
-				if err != nil {
-					return errors.New("failed to decode TABLESAMPLE key prefix")
-				}
-				value := string(decoded)
+				value := string(raw)
 				// Reuse one literal so buildBetweenClause can constrain the remaining columns.
 				if len(pkVals) > 0 && c.Compare(c.previous, value) == 0 {
 					pkValRow = append(pkValRow, pkVals[len(pkVals)-1][i])
 					continue
 				}
 				c.previous = value
+			}
+			if pkCollations[pkFields[i]] != "" {
+				// An ASCII literal keeps the bound independent of the writer's client charset.
+				pkValRow = append(pkValRow, fmt.Sprintf("_utf8mb4 x'%x'", raw))
+				continue
 			}
 			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
 			pkValRow = append(pkValRow, string(valBuf))
@@ -1473,22 +1425,28 @@ func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, m
 	return pkVals, err
 }
 
-func buildTiDBTableSampleQuery(pkFields []string, dbName, tblName string, partitions ...string) string {
-	template := "SELECT %s FROM `%s`.`%s` TABLESAMPLE REGIONS() ORDER BY %s"
-	quotaPk := make([]string, len(pkFields))
-	for i, s := range pkFields {
-		quotaPk[i] = fmt.Sprintf("`%s`", escapeString(s))
+func buildTiDBTableSampleQuery(pkFields []string, pkCollations map[string]string, dbName, tblName string, partitions ...string) string {
+	fields := make([]string, len(pkFields))
+	for i, field := range pkFields {
+		fields[i] = fmt.Sprintf("`%s`", escapeString(field))
 	}
-	pks := strings.Join(quotaPk, ",")
+	orderBy := strings.Join(fields, ",")
+	// Return UTF-8 bytes regardless of character_set_results, but sort by the original keys.
+	for i, field := range pkFields {
+		if pkCollations[field] != "" {
+			fields[i] = fmt.Sprintf("CAST(CONVERT(%s USING utf8mb4) AS BINARY)", fields[i])
+		}
+	}
+	partitionClause := ""
 	if len(partitions) > 0 {
-		template = "SELECT %s FROM `%s`.`%s` PARTITION(%s) TABLESAMPLE REGIONS() ORDER BY %s"
 		quotedPartitions := make([]string, len(partitions))
 		for i, partition := range partitions {
 			quotedPartitions[i] = fmt.Sprintf("`%s`", escapeString(partition))
 		}
-		return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), strings.Join(quotedPartitions, ","), pks)
+		partitionClause = " PARTITION(" + strings.Join(quotedPartitions, ",") + ")"
 	}
-	return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), pks)
+	return fmt.Sprintf("SELECT %s FROM `%s`.`%s`%s TABLESAMPLE REGIONS() ORDER BY %s",
+		strings.Join(fields, ","), escapeString(dbName), escapeString(tblName), partitionClause, orderBy)
 }
 
 func selectTiDBRowKeyFields(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, checkPkFields func([]string, []string) error) (pkFields, pkColTypes []string, err error) {
