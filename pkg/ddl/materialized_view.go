@@ -2090,6 +2090,9 @@ func validateCreateMaterializedViewQuery(
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(fmt.Sprintf("materialized view log does not contain column %s", colName))
 		}
 	}
+	if err := mviewutil.CheckVirtualColumnDefaults(baseColMap, usedCols); err != nil {
+		return nil, err
+	}
 
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
