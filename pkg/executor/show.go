@@ -3983,8 +3983,8 @@ func tableVisibleByName(
 	if err != nil {
 		return false
 	}
-	if tbl.Meta().TempTableType != model.TempTableNone {
-		// Column grants belong to the persistent table, not to a temporary table that shadows it.
+	if tbl.Meta().TempTableType == model.TempTableLocal {
+		// Column grants belong to the persistent table, not to a local temporary table that shadows it.
 		return false
 	}
 	visible, _ := columnGrantVisibility(checker, activeRoles, schema, tbl.Meta(), priv)

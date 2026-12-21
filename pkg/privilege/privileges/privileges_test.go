@@ -2785,4 +2785,13 @@ func TestTableVisibleWithColumnGrant(t *testing.T) {
 		tk.MustQuery("select column_name, privileges from information_schema.columns " +
 			"where table_schema = 'col_vis_db' order by column_name").Check(c.columns)
 	}
+
+	// A global temporary table has its own grants: it does not shadow a persistent table.
+	rootTk.MustExec("create database col_vis_gtmp")
+	rootTk.MustExec("create global temporary table col_vis_gtmp.g(a int) on commit delete rows")
+	rootTk.MustExec("grant select(a) on col_vis_gtmp.g to 'col_vis_col'@'%'")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "col_vis_col", Hostname: "%"}, nil, nil, nil))
+	tk.MustQuery("show tables from col_vis_gtmp").Check(testkit.Rows("g"))
+	require.Len(t, tk.MustQuery("show table status from col_vis_gtmp").Rows(), 1)
 }
