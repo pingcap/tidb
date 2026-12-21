@@ -83,7 +83,15 @@ func (b *builtinStDistanceSig) evalReal(ctx EvalContext, row chunk.Row) (float64
 	if srids[0] != srids[1] {
 		return 0, false, ErrGISDifferentSRIDs.GenWithStackByArgs(fn, srids[0], srids[1])
 	}
-	if isEmptyGeometry(bares[0]) || isEmptyGeometry(bares[1]) {
+	empty := false
+	for _, bare := range bares {
+		e, err := isEmptyGeometry(bare)
+		if err != nil {
+			return 0, false, errGeometryData(fn)
+		}
+		empty = empty || e
+	}
+	if empty {
 		return 0, true, nil
 	}
 	if typs[0] != geocodec.TypePoint || typs[1] != geocodec.TypePoint {
@@ -125,7 +133,11 @@ func geometryTypeName(typ geocodec.GeomType) string {
 
 var errHasPosition = errors.New("has a position")
 
-// isEmptyGeometry: POINT EMPTY has no position.
-func isEmptyGeometry(bare []byte) bool {
-	return geocodec.VisitXY(bare, func(float64, float64) error { return errHasPosition }) == nil
+// isEmptyGeometry: POINT EMPTY has no position. A stored value's body is first checked here.
+func isEmptyGeometry(bare []byte) (bool, error) {
+	err := geocodec.VisitXY(bare, func(float64, float64) error { return errHasPosition })
+	if errors.Is(err, errHasPosition) {
+		return false, nil
+	}
+	return err == nil, err
 }
