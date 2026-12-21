@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -2869,6 +2870,156 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 			tk.MustQuery(fmt.Sprintf("select id=%d from t where payload=10", overflowID)).Check(testkit.Rows("1"))
 			tk.MustQuery(fmt.Sprintf("select id>%d from t where payload=20", overflowID)).Check(testkit.Rows("1"))
 			tk.MustExec("admin check table t")
+		})
+	}
+}
+
+func TestMultiSchemaChangeAllocatorReconcile(t *testing.T) {
+	const autoRand5Mask = (uint64(1) << 58) - 1
+	for _, useV2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v2=%t", useV2), func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			origCacheSize := tk.MustQuery("select @@global.tidb_schema_cache_size").Rows()[0][0]
+			t.Cleanup(func() {
+				tk.MustExec(fmt.Sprintf("set @@global.tidb_schema_cache_size = %v", origCacheSize))
+			})
+			if useV2 {
+				tk.MustExec(fmt.Sprintf("set @@global.tidb_schema_cache_size = %d", 100<<20))
+			} else {
+				tk.MustExec("set @@global.tidb_schema_cache_size = 0")
+			}
+			tk.MustExec("use test")
+			tk.MustExec("create table t_init_is_ver(id int)")
+			tk.MustExec("drop table t_init_is_ver")
+			isV2, _ := infoschema.IsV2(dom.InfoSchema())
+			require.Equal(t, useV2, isV2)
+
+			t.Run("auto_inc_to_auto_random", func(t *testing.T) {
+				for _, cache := range []int{0, 1} {
+					for _, tc := range []struct {
+						name  string
+						alter string
+					}{
+						{"add_column", "alter table t modify column id bigint auto_random(5), add column x int"},
+						{"add_index_first", "alter table t add index idx_v(v), modify column id bigint auto_random(5)"},
+					} {
+						t.Run(fmt.Sprintf("cache=%d/%s", cache, tc.name), func(t *testing.T) {
+							subTK := testkit.NewTestKit(t, store)
+							subTK.MustExec("use test")
+							subTK.MustExec("set @@tidb_allow_remove_auto_inc = true")
+							cacheClause := ""
+							if cache > 0 {
+								cacheClause = fmt.Sprintf(" auto_id_cache=%d", cache)
+							}
+							subTK.MustExec("create table t (id bigint primary key clustered auto_increment, v int)" + cacheClause)
+							t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+							subTK.MustExec("insert into t(v) values (1), (2)")
+							subTK.MustExec("insert into t values (100, 3)")
+							subTK.MustExec(tc.alter)
+
+							// Pre-fix this panicked with ERROR 1105 due to nil AutoRandomType allocator.
+							subTK.MustExec("insert into t(v) values (4)")
+							tbl := external.GetTableByName(t, subTK, "test", "t")
+							allocs := tbl.Allocators(subTK.Session().GetTableCtx())
+							require.Len(t, allocs.Allocs, 1)
+							alloc := allocs.Get(autoid.AutoRandomType)
+							require.NotNil(t, alloc)
+							if cache == 1 {
+								require.Positive(t, alloc.Base())
+								require.Equal(t, alloc.Base(), alloc.End(), "auto_id_cache=1 must not reserve unused IDs")
+							}
+							subTK.MustQuery(fmt.Sprintf("select (id & %d) > 100 from t where v = 4", autoRand5Mask)).Check(testkit.Rows("1"))
+							subTK.MustExec("insert into t(v) values (5)")
+							subTK.MustQuery("select count(*) from t").Check(testkit.Rows("5"))
+							subTK.MustExec("admin check table t")
+						})
+					}
+				}
+			})
+
+			t.Run("dual_allocator_rebase_multi_schema", func(t *testing.T) {
+				for _, cache := range []int{0, 1} {
+					t.Run(fmt.Sprintf("cache=%d", cache), func(t *testing.T) {
+						subTK := testkit.NewTestKit(t, store)
+						subTK.MustExec("use test")
+						cacheClause := ""
+						if cache > 0 {
+							cacheClause = fmt.Sprintf(" auto_id_cache=%d", cache)
+						}
+						subTK.MustExec("create table t (a bigint primary key clustered auto_random(5), b int auto_increment unique)" + cacheClause)
+						t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+						subTK.MustExec("insert into t values ()")
+						subTK.MustQuery(fmt.Sprintf("select a & %d, b from t", autoRand5Mask)).Check(testkit.Rows("1 1"))
+
+						beforeAutoRand := external.GetTableByName(t, subTK, "test", "t").
+							Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoRandomType)
+						require.NotNil(t, beforeAutoRand)
+
+						subTK.MustExec("alter table t auto_increment = 3000000, add column x int")
+
+						afterAllocs := external.GetTableByName(t, subTK, "test", "t").
+							Allocators(subTK.Session().GetTableCtx())
+						require.Len(t, afterAllocs.Allocs, 2)
+						require.Same(t, beforeAutoRand, afterAllocs.Get(autoid.AutoRandomType))
+
+						// Pre-fix this panicked with ERROR 1105 because AutoIncrement/RowID allocator was not rebuilt.
+						subTK.MustExec("insert into t(x) values (10)")
+						subTK.MustQuery(fmt.Sprintf("select a & %d, b from t where x = 10", autoRand5Mask)).Check(testkit.Rows("2 3000000"))
+						subTK.MustExec("admin check table t")
+					})
+				}
+			})
+
+			t.Run("auto_random_rebase_and_cache_modify", func(t *testing.T) {
+				subTK := testkit.NewTestKit(t, store)
+				subTK.MustExec("use test")
+				subTK.MustExec("create table t1 (a bigint primary key clustered auto_random(5), b int auto_increment unique) auto_id_cache=1")
+				t.Cleanup(func() { subTK.MustExec("drop table if exists t1, t2") })
+				subTK.MustExec("insert into t1 values ()")
+				beforeAutoInc := external.GetTableByName(t, subTK, "test", "t1").
+					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
+				subTK.MustExec("alter table t1 auto_random_base = 3000000")
+				afterAllocs := external.GetTableByName(t, subTK, "test", "t1").
+					Allocators(subTK.Session().GetTableCtx())
+				require.Same(t, beforeAutoInc, afterAllocs.Get(autoid.AutoIncrementType))
+				subTK.MustExec("insert into t1 values ()")
+				randAlloc := afterAllocs.Get(autoid.AutoRandomType)
+				require.NotNil(t, randAlloc)
+				require.Equal(t, randAlloc.Base(), randAlloc.End(), "rebase auto_random_base must preserve auto_id_cache=1")
+				subTK.MustQuery(fmt.Sprintf("select max(a & %d), max(b) from t1", autoRand5Mask)).Check(testkit.Rows("3000000 2"))
+
+				subTK.MustExec("create table t2 (a bigint primary key clustered auto_random(5)) auto_id_cache=100")
+				subTK.MustExec("insert into t2 values ()")
+				subTK.MustExec("alter table t2 auto_id_cache = 5")
+				subTK.MustExec("insert into t2 values ()")
+				t2Allocs := external.GetTableByName(t, subTK, "test", "t2").
+					Allocators(subTK.Session().GetTableCtx())
+				require.Len(t, t2Allocs.Allocs, 1)
+				t2Rand := t2Allocs.Get(autoid.AutoRandomType)
+				require.NotNil(t, t2Rand)
+				require.Equal(t, int64(4), t2Rand.End()-t2Rand.Base(), "alter auto_id_cache must rebuild auto_random allocator with new step")
+				subTK.MustExec("admin check table t1")
+				subTK.MustExec("admin check table t2")
+			})
+
+			t.Run("modify_auto_inc_signedness", func(t *testing.T) {
+				subTK := testkit.NewTestKit(t, store)
+				subTK.MustExec("use test")
+				subTK.MustExec("create table t (id int primary key, b bigint auto_increment unique)")
+				t.Cleanup(func() { subTK.MustExec("drop table if exists t") })
+				subTK.MustExec("insert into t(id) values (1)")
+				beforeAlloc := external.GetTableByName(t, subTK, "test", "t").
+					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
+				subTK.MustExec("alter table t modify column b bigint unsigned auto_increment, add column x int")
+				afterAlloc := external.GetTableByName(t, subTK, "test", "t").
+					Allocators(subTK.Session().GetTableCtx()).Get(autoid.AutoIncrementType)
+				require.NotSame(t, beforeAlloc, afterAlloc)
+				subTK.MustExec("insert into t(id, b, x) values (2, 9223372036854775808, 10)")
+				subTK.MustExec("insert into t(id, x) values (3, 20)")
+				subTK.MustQuery("select b from t where id = 3").Check(testkit.Rows("9223372036854775809"))
+				subTK.MustExec("admin check table t")
+			})
 		})
 	}
 }

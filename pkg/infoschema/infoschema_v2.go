@@ -1829,15 +1829,19 @@ func oldSchemaInfo(b *Builder, diff *model.SchemaDiff) (*model.DBInfo, bool) {
 	return oldRoDBInfo, ok
 }
 
-// allocByID returns the Allocators of a table.
-func allocByID(b *Builder, id int64) (autoid.Allocators, bool) {
+func tableByID(b *Builder, id int64) (table.Table, bool) {
 	var is InfoSchema
 	if b.enableV2 {
 		is = &b.infoschemaV2
 	} else {
 		is = b.infoSchema
 	}
-	tbl, ok := is.TableByID(context.Background(), id)
+	return is.TableByID(context.Background(), id)
+}
+
+// allocByID returns the Allocators of a table.
+func allocByID(b *Builder, id int64) (autoid.Allocators, bool) {
+	tbl, ok := tableByID(b, id)
 	if !ok {
 		return autoid.Allocators{}, false
 	}
@@ -1859,7 +1863,7 @@ func (b *Builder) applyTableUpdateV2(m meta.Reader, diff *model.SchemaDiff) ([]i
 	}
 	b.updateBundleForTableUpdate(diff, newTableID, oldTableID)
 
-	tblIDs, allocs, err := dropTableForUpdate(b, newTableID, oldTableID, oldDBInfo, diff)
+	tblIDs, oldTblInfo, allocs, err := dropTableForUpdate(b, newTableID, oldTableID, oldDBInfo, diff)
 	if err != nil {
 		return nil, err
 	}
@@ -1867,7 +1871,7 @@ func (b *Builder) applyTableUpdateV2(m meta.Reader, diff *model.SchemaDiff) ([]i
 	if tableIDIsValid(newTableID) {
 		// All types except DropTableOrView.
 		var err error
-		tblIDs, err = applyCreateTable(b, m, oldDBInfo, newTableID, allocs, diff.Type, tblIDs, diff.Version)
+		tblIDs, err = applyCreateTable(b, m, oldDBInfo, newTableID, oldTblInfo, allocs, diff.Type, tblIDs, diff.Version)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
