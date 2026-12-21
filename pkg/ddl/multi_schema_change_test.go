@@ -1892,6 +1892,88 @@ func TestMultiSchemaChangeDependencyDML(t *testing.T) {
 	tk.MustExec("set tidb_stats_update_during_ddl=1")
 	history := runMultiSchemaWithDML(t, store, tk, "alter table t add c int default 3,add index ic(c,b)")
 	require.EqualValues(t, model.AnalyzeStateDone, history.ReorgMeta.AnalyzeState)
+	tk.MustExec("drop table t")
+
+	other := testkit.NewTestKit(t, store)
+	other.MustExec("use test")
+	check := func(alter, idx, predicate string) {
+		t.Helper()
+		create := "create table t(a int, b int default 0, u int, unique key(a,b))"
+		if idx == "u" {
+			create += " partition by range(b) (partition p0 values less than (10), partition p1 values less than (maxvalue))"
+		}
+		tk.MustExec(create)
+		tk.MustExec("insert into t(a) values (1),(2),(3),(4)")
+		insert, col := "insert into t(a) values (41)", "b"
+		if idx == "ix" {
+			insert, col = "insert into t(a,b) values (41,0)", "x"
+		}
+		dml := []string{
+			insert,
+			"update t set a = 50 where a = 1",
+			"insert into t(a) values (2) on duplicate key update a = 52",
+			// Use the old name during rename and cross the partition boundary on partitioned tables.
+			"update t set b = 20 where a = 50",
+			"delete from t where a = 3 and b = 0",
+		}
+
+		// Commit after backfill, before Phase 2 publishes the column and index together.
+		var once sync.Once
+		done := make(chan error, 1)
+		const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+		testfailpoint.EnableCall(t, fp, func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			for _, sub := range job.MultiSchemaInfo.SubJobs {
+				if (sub.Type == model.ActionAddIndex || sub.Type == model.ActionAddPrimaryKey) &&
+					sub.SchemaState == model.StateWriteReorganization && !sub.Revertible {
+					once.Do(func() {
+						for _, sql := range dml {
+							if _, err := other.Exec(sql); err != nil {
+								done <- errors.New(sql + ": " + err.Error())
+								return
+							}
+						}
+						done <- nil
+					})
+				}
+			}
+		})
+		_, err := tk.Exec("alter table t " + alter)
+		testfailpoint.Disable(t, fp)
+		require.NoError(t, err, alter)
+		select {
+		case err := <-done:
+			require.NoError(t, err, alter)
+		default:
+			t.Fatalf("missed post-backfill DML window for %s", alter)
+		}
+		tk.MustQuery("select a," + col + " from t order by a").Check(testkit.Rows("4 0", "41 0", "50 20", "52 0"))
+		suffix := " index(" + idx + ") where " + predicate + " order by a"
+		tk.MustQuery("select * from t force" + suffix).Check(tk.MustQuery("select * from t ignore" + suffix).Rows())
+		tk.MustExec("admin check table t")
+		tk.MustExec("drop table t")
+	}
+	forEachMultiSchemaReorgMode(tk, func() {
+		for _, add := range []string{
+			"add column c int default 1",
+			"add column c int not null",
+			"add column c timestamp default current_timestamp",
+			"add column c varchar(32) default (date_format(now(), '%Y-%m-%d'))",
+			"add column c enum('x','y') not null",
+			"add column c int default 1 first",
+			"drop column u, add column c int default 1 first",
+		} {
+			check(add+", add index ic(c)", "ic", "c is not null")
+		}
+	})
+	for _, pos := range []string{"", " first"} {
+		check("add column c int default 1"+pos+", add index imix((a + 1), c)", "imix", "a + 1 > 0 and c = 1")
+	}
+	check("add column c int not null default 1, add primary key (a,c) nonclustered", "`primary`", "a > 0 and c = 1")
+	check("add column c int default 1, add unique index u(a,c) global", "u", "a > 0 and c = 1")
+	check("rename column b to x, add column c int default 1, add index ix(x,c)", "ix", "x >= 0 and c = 1")
 }
 
 func TestMultiSchemaChangeDependencyMView(t *testing.T) {
