@@ -854,6 +854,24 @@ scheduling applies to every KV wait.
   sort comparisons ~67 (80303c58a4); start-ts registry lock (692f06cb7c).
   The per-statement glue (~41 us point select, ~58 read_only, against Go's
   ~28) is the common gap: a flat tail of Arc clones and lock pairs.
+- [ ] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS
+  (Go: point select 88.5k, write_only ~7,650, read_only ~3,430, read_write
+  ~2,314). g51 (bacd15815a + THP): point select 138.6k (1.57x), read_only
+  4,699 (1.37x), read_write 2,983 (1.29x), write_only 9,594 (1.25x).
+  Done: shared-count writes per statement (make_mut/unique_mut by loads,
+  buffer reads in place, lazy activation options; 3aff1d2c63), lock-free
+  reads of process-wide state (masking policies, standby controller,
+  installed oracle, safe point, plan replayer tasks, runaway manager),
+  sharded per-statement counters, per-thread statement context ids,
+  histogram shards in their own lines, jemalloc THP and larger tcaches
+  (malloc_conf in tidb-jemalloc). Refcount traffic was 13% of read-only CPU
+  and locks 6.7%. In flight: PGO (profile from the four workloads) and
+  x86-64-v3 on top, built on tc-tidb-1. Left: (b) above; the table reader's
+  open (196 against Go's 99 us/txn: DAG to_pb + encode ~9 us per reader,
+  not cacheable because to_pb reads the statement context); the
+  multi-shard fan-out runs every shard on a spawned goroutine (client-go
+  too); ~14 histogram observes per statement (Go's metrics stage is
+  larger).
 
 ## Surprises & Discoveries
 
