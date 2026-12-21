@@ -895,7 +895,8 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	if comparisonChanged {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", c.op)
 	}
-	// Changing a default does not affect the values of existing rows.
+	// MV definitions cannot reference DEFAULT(column), so changing a default
+	// does not affect expressions evaluated on existing rows.
 	oldType, newType := oldCol.FieldType, newCol.FieldType
 	oldType.DelFlag(mysql.NoDefaultValueFlag)
 	newType.DelFlag(mysql.NoDefaultValueFlag)

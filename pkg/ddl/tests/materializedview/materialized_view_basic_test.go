@@ -392,14 +392,36 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int not null, b int not null)")
+	tk.MustExec("create table t (a int not null, b int not null default 1, v int default null)")
 	tk.MustExec("create materialized view log on t (a, b)")
+	tk.MustExec("insert into t (a) values (1)")
+	tk.MustQuery("select b, default(b) from t").Check(testkit.Rows("1 1"))
 
 	tests := []struct {
 		name    string
 		sql     string
 		errPart string
 	}{
+		{
+			name:    "default comparison",
+			sql:     "create materialized view mv_default_cmp (a, cnt) as select a, count(1) from t where b <=> default(b) group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "nested default on unlogged column",
+			sql:     "create materialized view mv_default_nested (a, cnt) as select a, count(1) from t where coalesce(default(v), 0) = 0 group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default aggregate argument",
+			sql:     "create materialized view mv_default_agg (a, s, cnt) as select a, sum(default(b)), count(1) from t group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default group key",
+			sql:     "create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)",
+			errPart: "does not support DEFAULT",
+		},
 		{
 			name:    "distinct",
 			sql:     "create materialized view mv_distinct (a, cnt) as select distinct a, count(1) from t group by a",
