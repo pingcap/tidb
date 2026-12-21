@@ -2779,3 +2779,13 @@ func TestMaskingPolicyScalarSemiJoinInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestCloneSharedPointGet(t *testing.T) {
+	s := coretestsdk.CreatePlannerSuiteElems()
+	defer s.Close()
+	src := &physicalop.PointGetPlan{Lock: true, InShareMode: true}
+	dst := FastClonePointGetForPlanCache(s.GetCtx(), src, nil)
+	require.True(t, dst.Lock && dst.InShareMode)
+	src.InShareMode = false
+	require.False(t, FastClonePointGetForPlanCache(s.GetCtx(), src, dst).InShareMode)
+}

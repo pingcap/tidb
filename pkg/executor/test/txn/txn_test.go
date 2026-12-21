@@ -20,15 +20,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 )
 
 func TestInvalidReadTemporaryTable(t *testing.T) {
@@ -799,4 +809,187 @@ func TestInnodbLockWaitTimeout(t *testing.T) {
 		require.Less(t, time.Since(start), time.Second*2)
 		tk.MustExec("commit")
 	}
+}
+
+func TestNativeSharedLockExecution(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("native shared reads are Classic-only")
+	}
+	store := testkit.CreateMockStore(t)
+	newSession := func(t *testing.T) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		t.Cleanup(func() { tk.MustExec("rollback") })
+		return tk
+	}
+	admin := newSession(t)
+	admin.MustExec("create table t (id int primary key, u int unique, v int)")
+	admin.MustExec("insert into t values (1,10,100),(2,20,200)")
+
+	t.Run("duplicate check at lock acquisition", func(t *testing.T) {
+		tk := newSession(t)
+		key := tablecodec.EncodeRowKeyWithHandle(external.GetTableByName(t, tk, "test", "t").Meta().ID, kv.IntHandle(3))
+		tk.MustExec("set tidb_constraint_check_in_place_pessimistic=off")
+		for _, disableAfterRead := range []bool{false, true} {
+			tk.MustExec("begin pessimistic")
+			txn, err := tk.Session().Txn(true)
+			require.NoError(t, err)
+			db := txn.GetMemBuffer().(interface{ GetMemDB() *tikv.MemDB }).GetMemDB()
+			if disableAfterRead {
+				tk.MustQuery("select id from t where id=3 for share").Check(testkit.Rows())
+				flags, err := db.GetFlags(key)
+				require.NoError(t, err)
+				require.True(t, flags.HasLockedInShareMode())
+				tk.MustExec("set tidb_enable_select_for_share=off")
+			}
+			tk.MustExec("insert into t values (3,30,300)")
+			flags, err := db.GetFlags(key)
+			require.NoError(t, err)
+			require.False(t, flags.HasNeedConstraintCheckInPrewrite())
+			require.True(t, flags.HasLocked())
+			require.False(t, flags.HasLockedInShareMode())
+			tk.MustContainErrMsg("insert into t values (1,40,400)", "[kv:1062]Duplicate entry '1'")
+			tk.MustExec("rollback")
+		}
+		// The next transaction can defer checks again.
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t values (3,30,300)")
+		require.Nil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().LockKeysDetail)
+	})
+
+	t.Run("lock mode after optimization", func(t *testing.T) {
+		tk := newSession(t)
+		for _, tc := range []struct {
+			pred, plan string
+			rows       []string
+		}{
+			{"id=1", "Point_Get", []string{"1"}},
+			{"id in (1,2)", "Batch_Point_Get", []string{"1", "2"}},
+			{"v>0", "SelectLock", []string{"1", "2"}},
+		} {
+			// The expression bypasses TryFastPlan.
+			sql := "select id+0 from t where " + tc.pred + " for share"
+			tk.MustExec("begin pessimistic")
+			tk.MustHavePlan(sql, tc.plan)
+			tk.MustQuery(sql).Sort().Check(testkit.Rows(tc.rows...))
+			require.NotNil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().SharedLockKeysDetail)
+			tk.MustExec("rollback")
+		}
+	})
+
+	t.Run("SET locking subquery", func(t *testing.T) {
+		tk := newSession(t)
+		const sql = "set @x=(select v from t where id=1 for share)"
+		tk.MustExec("begin optimistic")
+		tk.MustGetErrCode(sql, mysql.ErrNotSupportedYet)
+		require.Zero(t, tk.Session().GetSessionVars().TxnCtx.ForUpdate)
+		require.True(t, tk.Session().GetSessionVars().InTxn())
+		tk.MustExec("rollback")
+
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t values (3,30,300)")
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnDeadlock", "return(true)")
+		tk.MustGetErrCode(sql, mysql.ErrLockDeadlock)
+		require.False(t, tk.Session().GetSessionVars().InTxn())
+		tk.MustExec("commit")
+		admin.MustQuery("select id from t where id=3").Check(testkit.Rows())
+	})
+
+	t.Run("optimistic validation", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("begin optimistic")
+		for _, sql := range []string{"select * from t where id=1 for share", "select * from t limit 0 for share", "select (select id from t where id=1 for share)"} {
+			tk.MustExec("explain " + sql)
+			tk.MustGetErrCode("explain analyze "+sql, mysql.ErrNotSupportedYet)
+			tk.MustGetErrCode(sql, mysql.ErrNotSupportedYet)
+		}
+	})
+
+	t.Run("cached privileges and mode hints", func(t *testing.T) {
+		admin.MustExec("create role updater")
+		admin.MustExec("grant update on test.t to updater")
+		admin.MustExec("create user reader@'%'")
+		admin.MustExec("grant select on test.t to reader@'%'")
+		admin.MustExec("grant updater to reader@'%'")
+		tk := newSession(t)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "localhost"}, nil, nil, nil))
+		tk.MustExec("set tidb_enable_prepared_plan_cache=on, tidb_enable_shared_lock_promotion=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("select /*+ SET_VAR(TIDB_ENABLE_SELECT_FOR_SHARE=OFF) */ id from t where v=100 for share").Check(testkit.Rows("1"))
+		sc := tk.Session().GetSessionVars().StmtCtx
+		require.NotEmpty(t, sc.GetWarnings())
+		require.True(t, plannererrors.ErrNotHintUpdatable.Equal(sc.GetWarnings()[0].Err))
+		require.NotNil(t, sc.GetExecDetails().SharedLockKeysDetail)
+		tk.MustExec("rollback")
+
+		const sql = "select /*+ use_plan_cache() */ id from t where id=? for share"
+		tk.Session().GetSessionVars().EnableCachePrepareStmt = true
+		_, _, _, err := tk.Session().PrepareStmt(sql)
+		require.NoError(t, err)
+		tk.MustExec("prepare s from '" + sql + "'")
+		tk.MustExec("set @id=1, tidb_enable_select_for_share=off")
+		_, _, _, err = tk.Session().PrepareStmt(sql)
+		require.ErrorContains(t, err, "SELECT with locking clause command denied")
+		tk.MustExec("begin pessimistic")
+		tk.MustGetErrCode("select /*+ SET_VAR(tidb_enable_shared_lock_promotion=OFF) */ id from t where id=1 for share", mysql.ErrTableaccessDenied)
+		tk.MustGetErrCode("execute s using @id", mysql.ErrTableaccessDenied)
+		tk.MustExec("rollback")
+		tk.MustExec("set role updater")
+		for i := range 2 {
+			tk.MustExec("begin pessimistic")
+			tk.MustQuery("execute s using @id").Check(testkit.Rows("1"))
+			require.Equal(t, i > 0, tk.Session().GetSessionVars().FoundInPlanCache)
+			tk.MustExec("rollback")
+		}
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("execute s using @id").Check(testkit.Rows("1"))
+		require.False(t, tk.Session().GetSessionVars().FoundInPlanCache)
+		require.NotNil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().SharedLockKeysDetail)
+		tk.MustExec("rollback")
+		tk.MustExec("set role none")
+		tk.MustExec("set tidb_enable_select_for_share=off")
+		tk.MustExec("begin pessimistic")
+		tk.MustGetErrCode("execute s using @id", mysql.ErrTableaccessDenied)
+	})
+
+	t.Run("cached lock timeout", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("set tidb_enable_prepared_plan_cache=on, @id=1")
+		var observed atomic.Int64
+		ctx := interceptor.WithRPCInterceptor(context.Background(), interceptor.NewRPCInterceptor("timeout", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+			return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+				if req.Type == tikvrpc.CmdPessimisticLock {
+					observed.Store(req.PessimisticLock().WaitTimeout)
+				}
+				return next(target, req)
+			}
+		}))
+		for _, pred := range []string{"id=?", "id in(?,999)"} {
+			for _, clause := range []string{"for share", "for share nowait", "for update wait 7"} {
+				tk.MustExec("prepare s from 'select /*+ use_plan_cache() */ id from t where " + pred + " " + clause + "'")
+				for i, timeout := range []int64{60, 30} {
+					tk.MustExec(fmt.Sprintf("set innodb_lock_wait_timeout=%d", timeout))
+					tk.MustExec("begin pessimistic")
+					observed.Store(0)
+					tk.MustQueryWithContext(ctx, "execute s using @id").Check(testkit.Rows("1"))
+					require.Equal(t, i > 0, tk.Session().GetSessionVars().FoundInPlanCache)
+					require.Equal(t, clause != "for update wait 7", tk.Session().GetSessionVars().StmtCtx.GetExecDetails().SharedLockKeysDetail != nil)
+					wait := observed.Load()
+					switch clause {
+					case "for share nowait":
+						require.EqualValues(t, -1, wait)
+					case "for update wait 7":
+						require.Positive(t, wait)
+						require.LessOrEqual(t, wait, int64(7000))
+					default:
+						require.Greater(t, wait, (timeout-10)*1000)
+						require.LessOrEqual(t, wait, timeout*1000)
+					}
+					tk.MustExec("rollback")
+				}
+			}
+		}
+	})
 }

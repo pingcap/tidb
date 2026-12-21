@@ -1498,6 +1498,64 @@ func TestPrefetchPointKeys4Update(t *testing.T) {
 	require.Equal(t, 6, tk.Session().GetSessionVars().TxnCtx.PessimisticCacheHit)
 	tk.MustExec("commit")
 	tk.MustQuery("select * from prefetch").Check(testkit.Rows("1 1 3", "2 2 6", "3 3 5"))
+	if !kerneltype.IsNextGen() {
+		tk.MustExec("set tidb_enable_noop_functions=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("select c from prefetch where a=1 and b=1").Check(testkit.Rows("3"))
+		require.NoError(t, cc.handleQuery(ctx, "set tidb_enable_select_for_share=on; select c from prefetch where a=1 and b=1 for share"))
+		plan, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*physicalop.PointGetPlan)
+		require.True(t, ok)
+		require.True(t, plan.Lock)
+		require.True(t, plan.InShareMode)
+		tk.MustExec("rollback")
+	}
+}
+
+func TestSharedLockUpgradeErrors(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("native shared reads are Classic-only")
+	}
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create table test.t (id int primary key, v int)")
+	admin.MustExec("insert into test.t values (1, 10)")
+	const deadlock = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnDeadlock"
+	lockRow := func(t *testing.T) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustExec("begin pessimistic")
+		t.Cleanup(func() { tk.MustExec("rollback") })
+		tk.MustQuery("select v from t where id=1 for share").Check(testkit.Rows("10"))
+		testfailpoint.Enable(t, deadlock, "return(true)")
+		return tk
+	}
+
+	t.Run("binary prepare", func(t *testing.T) {
+		tk := lockRow(t)
+		_, _, _, err := tk.Session().PrepareStmt("set @v=(select v from t where id=1 for update)")
+		require.True(t, exeerrors.ErrDeadlock.Equal(err), err)
+		require.False(t, tk.Session().GetSessionVars().InTxn())
+	})
+
+	t.Run("failed first statement", func(t *testing.T) {
+		tk := lockRow(t)
+		cc := &clientConn{
+			alloc:      arena.NewAllocator(1024),
+			chunkAlloc: chunk.NewAllocator(),
+			pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		}
+		cc.SetCtx(&TiDBContext{Session: tk.Session()})
+		vars := tk.Session().GetSessionVars()
+		cc.ctx.SetClientCapability(vars.ClientCapability | mysql.ClientMultiStatements)
+		err := cc.handleQuery(context.Background(), "select (select 1 union all select 2); update t set v=20 where id=1")
+		require.True(t, exeerrors.ErrSubqueryMoreThan1Row.Equal(err), err)
+		require.True(t, vars.InTxn())
+		testfailpoint.Disable(t, deadlock)
+		tk.MustExec("insert into t values (2, 30)")
+		tk.MustExec("commit")
+		tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 10", "2 30"))
+	})
 }
 
 func TestPrefetchPointKeys4Delete(t *testing.T) {
