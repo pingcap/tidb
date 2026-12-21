@@ -1143,9 +1143,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.statement_context_ignoring(true, ignore_err)
     }
 
-    /// [`Self::statement_context`] for a DML statement that carries the
-    /// `IGNORE` modifier, which Go's `ResetContextOfStmt` reads off the AST
-    /// and folds into every value-level error level.
     /// Reads `read` off the cached [`StatementVarSnapshot`] without taking a
     /// count on it: Go reads `SessionVars` fields in place.
     fn read_statement_vars<R>(&self, read: impl FnOnce(&StatementVarSnapshot) -> R) -> R {

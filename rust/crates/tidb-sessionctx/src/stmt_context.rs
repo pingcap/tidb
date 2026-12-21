@@ -8429,13 +8429,6 @@ impl StmtContext {
         self.client_found_rows
     }
 
-    /// Attaches the session's live transaction timestamp authority.
-    #[must_use]
-    pub fn with_current_tso(mut self, current_tso: CurrentTso) -> Self {
-        Arc::make_mut(&mut self.handles).current_tso = current_tso;
-        self
-    }
-
     /// The current transaction's (or, in autocommit, current statement's)
     /// staged-write tracker, for the table layer's `TableCommon::has_dirty_content`
     /// and `TableCommon::record_key_is_staged`.
