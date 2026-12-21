@@ -314,12 +314,6 @@ impl PointGetExecutor {
         self
     }
 
-    /// The live count of rows this executor produced.
-    #[must_use]
-    pub fn produced_rows(&self) -> tidb_executor_internal_exec::RowCount {
-        self.produced.clone()
-    }
-
     /// Go `Next`'s unique-index half: the handle the entry names, with the
     /// index key it was read under (none for a clustered PRIMARY), or no row.
     fn handle_from_index(

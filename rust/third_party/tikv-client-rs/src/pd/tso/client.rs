@@ -255,11 +255,6 @@ impl Cli {
     }
 
     #[cfg(test)]
-    pub(crate) fn dispatcher_for_test(&self) -> Option<Arc<TsoDispatcher>> {
-        self.dispatcher.get().cloned()
-    }
-
-    #[cfg(test)]
     pub(crate) fn connection_urls_for_test(&self) -> Vec<String> {
         self.core.con_ctx_mgr.urls()
     }

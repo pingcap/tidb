@@ -1933,18 +1933,6 @@ impl Session {
         self.vars.last_txn_info_value()
     }
 
-    /// `(tidb_init_chunk_size, tidb_max_chunk_size)` in effect.
-    pub fn chunk_sizes(&self) -> (u64, u64) {
-        let size = |name: &str, default: u64| {
-            self.vars
-                .system_value(name)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(default)
-        };
-        (size("tidb_init_chunk_size", 32), size("tidb_max_chunk_size", 1024))
-    }
-
     /// The plan the last executed statement published (for `TRACE`).
     pub fn published_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
         let cell = self
@@ -2730,20 +2718,6 @@ impl Session {
             &columns,
             (&tidb_datatype::OutputNames::from_metadata(names), &current_db),
         ))
-    }
-
-    /// Resolves PREPARE result metadata with NULL markers without publishing
-    /// an execution cache entry or access-path pins.
-    pub fn probe_prepared(&mut self, prepared: &PreparedAst) -> Result<StmtOutput, DriverError> {
-        if let Some(columns) = session_states::prepared_columns(prepared.statement()) {
-            return Ok(StmtOutput::Rows { columns, rows: Vec::new() });
-        }
-        let values = vec![Datum::Null; prepared.parameter_count()];
-        let statement = tidb_executor::bind_prepared_statement(prepared.statement(), &values)?;
-        self.run_with_columns_using(prepared.sql(), false, |session| {
-            session.execute_prepared_ast(prepared.sql(), statement, prepared.privilege_requests())
-        })
-        .map(|(output, _)| output)
     }
 
     /// Runs an owned bound statement while reusing the prepared SQL text.

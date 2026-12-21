@@ -438,12 +438,6 @@ impl TxnManager {
         self.txn.as_ref().map(|entered| &*entered.provider)
     }
 
-    /// The provider of the session's transaction (Go
-    /// `sessiontxn.GetTxnManager(sctx).GetContextProvider()`).
-    pub fn provider_mut(&mut self) -> Option<&mut (dyn TxnContextProvider + 'static)> {
-        self.txn.as_mut().map(|entered| &mut *entered.provider)
-    }
-
     /// The provider of the session's transaction beside the store it opens
     /// on, which its hooks' `SessionTxnContext` lends (Go reaches both
     /// through `sctx`).

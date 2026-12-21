@@ -178,11 +178,6 @@ fn parse_source_key(
     parse_go_atoi(suffix, traced)
 }
 
-/// Inverse of [`prefixed_id`] for callers without a source-specific parser.
-pub fn parse_prefixed_id(prefix: &str, field: &[u8]) -> Result<i64> {
-    parse_source_key(prefix, field, "fail to parse meta field key", false, false)
-}
-
 /// Go `IsDBkey` and friends: whether `field` carries this prefix.
 #[must_use]
 pub fn has_prefix(prefix: &str, field: &[u8]) -> bool {
@@ -459,8 +454,3 @@ pub fn resource_group_kv_key(group_id: i64) -> Vec<u8> {
     encode_meta_key(RESOURCE_GROUPS, &resource_group_key(group_id))
 }
 
-/// The scan prefix covering every resource group.
-#[must_use]
-pub fn resource_groups_kv_prefix() -> Vec<u8> {
-    encode_meta_key_prefix(RESOURCE_GROUPS)
-}

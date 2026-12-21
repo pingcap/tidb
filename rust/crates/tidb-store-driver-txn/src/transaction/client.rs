@@ -751,15 +751,6 @@ impl<S: PdClient> TikvTxn<S> {
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
         self.snapshot.get(key, call)
     }
-    /// Reads at a statement timestamp.
-    pub fn snapshot_get_at(
-        &mut self,
-        key: &[u8],
-        read_ts: u64,
-        call: &tidb_gocontext::Context,
-    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
-        self.snapshot_at(read_ts, call)?.get(key, call)
-    }
     /// Reads keys through the native union store at the start timestamp.
     pub fn snapshot_batch_get(
         &self,

@@ -103,23 +103,6 @@ pub fn compare_extreme(
     tidb_expr::compare_datums_with_collation(candidate, current, collation)
 }
 
-/// Whether `candidate` becomes the new MIN/MAX, under [`extreme_collation`].
-#[must_use]
-pub fn extreme_replaces(
-    candidate: &Datum,
-    current: &Datum,
-    is_max: bool,
-    collation: Collation,
-) -> bool {
-    compare_extreme(candidate, current, collation).is_ok_and(|ordering| {
-        if is_max {
-            ordering.is_gt()
-        } else {
-            ordering.is_lt()
-        }
-    })
-}
-
 #[cfg(test)]
 mod agg_func_tests;
 #[cfg(test)]

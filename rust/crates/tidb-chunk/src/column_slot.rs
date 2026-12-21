@@ -575,12 +575,6 @@ impl ColumnHandle {
         self.slot.same_identity(&other.slot)
     }
 
-    /// Recover the column when this is its sole owner.
-    pub fn into_column(self) -> Result<Column, Box<Self>> {
-        self.slot
-            .into_unique_column()
-            .map_err(|slot| Box::new(Self { slot: *slot }))
-    }
 }
 
 impl From<Column> for ColumnHandle {

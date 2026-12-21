@@ -187,24 +187,6 @@ impl TableInfo {
             .collect()
     }
 
-    /// Decodes the indexed datums stored by one index entry.
-    pub fn decode_index_values_from_index(
-        &self,
-        use_new_collation: bool,
-        timezone: Option<&SessionTimeZone>,
-        index: &IndexInfo,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<Vec<Datum>, TableIndexError> {
-        decode_index_values_from_columns(
-            use_new_collation,
-            timezone,
-            &self.index_columns(index)?,
-            key,
-            value,
-        )
-    }
-
     /// Mirrors `TableInfo.HasClusteredIndex`.
     pub const fn has_clustered_index(&self) -> bool {
         self.pk_is_handle || self.is_common_handle

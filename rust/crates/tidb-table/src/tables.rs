@@ -1458,28 +1458,6 @@ impl TableCommon {
         Ok(counts)
     }
 
-    /// Reads the record count for one physical table ID, including a single
-    /// partition's keyspace. Stats-meta rows are keyed by these IDs.
-    pub fn stats_row_count_for_physical_id(
-        &self,
-        store: &dyn TableStorage,
-        physical_table_id: i64,
-    ) -> Result<i64, KvTableError> {
-        let (low, high) = get_table_handle_key_range(physical_table_id);
-        let mut upper = high;
-        upper.push(0);
-        let mut iterator = store
-            .iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(upper)))
-            .map_err(KvTableError::from)?;
-        let mut rows = 0i64;
-        while iterator.valid() {
-            rows += 1;
-            iterator.next().map_err(KvTableError::from)?;
-        }
-        iterator.close();
-        Ok(rows)
-    }
-
     /// The physical table id `row`'s record key is written under: the
     /// partition it routes into, or the table itself.
     ///

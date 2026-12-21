@@ -92,14 +92,11 @@ impl CallSlot {
     }
 }
 
-/// The interceptor a [`CallSlot`] hands out: its own shared state.
-type CallInterceptor = CallSlotState;
-
 fn deadline_exceeded() -> tikv_client::Error {
     tikv_client::Error::StringError("context deadline exceeded".to_owned())
 }
 
-impl CallInterceptor {
+impl CallSlotState {
     fn record_page(&self, request: &dyn Request, result: &RpcDispatchResult) {
         if !self.capturing_pages.load(Ordering::Acquire) {
             return;
@@ -162,7 +159,8 @@ impl CallInterceptor {
     }
 }
 
-impl RpcInterceptor for CallInterceptor {
+/// The interceptor a [`CallSlot`] hands out is its own shared state.
+impl RpcInterceptor for CallSlotState {
     fn name(&self) -> &str {
         "tidb-call-context"
     }

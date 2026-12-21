@@ -1146,25 +1146,6 @@ pub fn is_visible(options: &tidb_ast::IndexOptions) -> bool {
     options.visibility != Some(tidb_ast::IndexVisibility::Invisible)
 }
 
-/// The in-process table's `checkIndexCondition`.
-pub fn validate_partial_index_condition(
-    columns: &[tidb_table::column::Column],
-    expression: &tidb_ast::Expr,
-    ctx: &tidb_metabuild::Context,
-) -> Result<(), MysqlError> {
-    let column = |name: &str| {
-        columns
-            .iter()
-            .find(|column| column.read().name.original().go_lower_eq(name))
-            .map(|column| IndexConditionColumn {
-                field_type: column.read().field_type.clone(),
-                generated: column.generated.is_some(),
-            })
-    };
-    check_index_condition(&column, expression, ctx.get_expr_ctx().get_charset_info())
-        
-}
-
 /// Go planner `checkDuplicateColumnName`: a named column may occur only once
 /// in one index. Expression parts are independent hidden columns and do not
 /// participate in this name set.

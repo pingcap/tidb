@@ -942,29 +942,6 @@ impl RowDecoder {
             .collect()
     }
 
-    /// Completes an already decoded coprocessor row, including virtual
-    /// expressions and the caller's projection, just like a local record.
-    pub fn project_remote_row(
-        &self,
-        offsets: &[usize],
-        values: Vec<Datum>,
-    ) -> Result<Vec<Datum>, KvTableError> {
-        if offsets.len() != values.len() {
-            return Err(KvTableError::Decode(
-                "remote row does not match its physical projection".to_owned(),
-            ));
-        }
-        let mut decoded = DecodedRow {
-            values: vec![Datum::Null; self.columns.len()],
-            by_id: BTreeMap::new(),
-        };
-        for (offset, value) in offsets.iter().zip(values) {
-            self.set_column_value(&mut decoded, *offset, value)?;
-        }
-        self.eval_remaining(&mut decoded)?;
-        Ok(self.project_values(decoded.values))
-    }
-
     /// The handle a record `key` encodes.
     pub fn record_handle(&self, key: &[u8]) -> Result<TableHandle, KvTableError> {
         if self.common_handle_offsets.is_empty() {

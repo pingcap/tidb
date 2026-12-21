@@ -39,12 +39,6 @@ pub fn pb_type_to_field_type(tp: &tipb::FieldType) -> FieldType {
     field_type
 }
 
-/// Whether the decoder has the concrete implementation for this wire signature.
-#[must_use]
-pub fn supports_signature(sig: tipb::ScalarFuncSig) -> bool {
-    PbBuiltin::new(sig).is_some()
-}
-
 fn constant(value: Datum, ret_type: FieldType) -> Expression {
     Expression::Constant(Constant::new(value, ret_type))
 }

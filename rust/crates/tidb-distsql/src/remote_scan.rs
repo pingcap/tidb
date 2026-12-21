@@ -567,39 +567,11 @@ impl Default for PushdownStatementContext {
 
 impl PushdownStatementContext {
 
-    /// A reader whose storage holds no buffered writes to merge -- Go's
-    /// reader executors read the statement's snapshot alone, and a union
-    /// scan's mem reader the buffered entries alone -- keeps no staged-write
-    /// tracker, so nothing in it routes rows as dirty.
-    #[must_use]
-    pub fn without_staged_writes(mut self) -> Self {
-        self.staged_writes = Arc::default();
-        self
-    }
-
     /// Retain the response estimate computed from the physical reader subtree.
     #[must_use]
     pub fn with_estimated_net_bytes(mut self, bytes: f64) -> Self {
         self.estimated_net_bytes = bytes;
         self
-    }
-
-    /// Derive the table request estimate from this batch's actual handle count.
-    #[must_use]
-    pub fn for_lookup_batch(&self, count: usize) -> Self {
-        let mut statement = self.clone();
-        // Go `buildTableReaderBase` sets no memory tracker on a lookup
-        // task's request, and its reader no paging.
-        statement.select_mem_tracker = None;
-        statement.paging = false;
-        if let Some(avg) = self.lookup_avg_row_bytes {
-            statement.estimated_net_bytes = avg * count as f64;
-        }
-        if let Some((chain, root)) = &self.lookup_cop_plan_chain {
-            statement.cop_plan_chain = chain.clone();
-            statement.cop_root_plan_id = *root;
-        }
-        statement
     }
 
     /// Binds the pushed plan nodes (leaf first) and the plan whose select
@@ -612,20 +584,6 @@ impl PushdownStatementContext {
         self
     }
 
-    /// Binds the table side of an index lookup (see
-    /// [`Self::lookup_cop_plan_chain`]).
-    #[must_use]
-    pub fn with_lookup_cop_plan_chain(mut self, chain: Vec<CopPlanId>, root_plan_id: i64) -> Self {
-        self.lookup_cop_plan_chain = Some((chain, root_plan_id as isize));
-        self
-    }
-
-    /// Binds the physical scan whose TiKV execution summary owns this read.
-    #[must_use]
-    pub fn with_plan_id(mut self, plan_id: i64) -> Self {
-        self.plan_id = plan_id as isize;
-        self
-    }
 }
 
 /// Session policy consumed by Go's DistSQL request builder and read adjuster.

@@ -41,7 +41,7 @@ pub mod structure_errors;
 pub mod transaction;
 
 use tidb_codec::{
-    decode_bytes, decode_int, decode_uint, encode_bytes, encode_int, encode_uint, encoded_bytes_len,
+    decode_bytes, decode_uint, encode_bytes, encode_int, encode_uint, encoded_bytes_len,
 };
 
 pub use crate::error::StructureError;
@@ -133,13 +133,6 @@ pub fn encode_list_data_key(prefix: &[u8], key: &[u8], index: i64) -> Vec<u8> {
     let mut encoded = encode_head_with_tail_capacity(prefix, key, LIST_DATA, size_of::<i64>());
     encode_int(&mut encoded, index);
     encoded
-}
-
-/// Decodes [`encode_list_data_key`] back into its key and index.
-pub fn decode_list_data_key(prefix: &[u8], encoded: &[u8]) -> Result<(Vec<u8>, i64), StructureError> {
-    let (key, tail) = decode_head_with(prefix, encoded, LIST_DATA)?;
-    let (_, index) = decode_int(tail).map_err(|_| StructureError::MalformedKey)?;
-    Ok((key, index))
 }
 
 /// Go writes every structure scalar with `strconv.FormatInt`.

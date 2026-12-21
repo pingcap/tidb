@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
+use tikv_client::transaction::Transaction;
 use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
@@ -44,7 +44,6 @@ use tidb_kv::batch_getter::GetOptions;
 use crate::driver::mem_buffer::MemBufferDriver;
 use tidb_kv::StagingHandle;
 use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
-use tidb_kv::key_flags::AssertionState;
 use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 use crate::driver::mem_buffer::MemBufferBackend;
 
@@ -87,21 +86,6 @@ impl From<tikv_client::Error> for TikvTransactionError {
     fn from(error: tikv_client::Error) -> Self {
         Self::Client(error)
     }
-}
-
-/// Per-mutation controls carried by one staged key, for callers that set them
-/// through the engine's mutation surface rather than through buffer flags.
-#[must_use]
-pub fn mutation_options_from_flags(flags: KeyFlags) -> MutationOptions {
-    let assertion = match flags.assertion() {
-        AssertionState::Unset => MutationAssertion::None,
-        AssertionState::Exists => MutationAssertion::Exist,
-        AssertionState::NotExists => MutationAssertion::NotExist,
-        AssertionState::Unknown => MutationAssertion::Unknown,
-    };
-    MutationOptions::default()
-        .assertion(assertion)
-        .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite())
 }
 
 /// Runs one call on a client transaction under the calling thread's span
@@ -500,40 +484,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             .ok()
     }
 
-    /// Returns staged mutation count and encoded bytes without cloning values.
-    pub fn staged_stats(&self) -> (usize, usize) {
-        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            count += 1;
-            bytes =
-                bytes.saturating_add(iterator.key().len().saturating_add(iterator.value().len()));
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        (count, bytes)
-    }
-
-    /// Every key this transaction has staged, with its value, in key order.
-    /// An empty value is a deletion tombstone.
-    pub fn staged_entries(&self) -> Vec<(Key, Vec<u8>)> {
-        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
-        let mut entries = Vec::new();
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            entries.push((
-                Key::from(iterator.key().to_vec()),
-                iterator.value().to_vec(),
-            ));
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        entries
-    }
 }
 
 /// One statement's pessimistic lock acquisition, as Go builds it.

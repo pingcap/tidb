@@ -137,16 +137,6 @@ impl<B> MemBufferDriver<B> {
         &mut self.backend
     }
 
-    /// Returns the injected backend.
-    pub fn into_backend(self) -> B {
-        self.backend
-    }
-
-    /// Returns whether stable buffer snapshots are suppressed.
-    #[must_use]
-    pub const fn is_pipelined_dml(&self) -> bool {
-        self.pipelined_dml
-    }
 }
 
 impl<B: MemBufferBackend> MemBufferDriver<B> {

@@ -749,11 +749,6 @@ impl SelectFieldList {
         self.fields.push(field);
     }
 
-    /// Appends a field and records its exact source bytes.
-    pub fn push_with_text(&mut self, field: SelectField, source: impl crate::IntoSourceBytes) {
-        self.push_with_text_and_projection_offset(field, None, source, None);
-    }
-
     /// Appends a parsed field with its source bytes in `encoding` (Go
     /// `SelectField.SetText(enc, text)`) and the decoded byte length of the
     /// first adjacent string literal, when concatenation occurred.

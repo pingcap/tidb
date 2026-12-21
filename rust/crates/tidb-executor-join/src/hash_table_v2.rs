@@ -607,14 +607,6 @@ impl HashTableV2 {
         segment.mark_row_used(row);
     }
 
-    /// Reports whether a build row has already been matched.
-    #[must_use]
-    #[inline]
-    pub fn is_build_row_matched(&self, address: usize) -> bool {
-        let (segment, row) = self.row_location(address);
-        segment.is_row_used(row)
-    }
-
     /// `getPartitionMemoryUsage`, zero for a partition that was never built.
     #[must_use]
     pub fn get_partition_memory_usage(&self, part_id: usize) -> i64 {

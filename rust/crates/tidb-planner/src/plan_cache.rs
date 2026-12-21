@@ -643,11 +643,6 @@ impl CachedPlan {
         }
     }
 
-    /// The cached plan itself.
-    pub fn physical_mut(&mut self) -> &mut PhysicalPlan {
-        PhysicalPlan::make_unique(&mut self.physical)
-    }
-
     /// A copy an execution owns, sharing the entry's digest.
     pub fn clone_for_execution(&self) -> Self {
         Self {

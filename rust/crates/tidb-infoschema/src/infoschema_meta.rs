@@ -1139,13 +1139,6 @@ const COLUMNS_COLUMNS: &[InfoColumn] = &[
     },
 ];
 
-/// Whether `name` is the virtual schema, which is matched case-insensitively
-/// as every schema name is.
-#[must_use]
-pub fn is_information_schema(name: &str) -> bool {
-    name.go_lower_eq(INFORMATION_SCHEMA)
-}
-
 /// Go `infoschema.tableKeyColumnUsageCols`, captured from a running TiDB:
 /// one row per column of a `PRIMARY KEY` or `UNIQUE` index (a plain, non-unique
 /// `KEY` does not appear here -- it only shows up in `STATISTICS`).

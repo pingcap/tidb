@@ -416,11 +416,6 @@ pub struct PrevStmtText {
 }
 
 impl PrevStmtText {
-    /// Stores an already-formatted previous statement text (or clears it).
-    pub fn set_ready(&mut self, value: Option<String>) {
-        self.lazy = None;
-        self.ready = value;
-    }
 
     /// Stores the previous statement's shared, lazily rendered text.
     pub fn set_lazy(&mut self, text: std::sync::Arc<dyn StatementText>) {

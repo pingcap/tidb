@@ -68,19 +68,6 @@ impl Allocator {
         free(bytes);
     }
 
-    /// Reports a nonzero live-allocation count.
-    pub fn check_ref_count(&self) -> Result<(), String> {
-        let Some(ref_count) = &self.ref_count else {
-            return Ok(());
-        };
-        if ref_count.load(Ordering::SeqCst) != 0 {
-            return Err(format!(
-                "memory leak detected, refCnt: {}",
-                ref_count.load(Ordering::SeqCst)
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl tidb_lightning_membuf::Allocator for Allocator {

@@ -482,13 +482,6 @@ impl RowTable {
             })
     }
 
-    /// Bytes of the row that starts at `address`, to the end of its segment.
-    #[must_use]
-    pub fn row_bytes_at(&self, address: usize) -> Option<&[u8]> {
-        let (segment_index, offset) = self.segment_of_address(address)?;
-        Some(&self.segments[segment_index].raw_data[offset..])
-    }
-
     /// Follows one link of a row chain starting at `address`.
     #[must_use]
     pub fn next_row_address(

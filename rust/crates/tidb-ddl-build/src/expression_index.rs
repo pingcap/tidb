@@ -822,9 +822,3 @@ fn hidden_restore_flags() -> tidb_parser_format::RestoreFlags {
         | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
 }
 
-/// Whether an index has at least one expression key part, which is what makes
-/// the caller take the hidden-column path at all.
-#[must_use]
-pub fn has_expression_part(parts: &[IndexPart]) -> bool {
-    parts.iter().any(|p| matches!(p, IndexPart::Expr { .. }))
-}

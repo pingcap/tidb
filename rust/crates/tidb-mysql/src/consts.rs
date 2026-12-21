@@ -341,30 +341,6 @@ pub const DEFAULT_LENGTH_OF_MYSQL_TYPES: &[(u8, usize)] = &[
 pub const DEFAULT_LENGTH_OF_TIME_FRACTION: &[(i32, usize)] =
     &[(0, 0), (1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (6, 3)];
 
-/// Returns the default physical storage length for a MySQL type.
-pub const fn default_mysql_type_length(tp: u8) -> Option<usize> {
-    use crate::types::*;
-    match tp {
-        TypeYear => Some(1),
-        TypeDate | TypeDuration | TypeInt24 => Some(3),
-        TypeDatetime | TypeLonglong | TypeDouble | TypeSet => Some(8),
-        TypeTimestamp | TypeLong | TypeFloat => Some(4),
-        TypeTiny | TypeString => Some(1),
-        TypeShort | TypeEnum => Some(2),
-        _ => None,
-    }
-}
-/// Returns the storage bytes for a fractional-seconds precision.
-pub const fn default_time_fraction_length(fsp: i32) -> Option<usize> {
-    match fsp {
-        0 => Some(0),
-        1 | 2 => Some(1),
-        3 | 4 => Some(2),
-        5 | 6 => Some(3),
-        _ => None,
-    }
-}
-
 /// MySQL `sql_mode` bitset.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(transparent)]
