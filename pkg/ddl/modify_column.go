@@ -70,6 +70,17 @@ func isColumnCommentOnlyChange(oldCol, newCol *model.ColumnInfo) bool {
 	return reflect.DeepEqual(oldClone, newClone)
 }
 
+func isCaseOnlyColumnRename(oldCol, newCol *model.ColumnInfo) bool {
+	if oldCol == nil || newCol == nil ||
+		oldCol.Name.L != newCol.Name.L || oldCol.Name.O == newCol.Name.O {
+		return false
+	}
+	oldClone := oldCol.Clone()
+	newClone := newCol.Clone()
+	newClone.Name = oldClone.Name
+	return reflect.DeepEqual(oldClone, newClone)
+}
+
 // clearModifyColumnTempFlags removes in-progress modify-column markers from col.
 func clearModifyColumnTempFlags(col *model.ColumnInfo) {
 	if !hasModifyFlag(col) {
@@ -276,6 +287,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	caseOnlyRename := isCaseOnlyColumnRename(oldCol, args.Column)
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
@@ -290,9 +303,11 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+	if !caseOnlyRename {
+		if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
 	}
 
 	if args.ChangingColumn == nil {

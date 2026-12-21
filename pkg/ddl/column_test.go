@@ -970,4 +970,9 @@ func TestRenameColumnCaseOnly(t *testing.T) {
 	tk.MustQuery("select A from t3 order by A").Check(testkit.Rows("5", "15"))
 	tk.MustGetErrMsg("alter table t3 rename column A to x", "[ddl:3855]Column 'a' has a partitioning function dependency and cannot be dropped or renamed")
 	tk.MustExec("alter table t1 rename column FiElD to FiElD")
+
+	// Case-only rename is allowed when the column is referenced by a CHECK constraint.
+	tk.MustExec("create table t4 (a int, constraint chk_a check (a > 0))")
+	tk.MustExec("alter table t4 rename column a to A")
+
 }

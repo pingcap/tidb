@@ -4085,10 +4085,12 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 	if oldCol == nil {
 		return infoschema.ErrColumnNotExists.GenWithStackByArgs(oldColName, ident.Name)
 	}
-	// check if column can rename with check constraint
-	err = IsColumnRenameableWithCheckConstraint(oldCol.Name, tbl.Meta())
-	if err != nil {
-		return err
+	// Check constraints only block actual column renames, not case-only renames.
+	if oldCol.Name.L != newColName.L {
+		err = IsColumnRenameableWithCheckConstraint(oldCol.Name, tbl.Meta())
+		if err != nil {
+			return err
+		}
 	}
 
 	if oldCol.Name.O == newColName.O {
