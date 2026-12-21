@@ -1106,6 +1106,9 @@ func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*ss
 		return nil, errors.Trace(err)
 	}
 	minFree := common.MinFreeDiskBytes(sz.Capacity)
+	// TODO: Account for buffered writer output when reserving merge space.
+	// DDL checks it separately, so a merge and concurrent writer flushes
+	// can still consume the same free space and fill the disk.
 	requiredFree := minFree + sstMergeDiskReservation.bytes + outputBytes
 	if sz.Available <= requiredFree {
 		return nil, errors.Errorf(
