@@ -2102,6 +2102,8 @@ github.com/lestrrat-go/jwx/v2 v2.0.21 h1:jAPKupy4uHgrHFEdjVjNkUgoBKtVDgrQPB/h55F
 github.com/lestrrat-go/jwx/v2 v2.0.21/go.mod h1:09mLW8zto6bWL9GbwnqAli+ArLf+5M33QLQPDggkUWM=
 github.com/lestrrat-go/option v1.0.1 h1:oAzP2fvZGQKWkvHa1/SAcFolBEca1oN+mQ7eooNBEYU=
 github.com/lestrrat-go/option v1.0.1/go.mod h1:5ZHFbivi4xwXxhxY9XHDe2FHo6/Z7WWmtT7T5nBBp3I=
+github.com/lhy1024/pd/client v0.0.0-20261221053727-ccd99f5f7def h1:pob/Z7iwKxlp04Tg3hPNiU0jdPAd90hcr/Gbr+SWXvE=
+github.com/lhy1024/pd/client v0.0.0-20261221053727-ccd99f5f7def/go.mod h1:zq6bRfLMM44m763c+7A56nAnWVrrAbgNQ9sUeQYqx+w=
 github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0/go.mod h1:zJYVVT2jmtg6P3p1VtQj7WsuWi/y4VnjVBn7F8KPB3I=
 github.com/lufia/plan9stats v0.0.0-20230326075908-cb1d2100619a h1:N9zuLhTvBSRt0gWSiJswwQ2HqDmtX/ZCDJURnKUt1Ik=
 github.com/lufia/plan9stats v0.0.0-20230326075908-cb1d2100619a/go.mod h1:JKx41uQRwqlTZabZc+kILPrO/3jlKnQ2Z8b7YiVw5cE=
@@ -2430,8 +2432,6 @@ github.com/tidwall/sjson v1.2.5 h1:kLy8mja+1c9jlljvWTlSazM7cKDRfJuR/bOJhcY5NcY=
 github.com/tidwall/sjson v1.2.5/go.mod h1:Fvgq9kS/6ociJEDnK0Fk1cpYF4FIW6ZF7LAe+6jwd28=
 github.com/tikv/client-go/v2 v2.0.8-0.20261214142058-02f38d90a8c0 h1:WsSzOx1wwQLGdc+OAt5uZVnC1jWZidqgKHAVsMH3yes=
 github.com/tikv/client-go/v2 v2.0.8-0.20261214142058-02f38d90a8c0/go.mod h1:zSr8DdMfsGOVvgfiVpONHU7LqAtld5X6Bq6PtJZFH44=
-github.com/tikv/pd/client v0.0.0-20261221053727-ccd99f5f7def h1:AH55NZ5Uy8abJXwanExpRwzO1YPZ5Deo4Hg2B570T7w=
-github.com/tikv/pd/client v0.0.0-20261221053727-ccd99f5f7def/go.mod h1:zq6bRfLMM44m763c+7A56nAnWVrrAbgNQ9sUeQYqx+w=
 github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c h1:d/FUP8GD4QiY/rdFzZmBu3KqL9eBNVzMu7W/5pGkaMM=
 github.com/timakin/bodyclose v0.0.0-20260723120731-857993a2939c/go.mod h1:sDHLK7rb/59v/ZxZ7KtymgcoxuUMxjXq8gtu9VMOK8M=
 github.com/tjfoc/gmsm v1.3.2/go.mod h1:HaUcFuY0auTiaHB9MHFGCPx5IaLhTUd2atbCFBQXn9w=
