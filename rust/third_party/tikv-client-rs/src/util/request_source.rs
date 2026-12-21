@@ -56,38 +56,7 @@ impl RequestSource {
     }
 
     pub fn get_request_source(&self) -> String {
-        if self.source_type.is_empty() && self.explicit_source_type.is_empty() {
-            return SOURCE_UNKNOWN.to_owned();
-        }
-        let origin = if self.internal {
-            INTERNAL_REQUEST
-        } else {
-            EXTERNAL_REQUEST
-        };
-        let source = if self.source_type.is_empty() {
-            SOURCE_UNKNOWN
-        } else {
-            self.source_type.as_str()
-        };
-        let has_explicit =
-            !self.explicit_source_type.is_empty() && self.explicit_source_type != self.source_type;
-        let cap = origin.len()
-            + 1
-            + source.len()
-            + if has_explicit {
-                1 + self.explicit_source_type.len()
-            } else {
-                0
-            };
-        let mut value = String::with_capacity(cap);
-        value.push_str(origin);
-        value.push('_');
-        value.push_str(source);
-        if has_explicit {
-            value.push('_');
-            value.push_str(&self.explicit_source_type);
-        }
-        value
+        build_request_source(self.internal, &self.source_type, &self.explicit_source_type)
     }
 
     pub fn context_value(&self) -> String {
@@ -100,13 +69,27 @@ impl RequestSource {
     }
 }
 
-pub fn build_request_source(internal: bool, source: &str, explicit_source: &str) -> String {
-    RequestSource {
-        internal,
-        source_type: source.to_owned(),
-        explicit_source_type: explicit_source.to_owned(),
+/// client-go `BuildRequestSource`, which `RequestSource.GetRequestSource`
+/// is over its own fields: the labels `origin_source[_explicit]` joined by
+/// `_`, or `unknown` when no source type is set. TiDB's request contexts
+/// call it with their own fields.
+pub fn build_request_source(internal: bool, source_type: &str, explicit_source_type: &str) -> String {
+    if source_type.is_empty() && explicit_source_type.is_empty() {
+        return SOURCE_UNKNOWN.to_owned();
     }
-    .get_request_source()
+    let origin = if internal { INTERNAL_REQUEST } else { EXTERNAL_REQUEST };
+    let source = if source_type.is_empty() { SOURCE_UNKNOWN } else { source_type };
+    let explicit = (!explicit_source_type.is_empty() && explicit_source_type != source_type).then_some(explicit_source_type);
+    let mut value =
+        String::with_capacity(origin.len() + 1 + source.len() + explicit.map_or(0, |explicit| 1 + explicit.len()));
+    value.push_str(origin);
+    value.push('_');
+    value.push_str(source);
+    if let Some(explicit) = explicit {
+        value.push('_');
+        value.push_str(explicit);
+    }
+    value
 }
 
 pub fn is_request_source_internal(source: Option<&RequestSource>) -> bool {
