@@ -929,8 +929,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go `SetOptionsOnTxnActive` reads the session values when the
         // transaction activates, so a pending one follows each statement's.
         if let Some(transaction) = self.node.txn.explicit() {
-            transaction
-                .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            let session = &self.session;
+            transaction.set_activation_options(&mut || TxnManager::statement_transaction_options(session));
         }
         Ok(())
     }

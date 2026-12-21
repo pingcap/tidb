@@ -383,7 +383,7 @@ impl Session {
             digest.shared_str(),
             self.runaway_deriver(&text, start_time),
         );
-        match Arc::get_mut(&mut self.statement_runaway) {
+        match tidb_hack::shared::unique_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
             None => self.statement_runaway = Arc::new(runaway),
         }
@@ -1776,7 +1776,7 @@ fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
 /// (Go resets its cached `StmtCtx`), else in a new one.
 fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
     match previous {
-        Some(previous) => match Arc::get_mut(previous) {
+        Some(previous) => match tidb_hack::shared::unique_mut(previous) {
             Some(slot) => {
                 *slot = value;
                 Arc::clone(previous)

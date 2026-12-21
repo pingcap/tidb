@@ -1820,19 +1820,18 @@ impl Session {
         self.record_preprocess_effects(&mut scan);
         // An execution of a prepared statement preprocesses its EXECUTE,
         // which reads no variable under a SELECT.
-        // Most statements read no user variable: they share one empty set.
-        static NO_READONLY_USER_VARS: std::sync::OnceLock<std::sync::Arc<std::collections::HashSet<String>>> =
-            std::sync::OnceLock::new();
+        // Most statements read no user variable: an empty set left by the
+        // previous statement stays (no reference count is written).
         let readonly_user_vars = if prepared.is_none() {
             std::mem::take(&mut scan.readonly_user_vars)
         } else {
             std::collections::HashSet::new()
         };
-        self.readonly_user_vars = if readonly_user_vars.is_empty() {
-            std::sync::Arc::clone(NO_READONLY_USER_VARS.get_or_init(std::sync::Arc::default))
-        } else {
-            std::sync::Arc::new(readonly_user_vars)
-        };
+        if !readonly_user_vars.is_empty() {
+            self.readonly_user_vars = std::sync::Arc::new(readonly_user_vars);
+        } else if !self.readonly_user_vars.is_empty() {
+            self.readonly_user_vars = std::sync::Arc::default();
+        }
         self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
         self.check_explain_target_for_update_ts(&stmt)?;

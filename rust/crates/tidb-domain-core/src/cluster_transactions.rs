@@ -408,7 +408,7 @@ pub trait OpenClusterTransaction: Send {
     /// Go `SetOptionsOnTxnActive`: the session values a pending transaction
     /// opens with are the ones in force when it activates, so the session
     /// refreshes them at every statement until then.
-    fn set_activation_options(&self, _options: SessionTransactionOptions) {}
+    fn set_activation_options(&self, _options: &mut dyn FnMut() -> SessionTransactionOptions) {}
 
     /// The wall clock this transaction began at (Go's
     /// `tidb_session_transaction_duration_seconds` start point).

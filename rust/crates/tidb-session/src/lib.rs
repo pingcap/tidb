@@ -1390,7 +1390,7 @@ impl Session {
     }
 
     fn reset_mpp_query_info(&mut self) {
-        if let Some(info) = Arc::get_mut(&mut self.mpp_query_info) {
+        if let Some(info) = tidb_hack::shared::unique_mut(&mut self.mpp_query_info) {
             info.reset();
         } else {
             // A retained, closed record set must not share the next query's state.
@@ -3314,7 +3314,7 @@ impl Session {
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
-        if let Some(shared) = Arc::get_mut(&mut self.stmt_ctx_shared) {
+        if let Some(shared) = tidb_hack::shared::unique_mut(&mut self.stmt_ctx_shared) {
             shared.reset_in_place();
         } else {
             self.stmt_ctx_shared = Arc::default();

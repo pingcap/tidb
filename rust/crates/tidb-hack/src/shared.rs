@@ -186,6 +186,44 @@ pub fn unique_mut<T: ?Sized>(arc: &mut Arc<T>) -> Option<&mut T> {
     }
 }
 
+/// `Arc::make_mut` decided by [`unique_mut`]'s two loads: a sole holder
+/// writes in place with no compare-and-swap on the shared counts (std's
+/// `make_mut` swaps the strong count to zero and back on every call); a
+/// shared value is cloned by `Arc::make_mut` as before.
+pub fn make_mut<T: Clone>(arc: &mut Arc<T>) -> &mut T {
+    if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        debug_assert!(Arc::get_mut(arc).is_some(), "make_mut on a shared Arc");
+        // SAFETY: as in `unique_mut`: `arc` is the allocation's only
+        // reference and the `&mut` borrow keeps it so.
+        return unsafe { &mut *Arc::as_ptr(arc).cast_mut() };
+    }
+    Arc::make_mut(arc)
+}
+
+#[cfg(test)]
+mod make_mut_tests {
+    use std::sync::Arc;
+
+    /// A sole holder writes in place; a shared value is copied first and
+    /// the other holder keeps the old one, as `Arc::make_mut`.
+    #[test]
+    fn writes_in_place_alone_and_copies_when_shared() {
+        let mut only = Arc::new(vec![1]);
+        let before = Arc::as_ptr(&only);
+        super::make_mut(&mut only).push(2);
+        assert_eq!(Arc::as_ptr(&only), before);
+        let other = Arc::clone(&only);
+        super::make_mut(&mut only).push(3);
+        assert!(!Arc::ptr_eq(&only, &other));
+        assert_eq!(*other, vec![1, 2]);
+        assert_eq!(*only, vec![1, 2, 3]);
+        let weak = Arc::downgrade(&only);
+        super::make_mut(&mut only).push(4);
+        assert!(weak.upgrade().is_none(), "a value with a Weak is copied, as std does");
+    }
+}
+
 /// `items` moved into a shared slice allocated once at its final length:
 /// `Arc::from(vec)` would allocate the list first and copy it, and
 /// `Arc::from_iter` does the same for an iterator std cannot trust with its

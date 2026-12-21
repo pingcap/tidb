@@ -1374,7 +1374,7 @@ impl std::ops::Deref for StmtContext {
 impl std::ops::DerefMut for StmtContext {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
+        tidb_hack::shared::make_mut(&mut self.0)
     }
 }
 
@@ -3347,7 +3347,7 @@ macro_rules! context_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(mut $this $(, $arg: $ty)*) -> Self {
-                    let _ = Arc::make_mut(&mut $this.0).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut $this.0).$name($($arg),*);
                     $this
                 }
             )*
@@ -3381,7 +3381,7 @@ macro_rules! stmt_vars_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(mut $this $(, $arg: $ty)*) -> Self {
-                    let _ = Arc::make_mut(&mut Arc::make_mut(&mut $this.0).vars).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut tidb_hack::shared::make_mut(&mut $this.0).vars).$name($($arg),*);
                     $this
                 }
             )*
@@ -3391,7 +3391,7 @@ macro_rules! stmt_vars_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(&mut $this $(, $arg: $ty)*) -> &mut Self {
-                    let _ = Arc::make_mut(&mut $this.vars).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut $this.vars).$name($($arg),*);
                     $this
                 }
             )*
@@ -3751,7 +3751,7 @@ context_configuration! {
         mut self,
         context: Option<tidb_kv::StatementKvContextCell>,
     ) -> Self {
-        Arc::make_mut(&mut self.handles).statement_kv_context = context;
+        tidb_hack::shared::make_mut(&mut self.handles).statement_kv_context = context;
         self
     }
 
@@ -3771,7 +3771,7 @@ context_configuration! {
         mut self,
         durations: tidb_variable::phase_durations::SessionPhaseDurations,
     ) -> Self {
-        Arc::make_mut(&mut self.handles).phase_durations = durations;
+        tidb_hack::shared::make_mut(&mut self.handles).phase_durations = durations;
         self
     }
 
@@ -3788,7 +3788,7 @@ context_configuration! {
     /// `StatsStmtCtx::with_stats_handle`).
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
+        tidb_hack::shared::make_mut(&mut self.handles).stats_handle = Some(handle);
         self
     }
 
@@ -4053,7 +4053,7 @@ context_configuration! {
     /// per-statement generators).
     #[must_use]
     pub fn with_rand_session(mut self, rand_session: Arc<MysqlRng>) -> Self {
-        Arc::make_mut(&mut self.handles).rand_session = Some(rand_session);
+        tidb_hack::shared::make_mut(&mut self.handles).rand_session = Some(rand_session);
         self
     }
 
@@ -5093,7 +5093,7 @@ impl StmtContext {
     /// Statement effects keep their existing shared owners, as for with_* calls.
     #[must_use]
     pub fn configure(mut self, configure: impl FnOnce(&mut StmtContextData)) -> Self {
-        configure(Arc::make_mut(&mut self.0));
+        configure(tidb_hack::shared::make_mut(&mut self.0));
         self
     }
 
@@ -5309,7 +5309,7 @@ impl StmtContext {
         valid: bool,
         allocator: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Self {
-        let data = Arc::make_mut(&mut self.0);
+        let data = tidb_hack::shared::make_mut(&mut self.0);
         data.chunk_alloc_valid = Arc::new(tidb_hack::go_plain::GoPlain::new(valid));
         data.chunk_allocator = allocator.filter(|_| valid);
         self
@@ -5325,7 +5325,7 @@ impl StmtContext {
         valid: Arc<tidb_hack::go_plain::GoPlain<bool>>,
         allocator: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Self {
-        let data = Arc::make_mut(&mut self.0);
+        let data = tidb_hack::shared::make_mut(&mut self.0);
         data.chunk_alloc_valid = valid;
         data.chunk_allocator = allocator;
         self
@@ -5349,7 +5349,7 @@ impl StmtContext {
         mut self,
         slot: Option<Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>>,
     ) -> Self {
-        Arc::make_mut(&mut self.0).result_write_chunk = slot;
+        tidb_hack::shared::make_mut(&mut self.0).result_write_chunk = slot;
         self
     }
 
@@ -7536,7 +7536,7 @@ impl StmtContext {
     /// Attaches Go `SessionVars.IsolationReadEngines` to physical planning.
     #[must_use]
     pub fn with_isolation_read_engines(mut self, engines: String) -> Self {
-        Arc::make_mut(&mut self.scope).isolation_read_engines = (engines).into();
+        tidb_hack::shared::make_mut(&mut self.scope).isolation_read_engines = (engines).into();
         self
     }
 
@@ -7655,7 +7655,7 @@ impl StmtContext {
     /// statement creates.
     #[must_use]
     pub fn with_resource_group_name(mut self, name: impl Into<String>) -> Self {
-        Arc::make_mut(&mut self.scope).resource_group_name = name.into().into();
+        tidb_hack::shared::make_mut(&mut self.scope).resource_group_name = name.into().into();
         self
     }
 
@@ -7989,7 +7989,7 @@ impl StmtContext {
         charset: impl Into<String>,
         collation: impl Into<String>,
     ) -> Self {
-        let scope = Arc::make_mut(&mut self.scope);
+        let scope = tidb_hack::shared::make_mut(&mut self.scope);
         scope.connection_charset = charset.into().into();
         scope.connection_collation = collation.into().into();
         self
@@ -8067,7 +8067,7 @@ impl StmtContext {
             ErrorLevel::Warn
         };
         let mut context = Self::new(level, truncate, strict, ignore_err, memory, session);
-        Arc::make_mut(&mut context.0).set_strict_sql_mode(strict_sql_mode);
+        tidb_hack::shared::make_mut(&mut context.0).set_strict_sql_mode(strict_sql_mode);
         context
     }
 
@@ -8517,7 +8517,7 @@ impl StmtContext {
         let store = self.txn_store.as_ref()?;
         let view = store.statement_read_view()?;
         let mut ctx = self.clone();
-        let data = Arc::make_mut(&mut ctx.0);
+        let data = tidb_hack::shared::make_mut(&mut ctx.0);
         data.for_update_store = data.txn_store.replace(Arc::from(view));
         Some(ctx)
     }
@@ -8529,7 +8529,7 @@ impl StmtContext {
     pub fn for_update_view(&self) -> Option<Self> {
         let store = self.for_update_store.clone()?;
         let mut ctx = self.clone();
-        let data = Arc::make_mut(&mut ctx.0);
+        let data = tidb_hack::shared::make_mut(&mut ctx.0);
         data.txn_store = Some(store);
         data.for_update_store = None;
         Some(ctx)

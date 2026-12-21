@@ -5183,6 +5183,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-rand",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",

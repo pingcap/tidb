@@ -998,7 +998,7 @@ impl std::ops::Deref for ColumnsMut<'_> {
 
 impl std::ops::DerefMut for ColumnsMut<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        std::sync::Arc::make_mut(&mut self.table.columns)
+        tidb_hack::shared::make_mut(&mut self.table.columns)
     }
 }
 
@@ -1167,7 +1167,7 @@ impl TableCommon {
 
     /// The table's indexes, writable.
     pub fn indexes_mut(&mut self) -> &mut Vec<Index> {
-        std::sync::Arc::make_mut(&mut self.indexes)
+        tidb_hack::shared::make_mut(&mut self.indexes)
     }
 
     /// Builds an empty table from columns alone (a test fixture's or a
@@ -2234,7 +2234,7 @@ impl TableCommon {
         let name = name.into();
         let compiled =
             self.compile_check_constraint(&name, expression, zone, like_default_escape)?;
-        std::sync::Arc::make_mut(&mut self.check_constraints).push(compiled);
+        tidb_hack::shared::make_mut(&mut self.check_constraints).push(compiled);
         Ok(())
     }
 
@@ -2944,7 +2944,7 @@ impl TableCommon {
                     .is_some_and(|info| !info.ptr_eq(&column.info))
             });
         if stale {
-            for column in std::sync::Arc::make_mut(&mut self.columns) {
+            for column in tidb_hack::shared::make_mut(&mut self.columns) {
                 let id = column.read().id;
                 if let Some(info) = meta.find_column_by_id(id) {
                     column.info = info;
@@ -2966,7 +2966,7 @@ impl TableCommon {
             }
         }
         if self.nonpublic_indexes.iter().any(|nonpublic| stale_index(&nonpublic.index)) {
-            for nonpublic in std::sync::Arc::make_mut(&mut self.nonpublic_indexes) {
+            for nonpublic in tidb_hack::shared::make_mut(&mut self.nonpublic_indexes) {
                 let id = nonpublic.index.read().id;
                 if let Some(info) = meta.find_index_by_id(id) {
                     nonpublic.index.info = info;
@@ -3542,7 +3542,7 @@ impl TableCommon {
         backfill_state: tidb_model::BackfillState,
     ) {
         self.record_mv_key_part_source(&index);
-        std::sync::Arc::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex {
+        tidb_hack::shared::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex {
             index,
             state,
             backfill_state,

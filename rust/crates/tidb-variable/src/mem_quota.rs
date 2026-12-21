@@ -613,7 +613,7 @@ impl StatementMemory {
     /// It becomes active at Open; a serial fallback keeps inheriting its parent.
     /// All worker clones see its current generation across executor reopen.
     pub fn with_coprocessor_worker_scope(mut self) -> Self {
-        let parts = Arc::make_mut(&mut self.0);
+        let parts = tidb_hack::shared::make_mut(&mut self.0);
         let parent = parts.coprocessor_scope.take();
         parts.coprocessor_scope = Some(Arc::new(CoprocessorScope {
             current: Mutex::new(None),
@@ -669,7 +669,7 @@ impl StatementMemory {
 
     /// Changes spill policy without replacing the statement's tracker owner.
     pub fn set_tmp_storage_on_oom(&mut self, enabled: bool) {
-        Arc::make_mut(&mut self.0).tmp_storage_on_oom = enabled;
+        tidb_hack::shared::make_mut(&mut self.0).tmp_storage_on_oom = enabled;
         self.refresh_global_disk_attachment();
     }
 
@@ -685,7 +685,7 @@ impl StatementMemory {
     /// Changes the spill authority while retaining the statement lifetime.
     pub fn set_spill_storage(&mut self, storage: Arc<SpillStorage>) {
         self.disk_session.detach();
-        Arc::make_mut(&mut self.0).spill_storage = Some(storage);
+        tidb_hack::shared::make_mut(&mut self.0).spill_storage = Some(storage);
         self.refresh_global_disk_attachment();
     }
 
