@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/opcode"
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -734,6 +735,9 @@ func updateDependentMaterializedViewColumns(
 		if comparisonChanged {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", op)
 		}
+		if !columnUsage.allowsTypeChange(oldCol, newCol) {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", op, oldCol.Name.O, mview.Name.O)
+		}
 	}
 	if !affected {
 		return nil, nil
@@ -848,22 +852,130 @@ func parseSelectFromSQL(sql string, sqlMode mysql.SQLMode) (*ast.SelectStmt, err
 }
 
 type mvColumnUsage struct {
-	isGroupKey bool
+	isGroupKey        bool
+	integerComparison bool
+	stringComparison  bool
+	unsupportedExpr   bool
 }
 
-func analyzeMVColumnUsage(sel *ast.SelectStmt) map[string]mvColumnUsage {
-	collector := &columnNameCollector{}
-	ast.Walk(sel, collector)
-	usage := make(map[string]mvColumnUsage, len(collector.cols))
-	for _, name := range collector.cols {
-		usage[name.Name.L] = mvColumnUsage{}
+// A metadata-only change can still change the value of an expression for
+// existing rows, e.g. LENGTH(dt) after increasing DATETIME precision. Every
+// use of the column must preserve its result, even if the MV schema is unchanged.
+func (u *mvColumnUsage) allowsTypeChange(oldCol, newCol *model.ColumnInfo) bool {
+	// Changing a column default does not affect the values of existing rows.
+	oldType, newType := oldCol.FieldType, newCol.FieldType
+	oldType.DelFlag(mysql.NoDefaultValueFlag)
+	newType.DelFlag(mysql.NoDefaultValueFlag)
+	if oldType.Equals(&newType) {
+		return true
 	}
-	for _, field := range sel.Fields.Fields {
-		if col, ok := field.Expr.(*ast.ColumnNameExpr); ok {
-			usage[col.Name.Name.L] = mvColumnUsage{isGroupKey: true}
+	if u.unsupportedExpr {
+		return false
+	}
+	if u.integerComparison && (!isIntegerTypeWidening(oldCol, newCol) ||
+		mysql.HasUnsignedFlag(oldCol.GetFlag()) != mysql.HasUnsignedFlag(newCol.GetFlag())) {
+		return false
+	}
+	// Charset and collation changes have already been rejected for all referenced columns.
+	if u.stringComparison && (oldCol.GetType() != mysql.TypeVarchar || !isStringLengthExtension(oldCol, newCol)) {
+		return false
+	}
+	return true
+}
+
+type mvColumnUsages map[string]*mvColumnUsage
+
+func (usage mvColumnUsages) column(name string) *mvColumnUsage {
+	if usage[name] == nil {
+		usage[name] = &mvColumnUsage{}
+	}
+	return usage[name]
+}
+
+func analyzeMVColumnUsage(sel *ast.SelectStmt) mvColumnUsages {
+	usage := make(mvColumnUsages)
+	// Direct group keys and aggregate inputs have their own compatibility
+	// checks. Apply the same scalar expression rules in all other positions.
+	collectValue := func(expr ast.ExprNode, groupKey bool) {
+		if col, ok := unwrapParentheses(expr).(*ast.ColumnNameExpr); ok {
+			u := usage.column(col.Name.Name.L)
+			u.isGroupKey = u.isGroupKey || groupKey
+		} else if expr != nil {
+			usage.collectExpr(expr)
 		}
 	}
+	for _, field := range sel.Fields.Fields {
+		if agg, ok := field.Expr.(*ast.AggregateFuncExpr); ok {
+			switch strings.ToLower(agg.F) {
+			case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
+				for _, arg := range agg.Args {
+					collectValue(arg, false)
+				}
+				continue
+			}
+		}
+		collectValue(field.Expr, true)
+	}
+	if sel.GroupBy != nil {
+		for _, item := range sel.GroupBy.Items {
+			collectValue(item.Expr, true)
+		}
+	}
+	if sel.Where != nil {
+		usage.collectExpr(sel.Where)
+	}
 	return usage
+}
+
+func (usage mvColumnUsages) collectExpr(expr ast.ExprNode) {
+	switch e := unwrapParentheses(expr).(type) {
+	case ast.ValueExpr:
+		return
+	case *ast.UnaryOperationExpr:
+		if e.Op == opcode.Not || e.Op == opcode.Not2 {
+			usage.collectExpr(e.V)
+			return
+		}
+	case *ast.BinaryOperationExpr:
+		switch e.Op {
+		case opcode.LogicAnd, opcode.LogicOr:
+			usage.collectExpr(e.L)
+			usage.collectExpr(e.R)
+			return
+		case opcode.EQ, opcode.NE, opcode.LT, opcode.LE, opcode.GT, opcode.GE, opcode.NullEQ:
+			if usage.collectLiteralComparison(e) {
+				return
+			}
+		}
+	}
+	// Only constrain the columns used by this subtree. A sibling predicate
+	// may still be safe to change.
+	for _, col := range collectColumnNamesInExpr(expr) {
+		usage.column(col.Name.L).unsupportedExpr = true
+	}
+}
+
+// Only direct column-to-literal comparisons can use the widening rules.
+func (usage mvColumnUsages) collectLiteralComparison(expr *ast.BinaryOperationExpr) bool {
+	left, right := unwrapParentheses(expr.L), unwrapParentheses(expr.R)
+	if _, ok := left.(ast.ValueExpr); ok {
+		left, right = right, left
+	}
+	col, isCol := left.(*ast.ColumnNameExpr)
+	lit, isLit := right.(ast.ValueExpr)
+	if !isCol || !isLit {
+		return false
+	}
+	u := usage.column(col.Name.Name.L)
+	switch lit.GetValue().(type) {
+	case int64, uint64:
+		u.integerComparison = true
+	case string:
+		u.stringComparison = true
+	default:
+		u.unsupportedExpr = true
+	}
+	return true
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.

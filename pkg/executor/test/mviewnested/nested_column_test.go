@@ -410,6 +410,7 @@ func TestNestedMaterializedViewModifyColumnChecksDownstreamUsage(t *testing.T) {
 			err       string
 		}{
 			{name: "where", column: "a", columns: "(z, cnt)", selectSQL: "select x, count(1) from mv2 where x > 0 group by x"},
+			{name: "expression", column: "b", columns: "(z, cnt)", selectSQL: "select x, count(1) from mv2 where x > 0 and length(y) = 2 group by x", err: "materialized view expression"},
 			{name: "aggregate", column: "b", columns: "(z, total, cnt)", selectSQL: "select x, sum(y), count(1) from mv2 group by x", err: "materialized view result columns"},
 		} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {

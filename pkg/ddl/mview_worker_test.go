@@ -215,6 +215,19 @@ func TestAnalyzeMVColumnUsageWhereReference(t *testing.T) {
 	require.NotContains(t, usage, "unused")
 }
 
+func TestAnalyzeMVColumnUsageScalarExpressions(t *testing.T) {
+	// Exercise expression positions independently of CREATE MV's current syntax restrictions.
+	sel, err := parseSelectFromSQL("select sum(abs(b)), count(1) from t where c > 0 and d > '0' group by length(a)", 0)
+	require.NoError(t, err)
+	usage := analyzeMVColumnUsage(sel)
+	oldCol := &model.ColumnInfo{FieldType: *parser_types.NewFieldType(mysql.TypeLong)}
+	newCol := &model.ColumnInfo{FieldType: *parser_types.NewFieldType(mysql.TypeLonglong)}
+	require.False(t, usage["a"].allowsTypeChange(oldCol, newCol))
+	require.False(t, usage["b"].allowsTypeChange(oldCol, newCol))
+	require.True(t, usage["c"].allowsTypeChange(oldCol, newCol))
+	require.False(t, usage["d"].allowsTypeChange(oldCol, newCol))
+}
+
 func TestFieldTypeForMVRelatedColumnClearsBaseOnlyFlags(t *testing.T) {
 	oldRelatedFT := parser_types.NewFieldType(mysql.TypeLong)
 	oldRelatedFT.AddFlag(mysql.UniqueKeyFlag)

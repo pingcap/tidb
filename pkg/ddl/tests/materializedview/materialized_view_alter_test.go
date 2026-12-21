@@ -825,6 +825,27 @@ func TestMaterializedViewCompositeIndexWideningRollback(t *testing.T) {
 	))
 }
 
+func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (k int not null, f int, v datetime(0) not null)")
+	tk.MustExec("create materialized view log on t (k, f, v)")
+	tk.MustExec("insert into t values (1, 1, '2026-01-01 00:00:00')")
+	const query = "select k, count(1) from t where (0 < f or not (f = 0)) and length(v) = 19 group by k"
+	tk.MustExec("create materialized view mv (k, cnt) as " + query)
+	// The unsupported expression on v must not prevent widening f.
+	tk.MustExec("alter table t modify column f bigint")
+	tk.MustExec("alter table t modify column v datetime(0) not null default '2026-01-01 00:00:00'")
+	// Increasing the fractional precision would make LENGTH(v) return 26 for the existing row.
+	err := tk.ExecToErr("alter table t modify column v datetime(6) not null default '2026-01-01 00:00:00'")
+	require.ErrorContains(t, err, "materialized view expression")
+	tk.MustQuery("select length(v) from t").Check(testkit.Rows("19"))
+	tk.MustExec("refresh materialized view mv fast")
+	tk.MustQuery(query).Check(testkit.Rows("1 1"))
+	tk.MustQuery("select * from mv").Check(testkit.Rows("1 1"))
+}
+
 func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -835,6 +856,16 @@ func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 		extraIndex bool
 		wantErr    string
 	}{
+		{
+			name: "mixed_references", column: "int not null", columns: "v, cnt",
+			selectSQL: "select v, count(1) from t_reject where abs(v) > 0 or v = 0 group by v",
+			alter:     "v bigint not null", wantErr: "materialized view expression",
+		},
+		{
+			name: "implicit_cast", column: "int", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > '0' group by k",
+			alter:     "v bigint", wantErr: "materialized view expression",
+		},
 		{
 			name: "filtered_group_key", column: "int not null", columns: "v, cnt",
 			selectSQL: "select v, count(1) from t_reject where v > 0 group by v",
