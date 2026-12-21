@@ -559,8 +559,12 @@ func TestStmtSummarySampleRedaction(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, sql, rows[0][1])
 	digest := rows[0][0].(string)
+	historySQL := "select query_sample_text from information_schema.statements_summary_history where digest = '" + digest + "'"
+	tk.MustQuery(historySQL).Check(testkit.RowsWithSep("|", sql))
 
 	summary.Close()
+	// After the window is flushed, history reads the redacted sample from disk.
+	tk.MustQuery(historySQL).Check(testkit.RowsWithSep("|", normalizedSQL))
 	data, err := os.ReadFile(filename)
 	require.NoError(t, err)
 	found := false

@@ -2456,8 +2456,6 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	stmtExecInfo.Charset = charset
 	stmtExecInfo.Collation = collation
 	stmtExecInfo.NormalizedSQL = normalizedSQL
-	stmtExecInfo.SensitiveStmt, _ = a.StmtNode.(ast.SensitiveStmtNode)
-	stmtExecInfo.SampleParams = sessVars.PlanCacheParams
 	stmtExecInfo.Digest = digest.String()
 	stmtExecInfo.PrevSQL = prevSQL
 	stmtExecInfo.PrevSQLDigest = prevSQLDigest
@@ -2496,10 +2494,14 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	stmtsummaryv2.Add(stmtExecInfo)
 }
 
-// GetOriginalSQL implements StmtExecLazyInfo interface.
+// GetOriginalSQL returns the in-memory statement summary sample. Log redaction
+// applies at persistence time, but sensitive statements must never retain secrets.
 func (a *ExecStmt) GetOriginalSQL() string {
-	stmt := a.getLazyStmtText()
-	return stmt.String()
+	if sensitiveStmt, ok := a.StmtNode.(ast.SensitiveStmtNode); ok {
+		return sensitiveStmt.SecureText()
+	}
+	sessVars := a.Ctx.GetSessionVars()
+	return sessVars.StmtCtx.OriginalSQL + sessVars.PlanCacheParams.String()
 }
 
 // GetEncodedPlan implements StmtExecLazyInfo interface.
@@ -2588,25 +2590,6 @@ func restoreStmtTextForSlowLogWhenEmptySQL(stmt ast.StmtNode) string {
 	}
 	sb.WriteString(" USING TIMESTAMP")
 	return sb.String()
-}
-
-// getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a shallow copy of
-// `sessVars.PlanCacheParams`, so you can only use the lazy text within the current stmt context.
-func (a *ExecStmt) getLazyStmtText() (s variable.LazyStmtText) {
-	sessVars := a.Ctx.GetSessionVars()
-	rmode := sessVars.EnableRedactLog
-	if rmode == errors.RedactLogEnable {
-		sql, _ := sessVars.StmtCtx.SQLDigest()
-		s.SetText(sql)
-	} else if sensitiveStmt, ok := a.StmtNode.(ast.SensitiveStmtNode); ok {
-		sql := sensitiveStmt.SecureText()
-		s.SetText(sql)
-	} else {
-		s.Redact = rmode
-		s.SQL = sessVars.StmtCtx.OriginalSQL
-		s.Params = *sessVars.PlanCacheParams
-	}
-	return
 }
 
 // updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
