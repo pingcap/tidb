@@ -266,7 +266,12 @@ impl<T: 'static> GoroutineLocal<T> {
                 locals.resize_with(index + 1, || None);
             }
             let slot = locals[index].get_or_insert_with(|| Box::new((self.init)()));
-            slot.downcast_ref::<T>().expect("goroutine local type")
+            // Index `index` belongs to this `GoroutineLocal<T>` alone, so the
+            // slot holds a `T`: no `type_id` call per lookup.
+            debug_assert!(slot.is::<T>(), "goroutine local type");
+            // SAFETY: only this `GoroutineLocal<T>` fills the slot at
+            // `index`, with a `T` (the debug assertion checks it).
+            unsafe { &*(&**slot as *const dyn std::any::Any).cast::<T>() }
         };
         // SAFETY: the boxed value lives until the goroutine ends and is never
         // replaced; the vector borrow is released so `f` may use other locals.
