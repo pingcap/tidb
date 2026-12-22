@@ -271,6 +271,11 @@ if [[ -n "$profile" ]]; then
         echo "Error: cannot derive an output directory name from profile file: $profile" >&2
         exit 1
     fi
+    # The name becomes part of the server's start options and of result file names.
+    if [[ "$profile_name" =~ [[:space:]] ]]; then
+        echo "Error: the profile file name must not contain white space: $profile" >&2
+        exit 1
+    fi
     profile_out="profile-out/$profile_name"
     # One pass is enough to compare against the default results.
     if [[ $collation_opt_set = 0 ]]; then
@@ -638,8 +643,13 @@ if [[ -n "$profile" ]]; then
         exit "$profile_race"
     fi
     diff_status=0
+    # With the new collation disabled and no test named, mysql-tester runs only the collation tests.
+    diff_scope=""
+    if [[ $collation_opt = 0 && -z "$tests" ]]; then
+        diff_scope="-collation-only"
+    fi
     go run ./profiletest diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
-        -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $tests || diff_status=$?
+        -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $diff_scope $tests || diff_status=$?
     if [[ $profile_race = 1 ]]; then
         exit 1
     fi

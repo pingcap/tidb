@@ -345,3 +345,18 @@ func TestProfileResultFiles(t *testing.T) {
 	_, _, err = pinResults(p, tDir, rDir, outDir, filepath.Join(dir, "tester.log"))
 	require.ErrorContains(t, err, "a/plan")
 }
+
+func TestListTestsCollationOnly(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a/collation_x.test", "a/other.test", "collation.test", "collation_dir/plain.test"} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte("select 1;\n"), 0o644))
+	}
+	all, err := listTests(dir, false)
+	require.NoError(t, err)
+	require.Len(t, all, 4)
+	only, err := listTests(dir, true)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"a/collation_x", "collation"}, only)
+}

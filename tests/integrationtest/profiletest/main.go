@@ -125,12 +125,22 @@ func runDiff(args []string) error {
 	actualDir := fs.String("actual", "", "directory of .result files recorded under the profile")
 	testerLog := fs.String("tester-log", "", "mysql-tester output of the profile run, used to explain aborted tests")
 	reportPath := fs.String("report", "", "markdown report to write")
+	collationOnly := fs.Bool("collation-only", false, "with no test named, compare only the collation* tests")
 	_ = fs.Parse(args)
 	p, err := loadProfile(*profilePath)
 	if err != nil {
 		return err
 	}
-	rep, err := diffSuite(p, *testDir, *baseDir, *actualDir, *testerLog, fs.Args())
+	tests := fs.Args()
+	if len(tests) == 0 && *collationOnly {
+		if tests, err = listTests(*testDir, true); err != nil {
+			return err
+		}
+		if len(tests) == 0 {
+			return fmt.Errorf("no collation test in %s to compare", *testDir)
+		}
+	}
+	rep, err := diffSuite(p, *testDir, *baseDir, *actualDir, *testerLog, tests)
 	if err != nil {
 		return err
 	}

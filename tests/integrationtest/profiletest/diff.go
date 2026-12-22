@@ -87,16 +87,28 @@ type report struct {
 	files   []fileResult
 }
 
+// listTests names every test under testDir. With collationOnly set it keeps
+// the tests whose file name starts with "collation", which are the only ones
+// mysql-tester runs by default when the new collation is disabled.
+func listTests(testDir string, collationOnly bool) ([]string, error) {
+	var tests []string
+	err := filepath.WalkDir(testDir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".test") {
+			if collationOnly && !strings.HasPrefix(filepath.Base(path), "collation") {
+				return nil
+			}
+			rel, _ := filepath.Rel(testDir, path)
+			tests = append(tests, strings.TrimSuffix(rel, ".test"))
+		}
+		return err
+	})
+	return tests, err
+}
+
 func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests []string) (*report, error) {
 	if len(tests) == 0 {
-		err := filepath.WalkDir(testDir, func(path string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && strings.HasSuffix(path, ".test") {
-				rel, _ := filepath.Rel(testDir, path)
-				tests = append(tests, strings.TrimSuffix(rel, ".test"))
-			}
-			return err
-		})
-		if err != nil {
+		var err error
+		if tests, err = listTests(testDir, false); err != nil {
 			return nil, err
 		}
 	}
