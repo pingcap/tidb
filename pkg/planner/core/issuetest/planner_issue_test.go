@@ -149,12 +149,12 @@ func TestIssue58476(t *testing.T) {
 	tk.MustQuery("explain format='brief' SELECT /*+ USE_INDEX_MERGE(`t3`)*/ id FROM `t3` WHERE c2 BETWEEN 'a' AND 'b' GROUP BY id HAVING id < 100 or id > 0;").
 		Check(testkit.Rows(
 			`Projection 249.75 root  test.t3.id`,
-			`└─Selection 249.75 root  ge(test.t3.c2, "a"), le(test.t3.c2, "b")`,
-			`  └─Projection 9990.00 root  test.t3.id, test.t3.c2`,
-			`    └─IndexMerge 9990.00 root  type: union`,
+			`└─Selection 166.42 root  ge(test.t3.c2, "a"), le(test.t3.c2, "b")`,
+			`  └─Projection 6656.67 root  test.t3.id, test.t3.c2`,
+			`    └─IndexMerge 6656.67 root  type: union`,
 			`      ├─IndexRangeScan(Build) 3323.33 cop[tikv] table:t3, index:id(id) range:[-inf,100), keep order:false, stats:pseudo`,
 			`      ├─TableRangeScan(Build) 3333.33 cop[tikv] table:t3 range:(0,+inf], keep order:false, stats:pseudo`,
-			`      └─TableRowIDScan(Probe) 9990.00 cop[tikv] table:t3 keep order:false, stats:pseudo`))
+			`      └─TableRowIDScan(Probe) 6656.67 cop[tikv] table:t3 keep order:false, stats:pseudo`))
 }
 
 func TestIssues57583(t *testing.T) {
