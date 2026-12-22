@@ -122,6 +122,8 @@ func TestValidator(t *testing.T) {
 	}{
 		{"select ?", false, parser.ErrSyntax},
 		{"select ?", true, nil},
+		{"create definer='" + strings.Repeat("界", auth.UserNameMaxLength) + "' view v as select 1", false, nil},
+		{"create definer='" + strings.Repeat("界", auth.UserNameMaxLength+1) + "' view v as select 1", false, dbterror.ErrWrongStringLength},
 		// TABLE and VALUES use SelectStmt without SelectStmtOpts.
 		{"table t", false, nil},
 		{"values row(1)", false, nil},
