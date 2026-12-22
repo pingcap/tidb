@@ -10,10 +10,18 @@ go_test(
         "partial_index_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     deps = [
         "//pkg/config",
         "//pkg/ddl",
         "//pkg/disttask/framework/proto",
+=======
+    shard_count = 9,
+    deps = [
+        "//pkg/config",
+        "//pkg/config/kerneltype",
+        "//pkg/ddl/ingest",
+>>>>>>> 998f7d7b13c (ddl, executor: remove the DDL analyze timeout and scan with tidb_distsql_scan_concurrency (#74517))
         "//pkg/domain",
         "//pkg/errno",
         "//pkg/kv",
