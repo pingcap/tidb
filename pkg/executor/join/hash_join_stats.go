@@ -140,11 +140,8 @@ type spillStats struct {
 }
 
 type hashJoinRuntimeStatsV2 struct {
-	// concurrent is the probe-side worker count, which an order-preserving join drops to
-	// 1; buildConcurrent is the build-side one, which is always the full concurrency.
-	concurrent      int
-	buildConcurrent int
-	probeCollision  int64
+	concurrent     int
+	probeCollision int64
 
 	fetchAndBuildHashTable int64
 
@@ -220,7 +217,7 @@ func (e *hashJoinRuntimeStatsV2) String() string {
 	if e.fetchAndBuildHashTable > 0 {
 		if e.isHashJoinGA {
 			buf.WriteString("build_hash_table:{concurrency:")
-			buf.WriteString(strconv.Itoa(e.buildConcurrent))
+			buf.WriteString(strconv.Itoa(e.concurrent))
 			buf.WriteString(", time:")
 			buf.WriteString(execdetails.FormatDuration(time.Duration(e.fetchAndBuildHashTable)))
 			buf.WriteString(", fetch:")
@@ -297,7 +294,6 @@ func (e *hashJoinRuntimeStatsV2) String() string {
 func (e *hashJoinRuntimeStatsV2) Clone() execdetails.RuntimeStats {
 	return &hashJoinRuntimeStatsV2{
 		concurrent:                            e.concurrent,
-		buildConcurrent:                       e.buildConcurrent,
 		probeCollision:                        e.probeCollision,
 		fetchAndBuildHashTable:                e.fetchAndBuildHashTable,
 		partitionData:                         e.partitionData,

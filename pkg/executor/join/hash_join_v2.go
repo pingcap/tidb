@@ -317,14 +317,6 @@ type HashJoinCtxV2 struct {
 	orderedDrainedNotify chan struct{}
 }
 
-// probeConcurrency returns the number of probe workers to run.
-//
-// Anything that indexes into ProbeWorkers, or that splits work by worker id, has to agree
-// with this value.
-func (hCtx *HashJoinCtxV2) probeConcurrency() uint {
-	return hCtx.Concurrency
-}
-
 func (hCtx *HashJoinCtxV2) resetHashTableContextForRestore() {
 	memoryUsage := hCtx.hashTableContext.getAllSegmentsMemoryUsageInRowTable()
 	if intest.InTest && memoryUsage != 0 {
@@ -752,7 +744,7 @@ func (e *HashJoinV2Exec) Close() error {
 		for i := range e.ProbeSideTupleFetcher.probeResultChs {
 			channel.Clear(e.ProbeSideTupleFetcher.probeResultChs[i])
 		}
-		for i := range e.probeConcurrency() {
+		for i := range e.ProbeWorkers {
 			close(e.ProbeWorkers[i].joinChkResourceCh)
 			channel.Clear(e.ProbeWorkers[i].joinChkResourceCh)
 		}
@@ -760,8 +752,8 @@ func (e *HashJoinV2Exec) Close() error {
 		e.waiterWg.Wait()
 		e.hashTableContext.reset()
 	}
-	for i := range e.probeConcurrency() {
-		e.ProbeWorkers[i].joinChkResourceCh = nil
+	for _, w := range e.ProbeWorkers {
+		w.joinChkResourceCh = nil
 	}
 
 	defer func() {
@@ -846,10 +838,7 @@ func (e *HashJoinV2Exec) OpenSelf() error {
 		w.JoinProbe.resetJoinedRows(e.RuntimeStats() != nil)
 	}
 	if e.RuntimeStats() != nil && e.stats == nil {
-		e.stats = &hashJoinRuntimeStatsV2{}
-		// Build and probe no longer necessarily run at the same width.
-		e.stats.buildConcurrent = int(e.Concurrency)
-		e.stats.concurrent = int(e.probeConcurrency())
+		e.stats = &hashJoinRuntimeStatsV2{concurrent: int(e.Concurrency)}
 	}
 	if e.stats != nil {
 		e.stats.reset()
@@ -887,15 +876,14 @@ func (e *HashJoinV2Exec) canSkipProbeIfHashTableIsEmpty() bool {
 
 func (e *HashJoinV2Exec) initializeForProbe() {
 	e.ProbeSideTupleFetcher.HashJoinCtxV2 = e.HashJoinCtxV2
-	probeConcurrency := e.probeConcurrency()
 	// e.joinResultCh is for transmitting the join result chunks to the main thread.
-	e.joinResultCh = make(chan *hashjoinWorkerResult, probeConcurrency+1)
-	e.ProbeSideTupleFetcher.initializeForProbeBase(probeConcurrency, e.joinResultCh)
+	e.joinResultCh = make(chan *hashjoinWorkerResult, e.Concurrency+1)
+	e.ProbeSideTupleFetcher.initializeForProbeBase(e.Concurrency, e.joinResultCh)
 	e.ProbeSideTupleFetcher.canSkipProbeIfHashTableIsEmpty = e.canSkipProbeIfHashTableIsEmpty()
 	// set buildSuccess to false by default, it will be set to true if build finishes successfully
 	e.ProbeSideTupleFetcher.buildSuccess = false
 
-	for i := range probeConcurrency {
+	for i := range e.Concurrency {
 		e.ProbeWorkers[i].initializeForProbe(e.ProbeSideTupleFetcher.probeChkResourceCh, e.ProbeSideTupleFetcher.probeResultChs[i], e)
 		e.ProbeWorkers[i].JoinProbe.ResetProbeCollision()
 	}
@@ -904,8 +892,8 @@ func (e *HashJoinV2Exec) initializeForProbe() {
 	if !e.KeepProbeOrder {
 		return
 	}
-	e.orderedResultQueue = make(chan chan *hashjoinWorkerResult, probeConcurrency)
-	for i := range probeConcurrency {
+	e.orderedResultQueue = make(chan chan *hashjoinWorkerResult, e.Concurrency)
+	for i := range e.Concurrency {
 		e.ProbeWorkers[i].orderedOutCh = make(chan chan *hashjoinWorkerResult, 1)
 		e.ProbeWorkers[i].curOrderedOut = nil
 	}
@@ -915,7 +903,7 @@ func (e *HashJoinV2Exec) initializeForProbe() {
 	e.ProbeSideTupleFetcher.pace = &probeFetchPace{
 		rows:      min(e.InitCap(), e.MaxChunkSize()),
 		window:    1,
-		maxWindow: int(probeConcurrency),
+		maxWindow: int(e.Concurrency),
 		drained:   &e.orderedDrained,
 		notify:    e.orderedDrainedNotify,
 	}
@@ -969,8 +957,7 @@ func (e *HashJoinV2Exec) startProbeJoinWorkers(ctx context.Context) {
 		e.ProbeSideTupleFetcher.buildSuccess = true
 	}
 
-	probeConcurrency := e.probeConcurrency()
-	for i := range probeConcurrency {
+	for i := range e.Concurrency {
 		workerID := i
 		e.workerWg.RunWithRecover(func() {
 			defer trace.StartRegion(ctx, "HashJoinWorker").End()
@@ -1013,15 +1000,15 @@ func (e *HashJoinV2Exec) waitJoinWorkers(start time.Time) {
 	e.workerWg.Wait()
 	if e.stats != nil {
 		e.HashJoinCtxV2.stats.fetchAndProbe += int64(time.Since(start))
-		for i := range e.probeConcurrency() {
-			e.stats.probeCollision += int64(e.ProbeWorkers[i].JoinProbe.GetProbeCollision())
+		for _, prober := range e.ProbeWorkers {
+			e.stats.probeCollision += int64(prober.JoinProbe.GetProbeCollision())
 		}
 	}
 
 	if e.ProbeSideTupleFetcher.buildSuccess {
 		// only scan row table if build is successful
 		if e.ProbeWorkers[0] != nil && e.ProbeWorkers[0].JoinProbe.NeedScanRowTable() {
-			for i := range e.probeConcurrency() {
+			for i := range e.Concurrency {
 				var workerID = i
 				e.workerWg.RunWithRecover(func() {
 					e.ProbeWorkers[workerID].scanRowTableAfterProbeDone()
@@ -1299,8 +1286,8 @@ func (e *HashJoinV2Exec) startBuildAndProbe(ctx context.Context) {
 }
 
 func (e *HashJoinV2Exec) resetProbeStatus() {
-	for i := range e.probeConcurrency() {
-		e.ProbeWorkers[i].JoinProbe.ResetProbe()
+	for _, probe := range e.ProbeWorkers {
+		probe.JoinProbe.ResetProbe()
 	}
 }
 
