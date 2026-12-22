@@ -3287,7 +3287,6 @@ impl StmtContextData {
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
-        self.index_usage_collector = None;
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;
         self.ruv2_metrics = None;
@@ -3549,6 +3548,32 @@ context_configuration! {
         collector: Option<Arc<tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector>>,
     ) -> Self {
         self.index_usage_collector = collector;
+        self
+    }
+
+    /// Go `NewStmtIndexUsageCollector(session)` for this statement: a
+    /// reused context resets the collector it kept for the same session
+    /// (Go `StmtIndexUsageCollector.Reset`) instead of allocating another.
+    #[must_use]
+    pub fn with_index_usage_collector_of(
+        mut self,
+        session: Option<
+            &Arc<tidb_goruntime::sync::Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>,
+        >,
+    ) -> Self {
+        let Some(session) = session else {
+            self.index_usage_collector.take();
+            return self;
+        };
+        if let Some(kept) = self.index_usage_collector.as_mut().and_then(tidb_hack::shared::unique_mut) {
+            if Arc::ptr_eq(kept.session_collector(), session) {
+                kept.reset_unshared();
+                return self;
+            }
+        }
+        self.index_usage_collector = Some(Arc::new(
+            tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector::new(Arc::clone(session)),
+        ));
         self
     }
 
@@ -4923,6 +4948,7 @@ statement_context_fields! {
         active_roles: None,
         column_stats_usage: None,
         tiflash_cluster_info: None,
+        index_usage_collector: None,
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -5064,7 +5090,6 @@ statement_context_fields! {
             max_execution_time_ms: 0,
             dml_max_execution_time_ms: 0,
             dml_timeout_exempt: DmlTimeoutExempt::default(),
-            index_usage_collector: None,
             executor_runtime_stats_source: None,
             explain_target_memory: None,
             ruv2_metrics: None,

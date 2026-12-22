@@ -1919,17 +1919,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 )),
                 None => self.statement_cop_response_sink(),
             };
-        let index_usage_collector = if collect_execution_info {
-            self.session_index_usage_collector_ref().as_ref().map(|session| {
-                Arc::new(
-                    tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector::new(Arc::clone(
-                        session,
-                    )),
-                )
-            })
-        } else {
-            None
-        };
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
         let privilege_checks = self.statement_privilege_checks();
@@ -2112,7 +2101,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     
                     .with_column_stats_usage(self.column_stats_usage_updater())
-                    .with_index_usage_collector(index_usage_collector)
+                    .with_index_usage_collector_of(
+                        self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
+                    )
                     .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
                     .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
@@ -2294,7 +2285,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 )
                 
                 .with_column_stats_usage(self.column_stats_usage_updater())
-                .with_index_usage_collector(index_usage_collector)
+                .with_index_usage_collector_of(
+                    self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
+                )
                 .with_executor_runtime_stats_source(runtime_stats_source.clone())
                     .with_ruv2_metrics(self.statement_ruv2_metrics())
                 .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))

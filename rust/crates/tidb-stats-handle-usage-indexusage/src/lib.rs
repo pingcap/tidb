@@ -293,6 +293,20 @@ impl StmtIndexUsageCollector {
             .update(table_id, index_id, sample);
     }
 
+    /// The session collector this statement's samples go to.
+    #[must_use]
+    pub fn session_collector(&self) -> &Arc<Mutex<SessionIndexUsageCollector>> {
+        &self.session_collector
+    }
+
+    /// [`Self::reset`] on a collector nothing else holds: no lock taken.
+    pub fn reset_unshared(&mut self) {
+        self.recorded_index
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Go `StmtIndexUsageCollector.Reset`.
     pub fn reset(&self) {
         self.recorded_index
