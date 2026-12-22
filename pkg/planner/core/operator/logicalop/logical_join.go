@@ -371,7 +371,8 @@ func appendRegionConditions(
 
 // appendSafeConditions keeps the comparisons the constant solver can use: a
 // column-to-column equality, or a column compared against a constant. Empty-aware
-// equalities from IN are excluded because they do not imply plain equality.
+// equalities from IN are excluded because they do not imply plain equality, and
+// mutable expressions are excluded because the solver may copy what it borrows.
 func appendSafeConditions(
 	evalCtx expression.EvalContext,
 	conditions, candidates []expression.Expression,
@@ -388,7 +389,8 @@ func appendSafeConditions(
 			}
 			continue
 		}
-		if len(sf.GetArgs()) != 2 {
+		if len(sf.GetArgs()) != 2 || !expression.ValidCompareConstantPredicate(evalCtx, sf) ||
+			expression.IsMutableEffectsExpr(sf) {
 			continue
 		}
 		if column, _ := expression.ValidCompareConstantPredicateHelper(

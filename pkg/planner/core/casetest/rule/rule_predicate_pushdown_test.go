@@ -244,6 +244,11 @@ func testNestedInnerJoinPredicatePropagation(t *testing.T) {
 			tk.MustQuery("explain format = 'plan_tree' select * from v1 join v2 on v1.a = v2.a").Rows(),
 		), "\n")
 		require.NotContains(t, plan, "lt(test.t1.a, 2)")
+		tk.MustExec("create table t5 (a int, b varbinary(10))")
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from t5 join t2 on t5.a = t2.a and get_lock(t5.b, 0) "+
+			"join t3 on t2.a = t3.a where t5.b = _binary'k'").Rows()), "\n")
+		require.Equal(t, 1, strings.Count(plan, "get_lock("), plan)
 		runPredicatePushdownTestDataWithResult(t, tk, cascades, "TestNestedInnerJoinPredicatePropagation")
 	})
 }
