@@ -531,6 +531,7 @@ func (*Manager) createSessionManager(
 			return coordinator
 		},
 		schemaVerSyncer,
+		svrInfoSyncer,
 		autoidClient, nil,
 	)
 	if err = isSyncer.Reload(); err != nil {

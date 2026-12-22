@@ -98,7 +98,7 @@ func TestStartDiagnostic(t *testing.T) {
 	dom.info = info
 	schemaSyncer := schemaver.NewMemSyncer()
 	require.NoError(t, schemaSyncer.Init(ctx))
-	dom.isSyncer.InitRequiredFields(nil, schemaSyncer, nil, nil)
+	dom.isSyncer.InitRequiredFields(nil, schemaSyncer, dom.info.ServerInfoSyncer(), nil, nil)
 
 	require.NoError(t, dom.StartDiagnostic())
 	require.Nil(t, dom.ddl)

@@ -1288,3 +1288,69 @@ func TestCanServeTiDBRPC(t *testing.T) {
 	plain := NewSyncer("tidb", func() uint64 { return 1 }, nil, nil)
 	require.False(t, plain.GetLocalServerInfo().IsDisableRPC())
 }
+
+func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("integration.NewClusterV3 will create file contains a colon which is not allowed on Windows")
+	}
+	integration.BeforeTestExternal(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+	defer cluster.Terminate(t)
+	client := cluster.RandClient()
+
+	syncer := NewCrossKSSyncer("lease-validity-node", func() uint64 { return 1 }, client, nil, "tenant")
+	// Before registration, etcd-backed membership is fail-closed.
+	require.False(t, syncer.IsLeaseValid(time.Now()))
+
+	lostCh := make(chan struct{}, 4)
+	restoredCh := make(chan bool, 4)
+	syncer.SetLeaseCallbacks(
+		func() {
+			lostCh <- struct{}{}
+		},
+		func(cbCtx context.Context) bool {
+			// Server info must already be registered in etcd before onLeaseRestored runs.
+			all, err := syncer.GetAllServerInfo(cbCtx)
+			restoredCh <- (err == nil && all["lease-validity-node"] != nil)
+			return false
+		},
+	)
+
+	require.NoError(t, syncer.NewSessionAndStoreServerInfo(ctx))
+	defer syncer.RevokeSession()
+
+	now := time.Now()
+	require.True(t, syncer.IsLeaseValid(now))
+	// Must fail closed before server-side TTL expiry due to safety margin.
+	ttl := time.Duration(util.SessionTTL) * time.Second
+	require.False(t, syncer.IsLeaseValid(now.Add(ttl-time.Second)))
+
+	exitCh, loopDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		syncer.ServerInfoSyncLoop(ctx, nil, exitCh)
+	}()
+	defer func() {
+		close(exitCh)
+		<-loopDone
+	}()
+
+	// Orphan the current lease to trigger loss detection and ServerInfoSyncLoop recovery.
+	syncer.session.Orphan()
+	select {
+	case <-lostCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected onLeaseLost callback when server-info session ended")
+	}
+	select {
+	case registeredBeforeCallback := <-restoredCh:
+		require.True(t, registeredBeforeCallback, "server info must be stored in etcd before onLeaseRestored runs")
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected onLeaseRestored callback after ServerInfoSyncLoop restarted")
+	}
+	require.True(t, syncer.IsLeaseValid(time.Now()))
+}

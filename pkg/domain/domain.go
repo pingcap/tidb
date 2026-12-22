@@ -900,6 +900,10 @@ func (do *Domain) Init(
 	}
 
 	do.isSyncer.SetSchemaLoadContext(do.ctx)
+	var svrInfoSyncer *serverinfo.Syncer
+	if do.info != nil {
+		svrInfoSyncer = do.info.ServerInfoSyncer()
+	}
 	do.isSyncer.InitRequiredFields(
 		func() sessmgr.InfoSchemaCoordinator {
 			if do.info == nil {
@@ -908,6 +912,7 @@ func (do *Domain) Init(
 			return do.info.GetSessionManager()
 		},
 		schemaVerSyncer,
+		svrInfoSyncer,
 		do.autoidClient,
 		func() (pools.Resource, error) {
 			return do.sysExecutorFactory(do)

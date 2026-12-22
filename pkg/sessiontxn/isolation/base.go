@@ -586,7 +586,7 @@ func (p *baseTxnContextProvider) SetOptionsBeforeCommit(
 	// Pipelined dml txn already flushed mutations into stores, so we don't need to set options for them.
 	// Instead, some invariants must be checked to avoid anomalies though are unreachable in designed usages.
 	if p.txn.IsPipelined() {
-		if p.txn.IsPipelined() && !sessVars.TxnCtx.EnableMDL {
+		if !sessVars.TxnCtx.EnableMDL || !vardef.IsMDLEnabled() {
 			return errors.New("cannot commit pipelined transaction without Metadata Lock: MDL is OFF")
 		}
 		if len(sessVars.TxnCtx.TemporaryTables) > 0 {
@@ -597,6 +597,29 @@ func (p *baseTxnContextProvider) SetOptionsBeforeCommit(
 		}
 		if commitTSChecker != nil {
 			return errors.New("pipelined dml with commitTS checker is not allowed")
+		}
+		if v := p.sctx.GetSchemaValidator(); v != nil {
+			physicalTableIDs := make([]int64, 0, len(sessVars.TxnCtx.TableDeltaMap))
+			for id := range sessVars.TxnCtx.TableDeltaMap {
+				physicalTableIDs = append(physicalTableIDs, id)
+			}
+			checkTS := oracle.GoTimeToTS(time.Now())
+			if store := p.sctx.GetStore(); store != nil {
+				ver, err := store.CurrentVersion(kv.GlobalTxnScope)
+				if err != nil {
+					return err
+				}
+				checkTS = ver.Ver
+			}
+			checker := domain.NewSchemaChecker(
+				v,
+				p.GetTxnInfoSchema().SchemaMetaVersion(),
+				physicalTableIDs,
+				false,
+			)
+			if _, err := checker.Check(checkTS); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

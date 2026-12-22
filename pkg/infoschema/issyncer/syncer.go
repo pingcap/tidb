@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/infoschema/validatorapi"
@@ -81,6 +82,7 @@ type Syncer struct {
 	// below fields are set when running background routines
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator
 	schemaVerSyncer     schemaver.Syncer
+	svrInfoSyncer       *serverinfo.Syncer
 	minJobIDRefresher   *systable.MinJobIDRefresher
 }
 
@@ -143,12 +145,39 @@ func newSyncer(
 func (s *Syncer) InitRequiredFields(
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator,
 	schemaVerSyncer schemaver.Syncer,
+	svrInfoSyncer *serverinfo.Syncer,
 	autoidClient *autoid.ClientDiscover,
 	sysExecutorFactory func() (pools.Resource, error),
 ) {
 	s.isCoordinatorGetter = isCoordinatorGetter
 	s.schemaVerSyncer = schemaVerSyncer
+	s.svrInfoSyncer = svrInfoSyncer
 	s.loader.initFields(autoidClient, sysExecutorFactory)
+	if svrInfoSyncer != nil {
+		if s.schemaValidator != nil {
+			s.schemaValidator.SetMembershipChecker(svrInfoSyncer)
+		}
+		svrInfoSyncer.SetLeaseCallbacks(
+			func() {
+				if s.schemaValidator != nil {
+					s.schemaValidator.StopFor(validatorapi.StopReasonServerInfo)
+				}
+			},
+			func(ctx context.Context) bool {
+				if s.mustReloadAndRestart(ctx, validatorapi.StopReasonServerInfo) {
+					return true
+				}
+				if !diagnosticmode.Enabled() {
+					s.refreshMDLCheckTableInfo(ctx)
+					select {
+					case s.mdlCheckCh <- struct{}{}:
+					default:
+					}
+				}
+				return false
+			},
+		)
+	}
 }
 
 // SetMinJobIDRefresher sets the MinJobIDRefresher for the Syncer.
@@ -157,6 +186,9 @@ func (s *Syncer) SetMinJobIDRefresher(minJobIDRefresher *systable.MinJobIDRefres
 }
 
 func (s *Syncer) refreshMDLCheckTableInfo(ctx context.Context) {
+	if s.sysSessionPool == nil || s.minJobIDRefresher == nil {
+		return
+	}
 	se, err := s.sysSessionPool.Get()
 
 	if err != nil {
@@ -309,52 +341,43 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 	syncer := s.schemaVerSyncer
 
 	for {
+		// Prioritize handling a closed schema-version session before running
+		// ticker/watch reloads, because Go's select picks randomly among ready cases.
 		select {
-		case <-ticker.C:
-			failpoint.Inject("disableOnTickReload", func() {
-				failpoint.Continue()
-			})
-			err := s.Reload()
-			if err != nil {
-				s.logger.Error("reload schema in loop failed", zap.Error(err))
-			}
-			s.deferFn.check()
-		case _, ok := <-syncer.GlobalVersionCh():
-			err := s.Reload()
-			if err != nil {
-				s.logger.Error("reload schema in loop failed", zap.Error(err))
-			}
-			if !ok {
-				s.logger.Warn("reload schema in loop, schema syncer need rewatch")
-				// Make sure the rewatch doesn't affect load schema, so we watch the global schema version asynchronously.
-				syncer.WatchGlobalSchemaVer(context.Background())
-			}
-		case <-syncer.Done():
-			// The schema syncer stops, we need stop the schema validator to synchronize the schema version.
-			s.logger.Info("reload schema in loop, schema syncer need restart")
-			// The etcd is responsible for schema synchronization, we should ensure there is at most two different schema version
-			// in the TiDB cluster, to make the data/schema be consistent. If we lost connection/session to etcd, the cluster
-			// will treats this TiDB as a down instance, and etcd will remove the key of `/tidb/ddl/all_schema_versions/tidb-id`.
-			// Say the schema version now is 1, the owner is changing the schema version to 2, it will not wait for this down TiDB syncing the schema,
-			// then continue to change the TiDB schema to version 3. Unfortunately, this down TiDB schema version will still be version 1.
-			// And version 1 is not consistent to version 3. So we need to stop the schema validator to prohibit the DML executing.
-			s.schemaValidator.Stop()
-			err := s.mustRestartSyncer(ctx)
-			if err != nil {
-				s.logger.Error("reload schema in loop, schema syncer restart failed", zap.Error(err))
-				break
-			}
-			// The schema maybe changed, must reload schema then the schema validator can restart.
-			exitLoop := s.mustReload(ctx)
-			// domain is closed.
-			if exitLoop {
-				s.logger.Error("domain is closed, exit info schema sync loop")
-				return
-			}
-			s.schemaValidator.Restart(s.InfoSchema().SchemaMetaVersion())
-			s.logger.Info("schema syncer restarted")
 		case <-ctx.Done():
 			return
+		case <-syncer.Done():
+			if s.handleSchemaSyncerDone(ctx) {
+				return
+			}
+		default:
+			select {
+			case <-ticker.C:
+				failpoint.Inject("disableOnTickReload", func() {
+					failpoint.Continue()
+				})
+				err := s.Reload()
+				if err != nil {
+					s.logger.Error("reload schema in loop failed", zap.Error(err))
+				}
+				s.deferFn.check()
+			case _, ok := <-syncer.GlobalVersionCh():
+				err := s.Reload()
+				if err != nil {
+					s.logger.Error("reload schema in loop failed", zap.Error(err))
+				}
+				if !ok {
+					s.logger.Warn("reload schema in loop, schema syncer need rewatch")
+					// Make sure the rewatch doesn't affect load schema, so we watch the global schema version asynchronously.
+					syncer.WatchGlobalSchemaVer(context.Background())
+				}
+			case <-syncer.Done():
+				if s.handleSchemaSyncerDone(ctx) {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
 		}
 		if !diagnosticmode.Enabled() {
 			s.refreshMDLCheckTableInfo(ctx)
@@ -364,6 +387,30 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
+	// The schema syncer stops, we need stop the schema validator to synchronize the schema version.
+	s.logger.Info("reload schema in loop, schema syncer need restart")
+	// The etcd is responsible for schema synchronization, we should ensure there is at most two different schema version
+	// in the TiDB cluster, to make the data/schema be consistent. If we lost connection/session to etcd, the cluster
+	// will treats this TiDB as a down instance, and etcd will remove the key of `/tidb/ddl/all_schema_versions/tidb-id`.
+	// Say the schema version now is 1, the owner is changing the schema version to 2, it will not wait for this down TiDB syncing the schema,
+	// then continue to change the TiDB schema to version 3. Unfortunately, this down TiDB schema version will still be version 1.
+	// And version 1 is not consistent to version 3. So we need to stop the schema validator to prohibit the DML executing.
+	s.schemaValidator.StopFor(validatorapi.StopReasonSchemaSyncer)
+	err := s.mustRestartSyncer(ctx)
+	if err != nil {
+		s.logger.Error("reload schema in loop, schema syncer restart failed", zap.Error(err))
+		return false
+	}
+	// The schema maybe changed, must reload schema then the schema validator can restart.
+	if s.mustReloadAndRestart(ctx, validatorapi.StopReasonSchemaSyncer) {
+		s.logger.Error("domain is closed, exit info schema sync loop")
+		return true
+	}
+	s.logger.Info("schema syncer restarted")
+	return false
 }
 
 // mustRestartSyncer tries to restart the SchemaSyncer.
@@ -385,11 +432,12 @@ func (s *Syncer) mustRestartSyncer(ctx context.Context) error {
 	}
 }
 
-// mustReload tries to Reload the schema, it returns until it's successful or the domain is closed.
-// it returns false when it is successful, returns true when the domain is closed.
-func (s *Syncer) mustReload(ctx context.Context) (exitLoop bool) {
+// mustReloadAndRestart tries to reload the schema and atomically restart the
+// schema validator for reason once a reload succeeds.
+// It returns false when successful, and true when ctx is canceled.
+func (s *Syncer) mustReloadAndRestart(ctx context.Context, reason validatorapi.StopReason) (exitLoop bool) {
 	for {
-		err := s.Reload()
+		err := s.reload(reason)
 		if err == nil {
 			s.logger.Info("mustReload succeed")
 			return false
@@ -412,6 +460,10 @@ func (s *Syncer) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (s *Syncer) Reload() error {
+	return s.reload(0)
+}
+
+func (s *Syncer) reload(restartReason validatorapi.StopReason) error {
 	// Serialize test failures too, so a failed reload waits for earlier loads.
 	s.m.Lock()
 	defer s.m.Unlock()
@@ -498,8 +550,16 @@ func (s *Syncer) Reload() error {
 				zap.Uint64("reload ts", currentTS))
 		}
 	}
+	// Advance the restart fence and resume the validator (if no other stop
+	// reason remains) before renewing the lease in Update, so no reload can
+	// publish a valid lease ahead of the fence.
+	if restartReason != 0 && s.schemaValidator != nil {
+		s.schemaValidator.RestartFor(restartReason, is.SchemaMetaVersion())
+	}
 	// lease renew, so it must be executed despite it is cache or not
-	s.schemaValidator.Update(version, oldSchemaVersion, is.SchemaMetaVersion(), changes)
+	if s.schemaValidator != nil {
+		s.schemaValidator.Update(version, oldSchemaVersion, is.SchemaMetaVersion(), changes)
+	}
 	s.postReload(oldSchemaVersion, is.SchemaMetaVersion(), changes)
 
 	return nil
