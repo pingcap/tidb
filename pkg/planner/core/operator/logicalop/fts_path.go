@@ -52,6 +52,9 @@ func NewFTSScoreFieldType() *types.FieldType {
 // SQL expression references independently of the path's current filters.
 type ftsResolution struct {
 	input []ftsCondition
+	// The selected leaf can be only part of a required AND. Its encoding
+	// is independent of the request tree and shared read-only across clones.
+	score *tipb.Expr
 	err   error
 }
 
@@ -80,11 +83,12 @@ func (ds *DataSource) resolveFTSWherePredicate() {
 	if err := ds.bindFTSWherePredicate(); err != nil {
 		// Keep the decisions for the last successfully installed query. A
 		// failed refresh must not change them or the state of a sibling clone.
-		failed := &ftsResolution{err: err}
+		var failed ftsResolution
 		if ds.fts != nil {
-			failed.input = ds.fts.input
+			failed = *ds.fts
 		}
-		ds.fts = failed
+		failed.err = err
+		ds.fts = &failed
 	} else if ds.FTSQueryInfo() == nil {
 		ds.fts = nil
 	}
@@ -186,14 +190,10 @@ func (c *ftsIndexCandidate) apply(ds *DataSource) error {
 	input := make([]ftsCondition, len(c.conditions))
 	rebuilt := make([]expression.Expression, 0, 1+c.coveredFilters)
 	var access, residual []expression.Expression
-	var search expression.Expression
 	for i, cond := range c.conditions {
 		input[i] = cond.ftsCondition
 		if cond.indexExpr != nil {
 			rebuilt = append(rebuilt, cond.indexExpr)
-		}
-		if cond.kind == ftsSearch {
-			search = cond.indexExpr
 		}
 		if cond.consumed {
 			access = append(access, cond.original)
@@ -228,21 +228,21 @@ func (c *ftsIndexCandidate) apply(ds *DataSource) error {
 		QueryFunc: ftsQueryFunc(rebuiltExpr),
 		MatchExpr: []tipb.Expr{matchExpr},
 	}
+	resolution := &ftsResolution{input: input}
 	if previous := c.path.FTSQueryInfo; previous != nil {
-		queryInfo.QueryType = previous.QueryType
 		queryInfo.TopK = previous.TopK
 		if previous.QueryType == tipb.FTSQueryType_FTSQueryTypeWithScore {
-			score, err := expression.FTSQueryExpressionToPB(ds.SCtx().GetExprCtx().GetEvalCtx(), ds.SCtx().GetClient(), search, c.bindings)
-			if err != nil || !expression.FTSQueryPBMatchesScoringExpr(&queryInfo.MatchExpr[0], score) {
+			if ds.fts == nil || ds.fts.score == nil || !applyFTSScore(queryInfo, *ds.fts.score) {
 				return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text scoring expression")
 			}
+			resolution.score = ds.fts.score
 		}
 	}
 	c.path.FTSQueryInfo = queryInfo
 	c.path.AccessConds = access
 	c.path.IndexFilters = nil
 	c.path.TableFilters = residual
-	ds.fts = &ftsResolution{input: input}
+	ds.fts = resolution
 	return nil
 }
 
@@ -370,9 +370,33 @@ func (ds *DataSource) BuildHandleRanges() (*ranger.DetachRangeResult, error) {
 	return res, err
 }
 
-// BindFTSScoringExpression binds an ORDER BY or projection expression to the
-// same index fields and native query format as the selected access predicate.
-func (ds *DataSource) BindFTSScoringExpression(expr expression.Expression, index *model.IndexInfo) (tipb.Expr, bool) {
+// BindFTSScore binds a SELECT or ORDER BY expression to the selected index.
+// Remember the exact target only after the request has accepted it.
+func (ds *DataSource) BindFTSScore(expr expression.Expression) bool {
+	query := ds.FTSQueryInfo()
+	if query == nil || ds.fts == nil || ds.fts.err != nil {
+		return false
+	}
+	score, ok := ds.encodeFTSScore(expr, ds.PossibleAccessPaths[0].Index)
+	if !ok || !applyFTSScore(query, score) {
+		return false
+	}
+	resolution := *ds.fts
+	resolution.score = &score
+	ds.fts = &resolution
+	return true
+}
+
+// Both initial binding and refresh must mark the same non-scoring siblings.
+func applyFTSScore(query *tipb.FTSQueryInfo, score tipb.Expr) bool {
+	if len(query.MatchExpr) != 1 || !expression.FTSQueryPBMatchesScoringExpr(&query.MatchExpr[0], score) {
+		return false
+	}
+	query.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
+	return true
+}
+
+func (ds *DataSource) encodeFTSScore(expr expression.Expression, index *model.IndexInfo) (tipb.Expr, bool) {
 	// The wire query stores physical column IDs, which can be shared by
 	// different aliases of the same table.
 	if !expression.ExprFromSchema(expr, ds.Schema()) {

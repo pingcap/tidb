@@ -383,12 +383,16 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		ds.AllConds = []expression.Expression{anchor, exact, like}
 		ds.PushedDownConds = ds.AllConds
 		require.NoError(t, resolveFTS(ds))
-		query := ds.FTSQueryInfo()
 		score := ds.Schema().Columns[3]
-		query.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, index)
-		require.True(t, ok)
-		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&query.MatchExpr[0], anchorPB))
+		require.True(t, ds.BindFTSScore(anchor))
+		require.True(t, ds.BindFTSScore(anchor.Clone()))
+		require.False(t, ds.BindFTSScore(newFTSExpr(ds, "bar")))
+
+		// A failed refresh must preserve the target for the next rebuild.
+		previous := ds.FTSQueryInfo()
+		ds.PushedDownConds = []expression.Expression{exact}
+		require.ErrorContains(t, resolveFTS(ds), "direct top-level conjunct")
+		require.Same(t, previous, ds.FTSQueryInfo())
 
 		// Dropping the LIKE must also drop its generated prefilter from the protobuf.
 		// A fresh path on a correlated alternative retains the query and exact
@@ -635,14 +639,14 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 	t.Run("score columns belong to the bound source", func(t *testing.T) {
 		ds, path, _ := newDataSource()
 		require.NoError(t, resolveFTS(ds))
-		_, ok := ds.BindFTSScoringExpression(ds.AllConds[0].Clone(), path.Index)
+		_, ok := ds.encodeFTSScore(ds.AllConds[0].Clone(), path.Index)
 		require.True(t, ok)
 		// Two aliases of the same table share column IDs but have distinct plan columns.
 		other := ds.Schema().Columns[0].Clone().(*expression.Column)
 		other.UniqueID++
 		foreignMatch := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchWord,
 			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("hello"), other, mustFTSParserArg(t))
-		_, ok = ds.BindFTSScoringExpression(foreignMatch, path.Index)
+		_, ok = ds.encodeFTSScore(foreignMatch, path.Index)
 		require.False(t, ok)
 	})
 
@@ -943,7 +947,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, titleInfo.ID, clauses["foo"].Fields[0].ColID)
 		require.Equal(t, bodyInfo.ID, clauses["document-id"].Fields[0].ColID)
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, indexInfo)
+		anchorPB, ok := ds.encodeFTSScore(anchor, indexInfo)
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], anchorPB))
 		var filterMetadata struct {
@@ -959,7 +963,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			newMatch("different", titleColumn, ""),
 			newMatch("bar", bodyColumn, "NGRAM"),
 		)
-		mismatchPB, ok := ds.BindFTSScoringExpression(mismatchedAnchor, indexInfo)
+		mismatchPB, ok := ds.encodeFTSScore(mismatchedAnchor, indexInfo)
 		require.True(t, ok)
 		require.False(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], mismatchPB))
 	})
@@ -1054,7 +1058,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, bodyInfo.ID, prefilter.Fields[0].ColID)
 		require.Equal(t, string(ast.FullTextParserTypeNgramV1), prefilter.Fields[0].IndexField)
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
+		anchorPB, ok := ds.encodeFTSScore(anchor, ds.TableInfo.Indices[0])
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		prefilter, err = expression.DecodeFTSQueryClause(*root.Children[1])
@@ -1119,7 +1123,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			require.Equal(t, expression.FtsScoreModeFilter, clause.ScoreMode)
 		}
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
+		anchorPB, ok := ds.encodeFTSScore(anchor, ds.TableInfo.Indices[0])
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		anchorClause, err := expression.DecodeFTSQueryClause(*root.Children[0])

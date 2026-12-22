@@ -16,6 +16,7 @@ package fts
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -484,6 +486,47 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t_int")
 	testkit.SetTiFlashReplica(t, dom, "test", "t_common")
+	t.Run("correlated TopN keeps the selected score", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=1, tidb_opt_insubq_to_join_and_agg=1")
+		tk.MustExec("create table outer_t(id bigint primary key)")
+		// Above the propagation limit, the AND produced by pushing down NOT
+		// stays in one conjunct. Only foo should contribute to the score.
+		cols := make([]string, expression.MaxPropagateColsCnt+1)
+		for i := range cols {
+			cols[i] = "c" + strconv.Itoa(i)
+		}
+		tk.MustExec("create table docs(id bigint primary key, body text, " + strings.Join(cols, " int, ") + " int, fulltext key ft(body with (standard)))")
+		testkit.SetTiFlashReplica(t, dom, "test", "docs")
+		tk.MustQuery(`explain select * from outer_t where id=1 and id in (
+			select id from docs where not (not fts_match_word('foo',body) or not fts_match_word('bar',body))
+			and (` + strings.Join(cols, "+") + `) > 0 order by fts_match_word('foo',body) desc limit 10)`)
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		var query *tipb.FTSQueryInfo
+		var apply bool
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			switch node := op.Origin.(type) {
+			case *physicalop.PhysicalApply:
+				apply = true
+			case *physicalop.PhysicalTableScan:
+				if node.HasFullTextIndexPushDown() {
+					query = node.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
+				}
+			}
+		}
+		require.True(t, apply, "the correlated alternative must rerun predicate pushdown")
+		require.NotNil(t, query)
+		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, query.QueryType)
+		require.Len(t, query.MatchExpr, 1)
+		modes := make(map[string]string)
+		for _, child := range query.MatchExpr[0].Children {
+			clause, err := expression.DecodeFTSQueryClause(*child)
+			require.NoError(t, err)
+			modes[clause.Query.(string)] = clause.ScoreMode
+		}
+		require.Equal(t, map[string]string{"foo": expression.FtsScoreModeInherit, "bar": expression.FtsScoreModeFilter}, modes)
+	})
 	for _, tc := range []struct{ table, predicate, expectedRange string }{
 		{"t_int", "id=42", "range:[42,42]"},
 		{"t_common", "k1=42 and k2=7", "range:[42 7,42 7]"},

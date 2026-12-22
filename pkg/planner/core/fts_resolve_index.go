@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
-	"github.com/pingcap/tipb/go-tipb"
 )
 
 const maxFTSTopK = ^uint32(0)
@@ -116,12 +115,10 @@ func resolveFTSScore(ds *logicalop.DataSource, expr expression.Expression, claus
 	if err := ds.FTSResolveError(); err != nil && expression.ExprFromSchema(expr, ds.Schema()) {
 		return nil, err
 	}
-	query := ds.FTSQueryInfo()
-	if query == nil {
+	if ds.FTSQueryInfo() == nil {
 		return nil, nil
 	}
-	candidate, ok := ds.BindFTSScoringExpression(expr, ds.PossibleAccessPaths[0].Index)
-	if !ok || len(query.MatchExpr) != 1 || !expression.FTSQueryPBMatchesScoringExpr(&query.MatchExpr[0], candidate) {
+	if !ds.BindFTSScore(expr) {
 		return nil, plannererrors.ErrWrongUsage.FastGen("'FTS_MATCH_WORD()' in %s must match the one in WHERE", clause)
 	}
 	for _, col := range ds.Schema().Columns {
@@ -170,7 +167,6 @@ func (*FullTextIndexResolverTopN) onEnterDataSource(v *FullTextIndexPlanVisitor,
 
 	first.Expr = score
 	query := ds.FTSQueryInfo()
-	query.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
 	// This is only a candidate. The scan also checks final table filters and
 	// handle ranges. The maximum uint32 is the protocol's unbounded sentinel.
 	if selection == nil && len(topN.PartitionBy) == 0 && len(topN.ByItems) == 1 && first.Desc &&
@@ -230,7 +226,6 @@ func (*FullTextIndexResolverProjection) onEnterDataSource(v *FullTextIndexPlanVi
 		projection.Exprs[idx] = scoreColumn
 		projection.Schema().Columns[idx].RetType = logicalop.NewFTSScoreFieldType()
 	}
-	ds.FTSQueryInfo().QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
 	return true, nil
 }
 
