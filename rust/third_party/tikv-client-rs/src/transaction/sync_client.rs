@@ -100,7 +100,10 @@ pub(crate) fn run_sync<R>(run: impl FnOnce() -> R) -> R {
 pub(crate) fn block_on_bridged<F: std::future::Future>(future: F) -> F::Output {
     let output = std::cell::Cell::new(None);
     {
-        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+        // Polled where it was pinned: an async block awaiting it would move
+        // the whole future (a request plan's, kilobytes) into its own state.
+        let future = std::pin::pin!(future);
+        let mut future = std::pin::pin!(Capture { future, output: &output });
         match BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
             Some(bridge) => (bridge.run)(future.as_mut()),
             None => match tokio::runtime::Handle::try_current() {
@@ -110,6 +113,27 @@ pub(crate) fn block_on_bridged<F: std::future::Future>(future: F) -> F::Output {
         }
     }
     output.into_inner().expect("the blocking wait completed its future")
+}
+
+/// A pinned future whose output is stored aside, as a unit future a
+/// [`BlockingBridge`] drives.
+struct Capture<'a, F: std::future::Future> {
+    future: std::pin::Pin<&'a mut F>,
+    output: &'a std::cell::Cell<Option<F::Output>>,
+}
+
+impl<F: std::future::Future> std::future::Future for Capture<'_, F> {
+    type Output = ();
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match self.future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => {
+                self.output.set(Some(output));
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
