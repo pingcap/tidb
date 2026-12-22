@@ -565,7 +565,7 @@ fn resolve_insert_target(
             default_value: None,
             not_null: false,
             no_default_value: false,
-            name: tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
+            name: tidb_ast::CiString::new(tidb_model::column::EXTRA_HANDLE_NAME),
             field_type: FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             column_info_version: 0,
             generated: false,
@@ -1181,7 +1181,7 @@ fn run_insert_rows(
                 let value = match cast(
                     value,
                     &column_meta[offset].field_type,
-                    column_meta[offset].name.as_str(),
+                    column_meta[offset].name.original(),
                     load_first_row + row_base + new_rows.len(),
                     ctx,
                     lenient,
@@ -1289,7 +1289,7 @@ fn run_insert_rows(
                 if !cast_done[offset] {
                     let (field_type, name) = (
                         &column_meta[offset].field_type,
-                        column_meta[offset].name.as_str(),
+                        column_meta[offset].name.original(),
                     );
                     row[offset] = cast_value_for_column(
                         std::mem::replace(&mut row[offset], Datum::Null),
@@ -3499,7 +3499,7 @@ impl UpdateRowEvaluator<'_> {
             new_row[*offset] = handle_update_error(
                 value,
                 &self.stored_meta[*offset].field_type,
-                &self.stored_meta[*offset].name,
+                self.stored_meta[*offset].name.original(),
                 row_index,
                 self.ctx,
             )?;
