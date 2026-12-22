@@ -3024,86 +3024,94 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
-func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+// checkExchangePartitionTableDefCompatible checks whether the table definitions of a
+// partitioned table (pt) and a non-partitioned table (nt) are compatible for EXCHANGE PARTITION.
+// This helper is only intended for EXCHANGE PARTITION, and callers must pass the partitioned
+// table first and the non-partitioned table second.
+func checkExchangePartitionTableDefCompatible(pt *model.TableInfo, nt *model.TableInfo) error {
+	intest.Assert(pt.GetPartitionInfo() != nil && nt.GetPartitionInfo() == nil,
+		"checkExchangePartitionTableDefCompatible requires partitioned table first and non-partitioned table second")
+
 	// check temp table
-	if target.TempTableType != model.TempTableNone {
-		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(target.Name))
+	if nt.TempTableType != model.TempTableNone {
+		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(nt.Name))
 	}
 
 	// check auto_random
-	if source.AutoRandomBits != target.AutoRandomBits ||
-		source.AutoRandomRangeBits != target.AutoRandomRangeBits ||
-		source.Charset != target.Charset ||
-		source.Collate != target.Collate ||
-		source.ShardRowIDBits != target.ShardRowIDBits ||
-		source.MaxShardRowIDBits != target.MaxShardRowIDBits ||
-		source.PKIsHandle != target.PKIsHandle ||
-		source.IsCommonHandle != target.IsCommonHandle ||
-		!checkTiFlashReplicaCompatible(source.TiFlashReplica, target.TiFlashReplica) {
+	if pt.AutoRandomBits != nt.AutoRandomBits ||
+		pt.AutoRandomRangeBits != nt.AutoRandomRangeBits ||
+		pt.Charset != nt.Charset ||
+		pt.Collate != nt.Collate ||
+		pt.ShardRowIDBits != nt.ShardRowIDBits ||
+		pt.MaxShardRowIDBits != nt.MaxShardRowIDBits ||
+		pt.PKIsHandle != nt.PKIsHandle ||
+		pt.IsCommonHandle != nt.IsCommonHandle ||
+		!checkTiFlashReplicaCompatible(pt.TiFlashReplica, nt.TiFlashReplica) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
-	if len(source.Cols()) != len(target.Cols()) {
+	if len(pt.Cols()) != len(nt.Cols()) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
 	// Col compatible check
-	for i, sourceCol := range source.Cols() {
-		targetCol := target.Cols()[i]
-		if sourceCol.IsVirtualGenerated() != targetCol.IsVirtualGenerated() {
+	for i, ptCol := range pt.Cols() {
+		ntCol := nt.Cols()[i]
+		if ptCol.IsVirtualGenerated() != ntCol.IsVirtualGenerated() {
 			return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs("Exchanging partitions for non-generated columns")
 		}
 		// It should strictyle compare expressions for generated columns
-		if sourceCol.Name.L != targetCol.Name.L ||
-			sourceCol.Hidden != targetCol.Hidden ||
-			!checkFieldTypeCompatible(&sourceCol.FieldType, &targetCol.FieldType) ||
-			sourceCol.GeneratedExprString != targetCol.GeneratedExprString {
+		if ptCol.Name.L != ntCol.Name.L ||
+			ptCol.Hidden != ntCol.Hidden ||
+			!checkFieldTypeCompatible(&ptCol.FieldType, &ntCol.FieldType) ||
+			ptCol.GeneratedExprString != ntCol.GeneratedExprString {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
-		if sourceCol.State != model.StatePublic ||
-			targetCol.State != model.StatePublic {
+		if ptCol.State != model.StatePublic ||
+			ntCol.State != model.StatePublic {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
-		if sourceCol.ID != targetCol.ID {
-			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("column: %s", sourceCol.Name))
+		if ptCol.ID != ntCol.ID {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("column: %s", ptCol.Name))
 		}
 	}
-	if len(source.Indices) != len(target.Indices) {
+	if len(pt.Indices) != len(nt.Indices) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
-	for _, sourceIdx := range source.Indices {
-		if sourceIdx.Global {
-			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("global index: %s", sourceIdx.Name))
+	for _, ptIdx := range pt.Indices {
+		if ptIdx.Global {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("global index: %s", ptIdx.Name))
 		}
-		var compatIdx *model.IndexInfo
-		for _, targetIdx := range target.Indices {
-			if strings.EqualFold(sourceIdx.Name.L, targetIdx.Name.L) {
-				compatIdx = targetIdx
+		var ntIdx *model.IndexInfo
+		for _, idx := range nt.Indices {
+			if strings.EqualFold(ptIdx.Name.L, idx.Name.L) {
+				ntIdx = idx
 			}
 		}
 		// No match index
-		if compatIdx == nil {
+		if ntIdx == nil {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
+		// Partitioned tables do not support partial indexes, so only ntIdx can have a condition.
+		intest.Assert(!ptIdx.HasCondition(), "partitioned table should not have a partial index")
 		// Index type is not compatible
-		if sourceIdx.Tp != compatIdx.Tp ||
-			sourceIdx.Unique != compatIdx.Unique ||
-			sourceIdx.Primary != compatIdx.Primary ||
-			sourceIdx.HasCondition() ||
-			compatIdx.HasCondition() {
+		if ptIdx.Tp != ntIdx.Tp ||
+			ptIdx.Unique != ntIdx.Unique ||
+			ptIdx.Primary != ntIdx.Primary ||
+			ntIdx.HasCondition() {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		// The index column
-		if len(sourceIdx.Columns) != len(compatIdx.Columns) {
+		if len(ptIdx.Columns) != len(ntIdx.Columns) {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
-		for i, sourceIdxCol := range sourceIdx.Columns {
-			compatIdxCol := compatIdx.Columns[i]
-			if sourceIdxCol.Length != compatIdxCol.Length ||
-				sourceIdxCol.Name.L != compatIdxCol.Name.L {
+		for i, ptIdxCol := range ptIdx.Columns {
+			ntIdxCol := ntIdx.Columns[i]
+			if ptIdxCol.Length != ntIdxCol.Length ||
+				ptIdxCol.Name.L != ntIdxCol.Name.L {
 				return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 			}
 		}
-		if sourceIdx.ID != compatIdx.ID {
-			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", sourceIdx.Name))
+		if ptIdx.ID != ntIdx.ID {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", ptIdx.Name))
 		}
 	}
 
@@ -3171,7 +3179,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return errors.Trace(err)
 	}
 
-	err = checkTableDefCompatible(ptMeta, ntMeta)
+	err = checkExchangePartitionTableDefCompatible(ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}
