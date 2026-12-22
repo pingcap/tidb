@@ -1570,7 +1570,9 @@ struct StatementReadSettings {
 /// when the statement may use them.
 struct StatementReader<S: StoreClient> {
     snapshot: crate::transaction::snapshot::TikvSnapshot<S>,
-    lock_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// A locking read's values from the pessimistic lock cache, by key:
+    /// foldhash, not SipHash.
+    lock_values: Option<std::collections::HashMap<Vec<u8>, Option<Vec<u8>>, foldhash::quality::RandomState>>,
 }
 
 impl<S: StoreClient> SessionSnapshot<S> {
