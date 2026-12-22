@@ -283,6 +283,25 @@ pub fn process_plan_info_with_brief(
 /// ends (Go `SetProcessInfo(..., ComSleep, ...)`); over a context without
 /// runtime statistics, the brief plan the process list shows while the
 /// statement runs.
+/// A renderer's copy of the catalog: its own when it renders alone (a binary
+/// EXECUTE, which publishes no brief plan), else shared with the brief
+/// plan's renderer.
+enum CatalogCopy {
+    Own(SessionExtendedInfoSchema),
+    Shared(std::sync::Arc<SessionExtendedInfoSchema>),
+}
+
+impl std::ops::Deref for CatalogCopy {
+    type Target = SessionExtendedInfoSchema;
+
+    fn deref(&self) -> &SessionExtendedInfoSchema {
+        match self {
+            Self::Own(catalog) => catalog,
+            Self::Shared(catalog) => catalog,
+        }
+    }
+}
+
 struct StatementPlanRenderer {
     /// The statement's context, without its process-plan cell and its
     /// handles into the session's observation: the process row keeps a
@@ -290,7 +309,9 @@ struct StatementPlanRenderer {
     /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
-    catalog: SessionExtendedInfoSchema,
+    /// The statement's catalog: one copy, shared when the statement has two
+    /// renderers.
+    catalog: CatalogCopy,
     brief: std::sync::OnceLock<std::sync::Arc<str>>,
 }
 
@@ -330,10 +351,15 @@ fn process_plan_info_over(
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
+    let with_brief_plan = with_brief && !statement_context.reads_masked_column();
+    let shared_catalog = with_brief_plan.then(|| std::sync::Arc::new(catalog.clone()));
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
         ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
         plan: std::sync::Arc::clone(&stored),
-        catalog: catalog.clone(),
+        catalog: match &shared_catalog {
+            Some(shared) => CatalogCopy::Shared(std::sync::Arc::clone(shared)),
+            None => CatalogCopy::Own(catalog.clone()),
+        },
         brief: std::sync::OnceLock::new(),
     });
     let plan_source = crate::PlanSource(std::sync::Arc::clone(&renderer));
@@ -364,7 +390,7 @@ fn process_plan_info_over(
         // process list keeps this text until the next statement publishes,
         // and a renderer over the statement's own (pooled) context would keep
         // the session from reusing that context.
-        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
+        brief_binary_plan: if let Some(shared_catalog) = shared_catalog {
             tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
                 std::sync::Arc::new(StatementPlanRenderer {
                     ctx: statement_context
@@ -373,7 +399,7 @@ fn process_plan_info_over(
                         .without_statement_handles()
                         .with_executor_runtime_stats_source(None),
                     plan: std::sync::Arc::clone(&stored),
-                    catalog: catalog.clone(),
+                    catalog: CatalogCopy::Shared(shared_catalog),
                     brief: std::sync::OnceLock::new(),
                 }),
                 false,
