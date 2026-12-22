@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	dbconfig "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/promutil"
 	"github.com/stretchr/testify/require"
 )
@@ -620,8 +621,8 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<1 or(`a`=1 and `b`<2)",
-				"(`a`>1 and `a`<3)or(`a`=1 and(`b`>=2))or(`a`=3 and(`b`<4))",
-				"(`a`>3 and `a`<5)or(`a`=3 and(`b`>=4))or(`a`=5 and(`b`<6))",
+				"(`a`>1 and `a`<3)or(`a`=1 and(`b`>=2) and(`a`<3 or(`a`=3 and `b`<4)))or(`a`=3 and(`b`<4) and(`a`>1 or(`a`=1 and `b`>=2)))",
+				"(`a`>3 and `a`<5)or(`a`=3 and(`b`>=4) and(`a`<5 or(`a`=5 and `b`<6)))or(`a`=5 and(`b`<6) and(`a`>3 or(`a`=3 and `b`>=4)))",
 				"`a`>5 or(`a`=5 and `b`>=6)",
 			},
 			false,
@@ -635,7 +636,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<1 or(`a`=1 and `b`<2)or(`a`=1 and `b`=2 and `c`<3)",
-				"(`a`>1 and `a`<4)or(`a`=1 and(`b`>2 or(`b`=2 and `c`>=3)))or(`a`=4 and(`b`<5 or(`b`=5 and `c`<6)))",
+				"(`a`>1 and `a`<4)or(`a`=1 and(`b`>2 or(`b`=2 and `c`>=3)) and(`a`<4 or(`a`=4 and `b`<5)or(`a`=4 and `b`=5 and `c`<6)))or(`a`=4 and(`b`<5 or(`b`=5 and `c`<6)) and(`a`>1 or(`a`=1 and `b`>2)or(`a`=1 and `b`=2 and `c`>=3)))",
 				"`a`>4 or(`a`=4 and `b`>5)or(`a`=4 and `b`=5 and `c`>=6)",
 			},
 			false,
@@ -649,7 +650,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<1 or(`a`=1 and `b`<2)or(`a`=1 and `b`=2 and `c`<3)",
-				"`a`=1 and((`b`>2 and `b`<4)or(`b`=2 and(`c`>=3))or(`b`=4 and(`c`<5)))",
+				"`a`=1 and((`b`>2 and `b`<4)or(`b`=2 and(`c`>=3) and(`b`<4 or(`b`=4 and `c`<5)))or(`b`=4 and(`c`<5) and(`b`>2 or(`b`=2 and `c`>=3))))",
 				"`a`>1 or(`a`=1 and `b`>4)or(`a`=1 and `b`=4 and `c`>=5)",
 			},
 			false,
@@ -693,7 +694,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<12 or(`a`=12 and `b`<2)or(`a`=12 and `b`=2 and `c`<3)",
-				"(`a`>12 and `a`<111)or(`a`=12 and(`b`>2 or(`b`=2 and `c`>=3)))or(`a`=111 and(`b`<4 or(`b`=4 and `c`<5)))", // should return sql correctly
+				"(`a`>12 and `a`<111)or(`a`=12 and(`b`>2 or(`b`=2 and `c`>=3)) and(`a`<111 or(`a`=111 and `b`<4)or(`a`=111 and `b`=4 and `c`<5)))or(`a`=111 and(`b`<4 or(`b`=4 and `c`<5)) and(`a`>12 or(`a`=12 and `b`>2)or(`a`=12 and `b`=2 and `c`>=3)))", // should return sql correctly
 				"`a`>111 or(`a`=111 and `b`>4)or(`a`=111 and `b`=4 and `c`>=5)",
 			},
 			false,
@@ -708,7 +709,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<1 or(`a`=1 and `b`<2)or(`a`=1 and `b`=2 and `c`<'3')",
-				"`a`=1 and((`b`>2 and `b`<4)or(`b`=2 and(`c`>='3'))or(`b`=4 and(`c`<'5')))",
+				"`a`=1 and((`b`>2 and `b`<4)or(`b`=2 and(`c`>='3') and(`b`<4 or(`b`=4 and `c`<'5')))or(`b`=4 and(`c`<'5') and(`b`>2 or(`b`=2 and `c`>='3'))))",
 				"`a`>1 or(`a`=1 and `b`>4)or(`a`=1 and `b`=4 and `c`>='5')",
 			},
 			false,
@@ -722,7 +723,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			},
 			[]string{
 				"`a`<1 or(`a`=1 and `b`<2)or(`a`=1 and `b`=2 and `c`<3)or(`a`=1 and `b`=2 and `c`=3 and `d`<4)",
-				"(`a`>1 and `a`<5)or(`a`=1 and(`b`>2 or(`b`=2 and `c`>3)or(`b`=2 and `c`=3 and `d`>=4)))or(`a`=5 and(`b`<6 or(`b`=6 and `c`<7)or(`b`=6 and `c`=7 and `d`<8)))",
+				"(`a`>1 and `a`<5)or(`a`=1 and(`b`>2 or(`b`=2 and `c`>3)or(`b`=2 and `c`=3 and `d`>=4)) and(`a`<5 or(`a`=5 and `b`<6)or(`a`=5 and `b`=6 and `c`<7)or(`a`=5 and `b`=6 and `c`=7 and `d`<8)))or(`a`=5 and(`b`<6 or(`b`=6 and `c`<7)or(`b`=6 and `c`=7 and `d`<8)) and(`a`>1 or(`a`=1 and `b`>2)or(`a`=1 and `b`=2 and `c`>3)or(`a`=1 and `b`=2 and `c`=3 and `d`>=4)))",
 				"`a`>5 or(`a`=5 and `b`>6)or(`a`=5 and `b`=6 and `c`>7)or(`a`=5 and `b`=6 and `c`=7 and `d`>=8)",
 			},
 			false,
@@ -838,6 +839,95 @@ func TestBuildTableSampleQueries(t *testing.T) {
 				checkQuery(i, query)
 			}
 		}
+	}
+}
+
+func TestBuildWhereClausesCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	testCases := []struct {
+		name           string
+		columns        string
+		handleColNames []string
+		handleVals     [][]string
+		rows           string
+		expectedRows   [][]string
+	}{
+		{
+			name:           "case insensitive prefix",
+			columns:        "a varchar(16) collate utf8mb4_general_ci, b int",
+			handleColNames: []string{"a", "b"},
+			handleVals:     [][]string{{"'A'", "1"}, {"'a'", "3"}},
+			rows:           "('0', 9, 0), ('a', 0, 1), ('A', 1, 2), ('a', 2, 3), ('a', 3, 4), ('A', 4, 5), ('b', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3"}, {"4", "5", "6"}},
+		},
+		{
+			name:           "accent insensitive prefix",
+			columns:        "a varchar(16) collate utf8mb4_unicode_ci, b int",
+			handleColNames: []string{"a", "b"},
+			handleVals:     [][]string{{"'É'", "1"}, {"'e'", "3"}},
+			rows:           "('d', 9, 0), ('e', 0, 1), ('É', 1, 2), ('é', 2, 3), ('e', 3, 4), ('E', 4, 5), ('f', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3"}, {"4", "5", "6"}},
+		},
+		{
+			name:           "pad space prefix",
+			columns:        "a varchar(16) collate utf8mb4_bin, b int",
+			handleColNames: []string{"a", "b"},
+			handleVals:     [][]string{{"'a'", "1"}, {"'a '", "3"}},
+			rows:           "('0', 9, 0), ('a', 0, 1), ('a', 1, 2), ('a ', 2, 3), ('a ', 3, 4), ('a', 4, 5), ('b', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3"}, {"4", "5", "6"}},
+		},
+		{
+			name:           "equivalent prefix after common literal",
+			columns:        "tenant int, a varchar(16) collate utf8mb4_general_ci, b int",
+			handleColNames: []string{"tenant", "a", "b"},
+			handleVals:     [][]string{{"7", "'A'", "1"}, {"7", "'a'", "3"}},
+			rows:           "(6, 'z', 9, 0), (7, 'a', 0, 1), (7, 'A', 1, 2), (7, 'a', 2, 3), (7, 'a', 3, 4), (7, 'A', 4, 5), (8, '', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3"}, {"4", "5", "6"}},
+		},
+		{
+			name:           "multiple equivalent prefix columns",
+			columns:        "a varchar(16) collate utf8mb4_general_ci, b varchar(16) collate utf8mb4_unicode_ci, c int",
+			handleColNames: []string{"a", "b", "c"},
+			handleVals:     [][]string{{"'A'", "'X'", "1"}, {"'a'", "'x'", "3"}},
+			rows:           "('A', 'W', 9, 0), ('a', 'x', 0, 1), ('A', 'X', 1, 2), ('a', 'X', 2, 3), ('a', 'x', 3, 4), ('A', 'X', 4, 5), ('A', 'Y', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3"}, {"4", "5", "6"}},
+		},
+		{
+			name:           "collation equivalent bounds",
+			columns:        "a varchar(16) collate utf8mb4_general_ci, b int",
+			handleColNames: []string{"a", "b"},
+			handleVals:     [][]string{{"'A'", "1"}, {"'a'", "1"}},
+			rows:           "('0', 9, 0), ('a', 0, 1), ('A', 1, 2), ('a', 2, 3), ('b', 0, 4)",
+			expectedRows:   [][]string{{"0", "1"}, {}, {"2", "3", "4"}},
+		},
+		{
+			name:           "distinct binary prefixes",
+			columns:        "a varchar(16) collate utf8mb4_bin, b int",
+			handleColNames: []string{"a", "b"},
+			handleVals:     [][]string{{"'A'", "3"}, {"'a'", "1"}},
+			rows:           "('@', 9, 0), ('A', 2, 1), ('A', 3, 2), ('B', 9, 3), ('a', 0, 4), ('a', 1, 5), ('b', 0, 6)",
+			expectedRows:   [][]string{{"0", "1"}, {"2", "3", "4"}, {"5", "6"}},
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set names utf8mb4")
+			tk.MustExec("drop table if exists sample_ranges")
+			tk.MustExec(fmt.Sprintf("create table sample_ranges (%s, payload int, primary key (%s) clustered) charset utf8mb4",
+				testCase.columns, strings.Join(testCase.handleColNames, ",")))
+			tk.MustExec("insert into sample_ranges values " + testCase.rows)
+
+			whereClauses := buildWhereClauses(testCase.handleColNames, testCase.handleVals)
+			require.Len(t, whereClauses, len(testCase.expectedRows))
+			for i, where := range whereClauses {
+				// Check actual SQL comparison semantics, including both endpoints. Selecting
+				// only the payload also models an export that filters out the primary key.
+				tk.MustQuery("select payload from sample_ranges where " + where + " order by payload").
+					Check(testkit.Rows(testCase.expectedRows[i]...))
+			}
+		})
 	}
 }
 
