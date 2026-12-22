@@ -299,7 +299,109 @@ pub const CLIENT_GO_METRIC_SPECS: &[MetricSpec] = &[
     metric_spec!("TiKVTxnFileDuration", MetricKind::HistogramVec, "txn_file_duration", "Duration of executing file-based transactions.", &["scope"], BucketSpec::Exponential { start: 0.001, factor: 2.0, count: 20 }, MetricSubsystem::Configured, false),
 ];
 
-#[repr(align(64))]
+/// One shard per observing thread, each written by that thread alone.
+///
+/// A metric written on every statement by every worker cannot afford a
+/// locked read-modify-write: even on a line the CPU owns, `lock xadd` and a
+/// `lock cmpxchg` loop cost tens of nanoseconds, and a statement makes
+/// hundreds of observations. A shard only its own thread writes takes a
+/// plain load and store instead; a collection sums the registered shards
+/// (relaxed loads of whole counters). A thread whose locals are already
+/// gone (in its exit) writes the shared `fallback` with atomic
+/// read-modify-writes.
+mod thread_shards {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+    /// A thread's shards by [`ThreadShards`] id: the pointer for the fast
+    /// path and the owning `Arc` that keeps it alive.
+    type Local = (Vec<*const ()>, Vec<Arc<dyn std::any::Any + Send + Sync>>);
+
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Local> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ThreadShards<S> {
+        id: usize,
+        shards: Mutex<Vec<Arc<S>>>,
+        fallback: S,
+    }
+
+    impl<S: Send + Sync + 'static> ThreadShards<S> {
+        pub(super) fn new(fallback: S) -> Self {
+            Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), shards: Mutex::default(), fallback }
+        }
+
+        /// Runs `f` on the calling thread's own shard (`true`: no other
+        /// thread writes it), made by `make` at the thread's first use, or
+        /// on the shared fallback (`false`) once the thread's locals are gone.
+        #[inline]
+        pub(super) fn with<R>(&self, make: impl FnOnce() -> S, f: impl FnOnce(&S, bool) -> R) -> R {
+            let local = LOCAL.try_with(|cell| {
+                let mut local = cell.borrow_mut();
+                if let Some(&shard) = local.0.get(self.id).filter(|shard| !shard.is_null()) {
+                    return shard;
+                }
+                let shard = Arc::new(make());
+                self.shards.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::clone(&shard));
+                let pointer = Arc::as_ptr(&shard).cast::<()>();
+                if local.0.len() <= self.id {
+                    local.0.resize(self.id + 1, std::ptr::null());
+                }
+                local.0[self.id] = pointer;
+                local.1.push(shard);
+                pointer
+            });
+            match local {
+                // SAFETY: the pointer was stored under this instance's id,
+                // which no other instance has, from an `Arc<S>` this thread's
+                // locals keep alive for the thread's life.
+                Ok(shard) => f(unsafe { &*shard.cast::<S>() }, true),
+                Err(_) => f(&self.fallback, false),
+            }
+        }
+
+        /// Visits the fallback and every thread's shard.
+        pub(super) fn for_each(&self, mut f: impl FnMut(&S)) {
+            f(&self.fallback);
+            for shard in self.shards.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+                f(shard);
+            }
+        }
+    }
+
+    /// Adds `value` to `counter`: a plain load and store when only this
+    /// thread writes it (`exclusive`), an atomic add otherwise.
+    #[inline]
+    pub(super) fn add(counter: &std::sync::atomic::AtomicU64, value: u64, exclusive: bool) {
+        if exclusive {
+            counter.store(counter.load(Ordering::Relaxed).wrapping_add(value), Ordering::Relaxed);
+        } else {
+            counter.fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds `value` to the `f64` whose bits `sum` holds (see [`add`]).
+    #[inline]
+    pub(super) fn add_f64(sum: &std::sync::atomic::AtomicU64, value: f64, exclusive: bool) {
+        if exclusive {
+            sum.store((f64::from_bits(sum.load(Ordering::Relaxed)) + value).to_bits(), Ordering::Relaxed);
+            return;
+        }
+        let mut current = sum.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(current) + value).to_bits();
+            match sum.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct SummaryShard {
@@ -309,66 +411,30 @@ struct SummaryShard {
 
 #[derive(Debug)]
 struct SummaryValue {
-    shards: [SummaryShard; 32],
+    shards: thread_shards::ThreadShards<SummaryShard>,
 }
 
 impl Default for SummaryValue {
     fn default() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| SummaryShard::default()),
-        }
+        Self { shards: thread_shards::ThreadShards::new(SummaryShard::default()) }
     }
 }
 
 impl SummaryValue {
-    /// The shard of the CPU the caller runs on: two threads on one CPU never
-    /// update at once, so a shard's lines stay in that core's cache. A
-    /// per-thread shard (by creation order) put several of the process's
-    /// hundreds of observing threads on each of the 32 shards, and their
-    /// updates moved the shared lines between cores.
-    fn shard_index() -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: `sched_getcpu` has no preconditions.
-            let cpu = unsafe { libc::sched_getcpu() };
-            if cpu >= 0 {
-                return cpu as usize & 31;
-            }
-        }
-        thread_local! {
-            static SHARD: usize = {
-                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 31
-            };
-        }
-        SHARD.with(|idx| *idx)
-    }
-
     fn observe(&self, value: f64) {
-        let shard = &self.shards[Self::shard_index()];
-        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            let next = (f64::from_bits(current) + value).to_bits();
-            match shard.sum_bits.compare_exchange_weak(
-                current,
-                next,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
+        self.shards.with(SummaryShard::default, |shard, exclusive| {
+            thread_shards::add(&shard.count, 1, exclusive);
+            thread_shards::add_f64(&shard.sum_bits, value, exclusive);
+        });
     }
 
     fn snapshot(&self) -> (u64, f64) {
         let mut count = 0u64;
         let mut sum = 0.0f64;
-        for shard in &self.shards {
+        self.shards.for_each(|shard| {
             count = count.wrapping_add(shard.count.load(std::sync::atomic::Ordering::Relaxed));
             sum += f64::from_bits(shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed));
-        }
+        });
         (count, sum)
     }
 }
@@ -610,7 +676,7 @@ impl HistogramShard {
 #[derive(Debug)]
 struct ShardedHistogramValue {
     upper_bounds: Box<[f64]>,
-    shards: Box<[HistogramShard; 32]>,
+    shards: thread_shards::ThreadShards<HistogramShard>,
 }
 
 impl ShardedHistogramValue {
@@ -618,47 +684,37 @@ impl ShardedHistogramValue {
         let count = upper_bounds.len();
         Self {
             upper_bounds: upper_bounds.to_vec().into_boxed_slice(),
-            shards: Box::new(std::array::from_fn(|_| HistogramShard::new(count))),
+            shards: thread_shards::ThreadShards::new(HistogramShard::new(count)),
         }
     }
 
     fn observe(&self, value: f64) {
-        let shard = &self.shards[SummaryValue::shard_index()];
         let idx = if value.is_nan() {
             self.upper_bounds.len()
         } else {
             self.upper_bounds.partition_point(|&bound| value > bound)
         };
-        shard.bucket(idx).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let sum_bits = shard.sum_bits();
-        let mut current = sum_bits.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            let next = (f64::from_bits(current) + value).to_bits();
-            match sum_bits.compare_exchange_weak(
-                current,
-                next,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
+        let count = self.upper_bounds.len();
+        self.shards.with(
+            || HistogramShard::new(count),
+            |shard, exclusive| {
+                thread_shards::add(shard.bucket(idx), 1, exclusive);
+                thread_shards::add_f64(shard.sum_bits(), value, exclusive);
+            },
+        );
     }
 
     fn sample_count(&self) -> u64 {
         let mut count = 0u64;
-        for shard in self.shards.iter() {
-            count = count.wrapping_add(shard.count());
-        }
+        self.shards.for_each(|shard| count = count.wrapping_add(shard.count()));
         count
     }
 
     fn sample_sum(&self) -> f64 {
         let mut sum = 0.0f64;
-        for shard in self.shards.iter() {
+        self.shards.for_each(|shard| {
             sum += f64::from_bits(shard.sum_bits().load(std::sync::atomic::Ordering::Relaxed));
-        }
+        });
         sum
     }
 
@@ -666,13 +722,13 @@ impl ShardedHistogramValue {
         let mut count = 0u64;
         let mut sum = 0.0f64;
         let mut bucket_counts = vec![0u64; self.upper_bounds.len()];
-        for shard in self.shards.iter() {
+        self.shards.for_each(|shard| {
             count = count.wrapping_add(shard.count());
             sum += f64::from_bits(shard.sum_bits().load(std::sync::atomic::Ordering::Relaxed));
             for (index, slot) in bucket_counts.iter_mut().enumerate() {
                 *slot = slot.wrapping_add(shard.bucket(index).load(std::sync::atomic::Ordering::Relaxed));
             }
-        }
+        });
         let mut cumulative = 0u64;
         let mut proto_buckets = Vec::with_capacity(self.upper_bounds.len());
         for (&bound, bucket_count) in self.upper_bounds.iter().zip(bucket_counts) {
@@ -904,22 +960,30 @@ impl Collector for ShardedHistogramVec {
 #[derive(Debug, Default)]
 struct CounterShard(std::sync::atomic::AtomicU64);
 
-/// A counter's value as per-CPU shards (see `SummaryValue::shard_index`):
-/// an increment writes its CPU's line, never one every thread writes, and
-/// a collection sums the shards.
-#[derive(Debug, Default)]
+/// A counter's value as per-thread shards (see `thread_shards`): an
+/// increment writes its own thread's line with no locked instruction, and a
+/// collection sums the shards.
+#[derive(Debug)]
 struct ShardedCounterValue {
-    shards: [CounterShard; 32],
+    shards: thread_shards::ThreadShards<CounterShard>,
+}
+
+impl Default for ShardedCounterValue {
+    fn default() -> Self {
+        Self { shards: thread_shards::ThreadShards::new(CounterShard::default()) }
+    }
 }
 
 impl ShardedCounterValue {
     #[inline]
     fn inc_by(&self, value: u64) {
-        self.shards[SummaryValue::shard_index()].0.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+        self.shards.with(CounterShard::default, |shard, exclusive| thread_shards::add(&shard.0, value, exclusive));
     }
 
     fn get(&self) -> u64 {
-        self.shards.iter().map(|shard| shard.0.load(std::sync::atomic::Ordering::Relaxed)).sum()
+        let mut total = 0u64;
+        self.shards.for_each(|shard| total = total.wrapping_add(shard.0.load(std::sync::atomic::Ordering::Relaxed)));
+        total
     }
 
     fn to_proto(&self) -> prometheus::proto::Counter {
@@ -1785,6 +1849,35 @@ pub fn find_next_stale_store_id(
 }
 
 #[cfg(test)]
+mod thread_shard_tests {
+    use super::*;
+
+    /// Observations from many threads, each into its own shard, add up
+    /// exactly: no lost update, every shard registered.
+    #[test]
+    fn every_threads_observations_are_counted() {
+        let counter = ShardedCounter::with_opts(Opts::new("thread_shard_counter", "help")).unwrap();
+        let histogram = ShardedHistogram::with_opts(
+            HistogramOpts::new("thread_shard_histogram", "help").buckets(vec![1.0, 10.0]),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..10_000 {
+                        counter.inc();
+                        histogram.observe(2.0);
+                    }
+                });
+            }
+        });
+        assert_eq!(counter.get(), 80_000.0);
+        assert_eq!(histogram.get_sample_count(), 80_000);
+        assert_eq!(histogram.get_sample_sum(), 160_000.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// A shard's bucket counters start a cache line and fill whole lines, so
     /// no two shards (threads) write the same line, whatever the bucket count.
@@ -1792,8 +1885,16 @@ mod tests {
     fn histogram_shards_never_share_a_cache_line() {
         for buckets in [1, 7, 8, 9, 20, 29] {
             let value = ShardedHistogramValue::new(&(0..buckets).map(|bound| bound as f64).collect::<Vec<_>>());
+            // Shards are made by each thread's first observation.
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| value.observe(0.5));
+                }
+            });
             let mut lines = std::collections::HashSet::new();
-            for shard in value.shards.iter() {
+            let mut shards = Vec::new();
+            value.shards.for_each(|shard| shards.push(shard as *const HistogramShard));
+            for shard in shards.into_iter().map(|shard| unsafe { &*shard }) {
                 let first = shard.slots.get(0) as *const _ as usize;
                 assert_eq!(first % 64, 0, "{buckets} buckets: a shard's counters start a line");
                 for index in 0..shard.slots.len() {
@@ -1806,7 +1907,7 @@ mod tests {
                 assert_eq!(*owners.entry(line).or_insert(shard), shard, "{buckets} buckets: a line holds two shards' counters");
             }
             value.observe(0.5);
-            assert_eq!(value.sample_count(), 1);
+            assert_eq!(value.sample_count(), 5);
         }
     }
 
