@@ -1066,6 +1066,8 @@ func (m MigrationExt) migrateTo(ctx context.Context, mig *pb.Migration, opts ...
 	result := MigratedTo{
 		NewBase: NewMigration(),
 	}
+	// A BASE-only retry skips log truncation but must preserve the existing cutoff.
+	result.NewBase.TruncatedTo = mig.TruncatedTo
 	m.processCompactions(ctx, mig, &result)
 	m.processDestroyPrefixes(ctx, mig, &result)
 	m.processExtFullBackup(ctx, mig, &result)
@@ -1287,7 +1289,6 @@ func (m MigrationExt) tryRemovePrefix(ctx context.Context, pfx string, out *Migr
 
 // processTruncatedTo tries to remove outdated compaction, filling the not-yet removed compactions to the new migration.
 func (m MigrationExt) processTruncatedTo(ctx context.Context, mig *pb.Migration, result *MigratedTo) {
-	result.NewBase.TruncatedTo = mig.TruncatedTo
 	m.Hooks.StartLoadingMetaForTruncating()
 	mdSet := new(StreamMetadataSet)
 	mdSet.MetadataDownloadBatchSize = migrationMetadataDownloadBatchSize

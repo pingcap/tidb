@@ -3150,7 +3150,10 @@ func TestTruncateRetriesIngestedSSTRead(t *testing.T) {
 	result, err = est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptSkipLockingInTest())
 	require.NoError(t, err)
 	require.Empty(t, result.Warnings)
-	require.Equal(t, []string{keep}, result.NewBase.IngestedSstPaths)
+	loaded, err = est.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), loaded.Base.TruncatedTo)
+	require.Equal(t, []string{keep}, loaded.Base.IngestedSstPaths)
 	require.NoFileExists(t, path.Join(s.Base(), "old/data.sst"))
 	require.FileExists(t, path.Join(s.Base(), "keep/data.sst"))
 }
