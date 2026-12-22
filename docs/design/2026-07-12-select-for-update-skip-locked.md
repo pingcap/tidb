@@ -14,6 +14,7 @@
     * [TiKV](#tikv)
     * [Transaction Client (client-go)](#transaction-client-client-go)
     * [TiDB](#tidb)
+    * [Observability](#observability)
     * [Compatibility and Rollout](#compatibility-and-rollout)
 * [Test Design](#test-design)
 * [Impacts & Risks](#impacts--risks)
@@ -273,6 +274,20 @@ Executor:
 
 The unistore mockstore implements the same protocol contract so executor/planner unit
 tests run without real TiKV.
+
+### Observability
+
+A skipped key produces no error and no lock wait, so nothing in the existing
+lock-wait metrics shows it. Two additions make skipping visible:
+
+- client-go counters for the number of keys skipped by skip-locked requests and for
+  the number of expired locks handed to the lock resolver.
+- The number of skipped keys of a statement in its lock-keys execution details, next
+  to the existing lock RPC counts and durations, so it shows up in
+  `EXPLAIN ANALYZE` and the slow log.
+
+A worker that mostly skips (many skipped keys per returned row) is the signal that
+the workers contend on the same candidate rows.
 
 ### Compatibility and Rollout
 
