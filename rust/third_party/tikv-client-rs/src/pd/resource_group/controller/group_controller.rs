@@ -5,7 +5,6 @@
 
 #[cfg(test)]
 use super::model::KVCalculator;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -99,7 +98,8 @@ pub(crate) struct GroupCostController {
 #[derive(Default)]
 pub(crate) struct GroupCostMu {
     pub(crate) consumption: Consumption,
-    pub(crate) store_counter: HashMap<u64, Consumption>,
+    /// Every response is counted under its store: FxHash, not SipHash.
+    pub(crate) store_counter: crate::util::fx_hash::FxHashMap<u64, Consumption>,
     pub(crate) global_counter: Consumption,
 }
 
