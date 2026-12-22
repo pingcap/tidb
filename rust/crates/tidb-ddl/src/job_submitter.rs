@@ -251,13 +251,13 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         // builders admit theirs before delivering them; the recalculator's
         // jobs, built on the owner, are admitted here.
         let mut job_ws = recalc_job_ws;
-        if let Err(error) = admit_recalc_jobs(opener, timeout, server_state, &mut job_ws) {
+        if let Err(error) = admit_recalc_jobs(opener, server_state, &mut job_ws) {
             for job_w in &job_ws {
                 job_w.notify_result(&Err(error.clone()));
             }
             return;
         }
-        insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+        insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map);
         return;
     }
     job_ws = other_job_ws;
@@ -274,7 +274,7 @@ fn add_batch_ddl_jobs<S: StoreClient>(
             }
         }
     }
-    insert_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map);
+    insert_ddl_jobs(job_ws, opener, sess_pool, ddl_job_done_ch_map);
 }
 
 /// Go `addBatchDDLJobs2Table`'s write of an admitted batch.
@@ -282,7 +282,6 @@ fn insert_ddl_jobs<S: StoreClient>(
     mut job_ws: Vec<JobWrapper>,
     opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
-    timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
 ) {
     let mut specs: Vec<JobSpec> = job_ws
@@ -293,7 +292,6 @@ fn insert_ddl_jobs<S: StoreClient>(
         Arc::clone(opener),
         sess_pool,
         &mut specs,
-        timeout,
         |specs| Some(ddl_job_done_ch_map.register_job_done_channels(specs)),
     );
     for (job_w, spec) in job_ws.iter_mut().zip(specs) {
@@ -307,14 +305,13 @@ fn insert_ddl_jobs<S: StoreClient>(
 /// metadata: a BDR primary denies them with ErrBDRRestrictedDDL.
 fn admit_recalc_jobs<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     server_state: &dyn tidb_ddl_serverstate::Syncer,
     job_ws: &mut [JobWrapper],
 ) -> Result<(), ClusterDdlError> {
     use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     let preparation =
-        SessionTransaction::begin(Arc::clone(opener), timeout, crate::real_tikv_ddl::ddl_transaction_options())?;
+        SessionTransaction::begin(Arc::clone(opener), crate::real_tikv_ddl::ddl_transaction_options())?;
     let admitted = (|| {
         let mut snapshot = SnapshotMetaSnapshot::new(
             preparation.snapshot().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,

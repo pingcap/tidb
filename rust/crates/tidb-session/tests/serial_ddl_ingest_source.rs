@@ -29,7 +29,6 @@ fn inject_mock_backend_ctx() -> MockBackendGuard {
             let opener=tidb_store_driver_txn::transaction::TikvStorage::from_capabilities(store,std::time::Duration::from_secs(30)).unwrap();
             arg.backend = Some(Arc::new(tidb_ddl_ingest::mock::MockBackendCtx::new(
                 Arc::new(opener),
-                std::time::Duration::from_secs(30),
                 arg.checkpoint.clone(),
             )));
             called.fetch_add(1, Ordering::SeqCst);

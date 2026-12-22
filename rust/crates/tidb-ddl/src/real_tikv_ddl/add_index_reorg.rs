@@ -58,7 +58,7 @@ where
         ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned()))?;
     let mut warnings = Vec::new();
     let result = match &reorg.stage {
-        ReorgStageRequest::Init => match init_reorg(opener, timeout, backfiller, sess_pool.as_ref(), reorg) {
+        ReorgStageRequest::Init => match init_reorg(opener, backfiller, sess_pool.as_ref(), reorg) {
             // Go `getReorgInfo`'s error is the job step's error, which
             // `countForError` counts, not a retry of this owner's.
             Err(error) if check_owner().is_ok() => ReorgResult::StepError(reorg_fn_error(error)),
@@ -104,7 +104,7 @@ where
             })?
         }
         ReorgStageRequest::Check(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
+            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
                 let answer = backfiller.reorg_add_index(
                     reorg,
                     AddIndexReorgWork::CheckColumn(check),
@@ -131,7 +131,7 @@ where
             })?
         }
         ReorgStageRequest::CheckForeignKey(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
+            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
                 let answer = backfiller.stage_foreign_key_check(check, snapshot, buffer);
                 buffer.reset();
                 Ok((answer, Vec::new()))
@@ -180,7 +180,7 @@ where
             }
         }
         ReorgStageRequest::CheckExchangePartition(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
+            reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
                 let answer = backfiller.stage_exchange_partition_check(check, snapshot, buffer);
                 buffer.reset();
                 Ok((answer, Vec::new()))
@@ -238,7 +238,6 @@ pub(super) fn clean_ddl_reorg_handles(
 /// at once and retried on a write conflict.
 pub(super) fn reorg_transaction<S, T>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     source: &tidb_kv::RequestSource,
     work: impl FnMut(
         &mut SnapshotMetaSnapshot,
@@ -250,7 +249,7 @@ pub(super) fn reorg_transaction<S, T>(
 where
     S: StoreClient,
 {
-    reorg_transaction_at(opener, timeout, source, None, work)
+    reorg_transaction_at(opener, source, None, work)
 }
 
 /// [`reorg_transaction`] reading at `start_ts` when given: the start
@@ -258,7 +257,6 @@ where
 /// `wrapInBeginRollback`'s `txn.StartTS()`).
 pub(super) fn reorg_transaction_at<S, T>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
     work: impl FnMut(
@@ -271,7 +269,7 @@ pub(super) fn reorg_transaction_at<S, T>(
 where
     S: StoreClient,
 {
-    run_in_new_txn(opener, timeout, source, start_ts, true, work)
+    run_in_new_txn(opener, source, start_ts, true, work)
 }
 
 /// Go `kv.RunInNewTxn(ctx, store, retryable, f)`: a commit write conflict
@@ -280,7 +278,6 @@ where
 /// `kv.IsTxnRetryableError`).
 fn run_in_new_txn<S, T>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     source: &tidb_kv::RequestSource,
     start_ts: Option<u64>,
     retryable: bool,
@@ -305,8 +302,8 @@ where
         let options_entry_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
         options.entry_size_limit = options_entry_limit;
         let transaction = match start_ts {
-            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, timeout, options)?,
-            None => SessionTransaction::begin(Arc::clone(opener), timeout, options)?,
+            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, options)?,
+            None => SessionTransaction::begin(Arc::clone(opener), options)?,
         };
         let start_ts = transaction.start_ts();
         // The batch writes into the transaction's MemDB, which took Go
@@ -425,7 +422,6 @@ fn table_range(
 /// `checkIfTableReorgWorkCanSkip` / `checkIfTempIndexReorgWorkCanSkip`.
 fn init_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
@@ -446,7 +442,7 @@ where
     // before the reorganization's version, which is this transaction's
     // start timestamp.
     crate::delay_for_async_commit();
-    let result = reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |meta, snapshot, buffer, start_ts| {
+    let result = reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |meta, snapshot, buffer, start_ts| {
         let handle = if reorg.merging {
             // Go `checkIfTempIndexReorgWorkCanSkip`.
             let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
@@ -915,7 +911,7 @@ where
                 }
             });
             // Go `updateReorgInfo`: the next partition's range, persisted.
-            let range = reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
+            let range = reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
                 Ok((
                     table_range(backfiller, reorg, *physical_id, snapshot, buffer)?,
                     Vec::new(),
@@ -982,7 +978,6 @@ where
             let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
                 Some(index_id) => merge_temp_index_batch(
                     opener,
-                    timeout,
                     backfiller,
                     reorg,
                     handle.physical_id,
@@ -995,7 +990,6 @@ where
                 ),
                 None => run_batch(
                     opener,
-                    timeout,
                     backfiller,
                     reorg,
                     handle.physical_id,
@@ -1036,7 +1030,7 @@ where
                 .flatten()
             };
             let range_end_key = |start: &[u8], end: &[u8]| {
-                reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
+                reorg_transaction(opener, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
                     let answer = backfiller.reorg_add_index(
                         reorg,
                         AddIndexReorgWork::RangeEndKey { start, end },
@@ -1131,7 +1125,6 @@ fn after_update_partition_reorg_info(
 #[allow(clippy::too_many_arguments)]
 fn run_batch<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
@@ -1157,7 +1150,7 @@ where
         panic!("panic test");
     }
     let source = crate::job_ctx::backfill_request_source(reorg.job_id);
-    let step = run_in_new_txn(opener, timeout, &source, None, merge_index.is_none(), |_, snapshot, buffer, _| {
+    let step = run_in_new_txn(opener, &source, None, merge_index.is_none(), |_, snapshot, buffer, _| {
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok((BatchStep::Interrupted, Vec::new()));
         }
@@ -1237,7 +1230,6 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_temp_index_batch<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
@@ -1257,7 +1249,6 @@ where
         attempts += 1;
         let step = run_batch(
             opener,
-            timeout,
             backfiller,
             reorg,
             physical_id,

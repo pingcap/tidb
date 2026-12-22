@@ -531,7 +531,6 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
         let reorg_meta = self.reorg_meta.clone();
         let result = reorg_transaction_at(
             &scan.opener,
-            scan.timeout,
             &crate::job_ctx::backfill_request_source(scan.reorg.job_id),
             start_ts,
             |_, snapshot, buffer, _| {
@@ -1398,7 +1397,6 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
         let stopped = AtomicBool::new(false);
         let step = super::merge_temp_index_batch(
             &merge.opener,
-            merge.timeout,
             merge.backfiller.as_ref(),
             &merge.reorg,
             merge.physical_id,

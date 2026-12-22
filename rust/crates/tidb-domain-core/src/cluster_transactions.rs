@@ -889,7 +889,6 @@ where
 {
     opener: Arc<TikvStorage<S>>,
     start_ts: StartTsFuture,
-    timeout: Duration,
     pessimistic: bool,
     fair_locking: bool,
     /// A stale read's transaction opens read-only.
@@ -937,14 +936,14 @@ where
                     )],
                 );
                 return if self.pessimistic {
-                    SessionTransaction::begin_pessimistic(self.opener, self.timeout, options)
+                    SessionTransaction::begin_pessimistic(self.opener, options)
                         .map(|transaction| {
                             transaction.set_fair_locking(self.fair_locking);
                             Box::new(transaction) as Box<dyn OpenClusterTransaction>
                         })
                         .map_err(|error| error.to_string())
                 } else {
-                    SessionTransaction::begin(self.opener, self.timeout, options)
+                    SessionTransaction::begin(self.opener, options)
                         .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                         .map_err(|error| error.to_string())
                 };
@@ -953,7 +952,7 @@ where
         if self.pessimistic {
             // Go `decideTxnMode`: the retry of a conflicted autocommit DML is
             // pessimistic, so it waits on the row instead of failing again.
-            SessionTransaction::begin_pessimistic_at(self.opener, start_ts, self.timeout, options)
+            SessionTransaction::begin_pessimistic_at(self.opener, start_ts, options)
                 .map(|transaction| {
                     // Go `OnPessimisticStmtStart` -> `StartFairLocking`, gated on
                     // the session's `@@tidb_pessimistic_txn_fair_locking`.
@@ -962,15 +961,15 @@ where
                 })
                 .map_err(|error| error.to_string())
         } else if let Some(pipelined) = self.pipelined {
-            SessionTransaction::begin_pipelined_at(self.opener, start_ts, self.timeout, options, pipelined)
+            SessionTransaction::begin_pipelined_at(self.opener, start_ts, options, pipelined)
                 .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                 .map_err(|error| error.to_string())
         } else if self.read_only {
-            SessionTransaction::begin_read_only_at(self.opener, start_ts, self.timeout, options)
+            SessionTransaction::begin_read_only_at(self.opener, start_ts, options)
                 .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                 .map_err(|error| error.to_string())
         } else {
-            SessionTransaction::begin_at(self.opener, start_ts, self.timeout, options)
+            SessionTransaction::begin_at(self.opener, start_ts, options)
                 .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
                 .map_err(|error| error.to_string())
         }
@@ -1175,7 +1174,6 @@ where
         Ok(Box::new(PendingSessionTransaction {
             opener,
             start_ts: StartTsFuture::Oracle(start_ts),
-            timeout: self.timeout,
             pessimistic,
             fair_locking,
             read_only: false,
@@ -1193,7 +1191,6 @@ where
         Ok(Box::new(PendingSessionTransaction {
             opener: self.opener_for_resource_group(resource_group),
             start_ts: StartTsFuture::Constant(ts),
-            timeout: self.timeout,
             pessimistic: false,
             fair_locking: false,
             read_only: true,
@@ -1236,7 +1233,7 @@ where
     ) -> Result<Box<dyn OpenClusterTransaction>, String> {
         let opener = self.opener_for_resource_group(resource_group);
         let transaction = if pessimistic {
-            SessionTransaction::begin_pessimistic(opener, self.timeout, options).map(
+            SessionTransaction::begin_pessimistic(opener, options).map(
                 |transaction| {
                     // Go `OnPessimisticStmtStart` -> `KVTxn.StartFairLocking`,
                     // gated on the session's `@@tidb_pessimistic_txn_fair_locking`.
@@ -1245,7 +1242,7 @@ where
                 },
             )
         } else {
-            SessionTransaction::begin(opener, self.timeout, options)
+            SessionTransaction::begin(opener, options)
         };
         transaction
             .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)

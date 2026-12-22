@@ -8,7 +8,6 @@ use crate::{
 };
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_store_driver_txn::{
     cluster_storage::MutationBuffer,
@@ -18,7 +17,6 @@ use tidb_store_driver_txn::{
 /// Go `MockBackendCtx`.
 pub struct MockBackendCtx<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
-    timeout: Duration,
     transaction: Mutex<Option<SessionTransaction<S>>>,
     buffer: MutationBuffer,
     checkpoint: Option<Arc<CheckpointManager>>,
@@ -27,12 +25,10 @@ impl<S: StoreClient> MockBackendCtx<S> {
     /// Go `NewMockBackendCtx`, bound to the test session's native transaction tier.
     pub fn new(
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
         checkpoint: Option<Arc<CheckpointManager>>,
     ) -> Self {
         Self {
             opener,
-            timeout,
             transaction: Mutex::new(None),
             buffer: MutationBuffer::new(),
             checkpoint,
@@ -48,7 +44,6 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
     ) -> Result<Vec<Arc<dyn IngestEngine>>> {
         let transaction = SessionTransaction::begin(
             self.opener.clone(),
-            self.timeout,
             tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
                 tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
             ),

@@ -68,7 +68,6 @@ fn test_create_tables() {
         Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
-        Duration::from_secs(20),
         |_| Option::<fn()>::None,
     )
     .unwrap();
@@ -344,7 +343,6 @@ fn test_gen_gid_and_insert_jobs_with_retry() {
         Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
-        Duration::from_secs(20),
         |_| Option::<fn()>::None,
     )
     .unwrap();

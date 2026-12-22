@@ -1341,7 +1341,6 @@ pub fn gen_gid_and_insert_jobs_with_retry<S, F, Cleanup>(
     opener: Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     specs: &mut [tidb_ddl_jobsubmit::JobSpec],
-    timeout: Duration,
     mut before_insert_with_assigned_ids: F,
 ) -> Result<(), ClusterDdlError>
 where
@@ -1353,7 +1352,6 @@ where
     loop {
         let transaction = SessionTransaction::begin_pessimistic(
             Arc::clone(&opener),
-            timeout,
             ddl_transaction_options(),
         )?;
         let buffer = MutationBuffer::new();
@@ -1473,7 +1471,6 @@ where
 /// Go `executor.AlterTableCache` and `genPlacementPolicyID` before submission.
 pub(crate) fn prepare_executor_job<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     spec: &tidb_ddl_jobsubmit::JobSpec,
 ) -> Result<(), ClusterDdlError> {
@@ -1486,7 +1483,6 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
         })?;
         add_index_reorg::reorg_transaction(
             &opener,
-            timeout,
             &crate::job_ctx::internal_ddl_source(),
             |meta, handle, buffer, _| {
                 let catalog = load_info_schema(meta).map_err(DdlPlanError::Meta)?;
@@ -1518,7 +1514,6 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
     if spec.job.type_ == tidb_model::action_type::ActionType::ACTION_CREATE_PLACEMENT_POLICY {
         let policy_id = add_index_reorg::reorg_transaction(
             &opener,
-            timeout,
             &crate::job_ctx::internal_ddl_source(),
             |meta, _, _, _| {
                 let (id, mutation) = tidb_ddl_jobsubmit::reserve_placement_policy_id(meta)?;
@@ -1649,11 +1644,9 @@ pub fn check_flashback_cluster_job(
 pub fn load_history_persisted_ddl_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     ddl_job_id: i64,
-    timeout: Duration,
 ) -> Result<Option<Job>, ClusterDdlError> {
     let transaction = SessionTransaction::begin(
         opener,
-        timeout,
         ddl_transaction_options(),
     )?;
     let history = {
@@ -1693,7 +1686,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     // before `transitOneJobStep`'s hook and prepareTxn. A cancellation in
     // beforeTransitOneJobStep must be visible at the new transaction's TSO.
     let mut job_w = phase.schema_state.delivered_job.clone();
-    let preflight = SessionTransaction::begin(Arc::clone(&opener), timeout, ddl_transaction_options())?;
+    let preflight = SessionTransaction::begin(Arc::clone(&opener), ddl_transaction_options())?;
     let recovery = crate::cluster_ddl::schema_sync_before_step(
         &mut SnapshotMetaSnapshot::new(preflight.snapshot()
             .map_err(|error| ClusterDdlError::backfill_storage(error))?),
@@ -1709,7 +1702,6 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let transaction = SessionTransaction::begin(
         Arc::clone(&opener),
-        timeout,
         tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
         )

@@ -58,7 +58,7 @@
 use std::fmt;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
@@ -618,7 +618,6 @@ where
     /// The state the transaction and its statement handles share.
     shared: Arc<TxnShared<S>>,
     start_ts: u64,
-    timeout: Duration,
     /// Wall clock of BEGIN, Go's
     /// `tidb_session_transaction_duration_seconds` start point.
     opened_at: std::time::Instant,
@@ -719,7 +718,6 @@ fn arm_fair_locking<S: StoreClient>(state: &mut SessionTransactionState<S>, fair
 fn lock_pessimistic<S: StoreClient>(
     state: &mut SessionTransactionState<S>,
     fair_locking: bool,
-    timeout: Duration,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Vec<u8>],
@@ -729,7 +727,9 @@ fn lock_pessimistic<S: StoreClient>(
     let SessionTransactionState::Pessimistic { transaction } = state else {
         return None;
     };
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
+    // Go's `LockKeys` runs on the statement's ctx, which carries no deadline
+    // of its own: each lock RPC is bounded by the client's request timeout.
+    let call = tidb_gocontext::Context::background();
     let lock_started = Instant::now();
     let outcome = acquire_statement_locks(transaction, lock_cache, lock_ctx, keys, duplicate_hints, &call);
     if matches!(outcome, LockKeysOutcome::TransactionError(_)) {
@@ -870,7 +870,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// The native buffer validates actual writes against configured byte limits.
     pub fn begin(
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
@@ -882,7 +881,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
-            timeout,
             pessimistic: false,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
@@ -897,10 +895,9 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn begin_at(
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
-        Ok(Self::optimistic_opened(opener.begin_at(start_ts)?, start_ts, timeout, options))
+        Ok(Self::optimistic_opened(opener.begin_at(start_ts)?, start_ts, options))
     }
 
     /// [`Self::begin_at`] as Go's pipelined transaction (`txnFuture.wait`
@@ -908,17 +905,15 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn begin_pipelined_at(
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
         pipelined: tikv_client::PipelinedTxnOptions,
     ) -> Result<Self, tidb_kv::Error> {
-        Ok(Self::optimistic_opened(opener.begin_pipelined_at(start_ts, pipelined)?, start_ts, timeout, options))
+        Ok(Self::optimistic_opened(opener.begin_pipelined_at(start_ts, pipelined)?, start_ts, options))
     }
 
     fn optimistic_opened(
         mut transaction: TikvTxn<S>,
         start_ts: u64,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Self {
         options.into().apply(&mut transaction);
@@ -927,7 +922,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
-            timeout,
             pessimistic: false,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
@@ -940,7 +934,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn begin_read_only_at(
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let mut transaction = opener.begin_read_only_at(start_ts)?;
@@ -950,7 +943,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
             start_ts,
-            timeout,
             pessimistic: false,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
@@ -962,7 +954,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn begin_pessimistic_at(
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let mut transaction = opener.begin_at(start_ts)?;
@@ -975,7 +966,6 @@ impl<S: StoreClient> SessionTransaction<S> {
                 transaction: Box::new(transaction),
             }),
             start_ts,
-            timeout,
             pessimistic: true,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
@@ -988,7 +978,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// ([`Self::lock_keys`]) and commits with pessimistic constraints.
     pub fn begin_pessimistic(
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
@@ -1004,7 +993,6 @@ impl<S: StoreClient> SessionTransaction<S> {
                 transaction: Box::new(transaction),
             }),
             start_ts,
-            timeout,
             pessimistic: true,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
@@ -1114,7 +1102,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         let outcome = lock_pessimistic(
             &mut state,
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
-            self.timeout,
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
             &keys,
@@ -1197,7 +1184,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             shared: Arc::clone(&self.shared),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: self.start_ts,
-            timeout: self.timeout,
             read_ts,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: Mutex::new(for_update_ts_source),
@@ -1518,7 +1504,6 @@ struct SessionSnapshot<S: StoreClient> {
     /// The timestamp the transaction opened at, which every statement of it
     /// reads at; a remote scan has to name it.
     start_ts: u64,
-    timeout: Duration,
     /// `Some` overrides the read timestamp for this statement -- the
     /// pessimistic retry's advanced `for_update_ts`. `None` reads at
     /// `start_ts`.
@@ -1880,7 +1865,8 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             // it as an `Op_Lock` mutation and COMMIT conflicts on a row a
             // peer committed after the transaction's start. Nothing returns
             // values, so this statement keeps reading its snapshot.
-            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+            // As Go's `LockKeys`: no deadline beyond each RPC's own.
+            let call = tidb_gocontext::Context::background();
             return transaction
                 .lock_keys_in_statement(lock_ctx, &keys, &call)
                 .map(|_| ())
@@ -1904,7 +1890,6 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let outcome = lock_pessimistic(
             &mut state,
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
-            self.timeout,
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
             &keys,
@@ -2058,7 +2043,6 @@ mod tests {
             shared: TxnShared::new(SessionTransactionState::Finished),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 10,
-            timeout: Duration::from_secs(1),
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: Mutex::new(None),
@@ -2174,7 +2158,6 @@ mod tests {
             shared: Arc::clone(&shared),
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
-            timeout: Duration::from_secs(1),
             read_ts: None,
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: Mutex::new(None),
@@ -2191,7 +2174,6 @@ mod tests {
             shared,
             cancellation: tidb_gocontext::Context::background(),
             start_ts: 100,
-            timeout: Duration::from_secs(1),
             read_ts: Some(200),
             deferred_read_ts: std::sync::atomic::AtomicU64::new(0),
             for_update_ts_source: Mutex::new(None),

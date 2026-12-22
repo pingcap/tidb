@@ -73,7 +73,7 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     let opener = Arc::new(authority.transaction_opener());
 
     let transaction =
-        SessionTransaction::begin_pessimistic(opener, RPC_TIMEOUT, bootstrap_commit_protocol())
+        SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     transaction.set_fair_locking(true);
     assert!(
@@ -104,7 +104,7 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
     let opener = Arc::new(authority.transaction_opener());
 
     let transaction =
-        SessionTransaction::begin_pessimistic(opener, RPC_TIMEOUT, bootstrap_commit_protocol())
+        SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     let outcome = transaction
         .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(2)], Default::default())

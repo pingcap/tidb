@@ -864,7 +864,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         .map_err(cluster_ddl_error)?;
         let preparation = SessionTransaction::begin(
             Arc::clone(&self.opener),
-            self.timeout,
             ddl_transaction_options(),
         )
         .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
@@ -909,7 +908,6 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 };
                 crate::real_tikv_ddl::prepare_executor_job(
                     &self.opener,
-                    self.timeout,
                     &KvTableIndexBackfiller::new(
                         &self.scheduler.row_ids,
                         &self.scheduler.session_pool,

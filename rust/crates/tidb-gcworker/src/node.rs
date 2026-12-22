@@ -80,7 +80,6 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
                 tidb_ddl::real_tikv_ddl::load_history_persisted_ddl_job(
                     Arc::clone(&opener),
                     job_id,
-                    GC_RPC_TIMEOUT,
                 )
                 .map_err(|error| error.to_string())
             }),
