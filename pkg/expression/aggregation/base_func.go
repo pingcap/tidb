@@ -53,7 +53,9 @@ func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression
 		return b, nil
 	}
 	wrapped := slices.Clone(args)
-	expression.WrapGeometryArgs(ctx, b.Name, wrapped)
+	if _, err := expression.WrapGeometryArgs(ctx, b.Name, wrapped); err != nil {
+		return b, err
+	}
 	b = baseFuncDesc{Name: b.Name, Args: wrapped}
 	err := b.TypeInfer(ctx)
 	return b, err
