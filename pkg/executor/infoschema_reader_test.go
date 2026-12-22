@@ -180,6 +180,33 @@ func TestTiFlashSystemTableWithTiFlashV630(t *testing.T) {
 	tk.MustQuery("show warnings").Check(testkit.Rows())
 }
 
+func TestTiFlashSystemTableQueryEscaping(t *testing.T) {
+	instances := []string{
+		"tiflash,127.0.0.1:3933,127.0.0.1:7777,,",
+		"tikv,127.0.0.1:11080,127.0.0.1:10080,,",
+	}
+	fpName := "github.com/pingcap/tidb/pkg/infoschema/mockStoreServerInfo"
+	fpExpr := `return("` + strings.Join(instances, ";") + `")`
+	require.NoError(t, failpoint.Enable(fpName, fpExpr))
+	defer func() { require.NoError(t, failpoint.Disable(fpName)) }()
+
+	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test\' or 1=1 -- ') AND tidb_table IN ('t\' or 1=1 -- ') LIMIT 0, 1024`
+	if keyspace.GetKeyspaceNameBySettings() != "" {
+		expectedSQL = fmt.Sprintf(`SELECT * FROM system.dt_tables WHERE keyspace_id=%d AND tidb_database IN ('test\' or 1=1 -- ') AND tidb_table IN ('t\' or 1=1 -- ') LIMIT 0, 1024`, systemKeyspaceID)
+	}
+	mocker := newGetTiFlashSystemTableRequestMocker(t)
+	mocker.MockQuery(expectedSQL, func(req *kvrpcpb.TiFlashSystemTableRequest) (*kvrpcpb.TiFlashSystemTableResponse, error) {
+		require.EqualValues(t, expectedSQL, req.Sql)
+		return &kvrpcpb.TiFlashSystemTableResponse{
+			Data: []byte(`{"meta":[],"data":[]}`),
+		}, nil
+	})
+
+	store := testkit.CreateMockStore(t, withMockTiFlash(1), mocker.AsOpt())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustQuery(`select * from information_schema.TIFLASH_TABLES where tidb_database = 'test'' or 1=1 -- ' and tidb_table = 't'' or 1=1 -- '`).Check(testkit.Rows())
+}
+
 func TestTiFlashSystemTableWithTiFlashV640(t *testing.T) {
 	instances := []string{
 		"tiflash,127.0.0.1:3933,127.0.0.1:7777,,",
