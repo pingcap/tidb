@@ -50,7 +50,7 @@ which is exactly the workload TiDB users request it for (#18207 is `feature/acce
 
 ### Semantics
 
-1. A key is **skipped** iff, at lock-acquisition time in TiKV, it holds a lock owned by
+1. A key is **skipped** if, at lock-acquisition time in TiKV, it holds a lock owned by
    another transaction (exclusive or, for an exclusive request, shared) — the
    `KeyIsLocked` condition. No lock is written for a skipped key, the key never enters
    the lock waiting queue, and no deadlock-detection entry is created.
