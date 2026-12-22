@@ -1563,6 +1563,41 @@ func (p *MySQLPrivilege) matchTables(user, host, db, table string) *tablesPrivRe
 	return nil
 }
 
+// HasColumnPrivForTable reports whether the user or any active role has any column-level privilege on (db, table).
+func (p *MySQLPrivilege) HasColumnPrivForTable(activeRoles []*auth.RoleIdentity, user, host, db, table string) bool {
+	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
+	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
+	for _, r := range roleList {
+		if p.ColumnsPrivMap != nil {
+			if records, exists := p.ColumnsPrivMap[r.Username]; exists {
+				for i := range records {
+					record := &records[i]
+					if record.baseRecord.match(r.Username, r.Hostname) &&
+						strings.EqualFold(record.DB, db) &&
+						strings.EqualFold(record.TableName, table) &&
+						record.ColumnPriv != 0 {
+						return true
+					}
+				}
+			}
+			continue
+		}
+		item, exists := p.columnsPriv.Get(itemColumnsPriv{username: r.Username})
+		if exists {
+			for i := range item.data {
+				record := &item.data[i]
+				if record.baseRecord.match(r.Username, r.Hostname) &&
+					strings.EqualFold(record.DB, db) &&
+					strings.EqualFold(record.TableName, table) &&
+					record.ColumnPriv != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // MatchColumns is exported only for test
 func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *columnsPrivRecord {
 	if p.ColumnsPrivMap != nil {
@@ -1684,14 +1719,16 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	for _, r := range roleList {
-		columnRecord := p.MatchColumns(r.Username, r.Hostname, db, table, column)
-		if columnRecord != nil {
-			columnPriv |= columnRecord.ColumnPriv
+	if column != "" {
+		for _, r := range roleList {
+			columnRecord := p.MatchColumns(r.Username, r.Hostname, db, table, column)
+			if columnRecord != nil {
+				columnPriv |= columnRecord.ColumnPriv
+			}
 		}
-	}
-	if columnPriv&priv > 0 {
-		return true
+		if columnPriv&priv > 0 {
+			return true
+		}
 	}
 
 	return priv == 0

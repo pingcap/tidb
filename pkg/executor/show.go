@@ -752,6 +752,50 @@ func (e *ShowExec) fetchShowTableStatus(ctx context.Context) error {
 	return nil
 }
 
+const allColumnMetadataPrivs = mysql.SelectPriv | mysql.InsertPriv | mysql.UpdatePriv | mysql.ReferencesPriv
+
+type columnPrivTableChecker interface {
+	HasColumnPrivForTable(activeRoles []*auth.RoleIdentity, db, table string) bool
+}
+
+func getTableColumnMetadataPrivs(
+	checker privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	db, table string,
+) (tablePrivs mysql.PrivilegeType, needColumnCheck bool) {
+	for _, p := range mysql.AllColumnPrivs {
+		if checker.RequestVerification(activeRoles, db, table, "", p) {
+			tablePrivs |= p
+		}
+	}
+	if tablePrivs == allColumnMetadataPrivs {
+		return tablePrivs, false
+	}
+	if colChecker, ok := checker.(columnPrivTableChecker); ok {
+		return tablePrivs, colChecker.HasColumnPrivForTable(activeRoles, db, table)
+	}
+	return tablePrivs, true
+}
+
+func getColumnMetadataPrivs(
+	checker privilege.Manager,
+	activeRoles []*auth.RoleIdentity,
+	db, table, col string,
+	tablePrivs mysql.PrivilegeType,
+	needColumnCheck bool,
+) mysql.PrivilegeType {
+	colPrivs := tablePrivs
+	if !needColumnCheck {
+		return colPrivs
+	}
+	for _, p := range mysql.AllColumnPrivs {
+		if colPrivs&p == 0 && checker.RequestVerification(activeRoles, db, table, col, p) {
+			colPrivs |= p
+		}
+	}
+	return colPrivs
+}
+
 func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	tb, err := e.getTable()
 	if err != nil {
@@ -774,8 +818,18 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
-	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", mysql.InsertPriv|mysql.SelectPriv|mysql.UpdatePriv|mysql.ReferencesPriv) {
-		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+	checkPriv := checker != nil && e.Ctx().GetSessionVars().User != nil
+	var (
+		tablePrivs      mysql.PrivilegeType
+		needColumnCheck bool
+	)
+	if checkPriv {
+		tablePrivs, needColumnCheck = getTableColumnMetadataPrivs(checker, activeRoles, e.DBName.O, tb.Meta().Name.O)
+		if tablePrivs == 0 && !needColumnCheck {
+			return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+		}
+	} else {
+		tablePrivs = allColumnMetadataPrivs
 	}
 
 	var cols []*table.Column
@@ -786,10 +840,29 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	} else {
 		cols = tb.VisibleCols()
 	}
-	if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
-		return err
+	hasAccess := !checkPriv || tablePrivs != 0
+	viewColTypesFilled := false
+	if hasAccess {
+		if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
+			return err
+		}
+		viewColTypesFilled = true
 	}
 	for _, col := range cols {
+		colPrivs := tablePrivs
+		if checkPriv {
+			colPrivs = getColumnMetadataPrivs(checker, activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, tablePrivs, needColumnCheck)
+			if colPrivs == 0 {
+				continue
+			}
+			hasAccess = true
+			if !viewColTypesFilled {
+				if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
+					return err
+				}
+				viewColTypesFilled = true
+			}
+		}
 		if fieldFilter != "" && col.Name.L != fieldFilter {
 			continue
 		} else if fieldPatternsLike != nil && !fieldPatternsLike.DoMatch(col.Name.L) {
@@ -827,7 +900,7 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 				desc.Key,
 				columnDefault,
 				desc.Extra,
-				desc.Privileges,
+				strings.ToLower(privileges.PrivToString(colPrivs, mysql.AllColumnPrivs, mysql.Priv2Str)),
 				desc.Comment,
 			})
 		} else {
@@ -840,6 +913,9 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 				desc.Extra,
 			})
 		}
+	}
+	if !hasAccess {
+		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
 	}
 	return nil
 }

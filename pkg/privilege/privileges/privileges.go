@@ -227,6 +227,18 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
 }
 
+// HasColumnPrivForTable reports whether the user or any active role has any column-level privilege on (db, table).
+func (p *UserPrivileges) HasColumnPrivForTable(activeRoles []*auth.RoleIdentity, db, table string) bool {
+	if SkipWithGrant || (p.user == "" && p.host == "") {
+		return false
+	}
+	if p.authPluginRequestVerification != nil {
+		return true
+	}
+	mysqlPriv := p.Handle.Get()
+	return mysqlPriv.HasColumnPrivForTable(activeRoles, p.user, p.host, db, table)
+}
+
 // RequestVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, table, column string, priv mysql.PrivilegeType, user *auth.UserIdentity) bool {
 	if SkipWithGrant {
