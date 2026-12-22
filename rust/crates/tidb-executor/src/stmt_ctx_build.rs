@@ -2151,9 +2151,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
                     .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone);
-                if let Some(latest_index_schema) = latest_index_schema {
-                    let _ = ctx.with_latest_info_schema(crate::LatestInfoSchema::new(latest_index_schema));
-                }
+                let _ = ctx.with_latest_schema(latest_index_schema);
                 if let Some(parameters) = &self.prepared_params_ref() {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
@@ -2380,9 +2378,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             if let Some(parameters) = &self.prepared_params_ref() {
                 let _ = ctx.with_prepared_params(Arc::clone(parameters));
             }
-            if let Some(latest_index_schema) = latest_index_schema {
-                let _ = ctx.with_latest_info_schema(crate::LatestInfoSchema::new(latest_index_schema));
-            }
+            let _ = ctx.with_latest_schema(latest_index_schema);
         })
         .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
         .with_statement_hooks(self.statement_hooks())

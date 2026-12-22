@@ -3281,7 +3281,6 @@ impl StmtContextData {
         self.txn_store = None;
         self.for_update_store = None;
         self.txn_plan_advisor = None;
-        self.latest_info_schema = None;
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
@@ -3353,6 +3352,23 @@ impl StmtContextData {
                 self.set_sql_mode_bits(m::ModeStrictTransTables | m::ModeStrictAllTables, false);
             }
         }
+    }
+}
+
+impl StmtContextData {
+    /// [`Self::with_latest_info_schema`] over the statement's latest schema
+    /// (none clears it): a reused context keeps the one it holds when it is
+    /// the same image, so the node's shared image takes no count per
+    /// statement.
+    pub fn with_latest_schema<T>(&mut self, schema: Option<Arc<T>>) -> &mut Self
+    where
+        T: tidb_infoschema_context::MetaOnlyInfoSchema + Send + Sync + 'static,
+    {
+        match (&self.latest_info_schema, schema) {
+            (Some(kept), Some(schema)) if std::ptr::addr_eq(Arc::as_ptr(&kept.schema), Arc::as_ptr(&schema)) => {}
+            (_, schema) => self.latest_info_schema = schema.map(LatestInfoSchema::new),
+        }
+        self
     }
 }
 
@@ -3691,6 +3707,8 @@ context_configuration! {
         self.latest_info_schema = Some(schema);
         self
     }
+
+
 
     /// Attaches the session's hypothetical indexes and TiFlash replicas.
     #[must_use]
@@ -4964,6 +4982,7 @@ statement_context_fields! {
         tiflash_cluster_info: None,
         index_usage_collector: None,
         query_cop_store_limiter: None,
+        latest_info_schema: None,
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -5068,7 +5087,6 @@ statement_context_fields! {
             mlog_commit_ts_estimation: None,
             index_lookup_push_down_session:
                 IndexLookupPushDownSession::default(),
-            latest_info_schema: None,
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
             optimizer_cost_env: None,
