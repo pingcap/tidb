@@ -1183,7 +1183,11 @@ func (p *preprocessor) Leave(in ast.Node) bool {
 			p.preprocessWith.cteStack = p.preprocessWith.cteStack[0 : len(p.preprocessWith.cteStack)-1]
 		}
 		if lockCtx := p.getLockSelectCtxStackTop(); lockCtx != nil {
-			p.checkLockClauseTables(x, lockCtx)
+			// An error raised in Enter skips the children, so lockCtx has no FROM tables to bind
+			// against. Checking anyway would replace that error with a bogus unknown-table error.
+			if p.err == nil {
+				p.checkLockClauseTables(x, lockCtx)
+			}
 			p.popLockSelectCtx()
 		}
 	case *ast.SetOprStmt:
