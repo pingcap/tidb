@@ -29,6 +29,7 @@ import (
 	tidbmeta "github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 )
 
@@ -240,12 +241,12 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 				schemas[key], err = parseTableSchema(schemaParser, meta.create)
 			}
 			if err != nil {
-				return nil, errors.Annotatef(err, "failed to analyze schema projection for table `%s`.`%s`", escapeString(key.db), escapeString(key.table))
+				return nil, errors.Annotatef(err, "failed to analyze schema projection for table %s.%s", format.QuoteIdent(key.db), format.QuoteIdent(key.table))
 			}
 			if filteredTables[key] {
 				meta.create, err = restoreProjectedSchema(schemas[key].createTable)
 				if err != nil {
-					return nil, errors.Annotatef(err, "failed to restore schema projection for table `%s`.`%s`", escapeString(key.db), escapeString(key.table))
+					return nil, errors.Annotatef(err, "failed to restore schema projection for table %s.%s", format.QuoteIdent(key.db), format.QuoteIdent(key.table))
 				}
 			}
 		}
@@ -255,7 +256,7 @@ func (d *Dumper) prepareKVTableMeta(reader tidbmeta.Reader, databases []kvDataba
 		for _, table := range entry.tables {
 			key := tableName{db: entry.database.Name.O, table: table.Name.O}
 			if err := validateForeignKeyParents(key.db, schemas[key], schemas); err != nil {
-				return nil, errors.Annotatef(err, "failed to validate schema projection for table `%s`.`%s`", escapeString(key.db), escapeString(key.table))
+				return nil, errors.Annotatef(err, "failed to validate schema projection for table %s.%s", format.QuoteIdent(key.db), format.QuoteIdent(key.table))
 			}
 		}
 	}

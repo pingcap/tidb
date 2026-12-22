@@ -10,6 +10,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	"github.com/pingcap/tidb/pkg/dumpformat/parquetfile"
+	"github.com/pingcap/tidb/pkg/parser/format"
 )
 
 // TableDataIR is table data intermediate representation.
@@ -88,7 +89,7 @@ func setTableMetaFromRows(serverType version.ServerType, rows *sql.Rows) (TableM
 		return nil, errors.Trace(err)
 	}
 	for i := range nms {
-		nms[i] = wrapBackTicks(nms[i])
+		nms[i] = format.QuoteIdent(nms[i])
 	}
 	return &tableMeta{
 		colTypes:       tps,

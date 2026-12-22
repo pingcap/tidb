@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	dbconfig "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/promutil"
 	"github.com/stretchr/testify/require"
@@ -700,7 +701,7 @@ func TestBuildTableSampleQueries(t *testing.T) {
 			taskChan := make(chan Task, 128)
 			quotaCols := make([]string, 0, len(handleColNames))
 			for _, col := range handleColNames {
-				quotaCols = append(quotaCols, wrapBackTicks(col))
+				quotaCols = append(quotaCols, format.QuoteIdent(col))
 			}
 			selectFields := strings.Join(quotaCols, ",")
 			meta := &mockTableIR{
@@ -1306,7 +1307,7 @@ func TestBuildRegionQueriesWithPartitions(t *testing.T) {
 			for _, regionResult := range regionResults[i] {
 				rows.AddRow(regionResult...)
 			}
-			mock.ExpectQuery(fmt.Sprintf("SHOW TABLE `%s`.`%s` PARTITION\\(`%s`\\) REGIONS", escapeString(database), escapeString(table), escapeString(partition))).
+			mock.ExpectQuery(fmt.Sprintf("SHOW TABLE %s.%s PARTITION\\(%s\\) REGIONS", format.QuoteIdent(database), format.QuoteIdent(table), format.QuoteIdent(partition))).
 				WillReturnRows(rows)
 		}
 
@@ -1960,4 +1961,22 @@ func TestGetSpecifiedColumnValuesAndClose(t *testing.T) {
 
 	err = mock.ExpectationsWereMet()
 	require.NoError(t, err)
+}
+
+func TestListTableByInfoSchemaEscapesSingleQuote(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	tctx := tcontext.Background().WithLogger(appLogger)
+	conn, err := db.Conn(tctx)
+	require.NoError(t, err)
+
+	mock.ExpectQuery("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,AVG_ROW_LENGTH FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA IN \\('d''b'\\)").
+		WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE", "AVG_ROW_LENGTH"}).
+			AddRow("d'b", "t", "BASE TABLE", 0))
+
+	dbTables := DatabaseTables{"d'b": {{Name: "t"}}}
+	require.NoError(t, updateSpecifiedTablesMeta(tctx, conn, dbTables, listTableByInfoSchema))
+	require.Equal(t, TableTypeBase, dbTables["d'b"][0].Type)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
