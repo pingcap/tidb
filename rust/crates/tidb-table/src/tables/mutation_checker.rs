@@ -16,7 +16,23 @@
 //! `AddRecord` / `UpdateRecord` staged, read back from its memory-buffer
 //! stage, must agree with the row it wrote (`tidb_enable_mutation_checker`).
 
-use std::collections::HashMap;
+
+/// Go `checkDataConsistency`'s `indexIDToInfo` map over a table's few
+/// indexes: searched in place (the last entry of an ID wins, as a map
+/// insert would), with no hashing or allocation per mutation check.
+struct IndexById<'a>(smallvec::SmallVec<[(i64, &'a Index); 8]>);
+
+impl<'a> From<smallvec::SmallVec<[(i64, &'a Index); 8]>> for IndexById<'a> {
+    fn from(entries: smallvec::SmallVec<[(i64, &'a Index); 8]>) -> Self {
+        Self(entries)
+    }
+}
+
+impl<'a> IndexById<'a> {
+    fn get(&self, id: &i64) -> Option<&&'a Index> {
+        self.0.iter().rev().find(|(entry, _)| entry == id).map(|(_, index)| index)
+    }
+}
 
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, SessionTimeZone};
@@ -67,13 +83,14 @@ impl TableCommon {
             collect_table_mutations_from_buffer_stage(physical_table_id, store, sh)?;
         // Go `t.Indices()`: the public indexes and the ones a DDL is adding
         // or dropping.
-        let index_id_to_info: HashMap<i64, &Index> = self
+        let index_id_to_info: IndexById<'_> = self
             .indexes()
             .iter()
             .chain(self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index))
             .filter(|index| !(index.read().primary && self.read_meta().is_common_handle))
             .map(|index| (index.read().id, index))
-            .collect();
+            .collect::<smallvec::SmallVec<_>>()
+            .into();
         if !row_insertion.key.is_empty() {
             self.check_handle_consistency(&row_insertion, &index_mutations, &index_id_to_info)?;
         }
@@ -87,7 +104,7 @@ impl TableCommon {
         &self,
         row_insertion: &Mutation,
         index_mutations: &[Mutation],
-        index_id_to_info: &HashMap<i64, &Index>,
+        index_id_to_info: &IndexById<'_>,
     ) -> Result<(), KvTableError> {
         let insertion_handle = decode_row_key(&row_insertion.key)
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
@@ -151,7 +168,7 @@ impl TableCommon {
         row_to_insert: Option<&[Datum]>,
         row_to_remove: Option<&[Datum]>,
         index_mutations: &[Mutation],
-        index_id_to_info: &HashMap<i64, &Index>,
+        index_id_to_info: &IndexById<'_>,
     ) -> Result<(), KvTableError> {
         let use_new_collate = self.use_new_collation;
         for m in index_mutations {
