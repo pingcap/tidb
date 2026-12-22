@@ -813,3 +813,76 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     report.push_str(&format!("{us:>9.2} us  write transaction\n"));
     eprint!("{report}");
 }
+
+/// The locks two sessions' statements share (not run by default): the
+/// sessions run `TRACE_SQL` (as [`lock_sites_of_a_statement`] does, with
+/// `TRACE_PREPARED` and `TRACE_PARAMS`) on one domain, and the lock
+/// addresses both took are listed by the source line that took them. A
+/// shared lock's count is a line every core writes, the costly kind on a
+/// busy server. Both sessions run on this thread, so a lock sharded by thread
+/// (`ShardedRwLock`) shows here although threads do not share its shards.
+///
+///     TRACE_SQL='select c1 from t where id = ?' TRACE_PREPARED=1 cargo nextest run -p tidb-session --lib \
+///         --cargo-profile gate --run-ignored only -E 'test(shared_lock_sites_of_a_statement)' --no-capture
+#[test]
+#[ignore = "diagnostic: lists the locks two sessions' statements share"]
+fn shared_lock_sites_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut first = Session::new();
+    first.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        first.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    let domain = crate::domain::mock_store::domain_of(&first).expect("a mock store session");
+    let mut second = domain.new_session().expect("a second session");
+    second.run("use test").unwrap();
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let values: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
+    let prepare = std::env::var_os("TRACE_PREPARED").is_some();
+    let statements = |session: &mut Session| -> Vec<(String, Option<_>, usize)> {
+        sql.split(';')
+            .map(str::trim)
+            .filter(|stmt| !stmt.is_empty())
+            .map(|stmt| {
+                let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+                let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+                (stmt.to_owned(), prepared, stmt.matches('?').count())
+            })
+            .collect()
+    };
+    let run = |session: &mut Session, statements: &[(String, Option<_>, usize)]| {
+        for (stmt, prepared, bound) in statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
+            }
+        }
+    };
+    let first_statements = statements(&mut first);
+    let second_statements = statements(&mut second);
+    for _ in 0..3 {
+        run(&mut first, &first_statements);
+        run(&mut second, &second_statements);
+    }
+    let ((), first_locks) = tidb_goruntime::lock_count::addresses(|| run(&mut first, &first_statements));
+    let ((), second_locks) = tidb_goruntime::lock_count::addresses(|| run(&mut second, &second_statements));
+    let mut shared: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (lock, site) in &first_locks {
+        if second_locks.contains_key(lock) {
+            *shared.entry(site.as_str()).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{} shared of {} locks the first session took, {} the second: {sql}",
+        shared.values().sum::<usize>(),
+        first_locks.len(),
+        second_locks.len()
+    );
+    for (site, count) in shared {
+        eprintln!("{count:6} {site}");
+    }
+}

@@ -129,7 +129,7 @@ impl RawMutex {
     /// Go `Mutex.lockSlow`.
     pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
         #[cfg(feature = "lock-count")]
-        count::note(site);
+        count::note(site, std::ptr::from_ref(self).addr());
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
@@ -212,7 +212,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
     #[track_caller]
     fn lock(&self) {
         #[cfg(feature = "lock-count")]
-        count::note(Location::caller());
+        count::note(Location::caller(), std::ptr::from_ref(self).addr());
         if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
@@ -223,7 +223,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
     #[track_caller]
     fn try_lock(&self) -> bool {
         #[cfg(feature = "lock-count")]
-        count::note(Location::caller());
+        count::note(Location::caller(), std::ptr::from_ref(self).addr());
         self.try_acquire()
     }
 
@@ -301,7 +301,7 @@ impl RawRwLock {
     /// Go `RWMutex.RLock`'s wait.
     pub(crate) fn lock_shared_at(&self, site: &'static Location<'static>) {
         #[cfg(feature = "lock-count")]
-        count::note(site);
+        count::note(site, std::ptr::from_ref(self).addr());
         if self.try_shared() {
             return;
         }
@@ -334,7 +334,7 @@ impl RawRwLock {
     /// Go `RWMutex.Lock`'s wait: new readers wait behind a waiting writer.
     pub(crate) fn lock_exclusive_at(&self, site: &'static Location<'static>) {
         #[cfg(feature = "lock-count")]
-        count::note(site);
+        count::note(site, std::ptr::from_ref(self).addr());
         if self.try_exclusive() {
             return;
         }
@@ -407,7 +407,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
     #[track_caller]
     fn try_lock_shared(&self) -> bool {
         #[cfg(feature = "lock-count")]
-        count::note(Location::caller());
+        count::note(Location::caller(), std::ptr::from_ref(self).addr());
         self.try_shared()
     }
 
@@ -426,7 +426,7 @@ unsafe impl lock_api::RawRwLock for RawRwLock {
     #[track_caller]
     fn try_lock_exclusive(&self) -> bool {
         #[cfg(feature = "lock-count")]
-        count::note(Location::caller());
+        count::note(Location::caller(), std::ptr::from_ref(self).addr());
         self.try_exclusive()
     }
 
@@ -567,24 +567,31 @@ pub mod count {
         /// Sites (`file:line` parts) whose call chains [`sites_with_chains`] records.
         static CHAIN_FILTER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static CHAINS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+        /// The locks traced, by address, with the first site that took each.
+        static ADDRESSES: RefCell<HashMap<usize, &'static Location<'static>>> = RefCell::new(HashMap::new());
     }
 
     // Not inlined: the count must not grow the frames of the functions
     // that take locks (the stack budgets measure the same test builds).
     #[inline(never)]
-    pub(crate) fn note(site: &'static Location<'static>) {
+    pub(crate) fn note(site: &'static Location<'static>, lock: usize) {
         LOCKS.with(|locks| locks.set(locks.get() + 1));
         if TRACING.with(Cell::get) {
-            note_site(site);
+            note_site(site, lock);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn note_site(site: &'static Location<'static>) {
+    fn note_site(site: &'static Location<'static>, lock: usize) {
         SITES.with(|sites| {
             if let Ok(mut sites) = sites.try_borrow_mut() {
                 *sites.entry(site).or_default() += 1;
+            }
+        });
+        ADDRESSES.with(|addresses| {
+            if let Ok(mut addresses) = addresses.try_borrow_mut() {
+                addresses.entry(lock).or_insert(site);
             }
         });
         let name = format!("{}:{}", site.file(), site.line());
@@ -642,6 +649,17 @@ pub mod count {
     /// so a goroutine's count is its own and not its worker's.
     pub(crate) fn exchange_thread_locks(count: u64) -> u64 {
         LOCKS.with(|locks| locks.replace(count))
+    }
+
+    /// Runs `run` and returns the address of every lock this thread took in
+    /// it, with the source line that first took each: run it over two
+    /// sessions' statements, and the addresses both returned are locks the
+    /// sessions share (their counts are lines every core writes).
+    pub fn addresses<R>(run: impl FnOnce() -> R) -> (R, HashMap<usize, String>) {
+        ADDRESSES.with(|addresses| addresses.borrow_mut().clear());
+        let (result, _) = sites(run);
+        let taken = ADDRESSES.with(|addresses| std::mem::take(&mut *addresses.borrow_mut()));
+        (result, taken.into_iter().map(|(lock, site)| (lock, format!("{}:{}", site.file(), site.line()))).collect())
     }
 
     /// Runs `run` and returns the locks this thread took in it by the source
