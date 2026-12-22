@@ -1062,7 +1062,6 @@ func createConnWithConsistency(ctx context.Context, db *sql.DB, repeatableRead b
 }
 
 type columnProjection struct {
-	pkCollations  map[string]string
 	sourceTypes   []*sql.ColumnType
 	selectedTypes []*sql.ColumnType
 	selectField   string
@@ -1089,25 +1088,15 @@ func getWritableColumnNames(
 	db *BaseConn,
 	dbName, tableName string,
 	includeStoredGenerated bool,
-	pkCollations map[string]string,
 ) (columns []string, needExplicitFields bool, err error) {
-	show := "SHOW COLUMNS"
-	fields := []string{"FIELD", "EXTRA"}
-	if pkCollations != nil {
-		show = "SHOW FULL COLUMNS"
-		fields = append(fields, "KEY", "COLLATION")
-	}
-	query := fmt.Sprintf("%s FROM `%s`.`%s`", show, escapeString(dbName), escapeString(tableName))
-	results, err := db.QuerySQLWithColumns(tctx, fields, query)
+	query := fmt.Sprintf("SHOW COLUMNS FROM `%s`.`%s`", escapeString(dbName), escapeString(tableName))
+	results, err := db.QuerySQLWithColumns(tctx, []string{"FIELD", "EXTRA"}, query)
 	if err != nil {
 		return nil, false, err
 	}
 	columns = make([]string, 0, len(results))
 	for _, oneRow := range results {
 		fieldName, extra := oneRow[0], strings.ToUpper(oneRow[1])
-		if pkCollations != nil && oneRow[2] == "PRI" && oneRow[3] != "" {
-			pkCollations[fieldName] = oneRow[3]
-		}
 		// EXTRA may carry more attributes, e.g. "STORED GENERATED INVISIBLE" in MySQL 8.0.
 		// Column filters apply to writable columns; schema projection handles generated dependencies.
 		switch {
