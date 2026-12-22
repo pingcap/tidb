@@ -2361,8 +2361,8 @@ impl<'s> ClusterServerSession<'s> {
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = Arc::clone(statement.sql());
-        let prepared_ast = statement.prepared_ast().cloned();
-        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        let prepared_ast = statement.prepared_ast();
+        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
@@ -2424,7 +2424,7 @@ impl<'s> ClusterServerSession<'s> {
                     .begin_prepared_routed_statement_observation_with_digest(
                         &sql,
                         template,
-                        prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
+                        prepared_ast.map(crate::PreparedAst::shared_statement),
                         statement.normalized_sql(),
                         statement.sql_digest(),
                     );
@@ -2438,13 +2438,12 @@ impl<'s> ClusterServerSession<'s> {
             self.session.reset_context_of_prepared_stmt(
                 &sql,
                 template,
-                prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
+                prepared_ast.map(crate::PreparedAst::shared_statement),
             );
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
             // The kept names are the retained statement's, not a binding's.
             let kept = prepared_ast
-                .as_ref()
                 .filter(|prepared| std::ptr::eq(prepared.statement(), template))
                 .map(crate::PreparedAst::table_names);
             self.session
@@ -2491,7 +2490,7 @@ impl<'s> ClusterServerSession<'s> {
             && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
             && prepared_ast.is_some();
         if checked_unbound {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
                     generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
                         error,
@@ -2552,7 +2551,6 @@ impl<'s> ClusterServerSession<'s> {
                             &params,
                             failure.clone(),
                             prepared_ast
-                                .as_ref()
                                 .expect("a cached plan retains its definition"),
                         );
                     }
@@ -2571,7 +2569,6 @@ impl<'s> ClusterServerSession<'s> {
                                     &params,
                                     failure,
                                     prepared_ast
-                                        .as_ref()
                                         .expect("a cached plan retains its definition"),
                                 );
                             }
@@ -2583,7 +2580,6 @@ impl<'s> ClusterServerSession<'s> {
                         session.open_prepared_record_set_for(
                             cached,
                             prepared_ast
-                                .as_ref()
                                 .expect("cached SELECT retains its definition"),
                         )
                     } else {
@@ -2600,7 +2596,6 @@ impl<'s> ClusterServerSession<'s> {
                         session.open_bound_record_set_for(
                             bound,
                             prepared_ast
-                                .as_ref()
                                 .expect("prepared query retains its definition"),
                         )
                     }
@@ -2615,7 +2610,7 @@ impl<'s> ClusterServerSession<'s> {
                     session.close_context_of_prepared_stmt();
                 }
                 opened.map_err(|error| {
-                    map_error(prepared_ast.as_ref().map_or_else(
+                    map_error(prepared_ast.map_or_else(
                         || error.clone(),
                         |prepared| prepared.schema_change_error(schema_version, error.clone()),
                     ))
@@ -2623,7 +2618,7 @@ impl<'s> ClusterServerSession<'s> {
             });
             telemetry.update_telemetry_metric();
             let result = result?;
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 prepared.set_schema_version(schema_version);
             }
             telemetry.count_executed_statement();
@@ -2645,7 +2640,6 @@ impl<'s> ClusterServerSession<'s> {
                         &params,
                         failure.clone(),
                         prepared_ast
-                            .as_ref()
                             .expect("a cached plan retains its definition"),
                     )
                     .map_err(map_error);
@@ -2653,7 +2647,6 @@ impl<'s> ClusterServerSession<'s> {
             if let Some(plan) = &dml_candidate {
                 let template = effective.expect("cacheable prepared DML retains a statement");
                 let prepared = prepared_ast
-                    .as_ref()
                     .expect("direct prepared DML has its retained definition");
                 match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
                     Ok(Some(cached)) => {
@@ -2678,7 +2671,6 @@ impl<'s> ClusterServerSession<'s> {
                     .run_parsed_bound_owned_for(
                         bound,
                         prepared_ast
-                            .as_ref()
                             .expect("a retained template has its prepared definition"),
                     )
                     .map_err(map_error)
@@ -2689,7 +2681,7 @@ impl<'s> ClusterServerSession<'s> {
             }
         });
         let attempt = attempt.map_err(|error| {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 let driver_error = crate::DriverError::Mysql(
                     tidb_terror::MysqlError::from_parts(
                         error.code,
@@ -2706,7 +2698,7 @@ impl<'s> ClusterServerSession<'s> {
             error
         });
         if attempt.is_ok() {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 prepared.set_schema_version(schema_version);
             }
         }
