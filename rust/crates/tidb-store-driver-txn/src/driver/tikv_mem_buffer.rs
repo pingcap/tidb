@@ -178,19 +178,15 @@ pub(crate) fn to_tikv_flags_ops(operations: &[FlagsOp]) -> Vec<TikvFlagsOp> {
 
 pub(crate) fn to_driver_flags(flags: TikvKeyFlags) -> KeyFlags {
     let bits = flags.bits();
-    let mut operations = Vec::with_capacity(4);
-    if bits & presume_mask() != 0 {
-        operations.push(FlagsOp::SetPresumeKeyNotExists);
-    }
-    if bits & previous_presume_mask() != 0 {
-        operations.push(FlagsOp::SetPreviousPresumeKeyNotExists);
-    }
-    if flags.has_need_locked() {
-        operations.push(FlagsOp::SetNeedLocked);
-    }
-    if flags.has_need_constraint_check_in_prewrite() {
-        operations.push(FlagsOp::SetNeedConstraintCheckInPrewrite);
-    }
+    // The four flags in Go's order, on the stack: no Vec per staged key.
+    let operations = [
+        (bits & presume_mask() != 0).then_some(FlagsOp::SetPresumeKeyNotExists),
+        (bits & previous_presume_mask() != 0).then_some(FlagsOp::SetPreviousPresumeKeyNotExists),
+        flags.has_need_locked().then_some(FlagsOp::SetNeedLocked),
+        flags
+            .has_need_constraint_check_in_prewrite()
+            .then_some(FlagsOp::SetNeedConstraintCheckInPrewrite),
+    ];
     let assertion = if flags.has_assert_unknown() {
         AssertionState::Unknown
     } else if flags.has_assert_exist() {
@@ -201,7 +197,7 @@ pub(crate) fn to_driver_flags(flags: TikvKeyFlags) -> KeyFlags {
         AssertionState::Unset
     };
     KeyFlags::new()
-        .apply_flags_ops(operations)
+        .apply_flags_ops(operations.into_iter().flatten())
         .with_assertion_state(assertion)
 }
 
