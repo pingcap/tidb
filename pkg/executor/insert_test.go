@@ -1197,6 +1197,33 @@ func TestGeometryBytes(t *testing.T) {
 	tk.MustExec("insert into g (id, b) select 10 + id, g from g where id <= 2")
 	tk.MustQuery("select hex(b) from g where id = 12").Check(testkit.Rows(z))
 
+	// Into a user variable, typed as SET types it.
+	tk.MustExec("set @s = (select g from g where id = 1)")
+	tk.MustQuery("select hex(@a := g) from g where id = 1").Check(testkit.Rows(p))
+	for _, v := range []string{"s", "a"} {
+		tp, ok := tk.Session().GetSessionVars().GetUserVarType(v)
+		require.True(t, ok, v)
+		require.Equal(t, "longblob BINARY", tp.String(), v)
+	}
+
+	// Into a generated column of another type, only through an explicit cast.
+	tk.MustExec("create table m (id int, g geometry, x blob as (null) virtual)")
+	for _, ddl := range []string{
+		"create table x (g geometry, b blob as (g) virtual)",
+		"create table x (g geometry, b varbinary(100) as (g) stored)",
+		"create table x (g geometry, j json as (ifnull(g, g)) virtual)",
+		"alter table m add column y blob as (g) virtual",
+		"alter table m add column y varbinary(100) as (if(id > 0, g, null)) stored",
+		"alter table m modify column x blob as (g) virtual",
+		"alter table m change column x y blob as (g) virtual",
+	} {
+		tk.MustGetErrCode(ddl, errno.ErrNotSupportedYet)
+	}
+	tk.MustExec("create table c (g geometry, b varbinary(100) as (cast(g as binary)) stored, v blob as (concat(g)) virtual)")
+	tk.MustExec("alter table c add column w blob as (cast(g as binary)) virtual")
+	tk.MustExec("insert into c (g) values (x'" + p + "')")
+	tk.MustQuery("select hex(b), hex(v), hex(w) from c").Check(testkit.Rows(p + " " + p + " " + p))
+
 	// SRID first, as in MySQL.
 	tk.MustQuery("select id from g where id <= 2 order by g, id").Check(testkit.Rows("1", "0", "2"))
 	tk.MustQuery("select count(*), count(distinct g) from g where id <= 2").Check(testkit.Rows("3 2"))
