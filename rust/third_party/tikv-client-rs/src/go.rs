@@ -595,6 +595,7 @@ impl std::fmt::Display for TaskError {
 }
 
 impl From<TaskError> for Error {
+    #[cold]
     fn from(error: TaskError) -> Self {
         Error::StringError(error.to_string())
     }

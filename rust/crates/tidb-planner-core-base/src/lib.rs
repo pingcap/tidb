@@ -418,6 +418,7 @@ pub enum PlanErrorKind {
 impl PlanError {
     /// An expression error that must retain its typed client-facing identity.
     #[must_use]
+    #[cold]
     pub fn eval(error: EvalError) -> Self {
         Self {
             message: format!("{error:?}"),
@@ -427,6 +428,7 @@ impl PlanError {
 
     /// Go `plannererrors.ErrInternal.GenWithStack(msg)`.
     #[must_use]
+    #[cold]
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             kind: PlanErrorKind::Internal,
@@ -437,6 +439,7 @@ impl PlanError {
     /// A subquery evaluated during planning needs memory-table rows the
     /// session has not retrieved; see [`PlanErrorKind::MemTableRetrievalNeeded`].
     #[must_use]
+    #[cold]
     pub fn mem_table_retrieval_needed() -> Self {
         Self {
             message: "a memory table was read without its rows being retrieved".to_owned(),
@@ -464,6 +467,7 @@ impl PlanError {
 }
 
 impl From<tidb_terror::MysqlError> for PlanError {
+    #[cold]
     fn from(error: tidb_terror::MysqlError) -> Self {
         Self {
             message: error.message.clone(),
@@ -473,6 +477,7 @@ impl From<tidb_terror::MysqlError> for PlanError {
 }
 
 impl From<tidb_terror::TerrorError> for PlanError {
+    #[cold]
     fn from(error: tidb_terror::TerrorError) -> Self {
         tidb_terror::MysqlError::from_terror(&error).into()
     }
@@ -663,6 +668,7 @@ mod tests {
 /// message and the executor lifts the error as `Exec(Eval(..))`, losing the
 /// typed variant the plan-time resolution path produces.
 impl From<EvalError> for PlanError {
+    #[cold]
     fn from(error: EvalError) -> Self {
         match error {
             EvalError::UnknownColumnInClause(column, clause) => Self::from(

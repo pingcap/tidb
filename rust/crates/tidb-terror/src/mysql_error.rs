@@ -234,12 +234,14 @@ impl std::fmt::Display for MysqlError {
 impl std::error::Error for MysqlError {}
 
 impl From<String> for MysqlError {
+    #[cold]
     fn from(message: String) -> Self {
         Self::unknown(message)
     }
 }
 
 impl From<&str> for MysqlError {
+    #[cold]
     fn from(message: &str) -> Self {
         Self::unknown(message)
     }

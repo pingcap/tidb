@@ -48,6 +48,7 @@ use tidb_terror::MysqlError;
 /// An error raised with its Go identity already rendered (Go returns it as a
 /// plain `error`): the statement reports it unchanged.
 impl From<MysqlError> for DriverError {
+    #[cold]
     fn from(error: MysqlError) -> Self {
         DriverError::Mysql(error)
     }
@@ -55,12 +56,14 @@ impl From<MysqlError> for DriverError {
 
 /// A Go `*terror.Error` raised as is (`return ErrX`, `ErrX.GenWithStackByArgs(...)`).
 impl From<tidb_terror::TerrorError> for DriverError {
+    #[cold]
     fn from(error: tidb_terror::TerrorError) -> Self {
         DriverError::Mysql(MysqlError::from_terror(&error))
     }
 }
 
 impl From<ExecError> for DriverError {
+    #[cold]
     fn from(err: ExecError) -> Self {
         match err {
             // Go's error, raised by the executor, reported unchanged.
@@ -144,6 +147,7 @@ use tidb_table::tables::KvTableError;
 /// The SQL layer's view of a storage failure (Go `ToSQLError`): an error
 /// with a TiDB identity keeps it; any other is a 1105 carrying its text.
 impl From<StorageError> for DriverError {
+    #[cold]
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::Backend(message) => Self::Exec(ExecError::Internal(message.into())),
@@ -153,6 +157,7 @@ impl From<StorageError> for DriverError {
 }
 
 impl From<StorageError> for ExecError {
+    #[cold]
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::Backend(message) => Self::unsupported(message),
@@ -162,6 +167,7 @@ impl From<StorageError> for ExecError {
 }
 
 impl From<KvTableError> for ExecError {
+    #[cold]
     fn from(error: KvTableError) -> Self {
         match error {
             KvTableError::Storage(error) => error.into(),
@@ -179,12 +185,14 @@ impl From<KvTableError> for ExecError {
 /// A rendered cast error is the driver's `Mysql`; a typed evaluation error
 /// stays `Exec(Eval)`.
 impl From<CastError> for DriverError {
+    #[cold]
     fn from(error: CastError) -> Self {
         ColumnError::from(error).into()
     }
 }
 
 impl From<ColumnError> for DriverError {
+    #[cold]
     fn from(error: ColumnError) -> Self {
         match error {
             ColumnError::ColumnCannotBeNull(column) => tidb_table::table_errors::ERR_COLUMN_CANT_NULL
@@ -201,6 +209,7 @@ impl From<ColumnError> for DriverError {
 }
 
 impl From<GenerationError> for DriverError {
+    #[cold]
     fn from(error: GenerationError) -> Self {
         ColumnError::from(error).into()
     }
@@ -208,6 +217,7 @@ impl From<GenerationError> for DriverError {
 
 /// Go `SQLKiller.HandleSignal`'s two outcomes as the executor's errors, 1:1.
 impl From<KillStop> for ExecError {
+    #[cold]
     fn from(stop: KillStop) -> Self {
         match stop {
             KillStop::MemoryExceedForQuery { conn_id } => Self::MemoryExceedForQuery { conn_id },
@@ -217,6 +227,7 @@ impl From<KillStop> for ExecError {
 }
 
 impl From<KillStop> for DriverError {
+    #[cold]
     fn from(stop: KillStop) -> Self {
         ExecError::from(stop).into()
     }
