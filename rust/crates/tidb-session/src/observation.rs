@@ -813,16 +813,14 @@ impl Session {
                     observation.original_table_hints =
                         tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
                 }
-                observation.binding = match retained {
-                    Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => {
-                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt: Arc::clone(retained) }
-                    }
-                    _ => {
-                        let (sql, digest) =
-                            tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
-                        tidb_executor::exec_stmt_observation::StatementBinding::Normalized { sql, digest }
-                    }
+                // Go normalizes through `LazyInfo` only when the summary
+                // starts a record for the digest, against the database
+                // current then: a statement not retained is kept for it.
+                let stmt = match retained {
+                    Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => Arc::clone(retained),
+                    _ => Arc::new(stmt.clone()),
                 };
+                observation.binding = tidb_executor::exec_stmt_observation::StatementBinding::Deferred { stmt };
             }
             observation.prepared |= prepared;
             observation.plan_replayer_continues_capture_valid = observation.prepared

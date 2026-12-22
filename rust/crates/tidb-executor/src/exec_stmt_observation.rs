@@ -159,21 +159,14 @@ impl std::fmt::Display for PlanCacheParams {
 
 /// Go `ExecStmt.GetBindingSQLAndDigest`: the statement's binding text and
 /// digest. Go computes them through `LazyInfo` only when the statement
-/// summary starts a record for the digest; a statement retained by PREPARE
-/// defers its normalization until then instead of paying it per EXECUTE.
+/// summary starts a record for the digest, so the statement is kept until
+/// then (the one PREPARE retained, without a copy per EXECUTE).
 #[derive(Clone, Debug, Default)]
 pub enum StatementBinding {
     /// Nothing observed (empty text and digest).
     #[default]
     None,
-    /// Normalized when the statement was observed.
-    Normalized {
-        /// The normalized binding SQL.
-        sql: String,
-        /// Its digest.
-        digest: String,
-    },
-    /// A retained statement, normalized when the summary asks.
+    /// The statement, normalized when the summary asks.
     Deferred {
         /// The statement.
         stmt: Arc<tidb_ast::Stmt>,
@@ -187,7 +180,6 @@ impl StatementBinding {
     pub fn sql_and_digest(&self, current_db: &str) -> (String, String) {
         match self {
             Self::None => (String::new(), String::new()),
-            Self::Normalized { sql, digest } => (sql.clone(), digest.clone()),
             Self::Deferred { stmt } => tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, current_db),
         }
     }
