@@ -680,10 +680,10 @@ func (b *builtinRepeatSig) evalString(ctx EvalContext, row chunk.Row) (val strin
 	if isNull || err != nil {
 		return "", isNull, err
 	}
-	if num < 1 {
+	if num == 0 || (num < 0 && !mysql.HasUnsignedFlag(b.args[1].GetType(ctx).GetFlag())) {
 		return "", false, nil
 	}
-	if num > math.MaxInt32 {
+	if uint64(num) > math.MaxInt32 {
 		num = math.MaxInt32
 	}
 
@@ -1071,7 +1071,7 @@ func (b *builtinSpaceSig) evalString(ctx EvalContext, row chunk.Row) (d string, 
 	if isNull || err != nil {
 		return d, isNull, err
 	}
-	if x < 0 {
+	if x < 0 && !mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag()) {
 		x = 0
 	}
 	if uint64(x) > b.maxAllowedPacket {
