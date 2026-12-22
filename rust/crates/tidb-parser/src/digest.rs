@@ -38,10 +38,20 @@ pub enum RedactMode {
 /// Immutable and shared: a clone is a reference (Go's `*parser.Digest`),
 /// as one statement's digest travels to its observation, summary, Top SQL
 /// and runaway records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Digest(std::sync::Arc<DigestText>);
 
-#[derive(Debug, PartialEq, Eq)]
+/// One shared digest is equal to itself without reading it; two others
+/// compare their bytes only (the hex text is derived from them).
+impl PartialEq for Digest {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.bytes == other.0.bytes
+    }
+}
+
+impl Eq for Digest {}
+
+#[derive(Debug)]
 struct DigestText {
     bytes: Vec<u8>,
     hex: std::sync::Arc<str>,
