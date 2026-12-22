@@ -4317,3 +4317,29 @@ func TestIssue66077ExchangePartitionDifferentDefinitionsWithShardRowIDBits(t *te
 	 PARTITION 100M VALUES LESS THAN (100000000))`)
 	tk.MustExec("alter table sbtest1_partition exchange partition 1M with table sbtest1")
 }
+
+func TestEscapingRegressionDDL(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_enable_check_constraint = on")
+	defer tk.MustExec("set global tidb_enable_check_constraint = off")
+
+	// ADD CHECK CONSTRAINT on table name containing a backtick.
+	tk.MustExec("create table `t``chk` (a int)")
+	tk.MustExec("insert into `t``chk` values (1)")
+	tk.MustExec("alter table `t``chk` add constraint c1 check (a > 0)")
+
+	// hexIfNonPrint must emit 0x07 (not '\b') for ASCII 7 BEL partition boundary.
+	tk.MustExec("create table t_bel (a varchar(10)) partition by range columns(a) (partition p0 values less than (_utf8mb4 0x07), partition p1 values less than (maxvalue))")
+	showCreate, ok := tk.MustQuery("show create table t_bel").Rows()[0][1].(string)
+	require.True(t, ok)
+	require.Contains(t, showCreate, "VALUES LESS THAN (0x07)")
+	require.NotContains(t, showCreate, `'\b'`)
+	replayed := strings.Replace(showCreate, "CREATE TABLE `t_bel`", "CREATE TABLE `t_bel2`", 1)
+	tk.MustExec(replayed)
+	tk.MustExec("insert into t_bel values (_utf8mb4 0x07)")
+	tk.MustExec("insert into t_bel2 values (_utf8mb4 0x07)")
+	tk.MustQuery("select hex(a) from t_bel partition (p1)").Check(testkit.Rows("07"))
+	tk.MustQuery("select hex(a) from t_bel2 partition (p1)").Check(testkit.Rows("07"))
+}

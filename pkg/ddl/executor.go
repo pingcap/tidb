@@ -77,7 +77,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/intest"
-	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/tikv/client-go/v2/oracle"
@@ -3490,7 +3489,7 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 			partNames := make([]string, 0, len(partitionNames))
 			sqlMode := ctx.GetSessionVars().SQLMode
 			for i := range partitionNames {
-				partNames = append(partNames, stringutil.Escape(partitionNames[i].O, sqlMode))
+				partNames = append(partNames, format.QuoteIdentWithANSIQuotes(partitionNames[i].O, sqlMode.HasANSIQuotesMode()))
 			}
 			syntacticSugar := spec.Partition.PartitionMethod.OriginalText()
 			syntacticStart := strings.Index(query, syntacticSugar)

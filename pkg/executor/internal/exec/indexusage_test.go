@@ -25,11 +25,11 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage/indexusage"
 	"github.com/pingcap/tidb/pkg/testkit"
-	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
@@ -192,7 +192,7 @@ func wrapTestCaseWithPrepare(cases []testCase) []testCase {
 		// For a statement beginning with select, try to prepare/execute it.
 		result = append(result, []testCase{
 			{
-				fmt.Sprintf("prepare test_stmt from %s", driver.WrapInSingleQuotes(c.sql)),
+				fmt.Sprintf("prepare test_stmt from %s", format.QuoteString(c.sql)),
 				"",
 				[]indexStatsExpect{},
 			},

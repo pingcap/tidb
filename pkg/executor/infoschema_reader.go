@@ -51,6 +51,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -1486,13 +1487,13 @@ func (e *memtableRetriever) setDataFromPartitions(ctx context.Context, sctx sess
 						return errors.Errorf("Inconsistent partition type, have type %v, but with COLUMNS > 0 (%d)", table.Partition.Type, len(table.Partition.Columns))
 					}
 					buf := bytes.NewBuffer(nil)
+					// INFORMATION_SCHEMA.PARTITIONS always quotes column names
+					// with backticks, regardless of query-time ANSI_QUOTES.
 					for i, col := range table.Partition.Columns {
 						if i > 0 {
 							buf.WriteString(",")
 						}
-						buf.WriteString("`")
-						buf.WriteString(col.String())
-						buf.WriteString("`")
+						buf.WriteString(format.QuoteIdent(col.O))
 					}
 					partitionExpr = buf.String()
 				}
@@ -4066,7 +4067,7 @@ func (e *memtableRetriever) setDataFromResourceGroups() error {
 			case ast.RunawayActionDryRun, ast.RunawayActionCooldown, ast.RunawayActionKill:
 				fmt.Fprintf(limitBuilder, ", ACTION=%s", actionType.String())
 			case ast.RunawayActionSwitchGroup:
-				fmt.Fprintf(limitBuilder, ", ACTION=%s(%s)", actionType.String(), setting.SwitchGroupName)
+				fmt.Fprintf(limitBuilder, ", ACTION=%s(%s)", actionType.String(), format.QuoteIdent(setting.SwitchGroupName))
 			}
 			if setting.Watch != nil {
 				if setting.Watch.LastingDurationMs > 0 {

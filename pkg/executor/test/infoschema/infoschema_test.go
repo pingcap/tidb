@@ -304,6 +304,23 @@ func TestPartitionsTable(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, pid, 0)
 	tk.MustExec("drop table test_partitions")
+
+	// Backticks in partition column names must be escaped in PARTITION_EXPRESSION.
+	tk.MustExec("create table test_partitions (`a``b` int, `c``d` int) partition by list columns (`a``b`, `c``d`) (partition p0 values in ((1, 1)))")
+	tk.MustQuery("select PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION from information_schema.partitions where table_name = 'test_partitions'").Check(testkit.Rows("p0 LIST COLUMNS `a``b`,`c``d`"))
+	tk.MustExec("set @old_sql_mode = @@sql_mode")
+	tk.MustExec("set sql_mode = 'ANSI_QUOTES'")
+	tk.MustQuery("select PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION from information_schema.partitions where table_name = 'test_partitions'").Check(testkit.Rows("p0 LIST COLUMNS `a``b`,`c``d`"))
+	tk.MustExec("set sql_mode = @old_sql_mode")
+	tk.MustExec("drop table test_partitions")
+
+	tk.MustExec("create table test_partitions (`a``b` int) partition by range columns (`a``b`) (partition p0 values less than (10))")
+	tk.MustQuery("select PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION from information_schema.partitions where table_name = 'test_partitions'").Check(testkit.Rows("p0 RANGE COLUMNS `a``b`"))
+	tk.MustExec("drop table test_partitions")
+
+	tk.MustExec("create table test_partitions (`a``b` int) partition by key (`a``b`) partitions 2")
+	tk.MustQuery("select PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION from information_schema.partitions where table_name = 'test_partitions' order by PARTITION_ORDINAL_POSITION").Check(testkit.Rows("p0 KEY `a``b`", "p1 KEY `a``b`"))
+	tk.MustExec("drop table test_partitions")
 }
 
 // TestTableRowsOnlySkipsColumnLengthRead checks which stats system tables are

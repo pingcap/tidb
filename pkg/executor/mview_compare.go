@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	mvmerge "github.com/pingcap/tidb/pkg/planner/mview"
@@ -51,7 +52,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
-	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
@@ -582,12 +582,13 @@ func buildCompareMaterializedViewOutputCreateTableSQL(
 		return "", err
 	}
 	sqlMode := sctx.GetSessionVars().SQLMode
-	tablePrefix := "CREATE TABLE " + stringutil.Escape(outputTable.Name.O, sqlMode)
+	ansiQuotes := sqlMode.HasANSIQuotesMode()
+	tablePrefix := "CREATE TABLE " + format.QuoteIdentWithANSIQuotes(outputTable.Name.O, ansiQuotes)
 	tableDefSQL := tableDef.String()
 	if !strings.HasPrefix(tableDefSQL, tablePrefix) {
 		return "", errors.Errorf("compare materialized view: invalid output table DDL %q", tableDefSQL)
 	}
-	qualifiedName := stringutil.Escape(outputTable.Schema.O, sqlMode) + "." + stringutil.Escape(outputTable.Name.O, sqlMode)
+	qualifiedName := format.QuoteIdentWithANSIQuotes(outputTable.Schema.O, ansiQuotes) + "." + format.QuoteIdentWithANSIQuotes(outputTable.Name.O, ansiQuotes)
 	return "CREATE TABLE " + qualifiedName + strings.TrimPrefix(tableDefSQL, tablePrefix), nil
 }
 
