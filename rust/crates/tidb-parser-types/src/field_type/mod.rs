@@ -511,6 +511,10 @@ pub struct FieldType {
     // Go copies immutable string headers in both Clone and DeepCopy. Keep
     // their bytes shared; a setter replaces only this type's string handle.
     charset_name: CharsetName,
+    /// `charset_name` resolved (None: no supported charset spells it), set
+    /// with the name: [`FieldType::charset`] is read per row and per
+    /// expression, and resolving the name compared it with every spelling.
+    named_charset: Option<Charset>,
     collation_name: CharsetName,
     elems: GoSharedSlice<GoString>,
     elems_is_binary_literal: GoSharedSlice<bool>,
@@ -573,6 +577,7 @@ impl FieldType {
             decimal,
             collation,
             charset_name: CharsetName::from_static(collation.charset().name()),
+            named_charset: Some(collation.charset()),
             collation_name: CharsetName::from_static(collation.name()),
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
@@ -589,6 +594,7 @@ impl FieldType {
             decimal: UNSPECIFIED_LENGTH,
             collation: Collation::Binary,
             charset_name: CharsetName::default(),
+            named_charset: None,
             collation_name: CharsetName::default(),
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
@@ -775,7 +781,7 @@ impl FieldType {
 
     /// Derives the field's character set through the collation registry.
     pub fn charset(&self) -> Charset {
-        Charset::from_name(&self.charset_name).unwrap_or_else(|| self.collation.charset())
+        self.named_charset.unwrap_or_else(|| self.collation.charset())
     }
 
     /// Returns the exact parser-owned charset spelling.
@@ -792,6 +798,7 @@ impl FieldType {
     pub fn with_collation(mut self, collation: Collation) -> Self {
         self.collation = collation;
         self.charset_name = CharsetName::from_static(collation.charset().name());
+        self.named_charset = Some(collation.charset());
         self.collation_name = CharsetName::from_static(collation.name());
         self
     }
@@ -1110,7 +1117,9 @@ impl FieldType {
 
     /// Mirrors Go `FieldType.SetCharset`: sets the charset name.
     pub fn set_charset_name(&mut self, charset: impl AsRef<str>) {
-        self.charset_name = charset.as_ref().into();
+        let charset = charset.as_ref();
+        self.named_charset = Charset::from_name(charset);
+        self.charset_name = charset.into();
     }
 
     /// Mirrors Go `FieldType.SetCollate`: sets the collation name.
@@ -1133,6 +1142,7 @@ impl FieldType {
     pub fn set_collation(&mut self, collation: Collation) {
         self.collation = collation;
         self.charset_name = CharsetName::from_static(collation.charset().name());
+        self.named_charset = Some(collation.charset());
         self.collation_name = CharsetName::from_static(collation.name());
     }
 
