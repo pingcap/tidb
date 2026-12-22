@@ -814,7 +814,8 @@ func (s *Scanner) scanString() (tok int, pos Pos, lit string) {
 			}
 			s.r.inc()
 			s.buf.WriteByte(ch0)
-		} else if ch0 == '\\' && !s.sqlMode.HasNoBackslashEscapesMode() {
+		} else if ch0 == '\\' && !s.sqlMode.HasNoBackslashEscapesMode() && !(ending == '"' && s.sqlMode.HasANSIQuotesMode()) {
+			// Under ANSI_QUOTES, double-quoted tokens are identifiers where '\' is literal, matching MySQL 8.4.
 			if s.r.eof() {
 				break
 			}
