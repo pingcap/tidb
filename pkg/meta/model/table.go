@@ -241,6 +241,12 @@ type TableInfo struct {
 	StorageClassTransitions []StorageClassTransitRule `json:"storage_class_transitions,omitempty"`
 
 	Mode TableMode `json:"mode,omitempty"`
+	// SuspendedTiFlashReplica is set atomically with import mode so a new
+	// scheduler can recover the original settings after a failover.
+	SuspendedTiFlashReplica *SuspendedTiFlashReplica `json:"suspended_tiflash_replica,omitempty"`
+	// TiFlashReplicaGeneration identifies the last completed import. Compare it
+	// for equality only, since different servers allocate job IDs independently.
+	TiFlashReplicaGeneration int64 `json:"tiflash_replica_generation,omitempty"`
 }
 
 // Hash64 implement HashEquals interface.
@@ -285,6 +291,11 @@ func (t *TableInfo) GetUpdateTime() time.Time {
 // Clone clones TableInfo.
 func (t *TableInfo) Clone() *TableInfo {
 	nt := *t
+	if saved := t.SuspendedTiFlashReplica; saved != nil {
+		replica := *saved
+		replica.LocationLabels = slices.Clone(saved.LocationLabels)
+		nt.SuspendedTiFlashReplica = &replica
+	}
 	nt.Columns = make([]*ColumnInfo, len(t.Columns))
 	nt.Indices = make([]*IndexInfo, len(t.Indices))
 	nt.Constraints = nil
@@ -794,6 +805,14 @@ func (t TableLockState) String() string {
 	default:
 		return "none"
 	}
+}
+
+// SuspendedTiFlashReplica stores the settings owned by an active IMPORT INTO.
+// Availability is recomputed after the columnar data is rebuilt.
+type SuspendedTiFlashReplica struct {
+	JobID          int64
+	Count          uint64
+	LocationLabels []string
 }
 
 // TiFlashReplicaInfo means the flash replica info.

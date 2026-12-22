@@ -17,13 +17,17 @@ package ingestcli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -248,6 +252,28 @@ func (c *client) WriteClient(ctx context.Context, commitTS uint64) (WriteClient,
 	return cli, err
 }
 
+type drainIngestKey struct{}
+type ingestPrecheckKey struct{}
+
+// WithIngestPrecheck lets a distributed executor check admission immediately
+// before starting each protected POST, including retries.
+func WithIngestPrecheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, ingestPrecheckKey{}, check)
+}
+
+// WithIngestDrain keeps in-flight ingest requests alive for a bounded time
+// on cancellation so that storage can acknowledge application before rebuild.
+func WithIngestDrain(ctx context.Context) context.Context {
+	return context.WithValue(ctx, drainIngestKey{}, new(atomic.Bool))
+}
+
+// HasUnconfirmedIngest reports whether any worker lost the acknowledgement
+// for a submitted ingest, even if another error won the worker group race.
+func HasUnconfirmedIngest(ctx context.Context) bool {
+	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
+	return unknown != nil && unknown.Load()
+}
+
 func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 	ri := in.Region.Region
 	store, err := c.splitCli.GetStore(ctx, in.Region.Leader.GetStoreId())
@@ -279,12 +305,57 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 		return err
 	}
 
+	unknown, _ := ctx.Value(drainIngestKey{}).(*atomic.Bool)
+	var connected, handshakeFailed atomic.Bool
+	if unknown != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if check, ok := ctx.Value(ingestPrecheckKey{}).(func(context.Context) error); ok {
+			if err := check(ctx); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// CSE may already have accepted the SST when the writer is cancelled.
+		// Retain the request until its callback or the cancellation grace period.
+		drainCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		stop := context.AfterFunc(ctx, func() { time.AfterFunc(time.Minute, cancel) })
+		defer stop()
+		req = req.WithContext(httptrace.WithClientTrace(drainCtx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				handshakeFailed.Store(err != nil)
+			},
+		}))
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		// A dial or handshake failure before GotConn cannot send this POST.
+		// Never clear uncertainty from another request sharing the drain.
+		var opErr *net.OpError
+		dialFailed := goerrors.Is(err, syscall.ECONNREFUSED) || (goerrors.As(err, &opErr) && opErr.Op == "dial")
+		if unknown != nil && (connected.Load() || (!dialFailed && !handshakeFailed.Load())) {
+			unknown.Store(true)
+		}
 		return errors.Trace(err)
 	}
 	defer resp.Body.Close()
 
+	// Only a complete response can settle this request. A later retry (even
+	// for the same SST) cannot settle a different, outstanding submission.
+	confirmed := false
+	if unknown != nil {
+		defer func() {
+			// A redirect's final response only describes its last request.
+			if !confirmed || (resp.Request != nil && resp.Request.Response != nil) {
+				unknown.Store(true)
+			}
+		}()
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, err1 := io.ReadAll(resp.Body)
 		if err1 != nil {
@@ -300,9 +371,38 @@ func (c *client) Ingest(ctx context.Context, in *IngestRequest) error {
 				Message:    fmt.Sprintf("failed to unmarshal error response: %s", err.Error()),
 			})
 		}
+		confirmed = ingestRejected(resp.StatusCode, &pbErr)
 		// we annotate the SST ID to help diagnose.
 		pbErr.Message = fmt.Sprintf("%s(ingest SST ID %d)", pbErr.Message, sstMeta.ID)
 		return NewIngestAPIError(&pbErr, nil)
 	}
+	if unknown != nil {
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			return errors.Trace(err)
+		}
+		confirmed = true
+	}
 	return nil
+}
+
+// CSE also returns NotLeader when the callback channel closes after dispatch.
+// Keep the retry classifier independent from proof of rejection.
+func ingestRejected(status int, e *errorpb.Error) bool {
+	if e.UndeterminedResult != nil || e.NotLeader != nil {
+		return false
+	}
+	switch status {
+	case http.StatusBadRequest:
+		return e.Message == "missing required parameter"
+	case http.StatusNotFound:
+		return strings.HasPrefix(e.Message, "file id ") && strings.HasSuffix(e.Message, " not found in s3")
+	case http.StatusInternalServerError:
+		return e.EpochNotMatch != nil || e.ServerIsBusy != nil || e.RegionNotFound != nil ||
+			e.DiskFull != nil || e.KeyNotInRegion != nil || e.StoreNotMatch != nil ||
+			e.RaftEntryTooLarge != nil || e.ReadIndexNotReady != nil || e.RegionNotInitialized != nil ||
+			strings.HasPrefix(e.Message, "failed to read request body: ") ||
+			strings.HasPrefix(e.Message, "failed to deserialize SstMeta from body: ") ||
+			strings.HasPrefix(e.Message, "failed to check s3 file existence: ")
+	}
+	return false
 }

@@ -1029,9 +1029,14 @@ func TestGetSetTiFlashReplicaArgs(t *testing.T) {
 }
 
 func TestGetUpdateTiFlashReplicaStatusArgs(t *testing.T) {
+	legacy := &Job{Version: JobVersion1, Type: ActionUpdateTiFlashReplicaStatus, RawArgs: []byte(`[true,1001]`)}
+	decoded, err := GetUpdateTiFlashReplicaStatusArgs(legacy)
+	require.NoError(t, err)
+	require.Equal(t, &UpdateTiFlashReplicaStatusArgs{Available: true, PhysicalID: 1001}, decoded)
 	inArgs := &UpdateTiFlashReplicaStatusArgs{
-		Available:  true,
-		PhysicalID: 1001,
+		Available:         true,
+		PhysicalID:        1001,
+		ReplicaGeneration: 11,
 	}
 	for _, v := range []JobVersion{JobVersion1, JobVersion2} {
 		j2 := &Job{}

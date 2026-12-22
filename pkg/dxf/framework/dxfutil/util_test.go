@@ -155,6 +155,19 @@ func TestAcquireTaskRuntime(t *testing.T) {
 }
 
 func TestCheckTaskRuntime(t *testing.T) {
+	t.Run("transient session creation error", func(t *testing.T) {
+		store := &storeWithKeyspace{keyspace: "task_ks"}
+		failure := goerrors.New("session factory unavailable")
+		pool := tidbutil.NewSessionPool(1, func() (pools.Resource, error) {
+			return nil, failure
+		}, nil, nil, nil)
+		t.Cleanup(pool.Close)
+		runtime := newCheckTaskRuntimeMockRuntime(gomock.NewController(t), store, pool)
+		err := CheckTaskRuntime(runtime, "task_ks")
+		require.ErrorIs(t, err, ErrTaskSessionUnavailable)
+		require.ErrorIs(t, err, failure)
+	})
+
 	t.Run("valid runtime", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()

@@ -1229,16 +1229,17 @@ func GetSetTiFlashReplicaArgs(job *Job) (*SetTiFlashReplicaArgs, error) {
 
 // UpdateTiFlashReplicaStatusArgs is the arguments for updating TiFlash replica status ddl.
 type UpdateTiFlashReplicaStatusArgs struct {
-	Available  bool  `json:"available,omitempty"`
-	PhysicalID int64 `json:"physical_id,omitempty"`
+	Available         bool  `json:"available,omitempty"`
+	PhysicalID        int64 `json:"physical_id,omitempty"`
+	ReplicaGeneration int64 `json:"replica_generation,omitempty"`
 }
 
 func (a *UpdateTiFlashReplicaStatusArgs) getArgsV1(*Job) []any {
-	return []any{a.Available, a.PhysicalID}
+	return []any{a.Available, a.PhysicalID, a.ReplicaGeneration}
 }
 
 func (a *UpdateTiFlashReplicaStatusArgs) decodeV1(job *Job) error {
-	return errors.Trace(job.decodeArgs(&a.Available, &a.PhysicalID))
+	return errors.Trace(job.decodeArgs(&a.Available, &a.PhysicalID, &a.ReplicaGeneration))
 }
 
 // GetUpdateTiFlashReplicaStatusArgs gets the args for updating TiFlash replica status ddl.
@@ -1271,9 +1272,11 @@ func GetLockTablesArgs(job *Job) (*LockTablesArgs, error) {
 
 // AlterTableModeArgs is the argument for AlterTableMode.
 type AlterTableModeArgs struct {
-	TableMode TableMode `json:"table_mode,omitempty"`
-	SchemaID  int64     `json:"schema_id,omitempty"`
-	TableID   int64     `json:"table_id,omitempty"`
+	ImportJobID       int64     `json:"import_job_id,omitempty"`
+	ReplicaGeneration int64     `json:"replica_generation,omitempty"`
+	TableMode         TableMode `json:"table_mode,omitempty"`
+	SchemaID          int64     `json:"schema_id,omitempty"`
+	TableID           int64     `json:"table_id,omitempty"`
 }
 
 func (a *AlterTableModeArgs) getArgsV1(*Job) []any {

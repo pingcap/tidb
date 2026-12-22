@@ -16,7 +16,9 @@ package scheduler
 
 import (
 	"context"
+	goerrors "errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -110,6 +112,7 @@ type Manager struct {
 	taskMgr     TaskManager
 	wg          tidbutil.WaitGroupWrapper
 	schedulerWG tidbutil.WaitGroupWrapper
+	recovering  sync.Map // import task IDs running recovery without a scheduler
 	slotMgr     *SlotManager
 	nodeMgr     *NodeManager
 	balancer    *balancer
@@ -282,7 +285,7 @@ func (sm *Manager) getSchedulableTasks(ctx context.Context) ([]*proto.TaskBase, 
 
 	schedulableTasks := make([]*proto.TaskBase, 0, len(tasks))
 	for _, task := range tasks {
-		if sm.hasScheduler(task.ID) {
+		if _, recovering := sm.recovering.Load(task.ID); recovering || sm.hasScheduler(task.ID) {
 			continue
 		}
 		// we check it before start scheduler, so no need to check it again.
@@ -380,6 +383,9 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 	if err != nil {
 		sm.logger.Warn("acquire task runtime failed", zap.Int64("task-id", basicTask.ID),
 			zap.String("task-key", basicTask.Key), zap.Error(err))
+		if task.Type == proto.ImportInto && (task.State == proto.TaskStateCancelling || task.State == proto.TaskStateReverting) {
+			sm.handleImportInitFailure(task, err)
+		}
 		return
 	}
 
@@ -395,8 +401,12 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 	})
 	if err = scheduler.Init(); err != nil {
 		sm.logger.Error("init scheduler failed", zap.Error(err))
-		sm.failTask(task.ID, task.State, err)
 		releaseFn()
+		if task.Type == proto.ImportInto {
+			sm.handleImportInitFailure(task, err)
+			return
+		}
+		sm.failTask(task.ID, task.State, err)
 		return
 	}
 	sm.addScheduler(task.ID, scheduler)
@@ -416,11 +426,119 @@ func (sm *Manager) startScheduler(basicTask *proto.TaskBase, allocateSlots bool,
 			sm.logger.Info("task scheduler exit", zap.Int64("task-id", task.ID), zap.String("task-key", task.Key))
 		}()
 		scheduler.ScheduleTask()
-		select {
-		case sm.finishCh <- struct{}{}:
-		default:
-		}
+		sm.notifyCleanup()
 	})
+}
+
+// handleImportInitFailure starts reversion using SYSTEM metadata. Recovery
+// must complete before publishing a terminal state to CANCEL IMPORT JOB.
+func (sm *Manager) handleImportInitFailure(task *proto.Task, initErr error) {
+	switch {
+	case task.State == proto.TaskStateCancelling:
+		initErr = errors.New(storage.TaskCancelMessage)
+	case task.State == proto.TaskStateReverting:
+		if kerneltype.IsNextGen() {
+			if busy, err := checkImportWriters(sm.ctx, sm.taskMgr, task); busy || err != nil {
+				if err != nil {
+					sm.logger.Warn("check import writer attempts", zap.Error(err))
+				}
+				return
+			}
+		}
+		active, err := sm.taskMgr.GetActiveSubtasks(sm.ctx, task.ID)
+		if err != nil {
+			sm.logger.Warn("check remaining import subtasks failed", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		if len(active) != 0 {
+			if kerneltype.IsNextGen() {
+				if err := sm.checkImportExecutors(task, active); err != nil {
+					sm.logger.Warn("check import executors", zap.Int64("task-id", task.ID), zap.Error(err))
+				}
+			}
+			return
+		}
+		if kerneltype.IsNextGen() {
+			sm.recoverImport(task)
+			return
+		}
+		if task.Error != nil {
+			initErr = task.Error
+		}
+		sm.failTask(task.ID, task.State, initErr)
+		return
+	case goerrors.Is(initErr, dxfutil.ErrTaskSessionUnavailable):
+		return
+	case task.State == proto.TaskStatePending && kerneltype.IsClassic():
+		sm.failTask(task.ID, task.State, initErr)
+		return
+	}
+	// Executors only drain published work while the task is reverting.
+	if err := sm.taskMgr.RevertTask(sm.ctx, task.ID, task.State, initErr); err != nil {
+		sm.logger.Warn("failed to revert import after scheduler init failure", zap.Int64("task-id", task.ID), zap.Error(err))
+	}
+}
+
+// A scheduler that failed Init never joins the balancer. For earlier steps
+// without an attempt token, preserve the files if the executor disappeared.
+func (sm *Manager) checkImportExecutors(task *proto.Task, active []*proto.SubtaskBase) error {
+	nodes, err := sm.taskMgr.GetAllNodes(sm.ctx)
+	if err != nil {
+		return err
+	}
+	expired := !task.StateUpdateTime.IsZero() && time.Since(task.StateUpdateTime) > 2*time.Minute
+	for _, st := range active {
+		if st.State != proto.SubtaskStateRunning || storage.TracksImportAttempt(st.Type, st.Step) {
+			continue
+		}
+		if !expired && slices.ContainsFunc(nodes, func(n proto.ManagedNode) bool { return n.ID == st.ExecID }) {
+			continue
+		}
+		cause := errors.Errorf("verify exit of import subtask %d, step %s, executor %s before retrying cancellation",
+			st.ID, proto.Step2Str(st.Type, st.Step), st.ExecID)
+		return sm.taskMgr.AwaitingResolveTask(sm.ctx, task.ID, task.State, cause)
+	}
+	return nil
+}
+
+// Target acquisition and DDL can block. Keep this task out of the terminal
+// cleanup batch and let the next scheduler tick retry transient failures.
+func (sm *Manager) recoverImport(task *proto.Task) {
+	factory := getCleanerFactory(task.Type)
+	if factory == nil {
+		sm.logger.Error("import cleaner missing", zap.Int64("task-id", task.ID))
+		return
+	}
+	recovery, ok := factory().(interface {
+		RecoverImport(context.Context, *proto.Task) error
+	})
+	if !ok {
+		sm.logger.Error("import recovery unavailable", zap.Int64("task-id", task.ID))
+		return
+	}
+	if _, loaded := sm.recovering.LoadOrStore(task.ID, struct{}{}); loaded {
+		return
+	}
+	sm.schedulerWG.RunWithLog(func() {
+		defer sm.recovering.Delete(task.ID)
+		if err := recovery.RecoverImport(sm.ctx, task); err != nil {
+			sm.logger.Warn("recover import after scheduler initialization failure", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		if err := sm.taskMgr.RevertedTask(sm.ctx, task.ID); err != nil {
+			sm.logger.Warn("complete import reversion", zap.Int64("task-id", task.ID), zap.Error(err))
+			return
+		}
+		onTaskFinished(proto.TaskStateReverted, task.Error)
+		sm.notifyCleanup()
+	})
+}
+
+func (sm *Manager) notifyCleanup() {
+	select {
+	case sm.finishCh <- struct{}{}:
+	default:
+	}
 }
 
 func (sm *Manager) cleanTaskLoop() {

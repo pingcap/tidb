@@ -758,6 +758,12 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrTableNotExists.GenWithStackByArgs(job.SchemaName, tblInfo.Name.O)
 	}
+	// A truncate queued before suspension must not copy the import marker
+	// to a new table ID that the original job cannot release.
+	if tblInfo.SuspendedTiFlashReplica != nil {
+		job.State = model.JobStateCancelled
+		return ver, checkTableModeIsNormal(tblInfo)
+	}
 	if err = checkTableMaterializedViewConstraints(nil, tblInfo, "TRUNCATE TABLE"); err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
@@ -1248,6 +1254,12 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 }
 
 func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, tblInfo *model.TableInfo, args *model.RenameTableArgs) (ver int64, _ error) {
+	// A queued rename can overtake the reset after it resolved the table
+	// name by ID. Reject both same-schema and cross-schema moves here.
+	if tblInfo.SuspendedTiFlashReplica != nil {
+		job.State = model.JobStateCancelled
+		return ver, checkTableModeIsNormal(tblInfo)
+	}
 	err := t.DropTableOrView(args.OldSchemaID, tblInfo.ID)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -1592,6 +1604,12 @@ func (w *worker) onSetTableFlashReplica(jobCtx *jobContext, job *model.Job) (ver
 		return ver, errors.Trace(err)
 	}
 
+	// A queued ALTER DATABASE/TABLE must not re-enable a replica during ingest.
+	if tblInfo.SuspendedTiFlashReplica != nil {
+		job.State = model.JobStateCancelled
+		return ver, checkTableModeIsNormal(tblInfo)
+	}
+
 	// Ban setting replica count for tables in system database.
 	if metadef.IsMemOrSysDB(job.SchemaName) {
 		return ver, errors.Trace(dbterror.ErrUnsupportedTiFlashOperationForSysOrMemTable)
@@ -1610,29 +1628,41 @@ func (w *worker) onSetTableFlashReplica(jobCtx *jobContext, job *model.Job) (ver
 		return ver, errors.Trace(err)
 	}
 
-	// We should check this first, in order to avoid creating redundant DDL jobs.
+	if err := setTiFlashReplica(tblInfo, replicaInfo, args.ResetAvailable); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, errors.Trace(err)
+	}
+
+	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
+	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	return ver, nil
+}
+
+// setTiFlashReplica updates placement rules and table metadata together. Internal
+// import transitions restore an existing configuration without re-running admission.
+func setTiFlashReplica(tblInfo *model.TableInfo, replicaInfo ast.TiFlashReplicaSpec, resetAvailable bool) error {
 	if pi := tblInfo.GetPartitionInfo(); pi != nil {
 		logutil.DDLLogger().Info("Set TiFlash replica pd rule for partitioned table", zap.Int64("tableID", tblInfo.ID))
 		if e := infosync.ConfigureTiFlashPDForPartitions(false, &pi.Definitions, replicaInfo.Count, &replicaInfo.Labels, tblInfo.ID); e != nil {
-			job.State = model.JobStateCancelled
-			return ver, errors.Trace(e)
+			return errors.Trace(e)
 		}
 		// Partitions that in adding mid-state. They have high priorities, so we should set accordingly pd rules.
 		if e := infosync.ConfigureTiFlashPDForPartitions(true, &pi.AddingDefinitions, replicaInfo.Count, &replicaInfo.Labels, tblInfo.ID); e != nil {
-			job.State = model.JobStateCancelled
-			return ver, errors.Trace(e)
+			return errors.Trace(e)
 		}
 	} else {
 		logutil.DDLLogger().Info("Set TiFlash replica pd rule", zap.Int64("tableID", tblInfo.ID))
 		if e := infosync.ConfigureTiFlashPDForTable(tblInfo.ID, replicaInfo.Count, &replicaInfo.Labels); e != nil {
-			job.State = model.JobStateCancelled
-			return ver, errors.Trace(e)
+			return errors.Trace(e)
 		}
 	}
 
 	if replicaInfo.Count > 0 {
 		available := false
-		if args.ResetAvailable {
+		if resetAvailable {
 			// Reset the available field to false. This is required when fixing the placement rules after native BR.
 			// Because the `available` field may be true after native BR restore, but the user should wait before
 			// TiFlash peers are rebuilt.
@@ -1652,20 +1682,13 @@ func (w *worker) onSetTableFlashReplica(jobCtx *jobContext, job *model.Job) (ver
 		}
 	} else {
 		if tblInfo.TiFlashReplica != nil {
-			err = infosync.DeleteTiFlashTableSyncProgress(tblInfo)
-			if err != nil {
+			if err := infosync.DeleteTiFlashTableSyncProgress(tblInfo); err != nil {
 				logutil.DDLLogger().Error("DeleteTiFlashTableSyncProgress fails", zap.Error(err))
 			}
 		}
 		tblInfo.TiFlashReplica = nil
 	}
-
-	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
-	if err != nil {
-		return ver, errors.Trace(err)
-	}
-	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
-	return ver, nil
+	return nil
 }
 
 func (w *worker) checkTiFlashReplicaCount(replicaCount uint64) error {
@@ -1719,6 +1742,10 @@ func onUpdateTiFlashReplicaStatus(jobCtx *jobContext, job *model.Job) (ver int64
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
+	}
+	if tblInfo.TiFlashReplicaGeneration != args.ReplicaGeneration {
+		job.State = model.JobStateCancelled
+		return ver, errors.Errorf("stale TiFlash replica status for table %d", tblInfo.ID)
 	}
 	if tblInfo.TiFlashReplica == nil || (tblInfo.ID == physicalID && tblInfo.TiFlashReplica.Available == available) ||
 		(tblInfo.ID != physicalID && available == tblInfo.TiFlashReplica.IsPartitionAvailable(physicalID)) {

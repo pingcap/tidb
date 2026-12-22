@@ -150,7 +150,11 @@ type importScheduler struct {
 
 	GlobalSort bool
 	sourceStep proto.Step
-	mu         sync.RWMutex
+	// Only the scheduler loop accesses this deadline. A new owner starts a fresh wait.
+	columnarSyncDeadline  time.Time
+	nextColumnarCheck     time.Time
+	columnarCheckInterval time.Duration
+	mu                    sync.RWMutex
 	// NOTE: there's no need to sync for below 2 fields actually, since we add a restriction that only one
 	// task can be running at a time. but we might support task queuing in the future, leave it for now.
 	// the last time we switch TiKV into IMPORT mode, this is a global operation, do it for one task makes
@@ -465,6 +469,9 @@ func (sch *importScheduler) OnNextSubtasksBatch(
 		}
 		previousSubtaskMetas[sch.sourceStep] = sortAndEncodeMeta
 	case proto.ImportStepWriteAndIngest:
+		if err := sch.suspendImportReplica(ctx, taskMeta); err != nil {
+			return nil, err
+		}
 		failpoint.Inject("failWhenDispatchWriteIngestSubtask", func() {
 			failpoint.Return(nil, errors.New("injected error"))
 		})
@@ -568,10 +575,26 @@ func (sch *importScheduler) OnNextSubtasksBatch(
 func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, task *proto.Task) error {
 	logger := sch.GetLogger().With(zap.String("step", proto.Step2Str(task.Type, task.Step)))
 	logger.Info("task done", zap.Stringer("state", task.State), zap.Error(task.Error))
-	taskMeta := &taskinfo.TaskMeta{}
-	err := json.Unmarshal(task.Meta, taskMeta)
+	taskMeta, err := recoveryMeta(ctx, task)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	nextGenImport := kerneltype.IsNextGen() && task.Type == proto.ImportInto
+	if nextGenImport {
+		target := storage.NewTaskManager(sch.TaskRuntime.SysSessionPool())
+		if err := validateRecoveryTarget(ctx, task, taskMeta, sch.TaskRuntime.Store(), target); err != nil {
+			return err
+		}
+	}
+	// DXF drains all running subtasks before OnDone, including on cancellation.
+	if task.State == proto.TaskStateReverting {
+		sch.switchTiKV2NormalMode(ctx, task, logger)
+		sch.unregisterTask(ctx, task)
+	}
+	if nextGenImport {
+		if err := restoreImportReplica(ctx, sch.TaskRuntime, taskMeta); err != nil {
+			return err
+		}
 	}
 	// Reset table mode earlier than scheduler cleanup. The cleaner remains a fallback.
 	sch.switchTableMode2NormalMode(ctx, taskMeta, logger)
@@ -579,11 +602,11 @@ func (sch *importScheduler) OnDone(ctx context.Context, _ storage.TaskHandle, ta
 		errMsg := ""
 		if task.Error != nil {
 			if storage.IsCancelledErr(task.Error) {
-				return sch.cancelJob(ctx, task, taskMeta, logger)
+				return sch.cancelJob(ctx, taskMeta, logger)
 			}
 			errMsg = task.Error.Error()
 		}
-		return sch.failJob(ctx, task, taskMeta, logger, errMsg)
+		return sch.failJob(ctx, taskMeta, logger, errMsg)
 	}
 	return sch.finishJob(ctx, logger, task, taskMeta)
 }
@@ -625,7 +648,7 @@ func (*importScheduler) GetEligibleInstances(_ context.Context, task *proto.Task
 
 // IsRetryableErr implements scheduler.Extension interface.
 func (*importScheduler) IsRetryableErr(err error) bool {
-	if goerrors.Is(err, errGetCrossKSSessionPool) {
+	if goerrors.Is(err, errGetCrossKSSessionPool) || goerrors.Is(err, errColumnarSyncPending) {
 		return true
 	}
 	return common.IsRetryableError(err)
@@ -925,10 +948,8 @@ func (sch *importScheduler) finishJob(ctx context.Context, logger *zap.Logger,
 	)
 }
 
-func (sch *importScheduler) failJob(ctx context.Context, task *proto.Task,
+func (sch *importScheduler) failJob(ctx context.Context,
 	taskMeta *taskinfo.TaskMeta, logger *zap.Logger, errorMsg string) error {
-	sch.switchTiKV2NormalMode(ctx, task, logger)
-	sch.unregisterTask(ctx, task)
 	taskManager, err := sch.getTaskMgrForAccessingImportJob()
 	if err != nil {
 		return err
@@ -945,10 +966,8 @@ func (sch *importScheduler) failJob(ctx context.Context, task *proto.Task,
 	)
 }
 
-func (sch *importScheduler) cancelJob(ctx context.Context, task *proto.Task,
+func (sch *importScheduler) cancelJob(ctx context.Context,
 	meta *taskinfo.TaskMeta, logger *zap.Logger) error {
-	sch.switchTiKV2NormalMode(ctx, task, logger)
-	sch.unregisterTask(ctx, task)
 	taskManager, err := sch.getTaskMgrForAccessingImportJob()
 	if err != nil {
 		return err

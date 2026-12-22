@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
+	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	llog "github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
@@ -481,8 +482,44 @@ func (e *BaseTaskExecutor) cleanStepExecutor() {
 	e.mu.runtimeCancel = nil
 }
 
+// Keep the attempt live through cancellation drain and the SQL retry loop
+// after RunSubtask returns. The balance monitor stops before either can finish.
+func (e *BaseTaskExecutor) heartbeatImportWriter(ctx context.Context, id int64, token string) {
+	ticker := time.NewTicker(checkBalanceSubtaskInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := storage.TouchImportWriter(ctx, e.taskTable, id, token); err != nil {
+				e.sampleLogger.Warn("refresh import writer attempt", zap.Error(err))
+			}
+		}
+	}
+}
+
 func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
-	if subtask.State == proto.SubtaskStateRunning {
+	if storage.TracksImportAttempt(subtask.Type, subtask.Step) {
+		if subtask.State != proto.SubtaskStatePending {
+			return storage.ErrSubtaskNotFound
+		}
+		token, err := storage.ClaimImportWriter(e.stepCtx, e.taskTable, &subtask.SubtaskBase)
+		if err != nil {
+			return err
+		}
+		heartbeatCtx, stop := context.WithCancel(context.WithoutCancel(e.ctx))
+		var heartbeat util.WaitGroupWrapper
+		heartbeat.RunWithLog(func() { e.heartbeatImportWriter(heartbeatCtx, subtask.ID, token) })
+		defer func() {
+			stop()
+			heartbeat.Wait()
+			if err := storage.ReleaseImportWriter(e.ctx, e.taskTable, subtask.ID, token, goerrors.Is(resErr, storage.ErrIngestUnconfirmed)); err != nil {
+				e.logger.Error("acknowledge import writer exit", zap.Error(err))
+				resErr = err
+			}
+		}()
+	} else if subtask.State == proto.SubtaskStateRunning {
 		if !e.IsIdempotent(subtask) {
 			e.logger.Info("subtask in running state and is not idempotent, fail it",
 				zap.Int64("subtask-id", subtask.ID))
@@ -512,6 +549,22 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	logTask := llog.BeginTask(logger, "run subtask")
 	subtaskCtx, subtaskCancel := context.WithCancel(e.stepCtx)
 	subtaskCtx = logutil.WithLogger(subtaskCtx, logger)
+	if subtask.Type == proto.ImportInto && subtask.Step == proto.ImportStepWriteAndIngest {
+		// The manager can miss a cancellation between polls. Check SYSTEM
+		// before admitting a new SST. Already admitted requests drain under
+		// the original attempt even if cancellation races this read.
+		subtaskCtx = ingestcli.WithIngestPrecheck(subtaskCtx, func(ctx context.Context) error {
+			task, err := e.taskTable.GetTaskBaseByID(ctx, subtask.TaskID)
+			if err != nil {
+				return err
+			}
+			if task.Step != subtask.Step || (task.State != proto.TaskStateRunning && task.State != proto.TaskStateModifying) {
+				subtaskCancel()
+				return context.Canceled
+			}
+			return nil
+		})
+	}
 	subtaskErr := func() error {
 		e.currSubtaskID.Store(subtask.ID)
 
@@ -541,6 +594,9 @@ func (e *BaseTaskExecutor) runSubtask(subtask *proto.Subtask) (resErr error) {
 	logTask.End2(zap.InfoLevel, subtaskErr)
 	failpoint.InjectCall("mockTiDBShutdown", e, e.execID, e.GetTaskBase())
 
+	if goerrors.Is(subtaskErr, storage.ErrIngestUnconfirmed) {
+		return subtaskErr
+	}
 	if subtaskErr != nil {
 		if err := e.markSubTaskCanceledOrFailed(subtaskCtx, subtask, subtaskErr); err != nil {
 			logger.Error("failed to handle subtask error", zap.Error(err))

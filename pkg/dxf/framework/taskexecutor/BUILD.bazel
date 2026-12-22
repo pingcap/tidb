@@ -22,6 +22,7 @@ go_library(
         "//pkg/dxf/framework/scheduler",
         "//pkg/dxf/framework/storage",
         "//pkg/dxf/framework/taskexecutor/execute",
+        "//pkg/ingestor/ingestcli",
         "//pkg/kv",
         "//pkg/lightning/log",
         "//pkg/metrics",
@@ -57,8 +58,9 @@ go_test(
     ],
     embed = [":taskexecutor"],
     flaky = True,
-    shard_count = 18,
+    shard_count = 19,
     deps = [
+        "//pkg/config/kerneltype",
         "//pkg/domain/sqlsvrapi",
         "//pkg/domain/sqlsvrapi/mock",
         "//pkg/dxf/framework/dxfutil",

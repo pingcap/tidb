@@ -18,13 +18,16 @@ import (
 	"context"
 	"testing"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/dxf/framework/dxfutil"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -187,4 +190,28 @@ func TestNormalizeSubtaskErr(t *testing.T) {
 		err := normalizeSubtaskErr(otherErr)
 		require.Equal(t, otherErr, err)
 	})
+}
+
+func TestImportExecutorInitRetry(t *testing.T) {
+	pool := util.NewSessionPool(1, func() (pools.Resource, error) {
+		return nil, context.DeadlineExceeded
+	}, nil, nil, nil)
+	defer pool.Close()
+	param := taskexecutor.NewParamForTest(nil, nil, nil, ":4000")
+	param.TaskRuntime = newMockRuntime(gomock.NewController(t), &StoreWithKS{ks: "target"}, pool)
+	for _, ks := range []string{"target", "other"} {
+		task := &proto.Task{TaskBase: proto.TaskBase{ID: 1, Keyspace: ks}}
+		exec := NewImportExecutor(t.Context(), task, param)
+		err := exec.Init(t.Context())
+		exec.Close()
+		if ks == "target" {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, dxfutil.ErrTaskSessionUnavailable)
+			require.True(t, exec.IsRetryableError(err))
+		} else {
+			require.ErrorContains(t, err, "keyspace mismatch")
+			require.NotErrorIs(t, err, dxfutil.ErrTaskSessionUnavailable)
+			require.False(t, exec.IsRetryableError(err))
+		}
+	}
 }
