@@ -340,7 +340,7 @@ func TestBindingCacheBatchLoad(t *testing.T) {
 			}
 			recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
 			updater := &bindingCacheUpdater{BindingCache: recorder}
-			updater.applyBindings(tc.loaded)
+			updater.applyBindings(tc.loaded, false)
 			if tc.removed {
 				require.Equal(t, []string{"digest"}, recorder.removed)
 			} else {
@@ -377,11 +377,137 @@ func TestBindingCacheBatchLoad(t *testing.T) {
 						expected = []string{"b", "a"}
 					}
 					updater := &bindingCacheUpdater{BindingCache: cache}
-					updater.applyBindings([]*Binding{first, b, latest})
+					updater.applyBindings([]*Binding{first, b, latest}, false)
 					require.Equal(t, expected, cache.digestBiMap.NoDBDigest2SQLDigest(bindingNoDBDigest(t, a)))
 				})
 			}
 		}
+	})
+}
+
+func TestBindingCacheFullLoadReconciliation(t *testing.T) {
+	makeBinding := func(digest, bindSQL string, sec int, status string) *Binding {
+		ts := types.NewTime(types.FromDate(2026, 11, 17, 0, 0, sec, 0), mysql.TypeTimestamp, 6)
+		return &Binding{
+			OriginalSQL: "select * from t",
+			BindSQL:     bindSQL,
+			Db:          "db",
+			SQLDigest:   digest,
+			PlanDigest:  "plan-" + digest,
+			Status:      status,
+			Source:      SourceManual,
+			CreateTime:  ts,
+			UpdateTime:  ts,
+		}
+	}
+
+	t.Run("evicts absent digests and preserves unchanged bindings", func(t *testing.T) {
+		cache := newBindingCache(context.Background(), 1000000000)
+		defer cache.Close()
+		keep := makeBinding("keep", "SELECT * FROM db1.t", 1, StatusEnabled)
+		keep.UpdateLastUsedAt()
+		lastUsed := keep.UsageInfo.LastUsedAt.Load()
+		gone := makeBinding("gone", "SELECT * FROM db2.t", 1, StatusEnabled)
+		require.NoError(t, cache.SetBinding(keep.SQLDigest, keep))
+		require.NoError(t, cache.SetBinding(gone.SQLDigest, gone))
+
+		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
+		updater := &bindingCacheUpdater{BindingCache: recorder}
+		keepCopy := makeBinding("keep", "SELECT * FROM db1.t", 1, StatusEnabled)
+		require.NoError(t, updater.applyBindings([]*Binding{keepCopy}, true))
+
+		require.Equal(t, []string{"gone"}, recorder.removed)
+		require.Zero(t, recorder.sets)
+		require.Nil(t, cache.GetBinding("gone"))
+		require.Same(t, keep, cache.GetBinding("keep"))
+		require.Equal(t, lastUsed, cache.GetBinding("keep").UsageInfo.LastUsedAt.Load())
+		require.Equal(t, []string{"keep"}, cache.GetAllDigests())
+	})
+
+	t.Run("evicts all when storage is empty and updates metrics immediately", func(t *testing.T) {
+		cache := newBindingCache(context.Background(), 1000000000)
+		defer cache.Close()
+		require.NoError(t, cache.SetBinding("a", makeBinding("a", "SELECT * FROM db1.t", 1, StatusEnabled)))
+		require.NoError(t, cache.SetBinding("b", makeBinding("b", "SELECT * FROM db2.t", 2, StatusEnabled)))
+		require.Equal(t, 2, cache.Size())
+		require.Greater(t, cache.GetMemUsage(), int64(0))
+
+		updater := &bindingCacheUpdater{BindingCache: cache}
+		require.NoError(t, updater.applyBindings(nil, true))
+
+		require.Empty(t, cache.GetAllBindings())
+		require.Empty(t, cache.GetAllDigests())
+		require.Zero(t, cache.Size())
+		require.Zero(t, cache.GetMemUsage())
+	})
+
+	t.Run("evicts orphan digest evicted by ristretto", func(t *testing.T) {
+		b1 := makeBinding("b1", "SELECT * FROM db1.t", 1, StatusEnabled)
+		b2 := makeBinding("b2", "SELECT * FROM db2.t", 2, StatusEnabled)
+		// Allow only 1 binding in ristretto so b1 is evicted from ristretto while
+		// remaining tracked in digestBiMap.
+		cache := newBindingCache(context.Background(), int64(b1.size())).(*bindingCache)
+		defer cache.Close()
+		require.NoError(t, cache.SetBinding(b1.SQLDigest, b1))
+		require.NoError(t, cache.SetBinding(b2.SQLDigest, b2))
+		require.ElementsMatch(t, []string{"b1", "b2"}, cache.GetAllDigests())
+
+		updater := &bindingCacheUpdater{BindingCache: cache}
+		require.NoError(t, updater.applyBindings([]*Binding{makeBinding("b2", "SELECT * FROM db2.t", 2, StatusEnabled)}, true))
+		require.Equal(t, []string{"b2"}, cache.GetAllDigests())
+		require.Nil(t, cache.GetBinding("b1"))
+		require.NotNil(t, cache.GetBinding("b2"))
+	})
+
+	t.Run("outdated deletion in storage evicts cached binding on full load", func(t *testing.T) {
+		cache := newBindingCache(context.Background(), 1000000000)
+		defer cache.Close()
+		cached := makeBinding("d", "SELECT * FROM db.t", 10, StatusEnabled)
+		require.NoError(t, cache.SetBinding("d", cached))
+
+		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
+		updater := &bindingCacheUpdater{BindingCache: recorder}
+		outdatedDeleted := makeBinding("d", "SELECT * FROM db.t", 1, StatusDeleted)
+		require.NoError(t, updater.applyBindings([]*Binding{outdatedDeleted}, true))
+
+		require.Equal(t, []string{"d"}, recorder.removed)
+		require.Zero(t, recorder.sets)
+		require.Nil(t, cache.GetBinding("d"))
+	})
+
+	t.Run("unchanged binding survives historical deletion without lookup gap", func(t *testing.T) {
+		cache := newBindingCache(context.Background(), 1000000000)
+		defer cache.Close()
+		cached := makeBinding("d", "SELECT * FROM db.t", 3, StatusEnabled)
+		cached.UpdateLastUsedAt()
+		require.NoError(t, cache.SetBinding("d", cached))
+
+		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
+		updater := &bindingCacheUpdater{BindingCache: recorder}
+		histDeleted := makeBinding("d", "SELECT * FROM db.t", 2, StatusDeleted)
+		sameLive := makeBinding("d", "SELECT * FROM db.t", 3, StatusEnabled)
+		require.NoError(t, updater.applyBindings([]*Binding{histDeleted, sameLive}, true))
+
+		require.Empty(t, recorder.removed)
+		require.Zero(t, recorder.sets)
+		require.Same(t, cached, cache.GetBinding("d"))
+	})
+
+	t.Run("changed binding after historical deletion replaces cached entry", func(t *testing.T) {
+		cache := newBindingCache(context.Background(), 1000000000)
+		defer cache.Close()
+		oldCached := makeBinding("d", "SELECT * FROM db.t", 1, StatusEnabled)
+		require.NoError(t, cache.SetBinding("d", oldCached))
+
+		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
+		updater := &bindingCacheUpdater{BindingCache: recorder}
+		histDeleted := makeBinding("d", "SELECT * FROM db.t", 2, StatusDeleted)
+		recreated := makeBinding("d", "SELECT /*+ USE_INDEX(t, idx) */ * FROM db.t", 3, StatusEnabled)
+		require.NoError(t, updater.applyBindings([]*Binding{histDeleted, recreated}, true))
+
+		require.Equal(t, []string{"d"}, recorder.removed)
+		require.Equal(t, 1, recorder.sets)
+		require.Same(t, recreated, cache.GetBinding("d"))
 	})
 }
 

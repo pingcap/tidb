@@ -101,7 +101,9 @@ func TestBindingCache(t *testing.T) {
 		{"live record before equal deletion", []string{"enabled", "deleted"}, []string{"2030-01-01 00:00:01", "2030-01-01 00:00:01"}, false},
 		{"latest deletion", []string{"enabled", "deleted"}, []string{"2030-01-01 00:00:01", "2030-01-01 00:00:02"}, true},
 		{"latest recreation", []string{"deleted", "enabled"}, []string{"2030-01-01 00:00:01", "2030-01-01 00:00:02"}, false},
-		{"outdated deletion", []string{"deleted"}, []string{"2000-01-01 00:00:00"}, false},
+		// Full reload reconciles authoritatively with storage: if storage only has
+		// a deleted record and no live record, the cached binding is removed.
+		{"outdated deletion", []string{"deleted"}, []string{"2000-01-01 00:00:00"}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
@@ -206,6 +208,158 @@ func TestBindingCacheBatchReload(t *testing.T) {
 			require.Nil(t, dom.BindingHandle().GetBinding(digests[i]))
 		}
 	}
+}
+
+type toggleableSessionPool struct {
+	*mockSessionPool
+	fail  bool
+	delay time.Duration
+}
+
+func (p *toggleableSessionPool) Get() (pools.Resource, error) {
+	if p.delay > 0 {
+		time.Sleep(p.delay)
+	}
+	if p.fail {
+		return nil, fmt.Errorf("injected storage unavailable error")
+	}
+	return p.mockSessionPool.Get()
+}
+
+func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t_gc_repro")
+	tk.MustExec("create table t_gc_repro(a int, b int, key idx_a(a), key idx_b(b))")
+
+	query := "select * from t_gc_repro where a = 1"
+	createSQL := "create global binding for " + query + " using select /*+ use_index(t_gc_repro, idx_a) */ * from t_gc_repro where a = 1"
+	dropSQL := "drop global binding for " + query
+
+	stmt, err := parser.New().ParseOneStmt("select * from test.t_gc_repro where a = 1", "", "")
+	require.NoError(t, err)
+	_, sqlDigest := bindinfo.NormalizeStmtForBinding(stmt, "", false)
+	_, noDBDigest := bindinfo.NormalizeStmtForBinding(stmt, "", true)
+	tableNames := bindinfo.CollectTableNames(stmt)
+
+	t.Run("ADMIN RELOAD BINDINGS clears GCd binding", func(t *testing.T) {
+		tk.MustExec(createSQL)
+		tk.MustUseIndex(query, "idx_a")
+		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+
+		// Simulate a second TiDB node (TiDB-B) that loaded B1 into its cache.
+		nodeBTK := testkit.NewTestKit(t, store)
+		nodeB := bindinfo.NewBindingHandle(&mockSessionPool{nodeBTK.Session()})
+		defer nodeB.Close()
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Drop B1 on TiDB-A and physically delete its tombstone via GCBinding.
+		tk.MustExec(dropSQL)
+		tk.MustExec("update mysql.bind_info set update_time = '2000-01-01 00:00:00' where sql_digest = ?", sqlDigest)
+		require.NoError(t, dom.BindingHandle().GCBinding())
+		tk.MustQuery("select count(*) from mysql.bind_info where sql_digest = ?", sqlDigest).Check(testkit.Rows("0"))
+
+		// Incremental load on TiDB-B with Lease=0 misses the GC'd tombstone.
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Full reload (ADMIN RELOAD BINDINGS) must reconcile and evict B1.
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+		require.Empty(t, nodeB.GetAllBindings())
+		_, matched := nodeB.MatchingBinding(nodeBTK.Session(), noDBDigest, tableNames)
+		require.False(t, matched)
+
+		// Also verify SQL ADMIN RELOAD BINDINGS clears stale entry from dom.BindingHandle().
+		tk.MustExec(createSQL)
+		require.NotNil(t, dom.BindingHandle().GetBinding(sqlDigest))
+		// Bypass dom.BindingHandle().DropBinding to leave stale cache on dom.
+		tk.MustExec("delete from mysql.bind_info where sql_digest = ?", sqlDigest)
+		require.NotNil(t, dom.BindingHandle().GetBinding(sqlDigest))
+		tk.MustExec("admin reload bindings")
+		require.Nil(t, dom.BindingHandle().GetBinding(sqlDigest))
+		tk.MustQuery("show global bindings").Check(testkit.Rows())
+		tk.MustQuery(query)
+		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("0"))
+	})
+
+	t.Run("incremental sync promotes to full load after sync lag across GC", func(t *testing.T) {
+		origLease := bindinfo.Lease
+		bindinfo.Lease = 80 * time.Millisecond
+		defer func() {
+			bindinfo.Lease = origLease
+		}()
+
+		tk.MustExec(createSQL)
+		nodeBTK := testkit.NewTestKit(t, store)
+		pool := &toggleableSessionPool{mockSessionPool: &mockSessionPool{nodeBTK.Session()}}
+		nodeB := bindinfo.NewBindingHandle(pool)
+		defer nodeB.Close()
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Drop B1 on TiDB-A and physically delete its tombstone via GCBinding.
+		tk.MustExec(dropSQL)
+		tk.MustExec("update mysql.bind_info set update_time = '2000-01-01 00:00:00' where sql_digest = ?", sqlDigest)
+		require.NoError(t, dom.BindingHandle().GCBinding())
+		tk.MustQuery("select count(*) from mysql.bind_info where sql_digest = ?", sqlDigest).Check(testkit.Rows("0"))
+
+		// Within the lag threshold (5 * 80ms = 400ms), incremental sync should not
+		// unnecessarily promote to full load.
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Simulate connectivity outage lasting beyond 5 * Lease (400ms); failed
+		// sync attempts must not advance lastSyncStart.
+		pool.fail = true
+		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
+		time.Sleep(450 * time.Millisecond)
+		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
+
+		// Recover connectivity on TiDB-B: the very first incremental sync must detect
+		// the sync lag, promote to full load, and evict B1.
+		pool.fail = false
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+		require.Empty(t, nodeB.GetAllBindings())
+		_, matched := nodeB.MatchingBinding(nodeBTK.Session(), noDBDigest, tableNames)
+		require.False(t, matched)
+	})
+
+	t.Run("sync lag measures from sync start rather than completion", func(t *testing.T) {
+		origLease := bindinfo.Lease
+		bindinfo.Lease = 60 * time.Millisecond
+		defer func() {
+			bindinfo.Lease = origLease
+		}()
+
+		tk.MustExec(createSQL)
+		nodeBTK := testkit.NewTestKit(t, store)
+		pool := &toggleableSessionPool{
+			mockSessionPool: &mockSessionPool{nodeBTK.Session()},
+			delay:           250 * time.Millisecond,
+		}
+		nodeB := bindinfo.NewBindingHandle(pool)
+		defer nodeB.Close()
+
+		// Initial sync starts at t=0 and takes ~250ms to finish (threshold = 5 * 60ms = 300ms).
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		pool.delay = 0
+		tk.MustExec(dropSQL)
+		tk.MustExec("update mysql.bind_info set update_time = '2000-01-01 00:00:00' where sql_digest = ?", sqlDigest)
+		require.NoError(t, dom.BindingHandle().GCBinding())
+
+		// Only ~100ms elapsed since completion (< 300ms), but ~350ms elapsed since
+		// sync start (>= 300ms), so incremental sync must promote to full load.
+		time.Sleep(100 * time.Millisecond)
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+		require.Empty(t, nodeB.GetAllBindings())
+	})
 }
 
 // TestConcurrentBindingCacheReloadAndMatch mirrors the hot-binding repro:
