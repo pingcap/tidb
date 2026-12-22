@@ -99,7 +99,9 @@ func (e *executor) modifyTiFlashNgramBloom(ctx sessionctx.Context, ident ast.Ide
 	if (spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom) != (spec.Num == 0) {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("only SET takes a GRAM_SIZE of 2 or 3")
 	}
-	vars := ctx.GetSessionVars()
+	// Incremental BR restore skips TiFlash replica DDL. Check the session's request
+	// source so only internal BR sessions can replay SET without a configured replica.
+	vars := ctx.GetSessionVars() //nolint:forbidigo
 	restoring := vars.InRestrictedSQL && vars.RequestSourceType == kv.InternalTxnBR
 	if err := checkTiFlashNgramBloom(tbl, col, spec.Num, restoring); err != nil {
 		return err
