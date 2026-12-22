@@ -1379,16 +1379,18 @@ impl Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` does with the table it just
     /// resolved (see [`Self::implicit_mlog_of`]).
     fn record_mdl_named_tables(&mut self, names: &[(String, String)], implicit_mlogs: bool) -> Result<bool, DriverError> {
-        let Some(sink) = self.mdl_related_tables.clone() else {
+        // Borrowed, not cloned: the latest schema is the node's, shared by
+        // every session, so a count on it would bounce between cores.
+        let Some(sink) = self.mdl_related_tables.as_ref() else {
             return Ok(false);
         };
         let version = self.cluster_schema_version_now();
-        let current_db = self.current_database().to_owned();
+        let current_db = self.current_database();
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
         // a `tidb_snapshot` schema, a staleness transaction.
         let latest_info_schema = self
             .latest_info_schema
-            .clone()
+            .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
         let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
@@ -1403,7 +1405,7 @@ impl Session {
         let mut mlogs = Vec::new();
         let mode = self.mdl_statement_locks;
         for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
+            let db = if db.is_empty() { current_db } else { db };
             match catalog.related_table_id_for_mdl(db, table) {
                 Some(Some(table_id)) => {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
