@@ -81,14 +81,13 @@ func TestStatementRUMPPUnits(t *testing.T) {
 		}
 	}
 	require.Equal(t, finalized.units, reportUnits)
-	weights := ruv2.DefaultWeights()
-	// Compare raw-unit results without the TiFlash RU multiplier.
-	unscaledResult, valid := ruv2.Calculate(finalized.units, weights)
-	require.True(t, valid)
-	weights.CrossAZNetByte = 2
-	result, valid := ruv2.Calculate(finalized.units, weights)
-	require.True(t, valid)
-	require.InDelta(t, unscaledResult.TotalRU+120, result.TotalRU, 1e-9)
+	t.Run("cross-AZ traffic", func(t *testing.T) {
+		useStatementRUFormula(t, "0", "0", "net_bytes + 2 * cross_az_net_bytes")
+		priced, ok := calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
+		require.True(t, ok)
+		require.Equal(t, 180.0+2*60, priced.engineRU.TiFlash)
+		require.Equal(t, priced.engineRU.TiFlash, priced.result.TotalRU)
+	})
 
 	// Missing stats still produce a best-effort value.
 	partial, ok := calculateStatementRU(flat, nil, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
@@ -145,8 +144,9 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) {
 		c.RUV2.ReportMode = config.RUReportModeFull
-		c.RUV2.StmtWeights.NetByte = 2
 	})
+	useStatementRUFormula(t, statementRUTestFormula, "2 * net_bytes",
+		"10 * (cpu_work + scan_bytes + 2 * net_bytes + join_output_rows + hash_state_rows + operator_num)")
 	fixture := newStatementRUSimpleSelectFixture(t)
 	ctx := fixture.stmt.Ctx.(*mock.Context)
 	sc := ctx.GetSessionVars().StmtCtx
@@ -208,7 +208,7 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.Equal(t, float64(19+20*2), withResidual.units.CPUWork)
 	require.Equal(t, float64(20), withResidual.units.JoinOutputRows)
 	require.Equal(t, float64(20), withResidual.units.ExprHash)
-	require.Equal(t, float64(20*2*statementRUTiFlashMultiplier), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
+	require.Equal(t, float64(20*2*10), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
 	requireStatementRUReportConservation(t, withResidual)
 	t.Run("TiFlash expression formula", func(t *testing.T) {
 		useStatementRUFormula(t, "0", "0", "4 * expr_hash")

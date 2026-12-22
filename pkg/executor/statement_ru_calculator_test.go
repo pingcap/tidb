@@ -21,41 +21,23 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/pingcap/tidb/pkg/config"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/stretchr/testify/require"
 )
 
-// Tests stand in for the startup initialization of the formula calculator.
+// The executor fixtures charge one RU per basic unit and scale TiFlash work by ten.
+// Tests for expression and cross-AZ charges install their own formulas.
+const statementRUTestFormula = "cpu_work + scan_bytes + net_bytes + frontend_compile_bytes + " +
+	"hash_state_rows + join_output_rows + write_statement + operator_num + write_keys + write_bytes"
+
 func init() {
-	StatementRUFormulaCalculator = statementRUWeightsCalculatorForTest{}
-}
-
-const statementRUTiFlashMultiplier = 10
-
-type statementRUWeightsCalculatorForTest struct{}
-
-func currentStatementRUWeights() ruv2.StmtWeights {
-	return config.GetGlobalConfig().RUV2.StmtWeights
-}
-
-func (statementRUWeightsCalculatorForTest) Calculate(units StatementUnits) (float64, float64, float64, float64, error) {
-	weights := currentStatementRUWeights()
-	tidb, ok := ruv2.Calculate(units.TiDB, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiDB units")
+	calculator, err := CompileFormula(statementRUTestFormula, statementRUTestFormula,
+		"10 * ("+statementRUTestFormula+")", "tidbRU + tikvRU + tiflashRU")
+	if err != nil {
+		panic(err)
 	}
-	tikv, ok := ruv2.Calculate(units.TiKV, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiKV units")
-	}
-	tiflash, ok := ruv2.Calculate(units.TiFlash, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiFlash units")
-	}
-	tiflashRU := tiflash.TotalRU * statementRUTiFlashMultiplier
-	return tidb.TotalRU, tikv.TotalRU, tiflashRU, tidb.TotalRU + tikv.TotalRU + tiflashRU, nil
+	StatementRUFormulaCalculator = calculator
 }
 
 func statementRUFormulaForTest(tidb, tikv, tiflash, total string) [4]string {
