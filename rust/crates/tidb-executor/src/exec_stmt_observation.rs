@@ -1012,7 +1012,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // The variables as parsed for this variable-table generation, not a
         // lookup by name per statement.
         let statement_vars = self.statement_vars();
-        tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
+        let info = StmtExecInfo {
             // The record borrows the statement's text; a summary entry
             // copies what it keeps only when its digest is first seen.
             schema_name: tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
@@ -1096,7 +1096,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 plan_source,
                 rendered_plan: std::sync::OnceLock::new(),
             },
-        });
+        };
+        tidb_stmtsummary::v2::stmtsummary::add(&info);
+        // The summary only read the context: the statement's table list
+        // goes back, for the next statement to rewrite in place.
+        let StmtExecInfo { stmt_ctx, .. } = info;
+        if let Ok(ctx) = Arc::try_unwrap(stmt_ctx) {
+            phases.tables = ctx.tables;
+        }
     }
 }
 
