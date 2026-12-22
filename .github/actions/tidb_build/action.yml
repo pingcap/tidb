@@ -45,3 +45,9 @@ runs:
       with:
         go-version: ${{ inputs.go-version }}
         cache: false
+
+    - name: Configure Go proxy fallback
+      shell: bash
+      run: |
+        # A pipe allows direct fetching on timeouts as well as HTTP 404 and 410.
+        echo 'GOPROXY=https://proxy.golang.org|direct' >> "$GITHUB_ENV"

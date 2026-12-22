@@ -3574,6 +3574,7 @@ func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool 
 	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
 		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
+		ft.GetGeometryType() == other.GetGeometryType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
@@ -3614,7 +3615,14 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
-func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+// checkExchangePartitionTableDefCompatible checks whether the table definitions of a
+// partitioned table (source) and a non-partitioned table (target) are compatible for EXCHANGE PARTITION.
+// This helper is only intended for EXCHANGE PARTITION, and callers must pass the partitioned
+// table first and the non-partitioned table second.
+func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+	intest.Assert(source.GetPartitionInfo() != nil && target.GetPartitionInfo() == nil,
+		"checkExchangePartitionTableDefCompatible requires partitioned table first and non-partitioned table second")
+
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
 		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(target.Name))
@@ -3645,6 +3653,7 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		if sourceCol.Name.L != targetCol.Name.L ||
 			sourceCol.Hidden != targetCol.Hidden ||
 			!checkFieldTypeCompatible(&sourceCol.FieldType, &targetCol.FieldType) ||
+			sourceCol.HasSRID != targetCol.HasSRID || sourceCol.SRID != targetCol.SRID ||
 			sourceCol.GeneratedExprString != targetCol.GeneratedExprString {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
@@ -3673,10 +3682,13 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		if compatIdx == nil {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
+		// Partitioned tables do not support partial indexes, so only compatIdx can have a condition.
+		intest.Assert(!sourceIdx.HasCondition(), "partitioned table should not have a partial index")
 		// Index type is not compatible
 		if sourceIdx.Tp != compatIdx.Tp ||
 			sourceIdx.Unique != compatIdx.Unique ||
-			sourceIdx.Primary != compatIdx.Primary {
+			sourceIdx.Primary != compatIdx.Primary ||
+			compatIdx.HasCondition() {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		// The index column
@@ -3781,7 +3793,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return errors.Trace(err)
 	}
 
-	err = checkTableDefCompatible(ptMeta, ntMeta)
+	err = checkExchangePartitionTableDefCompatible(ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -4665,6 +4677,10 @@ func isTableTiFlashSupported(dbName ast.CIStr, tbl *model.TableInfo) error {
 		_, ok := charset.TiFlashSupportedCharsets[col.GetCharset()]
 		if !ok {
 			return dbterror.ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable.GenWithStackByArgs(col.GetCharset())
+		}
+		// TiFlash does not support geometry values.
+		if col.GetType() == mysql.TypeGeometry {
+			return dbterror.ErrUnsupportedTiFlashOperationForGeometryTable.GenWithStackByArgs(col.Name.O)
 		}
 	}
 
