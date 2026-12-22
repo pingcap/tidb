@@ -11905,6 +11905,7 @@ name = "tidb-planner"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "prost",
  "regex",
  "serde",
@@ -17632,6 +17633,7 @@ name = "tidb-variable"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "memchr",
  "serde_json",
  "simdutf8",
