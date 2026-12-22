@@ -47,11 +47,17 @@ func TestTaskStep(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"prepare_mode":1}`, string(data))
 
+	data, err = json.Marshal(ExtraParams{NonPreemptible: true})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"non_preemptible":true}`, string(data))
+
 	var extraParams ExtraParams
 	require.NoError(t, json.Unmarshal([]byte(`{}`), &extraParams))
 	require.Equal(t, PrepareModeDisabled, extraParams.PrepareMode)
-	require.NoError(t, json.Unmarshal([]byte(`{"prepare_mode":1}`), &extraParams))
+	require.False(t, extraParams.NonPreemptible)
+	require.NoError(t, json.Unmarshal([]byte(`{"prepare_mode":1,"non_preemptible":true}`), &extraParams))
 	require.Equal(t, PrepareModeRequired, extraParams.PrepareMode)
+	require.True(t, extraParams.NonPreemptible)
 }
 
 func TestTaskIsDone(t *testing.T) {
@@ -89,6 +95,29 @@ func TestMaxConcurrentTask(t *testing.T) {
 	require.Equal(t, 128, GetMaxConcurrentTask())
 	require.NoError(t, SetMaxConcurrentTask(MaxConcurrentTaskUpperBound))
 	require.Equal(t, MaxConcurrentTaskUpperBound, GetMaxConcurrentTask())
+}
+
+func TestTaskCleanupBatchSize(t *testing.T) {
+	require.Equal(t, 20, DefaultTaskCleanupBatchSize)
+	require.Equal(t, DefaultTaskCleanupBatchSize, GetTaskCleanupBatchSize())
+	require.Equal(t, 1000, TaskCleanupBatchSizeUpperBound)
+
+	restore := SetTaskCleanupBatchSizeForTest(DefaultTaskCleanupBatchSize)
+	defer restore()
+	for _, value := range []int{0, TaskCleanupBatchSizeUpperBound + 1} {
+		require.ErrorContains(t, SetTaskCleanupBatchSize(value), "task_cleanup_batch_size")
+		require.Equal(t, DefaultTaskCleanupBatchSize, GetTaskCleanupBatchSize())
+	}
+
+	require.NoError(t, SetTaskCleanupBatchSize(taskCleanupBatchSizeLowerBound))
+	require.Equal(t, taskCleanupBatchSizeLowerBound, GetTaskCleanupBatchSize())
+	require.NoError(t, SetTaskCleanupBatchSize(TaskCleanupBatchSizeUpperBound))
+	require.Equal(t, TaskCleanupBatchSizeUpperBound, GetTaskCleanupBatchSize())
+
+	restoreUpperBound := SetTaskCleanupBatchSizeForTest(32)
+	require.Equal(t, 32, GetTaskCleanupBatchSize())
+	restoreUpperBound()
+	require.Equal(t, TaskCleanupBatchSizeUpperBound, GetTaskCleanupBatchSize())
 }
 
 func TestTaskCompare(t *testing.T) {

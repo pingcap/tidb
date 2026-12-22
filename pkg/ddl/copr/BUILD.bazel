@@ -2,18 +2,25 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "copr",
-    srcs = ["copr_ctx.go"],
+    srcs = [
+        "copr_ctx.go",
+        "projection.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/ddl/copr",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/expression",
         "//pkg/expression/exprctx",
         "//pkg/infoschema",
+        "//pkg/kv",
         "//pkg/meta/model",
         "//pkg/parser/ast",
+        "//pkg/sessionctx/vardef",
         "//pkg/table/tables",
         "//pkg/types",
+        "//pkg/util/collate",
         "@com_github_pingcap_errors//:errors",
+        "@com_github_pingcap_tipb//go-tipb",
     ],
 )
 
@@ -23,7 +30,7 @@ go_test(
     srcs = ["copr_ctx_test.go"],
     embed = [":copr"],
     flaky = True,
-    shard_count = 3,
+    shard_count = 4,
     deps = [
         "//pkg/expression",
         "//pkg/expression/exprstatic",
@@ -31,6 +38,7 @@ go_test(
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/types",
+        "//pkg/util/collate",
         "//pkg/util/mock",
         "@com_github_stretchr_testify//require",
     ],

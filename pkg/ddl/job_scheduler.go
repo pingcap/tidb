@@ -21,6 +21,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -100,16 +101,23 @@ func (l *ownerListener) OnBecomeOwner() {
 	ctx, cancelFunc := context.WithCancelCause(l.ddl.ddlCtx.ctx)
 	sysTblMgr := systable.NewManager(l.ddl.sessPool)
 	l.scheduler = &jobScheduler{
-		schCtx:            ctx,
-		cancel:            cancelFunc,
-		runningJobs:       newRunningJobs(),
-		sysTblMgr:         sysTblMgr,
-		schemaLoader:      l.ddl.schemaLoader,
-		minJobIDRefresher: l.ddl.minJobIDRefresher,
-		unSyncedTracker:   newUnSyncedJobTracker(),
-		schemaVerMgr:      newSchemaVersionManager(l.ddl.store),
-		schemaVerSyncer:   l.ddl.schemaVerSyncer,
-		eventPublishStore: l.ddl.eventPublishStore,
+		schCtx:                        ctx,
+		cancel:                        cancelFunc,
+		runningJobs:                   newRunningJobs(),
+		sysTblMgr:                     sysTblMgr,
+		schemaLoader:                  l.ddl.schemaLoader,
+		minJobIDRefresher:             l.ddl.minJobIDRefresher,
+		unSyncedTracker:               newUnSyncedJobTracker(),
+		schemaVerMgr:                  newSchemaVersionManager(l.ddl.store),
+		schemaVerSyncer:               l.ddl.schemaVerSyncer,
+		eventPublishStore:             l.ddl.eventPublishStore,
+		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
+		storageClassTransitionReadyCh: make(chan struct{}),
+		affinityReconciler:            l.ddl.affinityReconciler,
+		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
+			infoCache: l.ddl.infoCache,
+			executor:  l.ddlExecutor,
+		},
 
 		ddlCtx:         l.ddl.ddlCtx,
 		ddlJobNotifyCh: l.jobSubmitter.ddlJobNotifyCh,
@@ -144,6 +152,14 @@ type jobScheduler struct {
 	schemaVerMgr      *schemaVersionManager
 	schemaVerSyncer   schemaver.Syncer
 	eventPublishStore notifier.Store
+
+	storageClassTransitionManager *storageClassTransitionManager
+	storageClassTransitionReady   atomic.Bool
+	storageClassTransitionReadyCh chan struct{}
+	affinityReconciler            *affinityReconciler
+	// storageClassIntervalRecalculator runs separately from the transition
+	// poller so a slow round does not delay transition progress.
+	storageClassIntervalRecalculator *storageClassIntervalRecalculator
 
 	// those fields are created or initialized on start
 	reorgWorkerPool      *workerPool
@@ -188,6 +204,29 @@ func (s *jobScheduler) start() {
 	s.wg.RunWithLog(func() {
 		s.schemaVerSyncer.SyncJobSchemaVerLoop(s.schCtx)
 	})
+	if kerneltype.IsNextGen() && s.storageClassTransitionManager != nil {
+		s.wg.RunWithLog(func() {
+			select {
+			case <-s.storageClassTransitionReadyCh:
+				s.storageClassTransitionManager.run(s.schCtx, s.sessPool)
+			case <-s.schCtx.Done():
+			}
+		})
+	}
+	s.wg.RunWithLog(func() {
+		s.affinityReconciler.run(s.schCtx, s.sessPool)
+	})
+	// Unlike the transition poller, recalculation only submits DDL jobs, so it
+	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
+	if s.storageClassIntervalRecalculator != nil {
+		s.wg.RunWithLog(func() {
+			select {
+			case <-s.storageClassTransitionReadyCh:
+				s.storageClassIntervalRecalculator.run(s.schCtx)
+			case <-s.schCtx.Done():
+			}
+		})
+	}
 }
 
 func (s *jobScheduler) close() {
@@ -292,12 +331,16 @@ func (s *jobScheduler) schedule() error {
 	if s.etcdCli != nil {
 		notifyDDLJobByEtcdCh = s.etcdCli.Watch(s.schCtx, util.AddingDDLJobNotifyKey)
 	}
-	if err := s.checkAndUpdateClusterState(true); err != nil {
+	needUpdateState, err := s.checkAndUpdateClusterState(true)
+	if err != nil {
 		return errors.Trace(err)
 	}
 	ticker := time.NewTicker(dispatchLoopWaitingDuration)
 	defer ticker.Stop()
 	s.mustReloadSchemas()
+	if s.schCtx.Err() != nil {
+		return s.schCtx.Err()
+	}
 
 	trace := traceevent.NewTrace()
 	ctx := tracing.WithFlightRecorder(s.schCtx, trace)
@@ -328,7 +371,10 @@ func (s *jobScheduler) schedule() error {
 		case <-s.schCtx.Done():
 			return s.schCtx.Err()
 		}
-		if err := s.checkAndUpdateClusterState(false); err != nil {
+		needUpdateState, err = s.checkAndUpdateClusterState(needUpdateState)
+		if err != nil {
+			// the watch event may be consumed already, so read the state again next time.
+			needUpdateState = true
 			continue
 		}
 		failpoint.InjectCall("beforeLoadAndDeliverJobs")
@@ -339,18 +385,26 @@ func (s *jobScheduler) schedule() error {
 	}
 }
 
+// checkAndUpdateClusterState reads the cluster state if there is a watch event or
+// needUpdate is true. It returns true if the state was read without an active
+// watch, the caller should call it again with needUpdate set to true, as a change
+// made after the read and before the new watch is active emits no event.
 // TODO make it run in a separate routine.
-func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
+func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) (bool, error) {
+	// must get the channel before reading the state, it's nil until the new watch
+	// is active.
+	watchCh := s.serverStateSyncer.WatchChan()
 	select {
-	case _, ok := <-s.serverStateSyncer.WatchChan():
-		if !ok {
+	case resp, ok := <-watchCh:
+		if !ok || resp.Err() != nil {
 			// TODO serverStateSyncer should only be started when we are the owner, and use
 			// the context of scheduler, will refactor it later.
 			s.serverStateSyncer.Rewatch(s.ddlCtx.ctx)
+			watchCh = nil
 		}
 	default:
 		if !needUpdate {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -358,7 +412,7 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	stateInfo, err := s.serverStateSyncer.GetGlobalState(s.schCtx)
 	if err != nil {
 		logutil.DDLLogger().Warn("get global state failed", zap.Error(err))
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	logutil.DDLLogger().Info("get global state and global state change",
 		zap.Bool("oldState", oldState), zap.Bool("currState", s.serverStateSyncer.IsUpgradingState()))
@@ -370,10 +424,10 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	err = s.ownerManager.SetOwnerOpValue(s.schCtx, ownerOp)
 	if err != nil {
 		logutil.DDLLogger().Warn("the owner sets global state to owner operator value failed", zap.Error(err))
-		return errors.Trace(err)
+		return false, errors.Trace(err)
 	}
 	logutil.DDLLogger().Info("the owner sets owner operator value", zap.Stringer("ownerOp", ownerOp))
-	return nil
+	return watchCh == nil, nil
 }
 
 func (s *jobScheduler) loadAndDeliverJobs(ctx context.Context, se *sess.Session) error {
@@ -461,6 +515,13 @@ func (s *jobScheduler) mustReloadSchemas() {
 	for {
 		err := s.schemaLoader.Reload()
 		if err == nil {
+			if s.schCtx.Err() != nil {
+				return
+			}
+			// Missing physical IDs become destructive SUPERSEDED decisions in
+			// the transition poller, so publish readiness only after this owner
+			// has loaded the current schema snapshot.
+			s.markStorageClassTransitionReady()
 			return
 		}
 		logutil.DDLLogger().Warn("reload schema failed, will retry later", zap.Error(err))
@@ -469,6 +530,12 @@ func (s *jobScheduler) mustReloadSchemas() {
 			return
 		case <-time.After(schedulerLoopRetryInterval):
 		}
+	}
+}
+
+func (s *jobScheduler) markStorageClassTransitionReady() {
+	if s.storageClassTransitionReadyCh != nil && s.storageClassTransitionReady.CompareAndSwap(false, true) {
+		close(s.storageClassTransitionReadyCh)
 	}
 }
 
@@ -504,6 +571,9 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 				logutil.DDLLogger().Error("panic in deliveryJob", zap.Any("recover", r), zap.Stack("stack"))
 			}
 			failpoint.InjectCall("afterDeliveryJob", jobW)
+			// Job-scoped advisory locks must outlive individual steps and schema
+			// synchronization, but must not leak into the next job on this worker.
+			wk.sess.ReleaseAllAdvisoryLocks()
 			// Because there is a gap between `allIDs()` and `checkRunnable()`,
 			// we append unfinished job to pending atomically to prevent `getJob()`
 			// choosing another runnable job that involves the same schema object.
@@ -550,6 +620,14 @@ func (s *jobScheduler) deliveryJob(ctx context.Context, wk *worker, pool *worker
 					continue
 				}
 			}
+			if !slices.Equal(jobW.GetInvolvingSchemaInfo(), involvedSchemaInfos) {
+				// The job changed the objects it involves, for example a masking
+				// policy job whose table was renamed. Give it back to the
+				// scheduler to check its dependencies on the new objects.
+				logutil.DDLLogger().Info("job involves other schema objects now, reschedule it",
+					zap.Int64("job_id", jobID))
+				return
+			}
 		}
 	})
 }
@@ -561,15 +639,16 @@ func (s *jobScheduler) getJobRunCtx(trace *traceevent.Trace, jobID int64, traceI
 		newCtx = traceevent.ContextWithTraceID(newCtx, traceInfo.TraceID)
 	}
 	return &jobContext{
-		ctx:                  newCtx,
-		unSyncedJobTracker:   s.unSyncedTracker,
-		schemaVersionManager: s.schemaVerMgr,
-		infoCache:            s.infoCache,
-		autoidCli:            s.autoidCli,
-		store:                s.store,
-		schemaVerSyncer:      s.schemaVerSyncer,
-		eventPublishStore:    s.eventPublishStore,
-		sysTblMgr:            s.sysTblMgr,
+		ctx:                           newCtx,
+		unSyncedJobTracker:            s.unSyncedTracker,
+		schemaVersionManager:          s.schemaVerMgr,
+		infoCache:                     s.infoCache,
+		autoidCli:                     s.autoidCli,
+		store:                         s.store,
+		schemaVerSyncer:               s.schemaVerSyncer,
+		eventPublishStore:             s.eventPublishStore,
+		sysTblMgr:                     s.sysTblMgr,
+		storageClassTransitionManager: s.storageClassTransitionManager,
 
 		notifyCh: ch,
 		logger: tidblogutil.LoggerWithTraceInfo(
@@ -617,7 +696,19 @@ func (s *jobScheduler) transitOneJobStepAndWaitSync(wk *worker, jobCtx *jobConte
 		jobCtx.setAlreadyRunOnce(job.ID)
 	}
 
+	// Wait for any in-flight affinity reconciliation round on this owner before
+	// executing DDLs that can claim or reuse leftover PD affinity groups without
+	// first bumping schema version (FLASHBACK CLUSTER StateDeleteOnly validation
+	// and ALTER TABLE ... AFFINITY).
+	if (job.Type == model.ActionFlashbackCluster && job.SchemaState == model.StateDeleteOnly) ||
+		job.Type == model.ActionAlterTableAffinity {
+		if err := s.affinityReconciler.waitIdle(s.schCtx); err != nil {
+			return err
+		}
+	}
+
 	schemaVer, err := wk.transitOneJobStep(jobCtx, jobW)
+	job = jobW.Job
 	if err != nil {
 		jobCtx.logger.Info("transit one job step failed", zap.Error(err), zap.Stringer("job", job))
 		return err

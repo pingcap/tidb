@@ -191,10 +191,26 @@ func TestIsDenied(t *testing.T) {
 		{ast.BDRRoleSecondary, model.ActionCreateTable, true},
 		{ast.BDRRoleNone, model.ActionCreateTable, false},
 
+		// Roles for affinity actions
+		{ast.BDRRolePrimary, model.ActionAlterTableAffinity, false},
+		{ast.BDRRoleSecondary, model.ActionAlterTableAffinity, true},
+		{ast.BDRRoleNone, model.ActionAlterTableAffinity, false},
+		{ast.BDRRolePrimary, model.ActionAlterTableAffinityPolicy, true},
+		{ast.BDRRoleSecondary, model.ActionAlterTableAffinityPolicy, true},
+		{ast.BDRRoleNone, model.ActionAlterTableAffinityPolicy, false},
+
 		// Roles for ActionDropTable
 		{ast.BDRRolePrimary, model.ActionDropTable, true},
 		{ast.BDRRoleSecondary, model.ActionDropTable, true},
 		{ast.BDRRoleNone, model.ActionDropTable, false},
+
+		// Roles for materialized view drop actions.
+		{ast.BDRRolePrimary, model.ActionDropMaterializedView, true},
+		{ast.BDRRoleSecondary, model.ActionDropMaterializedView, true},
+		{ast.BDRRoleNone, model.ActionDropMaterializedView, false},
+		{ast.BDRRolePrimary, model.ActionDropMaterializedViewLog, true},
+		{ast.BDRRoleSecondary, model.ActionDropMaterializedViewLog, true},
+		{ast.BDRRoleNone, model.ActionDropMaterializedViewLog, false},
 
 		// Roles for ActionAddColumn
 		{ast.BDRRolePrimary, model.ActionAddColumn, false},

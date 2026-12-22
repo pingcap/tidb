@@ -257,9 +257,10 @@ func matchRune(a, b rune) bool {
 	*/
 }
 
-// CompileLike2Regexp convert a like `lhs` to a regular expression
-func CompileLike2Regexp(str string) string {
-	patChars, patTypes := CompilePattern(str, '\\')
+// CompileLike2Regexp convert a like `lhs` to a regular expression, compiling
+// the pattern with the given LIKE escape byte (pass '\\' for the SQL default).
+func CompileLike2Regexp(str string, escape byte) string {
+	patChars, patTypes := CompilePattern(str, escape)
 	var result strings.Builder
 	result.Grow(len(patChars)*2 + 2)
 	result.WriteByte('^')
@@ -297,6 +298,13 @@ func DoMatchCustomized(str string, patWeights []rune, patTypes []byte, matcher f
 	lenRunes := len(runes)
 	lenPatWeights := len(patWeights)
 	return doMatchInner(lenPatWeights, lenRunes, patTypes, func(a, b int) bool { return matcher(runes[a], patWeights[b]) })
+}
+
+// DoMatchByIndex matches a string of lenChars units against a compiled pattern when
+// the caller owns the unit representation. matcher reports whether the unit at
+// strIdx equals the pattern unit at patIdx; it is only called for PatMatch units.
+func DoMatchByIndex(lenPatWeights, lenChars int, patTypes []byte, matcher func(strIdx, patIdx int) bool) bool {
+	return doMatchInner(lenPatWeights, lenChars, patTypes, matcher)
 }
 
 // doMatchInner matches the string with patChars and patTypes.

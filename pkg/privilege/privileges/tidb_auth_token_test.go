@@ -32,6 +32,7 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwt/openid"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/util/hack"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -262,6 +263,95 @@ func getSignedTokenString(priKey *rsa.PrivateKey, pairs map[string]any) (string,
 	return string(hack.String(bytes)), nil
 }
 
+func TestMatchURIWithWildcard(t *testing.T) {
+	testCases := []struct {
+		name     string
+		required string
+		given    string
+		match    bool
+	}{
+		{
+			name:     "exact URI",
+			required: "spiffe://domain.com/bar/something/foo/baz",
+			given:    "spiffe://domain.com/bar/something/foo/baz",
+			match:    true,
+		},
+		{
+			name:     "whole path segments",
+			required: "spiffe://domain.com/*/something/foo/*",
+			given:    "spiffe://domain.com/bar/something/foo/baz",
+			match:    true,
+		},
+		{
+			name:     "wildcard does not cross path separator",
+			required: "spiffe://domain.com/*/something/foo/*",
+			given:    "spiffe://domain.com/bar/extra/something/foo/baz",
+		},
+		{
+			name:     "wildcard does not match empty segment",
+			required: "spiffe://domain.com/*/something/foo/*",
+			given:    "spiffe://domain.com//something/foo/baz",
+		},
+		{
+			name:     "embedded asterisk is literal",
+			required: "spiffe://domain.com/foo*/bar",
+			given:    "spiffe://domain.com/foo*/bar",
+			match:    true,
+		},
+		{
+			name:     "embedded asterisk does not match partial segment",
+			required: "spiffe://domain.com/foo*/bar",
+			given:    "spiffe://domain.com/foobar/bar",
+		},
+		{
+			name:     "host wildcard is literal",
+			required: "spiffe://*/bar/*",
+			given:    "spiffe://domain.com/bar/baz",
+		},
+		{
+			name:     "scheme must match exactly",
+			required: "spiffe://domain.com/bar/*",
+			given:    "https://domain.com/bar/baz",
+		},
+		{
+			name:     "empty userinfo does not match absent userinfo",
+			required: "spiffe://@domain.com/bar/*",
+			given:    "spiffe://domain.com/bar/baz",
+		},
+		{
+			name:     "absent userinfo does not match empty userinfo",
+			required: "spiffe://domain.com/bar/*",
+			given:    "spiffe://@domain.com/bar/baz",
+		},
+		{
+			name:     "omitted authority does not match present empty authority",
+			required: "spiffe:/bar/*",
+			given:    "spiffe:///bar/baz",
+		},
+		{
+			name:     "present empty authority does not match omitted authority",
+			required: "spiffe:///bar/*",
+			given:    "spiffe:/bar/baz",
+		},
+		{
+			name:     "query wildcard is literal",
+			required: "spiffe://domain.com/bar/*?key=*",
+			given:    "spiffe://domain.com/bar/baz?key=value",
+		},
+		{
+			name:     "encoded slash stays within segment",
+			required: "spiffe://domain.com/bar/*",
+			given:    "spiffe://domain.com/bar/baz%2Fqux",
+			match:    true,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.match, matchURIWithWildcard(testCase.required, testCase.given))
+		})
+	}
+}
+
 func TestAuthTokenClaims(t *testing.T) {
 	var jwksImpl JWKSImpl
 	now := time.Now()
@@ -418,6 +508,39 @@ func TestJWKSImpl(t *testing.T) {
 	require.NoError(t, jwksImpl.LoadJWKS4AuthToken(nil, nil, path[2], time.Hour), path[2])
 	_, err = jwksImpl.checkSigWithRetry(signedTokenString, 0)
 	require.Error(t, err)
+}
+
+func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
+	const user = "tls_test"
+	newRecord := func(host string, sslType SSLType) globalPrivRecord {
+		chars, types := stringutil.CompilePatternBinary(host, '\\')
+		return globalPrivRecord{
+			baseRecord: baseRecord{User: user, Host: host, patChars: chars, patTypes: types},
+			Priv:       GlobalPrivValue{SSLType: sslType},
+		}
+	}
+
+	wildcard := newRecord("%", SslTypeAny)
+	exact := newRecord("client.example", SslTypeX509)
+	p := NewMySQLPrivilege()
+	for _, records := range [][]globalPrivRecord{{wildcard, exact}, {exact, wildcard}} {
+		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: records})
+		require.Equal(t, &exact, p.matchGlobalPriv(user, exact.Host))
+		require.Equal(t, &wildcard, p.matchGlobalPriv(user, wildcard.Host))
+		require.Equal(t, &wildcard, p.matchGlobalPriv(user, "other.example"))
+	}
+
+	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{exact}})
+	require.Nil(t, p.matchGlobalPriv(user, "other.example"))
+
+	t.Run("falls back to a host pattern when the exact row is absent", func(t *testing.T) {
+		p := NewMySQLPrivilege()
+		pattern := newRecord("%.example", SslTypeX509)
+		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{pattern}})
+
+		require.Equal(t, &pattern, p.matchGlobalPriv(user, "client.example"))
+		require.Nil(t, p.matchGlobalPriv(user, "client.test"))
+	})
 }
 
 func (p *MySQLPrivilege) User() []UserRecord {

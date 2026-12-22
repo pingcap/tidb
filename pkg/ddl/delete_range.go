@@ -50,9 +50,15 @@ const (
 	BRInsertDeleteRangeSQLValue  = insertDeleteRangeSQLValue
 )
 
+// defaultBatchInsertDeleteRangeSize is the default of batchInsertDeleteRangeSize.
+// Every batch is a statement and a transaction of its own, so small batches make dropping a schema
+// with many tables or partitions slow. Dropping a table already inserts all its partitions, up to
+// 8192, in one statement.
+const defaultBatchInsertDeleteRangeSize = 8192
+
 var (
 	// batchInsertDeleteRangeSize is the maximum size for each batch insert statement in the delete-range.
-	batchInsertDeleteRangeSize = 256
+	batchInsertDeleteRangeSize = defaultBatchInsertDeleteRangeSize
 )
 
 type delRangeManager interface {
@@ -61,6 +67,9 @@ type delRangeManager interface {
 	// removeFromGCDeleteRange removes the deleting table job from gc_delete_range table by jobID and tableID.
 	// It's use for recover the table that was mistakenly deleted.
 	removeFromGCDeleteRange(ctx context.Context, jobID int64) error
+	// removeFromGCDeleteRangeWithSession removes the deleting table job from gc_delete_range
+	// using the caller's session so it participates in the caller's transaction.
+	removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error
 	start()
 	clear()
 }
@@ -145,8 +154,12 @@ func (dr *delRange) removeFromGCDeleteRange(ctx context.Context, jobID int64) er
 		return errors.Trace(err)
 	}
 	defer dr.sessPool.Put(sctx)
-	err = util.RemoveMultiFromGCDeleteRange(ctx, sctx, jobID)
-	return errors.Trace(err)
+	return dr.removeFromGCDeleteRangeWithSession(ctx, sctx, jobID)
+}
+
+// removeFromGCDeleteRangeWithSession implements delRangeManager interface.
+func (*delRange) removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error {
+	return errors.Trace(util.RemoveMultiFromGCDeleteRange(ctx, sctx, jobID))
 }
 
 // start implements delRangeManager interface.
@@ -293,7 +306,7 @@ func insertJobIntoDeleteRangeTable(ctx context.Context, wrapper DelRangeExecWrap
 				return errors.Trace(err)
 			}
 		}
-	case model.ActionDropTable:
+	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
 		tableID := job.TableID
 		// The startKey here is for compatibility with previous versions, old version did not endKey so don't have to deal with.
 		args, err := model.GetFinishedDropTableArgs(job)
@@ -309,6 +322,23 @@ func insertJobIntoDeleteRangeTable(ctx context.Context, wrapper DelRangeExecWrap
 			return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "drop table: table ID"))
 		}
 		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "drop table: table ID"))
+	case model.ActionCreateMaterializedView:
+		if !job.IsRollbackDone() || job.TableID == 0 {
+			return nil
+		}
+		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{job.TableID}, ea, "create materialized view rollback: table ID"))
+	case model.ActionMViewRefreshOutOfPlaceCutover:
+		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		tableIDs := []int64{args.OldMViewID}
+		if job.IsCancelled() {
+			tableIDs = []int64{args.NewMLogID}
+		} else if args.OldMLogID != 0 {
+			tableIDs = append(tableIDs, args.OldMLogID)
+		}
+		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, tableIDs, ea, "refresh materialized view out-of-place cutover: retired table ID"))
 	case model.ActionTruncateTable:
 		tableID := job.TableID
 		args, err := model.GetFinishedTruncateTableArgs(job)
@@ -471,7 +501,8 @@ func doBatchDeleteTablesRange(ctx context.Context, wrapper DelRangeExecWrapper, 
 	var buf strings.Builder
 	buf.WriteString(insertDeleteRangeSQLPrefix)
 	wrapper.PrepareParamsList(len(tableIDs) * 5)
-	for i, tableID := range tableIDs {
+	rowCount := 0
+	for _, tableID := range tableIDs {
 		tableID, ok := wrapper.RewriteTableID(tableID)
 		if !ok {
 			continue
@@ -480,12 +511,16 @@ func doBatchDeleteTablesRange(ctx context.Context, wrapper DelRangeExecWrapper, 
 		endKey := tablecodec.EncodeTablePrefix(tableID + 1)
 		startKeyEncoded := hex.EncodeToString(startKey)
 		endKeyEncoded := hex.EncodeToString(endKey)
-		buf.WriteString(insertDeleteRangeSQLValue)
-		if i != len(tableIDs)-1 {
+		if rowCount > 0 {
 			buf.WriteString(",")
 		}
+		buf.WriteString(insertDeleteRangeSQLValue)
 		elemID := ea.allocForPhysicalID(tableID)
 		wrapper.AppendParamsList(jobID, elemID, startKeyEncoded, endKeyEncoded)
+		rowCount++
+	}
+	if rowCount == 0 {
+		return nil
 	}
 
 	return errors.Trace(wrapper.ConsumeDeleteRange(ctx, buf.String()))

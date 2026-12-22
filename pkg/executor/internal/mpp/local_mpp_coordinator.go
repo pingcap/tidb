@@ -200,6 +200,7 @@ func NewLocalMPPCoordinator(ctx context.Context, sctx sessionctx.Context, is inf
 func (c *localMppCoordinator) appendMPPDispatchReq(
 	pf *physicalop.Fragment,
 	allTiFlashStoreInfo map[string]tiFlashStoreInfo,
+	cteCounts physicalop.CTECountsByAddress,
 ) error {
 	dagReq, err := builder.ConstructDAGReq(c.sessionCtx, []base.PhysicalPlan{pf.Sink}, kv.TiFlash)
 	if err != nil {
@@ -208,11 +209,7 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 	for i := range pf.Sink.Schema().Columns {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	if !pf.IsRoot {
-		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
-	} else {
-		dagReq.EncodeType = tipb.EncodeType_TypeChunk
-	}
+	setMPPEncodeType(c.sessionCtx, dagReq, pf.IsRoot)
 	zoneHelper := taskZoneInfoHelper{}
 	zoneHelper.init(allTiFlashStoreInfo)
 	tasks := pf.Sink.GetSelfTasks()
@@ -252,15 +249,18 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 			return errors.Trace(err)
 		}
 		zoneHelper.isRoot = pf.IsRoot
-		zoneHelper.currentTaskZone = zoneHelper.allTiFlashStoreInfo[mppTask.Meta.GetAddress()].zone
-		zoneHelper.fillSameZoneFlagForExchange(dagReq.RootExecutor)
+		addr := mppTask.Meta.GetAddress()
+		zoneHelper.currentTaskZone = zoneHelper.allTiFlashStoreInfo[addr].zone
+		if err := fillTaskInfo(dagReq.RootExecutor, &zoneHelper, cteCounts[addr]); err != nil {
+			return err
+		}
 		pbData, err := dagReq.Marshal()
 		if err != nil {
 			return errors.Trace(err)
 		}
 
 		c.dispatchTaskIDs = append(c.dispatchTaskIDs, mppTask.ID)
-		c.dispatchStoreIDs = append(c.dispatchStoreIDs, allTiFlashStoreInfo[mppTask.Meta.GetAddress()].storeID)
+		c.dispatchStoreIDs = append(c.dispatchStoreIDs, allTiFlashStoreInfo[addr].storeID)
 		req := &kv.MPPDispatchRequest{
 			Data:                   pbData,
 			Meta:                   mppTask.Meta,
@@ -277,7 +277,7 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 			State:                  kv.MppTaskReady,
 			ResourceGroupName:      rgName,
 			ConnectionID:           c.sessionCtx.GetSessionVars().ConnectionID,
-			ConnectionAlias:        c.sessionCtx.ShowProcess().SessionAlias,
+			ConnectionAlias:        c.sessionCtx.GetSessionVars().SessionAlias,
 			SQLDigest:              sqlDigest,
 			PlanDigest:             planDigestStr,
 		}
@@ -390,7 +390,9 @@ func (h *taskZoneInfoHelper) inferSameZoneFlag(exec *tipb.Executor, encodedTaskM
 	return sameZoneFlags
 }
 
-func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
+// fillTaskInfo refreshes all task-specific exchange and CTE fields in the
+// fragment DAG, which is reused across tasks on different TiFlash workers.
+func fillTaskInfo(exec *tipb.Executor, zoneHelper *taskZoneInfoHelper, cteCounts map[uint32]physicalop.CTELocalCount) error {
 	children := make([]*tipb.Executor, 0, 2)
 	switch exec.Tp {
 	case tipb.ExecType_TypeTableScan, tipb.ExecType_TypePartitionTableScan, tipb.ExecType_TypeIndexScan:
@@ -404,12 +406,24 @@ func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
 		children = append(children, exec.Limit.Child)
 	case tipb.ExecType_TypeExchangeSender:
 		children = append(children, exec.ExchangeSender.Child)
-		exec.ExchangeSender.SameZoneFlag = h.inferSameZoneFlag(exec, exec.ExchangeSender.EncodedTaskMeta)
+		exec.ExchangeSender.SameZoneFlag = zoneHelper.inferSameZoneFlag(exec, exec.ExchangeSender.EncodedTaskMeta)
 	case tipb.ExecType_TypeExchangeReceiver:
-		exec.ExchangeReceiver.SameZoneFlag = h.inferSameZoneFlag(exec, exec.ExchangeReceiver.EncodedTaskMeta)
+		exec.ExchangeReceiver.SameZoneFlag = zoneHelper.inferSameZoneFlag(exec, exec.ExchangeReceiver.EncodedTaskMeta)
 	case tipb.ExecType_TypeCTESink:
-		children = append(children, exec.CteSink.Child)
+		cte := exec.CteSink
+		count, ok := cteCounts[cte.CteId]
+		if !ok {
+			return errors.Errorf("missing local counts for MPP shared CTE %d", cte.CteId)
+		}
+		cte.CteSinkNum, cte.CteSourceNum = count.SinkNum, count.SourceNum
+		children = append(children, cte.Child)
 	case tipb.ExecType_TypeCTESource:
+		cte := exec.CteSource
+		count, ok := cteCounts[cte.CteId]
+		if !ok {
+			return errors.Errorf("missing local counts for MPP shared CTE %d", cte.CteId)
+		}
+		cte.CteSinkNum, cte.CteSourceNum = count.SinkNum, count.SourceNum
 	case tipb.ExecType_TypeJoin:
 		children = append(children, exec.Join.Children...)
 	case tipb.ExecType_TypeProjection:
@@ -426,8 +440,11 @@ func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
 		logutil.BgLogger().Warn(fmt.Sprintf("unknown new tipb protocol %d", exec.Tp))
 	}
 	for _, child := range children {
-		h.fillSameZoneFlagForExchange(child)
+		if err := fillTaskInfo(child, zoneHelper, cteCounts); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func getActualPhysicalPlan(plan base.Plan) base.PhysicalPlan {
@@ -490,11 +507,9 @@ func (c *localMppCoordinator) dispatchAll(ctx context.Context) {
 		if atomic.LoadUint32(&c.closed) == 1 {
 			break
 		}
-		c.mu.Lock()
-		if task.State == kv.MppTaskReady {
-			task.State = kv.MppTaskRunning
+		if !c.tryStartDispatch(task) {
+			continue
 		}
-		c.mu.Unlock()
 		c.wg.Add(1)
 		boMaxSleep := copr.CopNextMaxBackoff
 		failpoint.Inject("ReduceCopNextMaxBackoff", func(value failpoint.Value) {
@@ -513,6 +528,19 @@ func (c *localMppCoordinator) dispatchAll(ctx context.Context) {
 	c.wg.Wait()
 	close(c.wgDoneChan)
 	close(c.respChan)
+}
+
+func (c *localMppCoordinator) tryStartDispatch(task *kv.MPPDispatchRequest) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Use the same lock as cancelMppTasks so starting and cancelling a task are
+	// ordered. If cancellation wins, dispatchAll skips the task. If dispatch
+	// wins, the task is running and its store is included in the cancel request.
+	if task.State != kv.MppTaskReady {
+		return false
+	}
+	task.State = kv.MppTaskRunning
+	return true
 }
 
 func (c *localMppCoordinator) sendError(err error) {
@@ -733,33 +761,59 @@ func (c *localMppCoordinator) handleAllReports() error {
 		select {
 		case <-c.reportStatusCh:
 			metrics.MppCoordinatorLatencyRcvReport.Observe(float64(time.Since(startTime).Milliseconds()))
-			var recordedPlanIDs = make(map[int]int)
-			for _, report := range c.reqMap {
-				for _, detail := range report.executionSummaries {
-					if detail != nil && detail.TimeProcessedNs != nil &&
-						detail.NumProducedRows != nil && detail.NumIterations != nil {
-						recordedPlanIDs[c.sessionCtx.GetSessionVars().StmtCtx.RuntimeStatsColl.
-							RecordOneCopTask(-1, kv.TiFlash, detail)] = 0
-					}
+		case <-time.After(receiveReportTimeout):
+			metrics.MppCoordinatorStatsReportNotReceived.Inc()
+		}
+
+		failpoint.InjectCall("beforeMPPReportSnapshot")
+
+		// ReportStatus may still arrive after timeout. Copy only received, immutable
+		// summary slices while holding its lock; late reports cannot change this freeze.
+		c.mu.Lock()
+		reports := make([][]*tipb.ExecutorExecutionSummary, 0, c.reportedReqCount)
+		for _, report := range c.reqMap {
+			if report.receivedReport {
+				reports = append(reports, report.executionSummaries)
+			}
+		}
+		received := c.reportedReqCount
+		// The final report can arrive after timeout but before this snapshot.
+		// Use the frozen count so complete reports still contribute legacy stats and RU.
+		allReceived := received == len(c.mppReqs)
+		c.mu.Unlock()
+		if !allReceived {
+			logutil.BgLogger().Info(fmt.Sprintf("Mpp coordinator not received all reports within %d ms", int(receiveReportTimeout.Milliseconds())),
+				zap.Uint64("txnStartTS", c.startTS), zap.Uint64("gatherID", c.gatherID),
+				zap.Int("expectCount", len(c.mppReqs)), zap.Int("actualCount", received))
+		}
+		stats := c.sessionCtx.GetSessionVars().StmtCtx.RuntimeStatsColl
+		// Statement RU accepts partial raw evidence independently of legacy RU consumption.
+		if stats != nil {
+			for _, summaries := range reports {
+				stats.RecordTiFlashExecutionSummaries(c.planIDs, summaries)
+			}
+		}
+		if !allReceived {
+			return nil
+		}
+		var recordedPlanIDs = make(map[int]int)
+		for _, summaries := range reports {
+			for _, detail := range summaries {
+				if detail != nil && detail.TimeProcessedNs != nil &&
+					detail.NumProducedRows != nil && detail.NumIterations != nil {
+					recordedPlanIDs[stats.RecordOneCopTask(-1, kv.TiFlash, detail)] = 0
 				}
-				ruv2Metrics := execdetails.RUV2MetricsFromContext(c.ctx)
-				if ruv2Metrics == nil || !ruv2Metrics.Bypass() {
-					if ruDetailsRaw := c.ctx.Value(clientutil.RUDetailsCtxKey); ruDetailsRaw != nil {
-						if err := execdetails.MergeTiFlashRUConsumption(report.executionSummaries, ruDetailsRaw.(*clientutil.RUDetails)); err != nil {
-							return err
-						}
+			}
+			ruv2Metrics := execdetails.RUV2MetricsFromContext(c.ctx)
+			if ruv2Metrics == nil || !ruv2Metrics.Bypass() {
+				if ruDetailsRaw := c.ctx.Value(clientutil.RUDetailsCtxKey); ruDetailsRaw != nil {
+					if err := execdetails.MergeTiFlashRUConsumption(summaries, ruDetailsRaw.(*clientutil.RUDetails)); err != nil {
+						return err
 					}
 				}
 			}
-			distsql.FillDummySummariesForTiFlashTasks(c.sessionCtx.GetSessionVars().StmtCtx.RuntimeStatsColl, kv.TiFlash, c.planIDs, recordedPlanIDs)
-		case <-time.After(receiveReportTimeout):
-			metrics.MppCoordinatorStatsReportNotReceived.Inc()
-			logutil.BgLogger().Info(fmt.Sprintf("Mpp coordinator not received all reports within %d ms", int(receiveReportTimeout.Milliseconds())),
-				zap.Uint64("txnStartTS", c.startTS),
-				zap.Uint64("gatherID", c.gatherID),
-				zap.Int("expectCount", len(c.mppReqs)),
-				zap.Int("actualCount", c.reportedReqCount))
 		}
+		distsql.FillDummySummariesForTiFlashTasks(stats, kv.TiFlash, c.planIDs, recordedPlanIDs)
 	}
 	return nil
 }
@@ -914,8 +968,9 @@ func (c *localMppCoordinator) Execute(ctx context.Context) (kv.Response, []kv.Ke
 	} else {
 		allTiFlashStoreInfo = make(map[string]tiFlashStoreInfo)
 	}
+	cteCounts := physicalop.CollectCTECounts(frags)
 	for _, frag := range frags {
-		err = c.appendMPPDispatchReq(frag, allTiFlashStoreInfo)
+		err = c.appendMPPDispatchReq(frag, allTiFlashStoreInfo, cteCounts)
 		if err != nil {
 			return nil, nil, errors.Trace(err)
 		}
@@ -942,4 +997,12 @@ func (c *localMppCoordinator) Execute(ctx context.Context) (kv.Response, []kv.Ke
 // GetNodeCnt returns the node count that involved in the mpp computation.
 func (c *localMppCoordinator) GetNodeCnt() int {
 	return c.nodeCnt
+}
+
+func setMPPEncodeType(sctx sessionctx.Context, dagReq *tipb.DAGRequest, isRoot bool) {
+	if !isRoot {
+		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
+		return
+	}
+	distsql.SetEncodeType(sctx.GetDistSQLCtx(), dagReq)
 }

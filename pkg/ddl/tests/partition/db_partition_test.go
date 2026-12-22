@@ -1441,6 +1441,14 @@ func TestTruncatePartitionWithGlobalIndex(t *testing.T) {
 
 		tk1 := testkit.NewTestKit(t, store)
 		tk1.MustExec("use test")
+		tk1.MustQuery(`explain format='brief' select * from test_global where b in (1,15)`).CheckContain("Batch_Point_Get")
+		assert.Equal(t, tk1.MustQuery(`select * from test_global where b = 15`).Rows(),
+			tk1.MustQuery(`select * from test_global where b in (15)`).Rows())
+		expected := testkit.Rows("1 1 1")
+		if job.SchemaState == model.StateWriteOnly {
+			expected = testkit.Rows("1 1 1", "15 15 15")
+		}
+		assert.Equal(t, expected, tk1.MustQuery(`select * from test_global where b in (1,15)`).Sort().Rows())
 		switch job.SchemaState {
 		case model.StateWriteOnly:
 			tk1.MustQuery(`select count(*) from test_global`).Check(testkit.Rows("5"))
@@ -1458,6 +1466,7 @@ func TestTruncatePartitionWithGlobalIndex(t *testing.T) {
 			tk1.MustQuery(`select c from test_global use index(idx_c) where c = 15`).Check(testkit.Rows())
 			err := tk1.ExecToErr(`insert into test_global values (15,15,15)`)
 			assert.NoError(t, err)
+			assert.Equal(t, testkit.Rows("15 15 15"), tk1.MustQuery(`select * from test_global where b in (15)`).Rows())
 		}
 	})
 
@@ -1628,6 +1637,8 @@ func TestGlobalIndexReaderInDropPartition(t *testing.T) {
 			tk1.MustExec("use test")
 
 			indexScanResult = tk1.MustQuery("select b from test_global use index(idx_b)").Sort()
+			tk1.MustQuery(`explain format='brief' select * from test_global where b in (1,11)`).CheckContain("Batch_Point_Get")
+			assert.Equal(t, testkit.Rows("11 11 11"), tk1.MustQuery(`select * from test_global where b in (1,11)`).Rows())
 		}
 	})
 
@@ -2055,6 +2066,58 @@ func TestExchangePartitionHook(t *testing.T) {
 
 	tk.MustExec("alter table pt exchange partition p0 with table nt")
 	tk.MustQuery("select * from pt partition(p0)").Check(testkit.Rows("1"))
+}
+
+func TestExchangePartitionHookGeneratedAndAutoInc(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkInsert := testkit.NewTestKit(t, store)
+
+	tk.MustExec("set @@tidb_enable_exchange_partition=1")
+	defer tk.MustExec("set @@tidb_enable_exchange_partition=0")
+
+	tk.MustExec("use test")
+	// 1. Generated column as partition key.
+	tk.MustExec(`create table pt_gen (a int, b int as (a + 10) stored) partition by range (b) (
+		partition p0 values less than (15),
+		partition p1 values less than (100)
+	)`)
+	tk.MustExec(`create table nt_gen (a int, b int as (a + 10) stored)`)
+	tk.MustExec("insert into nt_gen (a) values (1)")
+
+	var genChecked bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type == model.ActionExchangeTablePartition && job.SchemaState == model.StateWriteOnly && !genChecked {
+			genChecked = true
+			tkInsert.MustExec("use test")
+			tkInsert.MustGetErrCode("insert into nt_gen (a) values (10)", errno.ErrRowDoesNotMatchGivenPartitionSet)
+			tkInsert.MustGetErrCode("insert into nt_gen (a) select 10", errno.ErrRowDoesNotMatchGivenPartitionSet)
+		}
+	})
+	tk.MustExec("alter table pt_gen exchange partition p0 with table nt_gen")
+	require.True(t, genChecked)
+	tk.MustQuery("select a, b from pt_gen partition(p0)").Check(testkit.Rows("1 11"))
+
+	// 2. Auto-increment column as partition key (lazy auto-ID allocation path).
+	tk.MustExec(`create table pt_ai (id int primary key auto_increment) partition by range (id) (
+		partition p0 values less than (5),
+		partition p1 values less than MAXVALUE
+	)`)
+	tk.MustExec(`create table nt_ai (id int primary key auto_increment)`)
+	tk.MustExec("insert into nt_ai values (9)")
+	tk.MustExec("delete from nt_ai where id = 9")
+
+	var aiChecked bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type == model.ActionExchangeTablePartition && job.SchemaState == model.StateWriteOnly && !aiChecked {
+			aiChecked = true
+			tkInsert.MustExec("use test")
+			tkInsert.MustGetErrCode("insert into nt_ai () values ()", errno.ErrRowDoesNotMatchGivenPartitionSet)
+		}
+	})
+	tk.MustExec("alter table pt_ai exchange partition p0 with table nt_ai")
+	require.True(t, aiChecked)
+	tk.MustQuery("select id from pt_ai partition(p0)").Check(testkit.Rows())
 }
 
 func TestExchangePartitionAutoID(t *testing.T) {
@@ -3119,8 +3182,8 @@ func TestRemoveKeyPartitioning(t *testing.T) {
 	err = statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
 	// And also cached and lazy loaded
-	h.Clear()
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 	tk.MustQuery(`show stats_meta where db_name = 'RemovePartitioning' and table_name = 't'`).Sort().CheckAt([]int{0, 1, 2, 4, 5}, [][]any{
 		{"RemovePartitioning", "t", "", "0", "95"}})
 	tk.MustExec(`analyze table t`)
@@ -3167,8 +3230,8 @@ func TestRemoveListPartitioning(t *testing.T) {
 	err = statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
 	// And also cached and lazy loaded
-	h.Clear()
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 	tk.MustQuery(`show stats_meta where db_name = 'RemoveListPartitioning' and table_name = 't'`).Sort().CheckAt([]int{0, 1, 2, 4, 5}, [][]any{
 		{"RemoveListPartitioning", "t", "", "0", "95"}})
 	tk.MustExec(`analyze table t`)
@@ -3215,8 +3278,8 @@ func TestRemoveListColumnPartitioning(t *testing.T) {
 	err = statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
 	// And also cached and lazy loaded
-	h.Clear()
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 	tk.MustQuery(`show stats_meta where db_name = 'RemoveListPartitioning' and table_name = 't'`).Sort().CheckAt([]int{0, 1, 2, 4, 5}, [][]any{
 		{"RemoveListPartitioning", "t", "", "0", "95"}})
 	tk.MustExec(`analyze table t`)
@@ -3263,8 +3326,8 @@ func TestRemoveListColumnsPartitioning(t *testing.T) {
 	err = statstestutil.HandleNextDDLEventWithTxn(h)
 	require.NoError(t, err)
 	// And also cached and lazy loaded
-	h.Clear()
-	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema()))
 	tk.MustQuery(`show stats_meta where db_name = 'RemoveListPartitioning' and table_name = 't'`).Sort().CheckAt([]int{0, 1, 2, 4, 5}, [][]any{
 		{"RemoveListPartitioning", "t", "", "0", "95"}})
 	tk.MustExec(`analyze table t`)
@@ -3409,6 +3472,36 @@ func TestAlterLastIntervalPartition(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec(`use test`)
+	t.Run("FIRST preserves request and restores query", func(t *testing.T) {
+		tk.MustExec(`create table t_first (id int) partition by range columns (id)
+interval (10) first partition less than (10) last partition less than (50) null partition maxvalue partition`)
+		tk.MustExec(`insert into t_first values (null), (5), (25), (45), (100)`)
+		for _, endpoint := range []int{35, 30} {
+			query := fmt.Sprintf("alter table test.t_first first partition less than (%d)", endpoint)
+			stmts, err := tk.Session().Parse(context.Background(), query)
+			require.NoError(t, err)
+			original, err := tk.Session().Parse(context.Background(), query)
+			require.NoError(t, err)
+			spec := stmts[0].(*ast.AlterTableStmt).Specs[0]
+			tk.Session().SetValue(sessionctx.QueryString, query)
+			err = domain.GetDomain(tk.Session()).DDLExecutor().AlterTable(context.Background(), tk.Session(), stmts[0].(*ast.AlterTableStmt))
+			if endpoint == 35 {
+				require.ErrorContains(t, err, "not matching FIRST + n INTERVALs")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, original[0].(*ast.AlterTableStmt).Specs[0].Partition, spec.Partition)
+			require.Empty(t, spec.PartitionNames)
+			require.Equal(t, query, tk.Session().Value(sessionctx.QueryString))
+		}
+		definitions := external.GetTableByName(t, tk, "test", "t_first").Meta().Partition.Definitions
+		names := make([]string, 0, len(definitions))
+		for _, def := range definitions {
+			names = append(names, def.Name.O)
+		}
+		require.Equal(t, []string{"P_NULL", "P_LT_30", "P_LT_40", "P_LT_50", "P_MAXVALUE"}, names)
+		tk.MustQuery(`select id from t_first order by id`).Check(testkit.Rows("<nil>", "25", "45", "100"))
+	})
 	tk.MustExec(`create table t (id int, create_time datetime)
 		partition by range columns (create_time)
 		interval (1 day)
@@ -3551,6 +3644,216 @@ func TestAlterLastIntervalPartition(t *testing.T) {
 		" PARTITION `P_LT_2023-01-02` VALUES LESS THAN ('2023-01-02 00:00:00'),\n" +
 		" PARTITION `P_LT_2023-01-03 00:00:00` VALUES LESS THAN ('2023-01-03 00:00:00'),\n" +
 		" PARTITION `P_LT_2023-01-04 00:00:00` VALUES LESS THAN ('2023-01-04 00:00:00'))"))
+}
+
+func TestExchangeHashPartitionValidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	newTestKit := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		tk.MustExec("drop table if exists pt, nt")
+		return tk
+	}
+
+	newTestKitWithChecks := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := newTestKit(t)
+		tk.MustExec("set @old_check = @@global.tidb_enable_check_constraint")
+		t.Cleanup(func() { tk.MustExec("set global tidb_enable_check_constraint = @old_check") })
+		tk.MustExec("set global tidb_enable_check_constraint = 1")
+		return tk
+	}
+
+	t.Run("indexed_bit_width", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(8), unique key ua(a)) partition by hash (-a) partitions 3")
+		tk.MustExec("create table nt (a bit(9), unique key ua(a))")
+		tk.MustExec("insert into nt values (0), (256)")
+		// Both values would decode to zero, but the unique index would still contain 256.
+		tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", errno.ErrTablesDifferentMetadata)
+		tk.MustQuery("select hex(a) from nt order by a").Check(testkit.Rows("0", "100"))
+	})
+	t.Run("different_insert_defaults", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (k int default 1) partition by hash (k) partitions 3")
+		tk.MustExec("create table nt (k int default -1)")
+		tk.MustExec("insert into nt values (default)")
+		tk.MustExec("alter table pt exchange partition p1 with table nt")
+		tk.MustQuery("select * from pt").Check(testkit.Rows("-1"))
+	})
+	t.Run("bit_expression_type", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(8)) partition by hash (abs(floor(a) - 2)) partitions 3")
+		tk.MustExec("create table nt (a bit(8))")
+		tk.MustExec("insert into pt values (1)")
+		tk.MustExec("insert into nt values (1)")
+		tk.MustExec("alter table pt exchange partition p1 with table nt")
+		tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("1"))
+	})
+	t.Run("bit_check_coercibility", func(t *testing.T) {
+		tk := newTestKitWithChecks(t)
+		tk.MustExec("create table pt (a bit(8), check (coercibility(ifnull(a, a)) = 5)) partition by hash (a) partitions 1")
+		tk.MustExec("create table nt (a bit(8))")
+		tk.MustGetErrCode("insert into pt values (1)", errno.ErrCheckConstraintViolated)
+		tk.MustExec("insert into nt values (1)")
+		// CHECK validation must remain enabled after a system variable cache refresh.
+		domain.GetDomain(tk.Session()).NotifyUpdateSysVarCache(true)
+		tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", errno.ErrRowDoesNotMatchPartition)
+	})
+	t.Run("nested_bit_check", func(t *testing.T) {
+		tk := newTestKitWithChecks(t)
+		tk.MustExec("create table pt (a bit(8), check (abs(floor(ifnull(a, a)) - 2) = 1)) partition by hash (a) partitions 1")
+		tk.MustExec("create table nt (a bit(8))")
+		tk.MustExec("insert into pt values (1)")
+		tk.MustExec("insert into nt values (1)")
+		tk.MustExec("alter table pt exchange partition p0 with table nt")
+	})
+	t.Run("mixed_bit_check", func(t *testing.T) {
+		tk := newTestKitWithChecks(t)
+		tk.MustExec("create table pt (a bit(8), b bit(64), check (floor(ifnull(a, nullif(b, -1))) >= 0)) partition by hash (a) partitions 1")
+		tk.MustExec("create table nt (a bit(8), b bit(64))")
+		// NULLIF compares unsigned values. Only FLOOR interprets the result as signed.
+		for _, value := range []string{"0x8000000000000001", "0xffffffffffffffff"} {
+			tk.MustGetErrCode("insert into pt values (null, "+value+")", errno.ErrCheckConstraintViolated)
+			tk.MustExec("insert into nt values (null, " + value + ")")
+			tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", errno.ErrRowDoesNotMatchPartition)
+			tk.MustExec("delete from nt")
+		}
+	})
+	t.Run("expression_index", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(8), b int, index idx ((b + 1))) partition by hash (-a) partitions 3")
+		tk.MustExec("create table nt (a bit(8), b int, index idx ((b + 1)))")
+		tk.MustExec("insert into nt values (1, 2)")
+		tk.MustExec("alter table pt exchange partition p1 with table nt")
+		tk.MustQuery("select hex(a), b from pt partition (p1)").Check(testkit.Rows("1 2"))
+	})
+	t.Run("bit_check", func(t *testing.T) {
+		tk := newTestKitWithChecks(t)
+		tk.MustExec("create table pt (a bit(8), check (ascii(a) = 49)) partition by hash (-a) partitions 3")
+		tk.MustExec("create table nt (a bit(8))")
+		// A BIT value is one byte. An integer mask would turn 10 into the string "10".
+		tk.MustExec("insert into nt values (10)")
+		tk.MustGetErrCode("alter table pt exchange partition p1 with table nt", errno.ErrRowDoesNotMatchPartition)
+		tk.MustExec("update nt set a = 49")
+		tk.MustExec("alter table pt exchange partition p1 with table nt")
+		tk.MustQuery("select ascii(a) from pt").Check(testkit.Rows("49"))
+	})
+	t.Run("different_bit_lengths", func(t *testing.T) {
+		// BIT(55) and BIT(56) occupy the same number of bytes.
+		for _, widths := range [][2]int{{8, 9}, {9, 8}, {55, 56}} {
+			for _, validation := range []string{"with validation", "without validation"} {
+				t.Run(fmt.Sprintf("%d_into_%d/%s", widths[1], widths[0], validation), func(t *testing.T) {
+					tk := newTestKit(t)
+					tk.MustExec(fmt.Sprintf("create table pt (a bit(%d), b bigint as (-a) virtual) partition by hash (b + 0) partitions 3", widths[0]))
+					tk.MustExec(fmt.Sprintf("create table nt (a bit(%d), b bigint as (-a) virtual)", widths[1]))
+					tk.MustExec("insert into nt (a) values (1)")
+					var queried atomic.Bool
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(string, []any) {
+						queried.Store(true)
+					})
+					tk.MustGetErrCode("alter table pt exchange partition p1 with table nt "+validation, errno.ErrTablesDifferentMetadata)
+					require.False(t, queried.Load())
+					tk.MustQuery("select hex(a), b from nt").Check(testkit.Rows("1 -1"))
+				})
+			}
+		}
+	})
+	t.Run("without_validation_matching_bit_lengths", func(t *testing.T) {
+		tk := newTestKit(t)
+		tk.MustExec("create table pt (a bit(55)) partition by hash (a) partitions 3")
+		tk.MustExec("create table nt (a bit(55))")
+		tk.MustExec("insert into nt values (1)")
+		const exchange = "alter table pt exchange partition p0 with table nt"
+		tk.MustGetErrCode(exchange, errno.ErrRowDoesNotMatchPartition)
+		tk.MustExec(exchange + " without validation")
+		tk.MustQuery("select hex(a) from pt partition (p0)").Check(testkit.Rows("1"))
+	})
+	tests := []struct {
+		columnType string
+		value      string
+		partitions [2]int
+	}{
+		{"bigint unsigned", "9223372036854775808", [2]int{2, 0}},
+		{"bigint unsigned", "9223372036854775809", [2]int{1, 3}},
+		{"bigint unsigned", "18446744073709551615", [2]int{1, 1}},
+		{"bigint", "-1", [2]int{1, 1}},
+		{"bigint", "-9223372036854775808", [2]int{2, 0}},
+		{"bigint", "0", [2]int{0, 0}},
+		{"bigint", "1", [2]int{1, 1}},
+		{"bigint", "null", [2]int{0, 0}},
+	}
+	for _, tt := range tests {
+		for _, expr := range []string{"a", "a + 0"} {
+			for i, numPartitions := range []int{3, 4} {
+				t.Run(fmt.Sprintf("%s/%s/%s/%d", tt.columnType, tt.value, expr, numPartitions), func(t *testing.T) {
+					tk := newTestKit(t)
+					tk.MustExec(fmt.Sprintf("create table pt (a %s) partition by hash (%s) partitions %d", tt.columnType, expr, numPartitions))
+					tk.MustExec(fmt.Sprintf("create table nt (a %s)", tt.columnType))
+					partition := tt.partitions[i]
+					value := tt.value
+					predicate := "a = " + value
+					if value == "null" {
+						value = "<nil>"
+						predicate = "a is null"
+					}
+
+					// Establish the destination using ordinary INSERT before checking EXCHANGE.
+					tk.MustExec("insert into pt values (" + tt.value + ")")
+					tk.MustQuery(fmt.Sprintf("select a from pt partition (p%d)", partition)).Check(testkit.Rows(value))
+					tk.MustExec("delete from pt")
+					tk.MustExec("insert into nt values (" + tt.value + ")")
+					for wrongPartition := range numPartitions {
+						if wrongPartition != partition {
+							tk.MustGetErrCode(fmt.Sprintf("alter table pt exchange partition p%d with table nt", wrongPartition), errno.ErrRowDoesNotMatchPartition)
+						}
+					}
+					tk.MustExec(fmt.Sprintf("alter table pt exchange partition p%d with table nt", partition))
+					tk.MustQuery("select a from pt").Check(testkit.Rows(value))
+					tk.MustPartition("select a from pt where "+predicate, fmt.Sprintf("p%d", partition)).Check(testkit.Rows(value))
+					tk.MustQuery(fmt.Sprintf("select a from pt partition (p%d)", partition)).Check(testkit.Rows(value))
+					tk.MustQuery("select a from nt").Check(testkit.Rows())
+				})
+			}
+		}
+	}
+
+	for _, numPartitions := range []int{1, 4} {
+		t.Run(fmt.Sprintf("bit_overflow/%d_partitions", numPartitions), func(t *testing.T) {
+			tk := newTestKit(t)
+			tk.MustExec(fmt.Sprintf("create table pt (a bit(64)) partition by hash (a) partitions %d", numPartitions))
+			tk.MustExec("create table nt (a bit(64))")
+			tk.MustGetErrCode("insert into pt values (0x8000000000000001)", errno.ErrDataOutOfRange)
+			tk.MustExec("insert into nt values (0x8000000000000001)")
+			exchange := fmt.Sprintf("alter table pt exchange partition p%d with table nt", numPartitions-1)
+			tk.MustGetErrCode(exchange, errno.ErrRowDoesNotMatchPartition)
+			tk.MustQuery("select hex(a) from nt").Check(testkit.Rows("8000000000000001"))
+			tk.MustQuery("select a from pt").Check(testkit.Rows())
+
+			tk.MustExec("delete from nt")
+			tk.MustExec("insert into nt values (0x7fffffffffffffff)")
+			tk.MustExec(exchange)
+			tk.MustQuery("select hex(a) from pt").Check(testkit.Rows("7FFFFFFFFFFFFFFF"))
+		})
+	}
+
+	for _, width := range []int{1, 63} {
+		t.Run(fmt.Sprintf("bit/%d/single_partition", width), func(t *testing.T) {
+			tk := newTestKit(t)
+			tk.MustExec(fmt.Sprintf("create table pt (a bit(%d)) partition by hash (a) partitions 1", width))
+			tk.MustExec(fmt.Sprintf("create table nt (a bit(%d))", width))
+			tk.MustExec("insert into nt values (1)")
+			var queried atomic.Bool
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeExchangePartitionValidationQuery", func(string, []any) {
+				queried.Store(true)
+			})
+			tk.MustExec("alter table pt exchange partition p0 with table nt")
+			require.False(t, queried.Load(), "a single partition with no overflow or constraints can skip the scan")
+			tk.MustQuery("select hex(a) from pt").Check(testkit.Rows("1"))
+		})
+	}
 }
 
 // TODO: check EXCHANGE how it handles null (for all types of partitioning!!!)

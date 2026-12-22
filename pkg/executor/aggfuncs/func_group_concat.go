@@ -16,6 +16,7 @@ package aggfuncs
 
 import (
 	"bytes"
+	"cmp"
 	"container/heap"
 	"sort"
 	"sync/atomic"
@@ -189,6 +190,26 @@ func (e *baseGroupConcatDistinct4String) AppendFinalResult2Chunk(sctx AggFuncUpd
 
 	chk.AppendString(e.ordinal, buffer.String())
 	return nil
+}
+
+func (e *baseGroupConcatDistinct4String) SerializePartialResult(partialResult PartialResult, chk *chunk.Chunk, spillHelper *SerializeHelper) {
+	pr := (*partialResult4GroupConcatDistinct)(partialResult)
+	resBuf := spillHelper.serializePartialResult4GroupConcatDistinct(*pr)
+	chk.AppendBytes(e.ordinal, resBuf)
+}
+
+func (e *baseGroupConcatDistinct4String) DeserializePartialResult(src *chunk.Chunk) ([]PartialResult, int64) {
+	return deserializePartialResultCommon(src, e.ordinal, e.deserializeForSpill)
+}
+
+func (e *baseGroupConcatDistinct4String) deserializeForSpill(helper *deserializeHelper) (PartialResult, int64) {
+	pr, memDelta := e.AllocPartialResult()
+	result := (*partialResult4GroupConcatDistinct)(pr)
+	success, dataMemDelta := helper.deserializePartialResult4GroupConcatDistinct(result)
+	if !success {
+		return nil, 0
+	}
+	return pr, memDelta + dataMemDelta
 }
 
 // SetTruncated will be called in `executorBuilder#buildHashAgg` with duck-type.
@@ -381,10 +402,25 @@ func (h topNRows) Len() int {
 	return len(h.rows)
 }
 
+// compareByItem compares two ORDER BY values with the same semantics as a plain
+// ORDER BY. ENUM and SET are sorted by their index/value instead of their string
+// name, so types.Datum.Compare cannot be used directly for them.
+func compareByItem(ctx types.Context, l, r *types.Datum, ctor collate.Collator) (int, error) {
+	if l.Kind() == r.Kind() {
+		switch l.Kind() {
+		case types.KindMysqlEnum:
+			return cmp.Compare(l.GetMysqlEnum().Value, r.GetMysqlEnum().Value), nil
+		case types.KindMysqlSet:
+			return cmp.Compare(l.GetMysqlSet().Value, r.GetMysqlSet().Value), nil
+		}
+	}
+	return l.Compare(ctx, r, ctor)
+}
+
 func (h topNRows) Less(i, j int) bool {
 	n := len(h.rows[i].byItems)
 	for k := range n {
-		ret, err := h.rows[i].byItems[k].Compare(h.sctx.TypeCtx(), h.rows[j].byItems[k], h.collators[k])
+		ret, err := compareByItem(h.sctx.TypeCtx(), h.rows[i].byItems[k], h.rows[j].byItems[k], h.collators[k])
 		if err != nil {
 			// TODO: check whether it's appropriate to just ignore the error here.
 			//

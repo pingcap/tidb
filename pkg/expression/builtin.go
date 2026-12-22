@@ -56,6 +56,7 @@ type baseBuiltinFunc struct {
 	ctor         collate.Collator
 
 	childrenVectorized     bool
+	useNewCollate          bool
 	childrenVectorizedOnce *sync.Once
 
 	safeToShareAcrossSessionFlag uint32 // 0 not-initialized, 1 safe, 2 unsafe
@@ -93,12 +94,13 @@ func (b *baseBuiltinFunc) setPbCode(c tipb.ScalarFuncSig) {
 	b.pbCode = c
 }
 
-func (b *baseBuiltinFunc) setCollator(ctor collate.Collator) {
-	b.ctor = ctor
-}
-
 func (b *baseBuiltinFunc) collator() collate.Collator {
 	return b.ctor
+}
+
+func (b *baseBuiltinFunc) SetCharsetAndCollation(chs, coll string) {
+	b.collationInfo.SetCharsetAndCollation(chs, coll)
+	b.ctor = collate.GetCollatorWithCollate(b.useNewCollate, coll)
 }
 
 func adjustNullFlagForReturnType(ctx EvalContext, funcName string, args []Expression, bf baseBuiltinFunc) {
@@ -134,12 +136,12 @@ func newBaseBuiltinFunc(ctx BuildContext, funcName string, args []Expression, tp
 
 	bf := baseBuiltinFunc{
 		childrenVectorizedOnce: new(sync.Once),
+		useNewCollate:          ctx.NewCollationEnabled(),
 
 		args: args,
 		tp:   tp,
 	}
 	bf.SetCharsetAndCollation(ec.Charset, ec.Collation)
-	bf.setCollator(collate.GetCollator(ec.Collation))
 	bf.SetCoercibility(ec.Coer)
 	bf.SetRepertoire(ec.Repe)
 	adjustNullFlagForReturnType(ctx.GetEvalCtx(), funcName, args, bf)
@@ -225,12 +227,12 @@ func newBaseBuiltinFuncWithTp(ctx BuildContext, funcName string, args []Expressi
 	fieldType := newReturnFieldTypeForBaseBuiltinFunc(funcName, retType, ec)
 	bf = baseBuiltinFunc{
 		childrenVectorizedOnce: new(sync.Once),
+		useNewCollate:          ctx.NewCollationEnabled(),
 
 		args: args,
 		tp:   fieldType,
 	}
 	bf.SetCharsetAndCollation(ec.Charset, ec.Collation)
-	bf.setCollator(collate.GetCollator(ec.Collation))
 	bf.SetCoercibility(ec.Coer)
 	bf.SetRepertoire(ec.Repe)
 	// note this function must be called after wrap cast function to the args
@@ -285,12 +287,12 @@ func newBaseBuiltinFuncWithFieldTypes(ctx BuildContext, funcName string, args []
 	fieldType := newReturnFieldTypeForBaseBuiltinFunc(funcName, retType, ec)
 	bf = baseBuiltinFunc{
 		childrenVectorizedOnce: new(sync.Once),
+		useNewCollate:          ctx.NewCollationEnabled(),
 
 		args: args,
 		tp:   fieldType,
 	}
 	bf.SetCharsetAndCollation(ec.Charset, ec.Collation)
-	bf.setCollator(collate.GetCollator(ec.Collation))
 	bf.SetCoercibility(ec.Coer)
 	bf.SetRepertoire(ec.Repe)
 	// note this function must be called after wrap cast function to the args
@@ -303,12 +305,12 @@ func newBaseBuiltinFuncWithFieldTypes(ctx BuildContext, funcName string, args []
 func newBaseBuiltinFuncWithFieldType(tp *types.FieldType, args []Expression) (baseBuiltinFunc, error) {
 	bf := baseBuiltinFunc{
 		childrenVectorizedOnce: new(sync.Once),
+		useNewCollate:          collate.NewCollationEnabled(),
 
 		args: args,
 		tp:   tp,
 	}
 	bf.SetCharsetAndCollation(tp.GetCharset(), tp.GetCollate())
-	bf.setCollator(collate.GetCollator(tp.GetCollate()))
 	return bf, nil
 }
 
@@ -401,6 +403,10 @@ func (b *baseBuiltinFunc) isChildrenVectorized() bool {
 	return b.childrenVectorized
 }
 
+func (b *baseBuiltinFunc) setRetTp(tp *types.FieldType) {
+	b.tp = tp
+}
+
 func (b *baseBuiltinFunc) getRetTp() *types.FieldType {
 	if b.tp.EvalType() == types.ETString {
 		if b.tp.GetFlen() >= mysql.MaxBlobWidth {
@@ -437,6 +443,19 @@ func (b *baseBuiltinFunc) cloneFrom(from *baseBuiltinFunc) {
 	}
 	b.tp = from.tp
 	b.pbCode = from.pbCode
+	b.useNewCollate = from.useNewCollate
+	b.childrenVectorizedOnce = new(sync.Once)
+	if from.ctor != nil {
+		b.ctor = from.ctor.Clone()
+	}
+}
+
+func (b *baseBuiltinFunc) cloneFromWithArgs(from *baseBuiltinFunc, args []Expression) {
+	b.args = slices.Clone(args)
+	b.tp = from.tp
+	b.pbCode = from.pbCode
+	b.useNewCollate = from.useNewCollate
+	b.childrenVectorized = false
 	b.childrenVectorizedOnce = new(sync.Once)
 	if from.ctor != nil {
 		b.ctor = from.ctor.Clone()
@@ -468,6 +487,11 @@ func (b *baseBuiltinCastFunc) cloneFrom(from *baseBuiltinCastFunc) {
 	b.inUnion = from.inUnion
 }
 
+func (b *baseBuiltinCastFunc) cloneFromWithArgs(from *baseBuiltinCastFunc, args []Expression) {
+	b.baseBuiltinFunc.cloneFromWithArgs(&from.baseBuiltinFunc, args)
+	b.inUnion = from.inUnion
+}
+
 func newBaseBuiltinCastFunc(builtinFunc baseBuiltinFunc, inUnion bool) baseBuiltinCastFunc {
 	return baseBuiltinCastFunc{
 		baseBuiltinFunc: builtinFunc,
@@ -481,12 +505,12 @@ func newBaseBuiltinCastFunc4String(ctx BuildContext, funcName string, args []Exp
 	if isExplicitCharset {
 		bf = baseBuiltinFunc{
 			childrenVectorizedOnce: new(sync.Once),
+			useNewCollate:          ctx.NewCollationEnabled(),
 
 			args: args,
 			tp:   tp,
 		}
 		bf.SetCharsetAndCollation(tp.GetCharset(), tp.GetCollate())
-		bf.setCollator(collate.GetCollator(tp.GetCollate()))
 		bf.SetCoercibility(CoercibilityExplicit)
 		bf.SetExplicitCharset(true)
 		if tp.GetCharset() == charset.CharsetASCII {
@@ -563,12 +587,11 @@ type builtinFunc interface {
 	equal(EvalContext, builtinFunc) bool
 	// getRetTp returns the return type of the built-in function.
 	getRetTp() *types.FieldType
+	setRetTp(*types.FieldType)
 	// setPbCode sets pbCode for signature.
 	setPbCode(tipb.ScalarFuncSig)
 	// PbCode returns PbCode of this signature.
 	PbCode() tipb.ScalarFuncSig
-	// setCollator sets collator for signature.
-	setCollator(ctor collate.Collator)
 	// collator returns collator of this signature.
 	collator() collate.Collator
 	// metadata returns the metadata of a function.
@@ -577,6 +600,8 @@ type builtinFunc interface {
 	metadata() proto.Message
 	// Clone returns a copy of itself.
 	Clone() builtinFunc
+	// CloneWithArgs clones itself and uses the provided arguments without cloning them.
+	CloneWithArgs(args []Expression) builtinFunc
 
 	MemoryUsage() int64
 
@@ -658,11 +683,15 @@ var functionSetForReturnTypeNotNullOnNotNull = set.StringSet{
 // any set there.
 var funcs = map[string]functionClass{
 	// common functions
-	ast.Coalesce: &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
-	ast.IsNull:   &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
-	ast.Greatest: &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
-	ast.Least:    &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
-	ast.Interval: &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
+	ast.Coalesce:    &coalesceFunctionClass{baseFunctionClass{ast.Coalesce, 1, -1}},
+	ast.IsNull:      &isNullFunctionClass{baseFunctionClass{ast.IsNull, 1, 1}},
+	ast.Greatest:    &greatestFunctionClass{baseFunctionClass{ast.Greatest, 2, -1}},
+	ast.Least:       &leastFunctionClass{baseFunctionClass{ast.Least, 2, -1}},
+	ast.Interval:    &intervalFunctionClass{baseFunctionClass{ast.Interval, 2, -1}},
+	ast.MaskFull:    &maskFullFunctionClass{baseFunctionClass{ast.MaskFull, 1, 1}},
+	ast.MaskPartial: &maskPartialFunctionClass{baseFunctionClass{ast.MaskPartial, 4, 4}},
+	ast.MaskNull:    &maskNullFunctionClass{baseFunctionClass{ast.MaskNull, 1, 1}},
+	ast.MaskDate:    &maskDateFunctionClass{baseFunctionClass{ast.MaskDate, 2, 2}},
 
 	// math functions
 	ast.Abs:      &absFunctionClass{baseFunctionClass{ast.Abs, 1, 1}},
@@ -802,6 +831,7 @@ var funcs = map[string]functionClass{
 	ast.Repeat:          &repeatFunctionClass{baseFunctionClass{ast.Repeat, 2, 2}},
 	ast.Replace:         &replaceFunctionClass{baseFunctionClass{ast.Replace, 3, 3}},
 	ast.Reverse:         &reverseFunctionClass{baseFunctionClass{ast.Reverse, 1, 1}},
+	ast.Soundex:         &soundexFunctionClass{baseFunctionClass{ast.Soundex, 1, 1}},
 	ast.Right:           &rightFunctionClass{baseFunctionClass{ast.Right, 2, 2}},
 	ast.RTrim:           &rTrimFunctionClass{baseFunctionClass{ast.RTrim, 1, 1}},
 	ast.Rpad:            &rpadFunctionClass{baseFunctionClass{ast.Rpad, 3, 3}},
@@ -839,6 +869,9 @@ var funcs = map[string]functionClass{
 	ast.RowCount:     &rowCountFunctionClass{baseFunctionClass{ast.RowCount, 0, 0}},
 	ast.SessionUser:  &userFunctionClass{baseFunctionClass{ast.SessionUser, 0, 0}},
 	ast.SystemUser:   &userFunctionClass{baseFunctionClass{ast.SystemUser, 0, 0}},
+
+	// See https://dev.mysql.com/doc/refman/8.4/en/information-functions.html#function_version-with-update
+	ast.VersionWithUpdate: &versionWithUpdateFunctionClass{baseFunctionClass{ast.VersionWithUpdate, 0, 0}},
 
 	// See https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html
 	ast.FormatBytes:    &formatBytesFunctionClass{baseFunctionClass{ast.FormatBytes, 1, 1}},
@@ -978,9 +1011,10 @@ var funcs = map[string]functionClass{
 	ast.VecL2Norm:               &vecL2NormFunctionClass{baseFunctionClass{ast.VecL2Norm, 1, 1}},
 	ast.VecFromText:             &vecFromTextFunctionClass{baseFunctionClass{ast.VecFromText, 1, 1}},
 	ast.VecAsText:               &vecAsTextFunctionClass{baseFunctionClass{ast.VecAsText, 1, 1}},
+	ast.EmbedText:               &embedTextFunctionClass{baseFunctionClass{ast.EmbedText, 2, 3}},
 
 	// fts functions
-	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, 2}},
+	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, -1}},
 	ast.FTSMysqlMatchAgainst: &ftsMysqlMatchAgainstFunctionClass{baseFunctionClass{ast.FTSMysqlMatchAgainst, 2, -1}},
 
 	// TiDB internal function.

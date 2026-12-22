@@ -278,7 +278,9 @@ func (s *PartitionProcessor) getUsedKeyPartitions(ctx base.PlanContext,
 	pi := tbl.Meta().Partition
 	partExpr := tbl.(base.PartitionTable).PartitionExpr()
 	partCols, colLen := partExpr.GetPartColumnsForKeyPartition(columns)
-	pe := &tables.ForKeyPruning{KeyPartCols: partCols}
+	// Copy the existing pruning state to preserve its captured collation mode.
+	pe := *partExpr.ForKeyPruning
+	pe.KeyPartCols = partCols
 	detachedResult, err := ranger.DetachCondAndBuildRangeForPartition(ctx.GetRangerCtx(), conds, partCols, colLen, ctx.GetSessionVars().RangeMaxSize)
 	if err != nil {
 		return nil, err
@@ -1780,6 +1782,9 @@ func (*PartitionProcessor) resolveAccessPaths(ds *logicalop.DataSource) error {
 	if err != nil {
 		return err
 	}
+	if ds.SkipScanHint != "" && !ds.MarkSkipScanHintPath(possiblePaths) {
+		ds.SkipScanHint = ""
+	}
 	// partition processor path pruning should affect the all paths.
 	allPaths := make([]*util.AccessPath, len(possiblePaths))
 	copy(allPaths, possiblePaths)
@@ -1892,6 +1897,7 @@ func (s *PartitionProcessor) makeUnionAllChildren(ds *logicalop.DataSource, pi *
 	children := make([]base.LogicalPlan, 0, len(pi.Definitions))
 	partitionNameSet := make(set.StringSet)
 	usedDefinition := make(map[int64]model.PartitionDefinition)
+	skipScanHintUnavailable := false
 	for _, r := range or {
 		for i := r.Start; i < r.End; i++ {
 			partIdx := pi.GetOverlappingDroppingPartitionIdx(i)
@@ -1926,9 +1932,14 @@ func (s *PartitionProcessor) makeUnionAllChildren(ds *logicalop.DataSource, pi *
 			if err != nil {
 				return nil, err
 			}
+			skipScanHintUnavailable = skipScanHintUnavailable || newDataSource.SkipScanHint != ds.SkipScanHint
 			children = append(children, &newDataSource)
 			usedDefinition[pi.Definitions[partIdx].ID] = pi.Definitions[partIdx]
 		}
+	}
+	// Report once per table reference after each child has resolved its own paths.
+	if skipScanHintUnavailable {
+		ds.WarnUnavailableSkipScanHint()
 	}
 	s.checkHintsApplicable(ds, partitionNameSet)
 

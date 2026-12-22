@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/size"
@@ -281,6 +282,11 @@ func (p *BasePhysicalAgg) NewPartialAggregate(copTaskType kv.StoreType, isMPPTas
 	if !CheckAggCanPushCop(p.SCtx(), p.AggFuncs, p.GroupByItems, copTaskType) {
 		return nil, p.Self
 	}
+	// max_count/min_count currently support only one-stage execution on TiFlash.
+	// Do not split them into partial/final here.
+	if copTaskType == kv.TiFlash && containsMaxMinCountAgg(p.AggFuncs) {
+		return nil, p.Self
+	}
 	partialPref, finalPref, firstRowFuncMap := BuildFinalModeAggregation(p.SCtx(), &AggInfo{
 		AggFuncs:     p.AggFuncs,
 		GroupByItems: p.GroupByItems,
@@ -341,6 +347,10 @@ func (p *BasePhysicalAgg) Scale3StageForDistinctAgg() (bool, expression.Grouping
 
 // canUse3Stage4MultiDistinctAgg returns true if this agg can use 3 stage for multi distinct aggregation
 func (p *BasePhysicalAgg) canUse3Stage4MultiDistinctAgg() (can bool, gss expression.GroupingSets) {
+	if len(p.GroupByItems) == 0 {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOpt3StageDistinctAgg)
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnable3StageMultiDistinctAgg)
+	}
 	if !p.SCtx().GetSessionVars().Enable3StageDistinctAgg || !p.SCtx().GetSessionVars().Enable3StageMultiDistinctAgg || len(p.GroupByItems) > 0 {
 		return false, nil
 	}
@@ -412,6 +422,9 @@ func (p *BasePhysicalAgg) canUse3Stage4MultiDistinctAgg() (can bool, gss express
 // canUse3Stage4SingleDistinctAgg returns true if this agg can use 3 stage for distinct aggregation
 func (p *BasePhysicalAgg) canUse3Stage4SingleDistinctAgg() bool {
 	num := 0
+	if len(p.GroupByItems) == 0 {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOpt3StageDistinctAgg)
+	}
 	if !p.SCtx().GetSessionVars().Enable3StageDistinctAgg || len(p.GroupByItems) > 0 {
 		return false
 	}
@@ -515,6 +528,15 @@ func computePartialCursorOffset(name string) int {
 		offset++
 	}
 	return offset
+}
+
+func containsMaxMinCountAgg(aggFuncs []*aggregation.AggFuncDesc) bool {
+	for _, aggFunc := range aggFuncs {
+		if aggregation.IsMaxMinCount(aggFunc.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckAggCanPushCop checks whether the aggFuncs and groupByItems can
@@ -787,9 +809,15 @@ func BuildFinalModeAggregation(
 				partialCursor++
 			}
 			if aggregation.NeedValue(finalAggFunc.Name) {
+				valueRetType := original.Schema.Columns[i].GetType(ectx)
+				if finalAggFunc.Name == ast.AggFuncMaxCount || finalAggFunc.Name == ast.AggFuncMinCount {
+					// max_count/min_count partial result contains [count, extrema value].
+					// The value column should keep the original argument type for final-phase comparison.
+					valueRetType = aggFunc.Args[0].GetType(ectx).Clone()
+				}
 				partial.Schema.Append(&expression.Column{
 					UniqueID: sctx.GetSessionVars().AllocPlanColumnID(),
-					RetType:  original.Schema.Columns[i].GetType(ectx),
+					RetType:  valueRetType,
 				})
 				args = append(args, partial.Schema.Columns[partialCursor])
 				partialCursor++

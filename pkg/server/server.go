@@ -31,7 +31,9 @@ package server
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/tls"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -40,7 +42,6 @@ import (
 	_ "net/http/pprof" // #nosec G108 for pprof
 	"os"
 	"os/user"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +55,9 @@ import (
 	autoid "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/mppcoordmanager"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
@@ -69,13 +72,16 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	servererr "github.com/pingcap/tidb/pkg/server/err"
+	"github.com/pingcap/tidb/pkg/server/internal/advertisedstatus"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/session/txninfo"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/fastrand"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
+	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
@@ -145,6 +151,15 @@ type Server struct {
 	capability uint32
 	dom        *domain.Domain
 
+	statusInitOnce   sync.Once
+	statusInitCtx    context.Context
+	statusInitCancel context.CancelFunc
+
+	// statusMu serializes status service initialization and shutdown, including AutoID.
+	// Once statusClosed is set, no initializer may publish resources or add to statusWG.
+	statusMu       sync.Mutex
+	statusClosed   bool
+	statusWG       util.WaitGroupWrapper
 	statusAddr     string
 	statusListener net.Listener
 	statusServer   atomic.Pointer[http.Server]
@@ -210,7 +225,7 @@ func (s *Server) BitwiseOrAssignCapability(capability uint32) {
 
 // GetStatusServerAddr gets statusServer address for MppCoordinatorManager usage
 func (s *Server) GetStatusServerAddr() (on bool, addr string) {
-	if !s.cfg.Status.ReportStatus {
+	if !s.fullStatusServerEnabled() {
 		return false, ""
 	}
 	if strings.Contains(s.statusAddr, config.DefStatusHost) {
@@ -297,9 +312,33 @@ func (s *Server) newConn(conn net.Conn) *clientConn {
 		}
 	}
 	cc.setConn(conn)
-	cc.salt = fastrand.Buf(20)
+	cc.salt = newAuthSalt(authSaltLength)
 	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
 	return cc
+}
+
+// authSaltLength is the length of the auth plugin data (scramble) sent in the
+// initial handshake packet.
+const authSaltLength = 20
+
+// newAuthSalt returns size bytes of auth plugin data (the challenge nonce used
+// by mysql_native_password, caching_sha2_password and tidb_sm3_password).
+// The nonce must be unpredictable to prevent replay of a captured auth
+// response, so it is read from crypto/rand. Like MySQL's generate_user_salt,
+// each byte is masked to 7 bits and 0 and '$' are bumped by one so the
+// result is a legal UTF-8 string without NUL or '$'.
+func newAuthSalt(size int) []byte {
+	buf := make([]byte, size)
+	// crypto/rand.Read never returns an error; it crashes the process if the
+	// system random source fails.
+	_, _ = cryptorand.Read(buf)
+	for i := range buf {
+		buf[i] &= 0x7f
+		if buf[i] == 0 || buf[i] == '$' {
+			buf[i]++
+		}
+	}
+	return buf
 }
 
 // NewServer creates a new Server.
@@ -370,8 +409,12 @@ func (s *Server) InitTiDBListener() error {
 }
 
 func (s *Server) initTiDBListener() (err error) {
-	needTCPListener := s.cfg.Host != "" && (s.cfg.Port != 0 || RunInGoTest)
+	socketOnly := diagnosticmode.Enabled() && s.cfg.Security.SkipGrantTable
+	needTCPListener := s.cfg.Host != "" && (s.cfg.Port != 0 || (RunInGoTest && !socketOnly))
 	needUnixSocket := s.cfg.Socket != ""
+	if socketOnly && (needTCPListener || s.listener != nil || !needUnixSocket) {
+		return errors.New("diagnostic mode with skip-grant-table requires a Unix socket and no MySQL TCP listener")
+	}
 	if (!needTCPListener || s.listener != nil) && (!needUnixSocket || s.socket != nil) &&
 		(s.listener != nil || s.socket != nil) {
 		return nil
@@ -495,6 +538,11 @@ func (s *Server) reportConfig() {
 
 // Run runs the server.
 func (s *Server) Run(dom *domain.Domain) error {
+	// The plaintext slow-query worker is independent of tidb_redact_log.
+	// Tests start it explicitly when they exercise slow-query cache behavior.
+	if !intest.InTest {
+		executor.StartSlowQueryCache()
+	}
 	metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()
 	s.reportConfig()
 
@@ -524,6 +572,17 @@ func (s *Server) Run(dom *domain.Domain) error {
 	terror.RegisterFinish()
 	go s.startNetworkListener(s.listener, false, errChan)
 	go s.startNetworkListener(s.socket, true, errChan)
+	// The diagnostic HTTP allowlist does not expose /info for this identity check.
+	if s.fullStatusServerEnabled() {
+		endpointCheckCtx, cancelEndpointCheck := context.WithCancel(context.Background())
+		defer cancelEndpointCheck()
+		advertisedstatus.Start(endpointCheckCtx, advertisedstatus.Options{
+			ReportStatus:     s.cfg.Status.ReportStatus,
+			StatusListener:   s.statusListener,
+			AdvertiseAddress: s.cfg.AdvertiseAddress,
+			LocalID:          s.dom.DDL().GetID(),
+		})
+	}
 	if RunInGoTest && !isClosed(RunInGoTestChan) {
 		close(RunInGoTestChan)
 	}
@@ -580,19 +639,16 @@ func (s *Server) startNetworkListener(listener net.Listener, isUnixSocket bool, 
 
 		clientConn := s.newConn(conn)
 		if isUnixSocket {
-			var (
-				uc *net.UnixConn
-				ok bool
-			)
-			if clientConn.ppEnabled {
-				// Using reflect to get Raw Conn object from proxy protocol wrapper connection object
-				ppv := reflect.ValueOf(conn)
-				vconn := ppv.Elem().FieldByName("Conn")
-				rconn := vconn.Interface()
-				uc, ok = rconn.(*net.UnixConn)
-			} else {
-				uc, ok = conn.(*net.UnixConn)
+			// When PROXY protocol is enabled the accepted conn may be wrapped by
+			// the PROXY-protocol conn, which exposes NetConn() since
+			// go-proxyprotocol v1.0.8. Unwrap it to reach the underlying
+			// *net.UnixConn; a raw conn (for example when the client address is
+			// not in the allowed networks) is left as-is.
+			sockConn := conn
+			if underlay, ok := sockConn.(proxyprotocol.UnderlayConn); ok {
+				sockConn = underlay.NetConn()
 			}
+			uc, ok := sockConn.(*net.UnixConn)
 			if !ok {
 				logutil.BgLogger().Error("Expected UNIX socket, but got something else")
 				return
@@ -648,9 +704,29 @@ func (*Server) checkAuditPlugin(clientConn *clientConn) error {
 	})
 }
 
+// Initialize independently of statusMu so shutdown can cancel an initializer
+// that is holding the lifecycle lock while waiting for its AutoID lease.
+func (s *Server) statusInitializationContext() context.Context {
+	s.statusInitOnce.Do(func() {
+		s.statusInitCtx, s.statusInitCancel = context.WithCancel(context.Background())
+	})
+	return s.statusInitCtx
+}
+
+func (s *Server) cancelStatusInitialization() {
+	s.statusInitializationContext()
+	s.statusInitCancel()
+}
+
 func (s *Server) startShutdown() {
 	logutil.BgLogger().Info("setting tidb-server to report unhealthy (shutting-down)")
 	s.health.Store(false)
+	s.cancelStatusInitialization()
+	// Finish any in-progress service initialization before Starter relinquishes
+	// AutoID ownership, and prevent pending initializers from starting it again.
+	s.statusMu.Lock()
+	s.statusClosed = true
+	s.statusMu.Unlock()
 	// give the load balancer a chance to receive a few unhealthy health reports
 	// before acquiring the s.rwlock and blocking connections.
 	waitTime := time.Duration(s.cfg.GracefulWaitBeforeShutdown) * time.Second
@@ -672,6 +748,7 @@ func (s *Server) enterShutdownMode() {
 }
 
 func (s *Server) closeListener() {
+	s.cancelStatusInitialization()
 	if s.listener != nil {
 		err := s.listener.Close()
 		terror.Log(errors.Trace(err))
@@ -682,6 +759,13 @@ func (s *Server) closeListener() {
 		terror.Log(errors.Trace(err))
 		s.socket = nil
 	}
+	s.statusMu.Lock()
+	s.statusClosed = true
+	if s.statusListener != nil {
+		if err := s.statusListener.Close(); err != nil && !stderrors.Is(err, net.ErrClosed) {
+			terror.Log(errors.Trace(err))
+		}
+	}
 	if statusServer := s.statusServer.Load(); statusServer != nil {
 		err := statusServer.Close()
 		terror.Log(errors.Trace(err))
@@ -691,6 +775,7 @@ func (s *Server) closeListener() {
 		s.grpcServer.Stop()
 		s.grpcServer = nil
 	}
+	s.statusMu.Unlock()
 	if !deploymode.IsStarter() || s.StandbyController == nil {
 		s.AutoIDServiceClose()
 	}
@@ -724,10 +809,13 @@ func (s *Server) GetNeedRequestMgrFree() bool {
 // Close closes the server.
 func (s *Server) Close() {
 	s.startShutdown()
-	s.rwlock.Lock() // // prevent new connections
-	defer s.rwlock.Unlock()
+	s.rwlock.Lock() // prevent new connections
 	s.enterShutdownMode()
 	s.closeListener()
+	s.rwlock.Unlock()
+	// Startup callbacks may need rwlock. Join initialization and serving only
+	// after closing their resources and releasing the client-connection lock.
+	s.statusWG.Wait()
 }
 
 func (s *Server) registerConn(conn *clientConn) bool {
@@ -759,16 +847,20 @@ func (s *Server) onConn(conn *clientConn) {
 	// init the connInfo
 	_, _, err := conn.PeerHost("", false)
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("get peer host failed", zap.Error(err))
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("get peer host failed", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
 
 	extensions, err := extension.GetExtensions()
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("error in get extensions", zap.Error(err))
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("error in get extensions", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
@@ -784,55 +876,31 @@ func (s *Server) onConn(conn *clientConn) {
 	ctx := logutil.WithConnID(context.Background(), conn.connectionID)
 
 	if err := conn.handshake(ctx); err != nil {
-		conn.onExtensionConnEvent(extension.ConnHandshakeRejected, err)
-		if plugin.IsEnable(plugin.Audit) && conn.getCtx() != nil {
-			conn.getCtx().GetSessionVars().ConnectionInfo = conn.connectInfo()
-			err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
-				authPlugin := plugin.DeclareAuditManifest(p.Manifest)
-				if authPlugin.OnConnectionEvent != nil {
-					pluginCtx := context.WithValue(context.Background(), plugin.RejectReasonCtxValue{}, err.Error())
-					return authPlugin.OnConnectionEvent(pluginCtx, plugin.Reject, conn.ctx.GetSessionVars().ConnectionInfo)
-				}
-				return nil
-			})
-			terror.Log(err)
-		}
-		switch errors.Cause(err) {
-		case io.EOF:
-			// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Debug("EOF", zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-		case servererr.ErrConCount:
-			if err := conn.writeError(ctx, err); err != nil {
-				logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-					Warn("error in writing errConCount", zap.Error(err),
-						zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-			}
-		default:
-			metrics.HandShakeErrorCounter.Inc()
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Warn("Server.onConn handshake", zap.Error(err),
-					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-		}
-		terror.Log(conn.Close())
+		conn.handleHandshakeError(ctx, err)
 		return
 	}
 
-	logutil.Logger(ctx).Debug("new connection", zap.String("remoteAddr", conn.bufReadConn.RemoteAddr().String()))
+	conn.logConnectionEvent(ctx, "login_success")
 
 	defer func() {
 		terror.Log(conn.Close())
 		logutil.Logger(ctx).Debug("connection closed")
 	}()
 
-	if err := conn.increaseUserConnectionsCount(); err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Warn("failed to increase the count of connections", zap.Error(err),
-				zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+	releaseUserConnection, err := conn.increaseUserConnectionsCount()
+	if err != nil {
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Warn("failed to increase the count of connections", zap.Error(err),
+					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+		})
 		return
 	}
-	defer conn.decreaseUserConnectionCount()
+	defer releaseUserConnection()
 
+	// The handshake is complete. Start observing disconnects before publishing
+	// the connection, so KILL and shutdown cannot race with reader startup.
+	conn.pkt.StartReadLoop()
 	if !s.registerConn(conn) {
 		return
 	}
@@ -860,7 +928,9 @@ func (s *Server) onConn(conn *clientConn) {
 			sessionVars.ConnectionInfo.Duration = float64(time.Since(connectedTime)) / float64(time.Millisecond)
 			err := authPlugin.OnConnectionEvent(context.Background(), plugin.Disconnect, sessionVars.ConnectionInfo)
 			if err != nil {
-				logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				coldpath.Run(func() {
+					logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				})
 			}
 		}
 		return nil
@@ -868,6 +938,54 @@ func (s *Server) onConn(conn *clientConn) {
 	if err != nil {
 		return
 	}
+}
+
+// Keep cold handshake rejection, audit reporting, and error logging out of
+// Server.onConn's stack frame.
+//
+//go:noinline
+func (cc *clientConn) handleHandshakeError(ctx context.Context, err error) {
+	cc.onExtensionConnEvent(extension.ConnHandshakeRejected, err)
+	if plugin.IsEnable(plugin.Audit) && cc.getCtx() != nil {
+		cc.getCtx().GetSessionVars().ConnectionInfo = cc.connectInfo()
+		err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
+			authPlugin := plugin.DeclareAuditManifest(p.Manifest)
+			if authPlugin.OnConnectionEvent != nil {
+				pluginCtx := context.WithValue(context.Background(), plugin.RejectReasonCtxValue{}, err.Error())
+				return authPlugin.OnConnectionEvent(pluginCtx, plugin.Reject, cc.ctx.GetSessionVars().ConnectionInfo)
+			}
+			return nil
+		})
+		terror.Log(err)
+	}
+	switch errors.Cause(err) {
+	case io.EOF:
+		// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
+		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+			Debug("EOF", zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+	case servererr.ErrConCount:
+		if err := cc.writeError(ctx, err); err != nil {
+			logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+				Warn("error in writing errConCount", zap.Error(err),
+					zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+		}
+	default:
+		metrics.HandShakeErrorCounter.Inc()
+		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+			Warn("Server.onConn handshake", zap.Error(err),
+				zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+	}
+	terror.Log(cc.Close())
+}
+
+func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
+	if !vardef.EnableConnectionEventLog.Load() {
+		return
+	}
+	logutil.Logger(ctx).Info("connection event",
+		zap.String("event", event),
+		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
+		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()))
 }
 
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
@@ -978,6 +1096,22 @@ func (s *Server) ShowTxnList() []*txninfo.TxnInfo {
 	return rs
 }
 
+// ShowInternalTxnList exposes internal transactions to unauthenticated system
+// queries that drain database writes; ordinary TIDB_TRX visibility is unchanged.
+func (s *Server) ShowInternalTxnList() []*txninfo.TxnInfo {
+	s.sessionMapMutex.Lock()
+	defer s.sessionMapMutex.Unlock()
+	var result []*txninfo.TxnInfo
+	for se := range s.internalSessions {
+		if provider, ok := se.(interface{ TxnInfo() *txninfo.TxnInfo }); ok {
+			if info := provider.TxnInfo(); info != nil && info.ProcessInfo != nil {
+				result = append(result, info)
+			}
+		}
+	}
+	return result
+}
+
 // UpdateProcessCPUTime updates specific process's tidb CPU time when the process is still running
 // It implements ProcessCPUTimeUpdater interface
 func (s *Server) UpdateProcessCPUTime(connID uint64, sqlID uint64, cpuTime time.Duration) {
@@ -1063,9 +1197,7 @@ func (s *Server) kill(connectionID uint64, query bool, maxExecutionTime bool, ru
 			if err := conn.bufReadConn.SetWriteDeadline(time.Now()); err != nil {
 				logutil.BgLogger().Warn("error setting write deadline for kill.", zap.Error(err))
 			}
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
+			conn.bufReadConn.AbortReads()
 		}
 		if normalCloseMsg != "" && s.StandbyController != nil {
 			tidbGatewayConnID := conn.attrs[tidbGatewayAttrsConnKey]
@@ -1120,11 +1252,6 @@ func (s *Server) KillAllConnections() {
 		conn.setStatus(connStatusShutdown)
 		if err := conn.closeWithoutLock(); err != nil {
 			terror.Log(err)
-		}
-		if conn.bufReadConn != nil {
-			if err := conn.bufReadConn.SetReadDeadline(time.Now()); err != nil {
-				logutil.BgLogger().Warn("error setting read deadline for kill.", zap.Error(err))
-			}
 		}
 		killQuery(conn, false, false)
 	}
@@ -1276,10 +1403,16 @@ func setSystemTimeZoneVariable() {
 
 // CheckOldRunningTxn implements SessionManager interface.
 func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
+	printLog := s.checkClientsOldRunningTxn(jobs)
+	s.checkInternalSessionsOldRunningTxn(jobs, printLog)
+}
+
+// checkClientsOldRunningTxn checks the transactions running on external connections and
+// reports whether the blocking log should be printed in this round.
+func (s *Server) checkClientsOldRunningTxn(jobs map[int64]*mdldef.JobMDL) (printLog bool) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 
-	printLog := false
 	if time.Since(s.printMDLLogTime) > 10*time.Second {
 		printLog = true
 		s.printMDLLogTime = time.Now()
@@ -1288,6 +1421,27 @@ func (s *Server) CheckOldRunningTxn(jobs map[int64]*mdldef.JobMDL) {
 		se := client.ctx.Session
 		if se != nil {
 			variable.RemoveLockDDLJobs(se.GetSessionVars(), jobs, printLog)
+		}
+	}
+	return printLog
+}
+
+// checkInternalSessionsOldRunningTxn checks the transactions running on registered internal
+// sessions (TTL, MV maintenance, stats, ...), which may access user tables too.
+//
+// Snapshot the list first and inspect sessions outside sessionMapMutex: inspecting one can
+// block on its TxnCtxMu, and holding sessionMapMutex during that would block the pool's
+// Store/DeleteInternalSession calls.
+func (s *Server) checkInternalSessionsOldRunningTxn(jobs map[int64]*mdldef.JobMDL, printLog bool) {
+	s.sessionMapMutex.Lock()
+	internalSessions := make([]any, 0, len(s.internalSessions))
+	for se := range s.internalSessions {
+		internalSessions = append(internalSessions, se)
+	}
+	s.sessionMapMutex.Unlock()
+	for _, se := range internalSessions {
+		if sv, ok := se.(interface{ GetSessionVars() *variable.SessionVars }); ok {
+			variable.RemoveLockDDLJobs(sv.GetSessionVars(), jobs, printLog)
 		}
 	}
 }
@@ -1342,13 +1496,18 @@ func (s *Server) Health() bool {
 
 // AutoIDServiceClose closes the auto ID service.
 func (s *Server) AutoIDServiceClose() {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
 	if s.autoIDService != nil {
 		s.autoIDService.Close()
+		s.autoIDService = nil
 	}
 }
 
 // IsAutoIDOwner checks if the auto ID service is the owner.
 func (s *Server) IsAutoIDOwner() bool {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
 	return s.autoIDService != nil && s.autoIDService.IsOwner()
 }
 

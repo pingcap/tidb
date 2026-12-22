@@ -574,18 +574,24 @@ func (e *SimpleExec) setRoleNone(ctx context.Context) error {
 }
 
 func (e *SimpleExec) executeSetRole(ctx context.Context, s *ast.SetRoleStmt) error {
+	var err error
 	switch s.SetRoleOpt {
 	case ast.SetRoleRegular:
-		return e.setRoleRegular(ctx, s)
+		err = e.setRoleRegular(ctx, s)
 	case ast.SetRoleAll:
-		return e.setRoleAll(ctx)
+		err = e.setRoleAll(ctx)
 	case ast.SetRoleAllExcept:
-		return e.setRoleAllExcept(ctx, s)
+		err = e.setRoleAllExcept(ctx, s)
 	case ast.SetRoleNone:
-		return e.setRoleNone(ctx)
+		err = e.setRoleNone(ctx)
 	case ast.SetRoleDefault:
-		return e.setRoleDefault(ctx)
+		err = e.setRoleDefault(ctx)
 	}
+	if err != nil {
+		return err
+	}
+	// Active roles participate in masking policy expressions.
+	e.Ctx().GetSessionVars().SetMaskingPolicyExprCache(nil, 0)
 	return nil
 }
 
@@ -2264,7 +2270,11 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			continue
 		}
 
-		if len(privData) > 0 {
+		// Only touch mysql.global_priv when the statement carries a REQUIRE clause
+		// that maps to a global_priv value; otherwise ALTER USER would clobber the
+		// existing TLS requirements (SUBJECT/SAN/ISSUER/CIPHER) with an empty value.
+		// A token-issuer-only REQUIRE yields empty privData and is stored elsewhere.
+		if len(s.AuthTokenOrTLSOptions) > 0 && len(privData) > 0 {
 			sql := new(strings.Builder)
 			sqlescape.MustFormatSQL(sql, "INSERT INTO %n.%n (Host, User, Priv) VALUES (%?,%?,%?) ON DUPLICATE KEY UPDATE Priv = values(Priv)", mysql.SystemDB, mysql.GlobalPrivTable, spec.User.Hostname, spec.User.Username, string(hack.String(privData)))
 			_, err := sqlExecutor.ExecuteInternal(ctx, sql.String())
@@ -3341,7 +3351,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 		return err
 	}
 	if e.IsFromRemote {
-		if err := e.executeFlushStatsDeltaOnCurrentInstance(ctx, s); err != nil {
+		if err := flushStatsDeltaOnCurrentInstance(ctx, e.Ctx(), s); err != nil {
 			statslogutil.StatsErrVerboseLogger().Error("Failed to dump stats delta to KV from remote", zap.String("sql", sql), zap.Error(err))
 			return err
 		}
@@ -3359,7 +3369,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 	// This is the local, non-CLUSTER path: remote requests are handled above to
 	// avoid rebroadcasting, and without CLUSTER we flush only the current TiDB
 	// instance because pending stats deltas are buffered per instance.
-	if err := e.executeFlushStatsDeltaOnCurrentInstance(ctx, s); err != nil {
+	if err := flushStatsDeltaOnCurrentInstance(ctx, e.Ctx(), s); err != nil {
 		statslogutil.StatsErrVerboseLogger().Error("Failed to dump stats delta to KV on the current instance", zap.String("sql", sql), zap.Error(err))
 		return err
 	}
@@ -3367,7 +3377,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 	return nil
 }
 
-func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context, s *ast.FlushStmt) error {
+func flushStatsDeltaOnCurrentInstance(ctx context.Context, sctx sessionctx.Context, s *ast.FlushStmt) error {
 	intest.Assert(len(s.FlushObjects) > 0, "FlushObjects should not be empty")
 	intest.AssertFunc(func() bool {
 		origCount := len(s.FlushObjects)
@@ -3377,13 +3387,13 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 
 	targetIDs := make([]int64, 0, len(s.FlushObjects))
 	isGlobalScope := len(s.FlushObjects) == 1 && s.FlushObjects[0].StatsObjectScope == ast.StatsObjectScopeGlobal
-	is := sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema()
+	is := sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()
 	if !isGlobalScope {
 		for _, flushObject := range s.FlushObjects {
 			switch flushObject.StatsObjectScope {
 			case ast.StatsObjectScopeDatabase:
 				if !is.SchemaExists(flushObject.DBName) {
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrDatabaseNotExists.FastGenByArgs(flushObject.DBName))
+					sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrDatabaseNotExists.FastGenByArgs(flushObject.DBName))
 					statslogutil.StatsLogger().Warn("Failed to find database when flushing stats delta", zap.String("db", flushObject.DBName.O))
 					continue
 				}
@@ -3402,7 +3412,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 				tableInfo, err := is.TableInfoByName(flushObject.DBName, flushObject.TableName)
 				if err != nil {
 					if infoschema.ErrTableNotExists.Equal(err) {
-						e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
+						sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
 						statslogutil.StatsLogger().Warn("Failed to find table when flushing stats delta", zap.String("db", flushObject.DBName.O), zap.String("table", flushObject.TableName.O))
 						continue
 					}
@@ -3410,7 +3420,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 				}
 				if tableInfo == nil {
 					intest.Assert(false, "Table should not be nil here")
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
+					sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
 					statslogutil.StatsLogger().Warn("Failed to find table when flushing stats delta", zap.String("db", flushObject.DBName.O), zap.String("table", flushObject.TableName.O))
 					continue
 				}
@@ -3424,7 +3434,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 			return nil
 		}
 	}
-	return domain.GetDomain(e.Ctx()).StatsHandle().DumpStatsDeltaToKV(true, targetIDs...)
+	return domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func broadcast(ctx context.Context, sctx sessionctx.Context, sql string) error {
@@ -3555,10 +3565,10 @@ func (e *SimpleExec) executeDropStats(ctx context.Context, s *ast.DropStatsStmt)
 			}
 		}
 	}
-	if err := h.DeleteTableStatsFromKV(statsIDs, true); err != nil {
+	if err := h.GC().DeleteTableStatsFromKV(statsIDs, true); err != nil {
 		return err
 	}
-	return h.Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
+	return h.Cache().Update(ctx, e.Ctx().GetInfoSchema().(infoschema.InfoSchema))
 }
 
 func (e *SimpleExec) autoNewTxn() bool {
@@ -3610,10 +3620,12 @@ func asyncDelayShutdown(p *os.Process, delay time.Duration) {
 	// Sending SIGKILL should not be needed as SIGTERM should cause a graceful shutdown after
 	// n seconds as configured by the GracefulWaitBeforeShutdown. This is here in case that doesn't
 	// work for some reason.
-	graceTime := config.GetGlobalConfig().GracefulWaitBeforeShutdown
+	cfg := config.GetGlobalConfig()
+	graceTime := cfg.GracefulWaitBeforeShutdown
 
-	// The shutdown is supposed to start at graceTime and is allowed to take up to 10s.
-	time.Sleep(time.Second * time.Duration(graceTime+10))
+	// The shutdown is supposed to start at graceTime, drain clients for up to GracefulCloseConnectionsTimeout,
+	// and is allowed to take up to 10s more for the rest of the cleanup.
+	time.Sleep(time.Second * time.Duration(graceTime+cfg.GracefulCloseConnectionsTimeout+10))
 	logutil.BgLogger().Info("Killing process as grace period is over", zap.Int("pid", p.Pid), zap.Int("graceTime", graceTime))
 	err = p.Kill()
 	if err != nil {

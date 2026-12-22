@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/partitionpruning"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
@@ -80,6 +81,13 @@ type PhysicalIndexScan struct {
 	IsPartition bool
 	Desc        bool
 	KeepOrder   bool
+	// SkipScan asks TiKV to skip repeated leading index-key prefixes.
+	SkipScan bool
+	// SkipScanPrefixColumnCount is the number of leading index columns that
+	// form the prefix used by SkipScan.
+	SkipScanPrefixColumnCount int
+	// SkipScanHinted marks the selected index of an explicit Skip Scan request.
+	SkipScanHinted bool
 	// ByItems only for partition table with orderBy + pushedLimit
 	ByItems []*util.ByItems
 
@@ -108,6 +116,8 @@ type PhysicalIndexScan struct {
 
 	GroupedRanges  [][]*ranger.Range `plan-cache-clone:"shallow"`
 	GroupByColIdxs []int             `plan-cache-clone:"shallow"`
+	// NullsHighColIdxs, see comments in struct AccessPath.
+	NullsHighColIdxs []int `plan-cache-clone:"shallow"`
 }
 
 // FullRange represent used all partitions.
@@ -259,7 +269,7 @@ func (p *PhysicalIndexScan) ExplainNormalizedInfo() string {
 // OperatorInfo implements DataAccesser interface.
 func (p *PhysicalIndexScan) OperatorInfo(normalized bool) string {
 	ectx := p.SCtx().GetExprCtx().GetEvalCtx()
-	redact := p.SCtx().GetSessionVars().EnableRedactLog
+	redact := p.SCtx().GetSessionVars().PlanRedactLog()
 	var buffer strings.Builder
 	if len(p.RangeInfo) > 0 {
 		if !normalized {
@@ -297,6 +307,10 @@ func (p *PhysicalIndexScan) OperatorInfo(normalized bool) string {
 	buffer.WriteString(strconv.FormatBool(p.KeepOrder))
 	if p.Desc {
 		buffer.WriteString(", desc")
+	}
+	if p.SkipScan {
+		buffer.WriteString(", skip scan:true, prefix column count:")
+		buffer.WriteString(strconv.Itoa(p.SkipScanPrefixColumnCount))
 	}
 	if !normalized {
 		if p.UsedStatsInfo != nil {
@@ -361,7 +375,9 @@ func (p *PhysicalIndexScan) GetScanRowSize() float64 {
 //	PhysicalIndexScan.IdxCols       []*expression.Column
 //	PhysicalIndexScan.Columns       []*model.ColumnInfo
 func (p *PhysicalIndexScan) InitSchema(idxExprCols []*expression.Column, isDoubleRead bool) {
-	indexCols := make([]*expression.Column, len(p.IdxCols), len(p.Index.Columns)+1)
+	// IdxCols may exceed the declared index columns when handle columns were appended
+	// (one for an int handle, possibly several for a common handle).
+	indexCols := make([]*expression.Column, len(p.IdxCols), max(len(p.IdxCols), len(p.Index.Columns))+1)
 	copy(indexCols, p.IdxCols)
 
 	for i := len(p.IdxCols); i < len(p.Index.Columns); i++ {
@@ -378,7 +394,13 @@ func (p *PhysicalIndexScan) InitSchema(idxExprCols []*expression.Column, isDoubl
 	}
 	p.NeedCommonHandle = p.Table.IsCommonHandle
 
-	if p.NeedCommonHandle {
+	// fillIndexPath may have appended the full common-handle suffix to IdxCols for
+	// non-unique indexes, in which case indexCols already ends with the handle columns
+	// and appending idxExprCols' handle segment would duplicate them. Otherwise append
+	// the segment verbatim — it must stay complete even when a handle column repeats a
+	// declared index column, because the executor addresses the handle at the offsets
+	// right after the declared index columns (see buildIndexScanOutputOffsets).
+	if p.NeedCommonHandle && len(p.IdxCols) <= len(p.Index.Columns) {
 		for i := len(p.Index.Columns); i < len(idxExprCols); i++ {
 			indexCols = append(indexCols, idxExprCols[i])
 		}
@@ -568,6 +590,9 @@ func (p *PhysicalIndexScan) ToPB(_ *base.BuildPBContext, _ kv.StoreType) (*tipb.
 		Desc:             p.Desc,
 		PrimaryColumnIds: pkColIDs,
 	}
+	if p.SkipScan {
+		idxExec.SkipScan = &tipb.SkipScan{PrefixColumnCount: uint32(p.SkipScanPrefixColumnCount)}
+	}
 	if p.IsPartition {
 		idxExec.TableId = p.PhysicalTableID
 	}
@@ -672,6 +697,10 @@ func GetOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.Physi
 	// and (2) there exists an index whose selectivity is smaller than or equal to the threshold,
 	// and (3) there is Selection on the IndexScan, we don't use the ExpectedCnt to
 	// adjust the estimated row count of the IndexScan.
+	if (isMatchProp || prop.IsSortItemEmpty()) && prop.ExpectedCnt < ds.StatsInfo().RowCount &&
+		len(path.IndexFilters)+len(path.TableFilters) > 0 {
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptOrderingIdxSelThresh)
+	}
 	ignoreExpectedCnt := ds.SCtx().GetSessionVars().OptOrderingIdxSelThresh != 0 &&
 		ds.AccessPathMinSelectivity <= ds.SCtx().GetSessionVars().OptOrderingIdxSelThresh &&
 		len(path.IndexFilters)+len(path.TableFilters) > 0

@@ -56,13 +56,14 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/metaservice"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/collate"
-	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	regexprrouter "github.com/pingcap/tidb/pkg/util/regexpr-router"
 	"github.com/pingcap/tidb/pkg/util/set"
@@ -453,10 +454,12 @@ func NewImportControllerWithPauser(
 		backendConfig := ingestctrl.NewBackendConfig(cfg, maxOpenFiles, p.KeyspaceName, p.ResourceGroupName, p.TaskType, raftKV2SwitchModeDuration)
 		// Use legacy PD region RPCs so newer Lightning can import into older clusters.
 		backendConfig.DisablePDClientRouterClient = true
-		backendObj, err = ingestctrl.NewBackend(ctx, tls, backendConfig, pdCliForTiKV)
+		var localBackend *ingestctrl.Backend
+		localBackend, err = ingestctrl.NewBackend(ctx, tls, backendConfig, pdCliForTiKV)
 		if err != nil {
 			return nil, common.NormalizeOrWrapErr(common.ErrUnknown, err)
 		}
+		backendObj = localBackend
 		err = verifyLocalFile(ctx, cpdb, cfg.TikvImporter.SortedKVDir)
 		if err != nil {
 			return nil, err
@@ -509,8 +512,8 @@ func NewImportControllerWithPauser(
 		return nil, errors.Trace(err)
 	}
 
-	preCheckBuilder := NewPrecheckItemBuilder(
-		cfg, p.DBMetas, preInfoGetter, cpdb, pdHTTPCli, db,
+	preCheckBuilder := newPrecheckItemBuilderWithKeyspaceName(
+		cfg, p.DBMetas, preInfoGetter, cpdb, pdHTTPCli, db, p.KeyspaceName,
 	)
 
 	rc := &Controller{
@@ -748,7 +751,11 @@ func verifyCheckpoint(cfg *config.Config, taskCp *checkpoints.TaskCheckpoint) er
 
 		errorFmt := "config '%s' value '%s' different from checkpoint value '%s'. You may set 'check-requirements = false' to skip this check or " + retryUsage
 		if cfg.Mydumper.SourceDir != taskCp.SourceDir {
-			return common.ErrInvalidCheckpoint.GenWithStack(errorFmt, "mydumper.data-source-dir", cfg.Mydumper.SourceDir, taskCp.SourceDir)
+			cfgDir, cpDir := objstore.RedactURL(cfg.Mydumper.SourceDir), objstore.RedactURL(taskCp.SourceDir)
+			if cfgDir == cpDir {
+				cpDir += " (only the redacted parameters differ)"
+			}
+			return common.ErrInvalidCheckpoint.GenWithStack(errorFmt, "mydumper.data-source-dir", cfgDir, cpDir)
 		}
 
 		if cfg.TikvImporter.Backend == config.BackendLocal && cfg.TikvImporter.SortedKVDir != taskCp.SortedKVDir {
@@ -896,6 +903,46 @@ func (rc *Controller) saveStatusCheckpoint(ctx context.Context, tableName string
 	}
 }
 
+const finalCheckpointUpdateTimeout = 15 * time.Second
+
+// newCheckpointUpdateContext derives a context that preserves parent's values
+// and remains live for up to graceTimeout after parent is canceled, allowing
+// final drained checkpoint updates to commit on context-aware backends (such as
+// MySQL and cloud object storage) without blocking shutdown indefinitely.
+func newCheckpointUpdateContext(parent context.Context, graceTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	base := context.WithoutCancel(parent)
+	if parent.Err() != nil {
+		return context.WithTimeout(base, graceTimeout)
+	}
+	ctx, cancel := context.WithCancel(base)
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+		done  bool
+	)
+	stop := context.AfterFunc(parent, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		timer = time.AfterFunc(graceTimeout, cancel)
+	})
+	return ctx, func() {
+		stop()
+		mu.Lock()
+		done = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
+}
+
 // listenCheckpointUpdates will combine several checkpoints together to reduce database load.
 func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	var lock sync.Mutex
@@ -905,7 +952,10 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	hasCheckpoint := make(chan struct{}, 1)
 	defer close(hasCheckpoint)
 
+	updateCtx, cancelUpdate := newCheckpointUpdateContext(rc.taskCtx, finalCheckpointUpdateTimeout)
+
 	go func() {
+		defer cancelUpdate()
 		for range hasCheckpoint {
 			lock.Lock()
 			cpd := coalesed
@@ -918,7 +968,7 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 			failpoint.Inject("SlowDownCheckpointUpdate", func() {})
 
 			if len(cpd) > 0 {
-				err := rc.checkpointsDB.Update(rc.taskCtx, cpd)
+				err := rc.checkpointsDB.Update(updateCtx, cpd)
 				for _, w := range ws {
 					w <- common.NormalizeOrWrapErr(common.ErrUpdateCheckpoint, err)
 				}
@@ -1296,6 +1346,24 @@ func (rc *Controller) keepPauseGCForDupeRes(ctx context.Context) (<-chan struct{
 	return exitCh, nil
 }
 
+func (rc *Controller) newEtcdClientForLocalBackend(ctx context.Context, kvStore tidbkv.Storage) (*clientv3.Client, error) {
+	kvStoreWithPD, ok := kvStore.(tidbkv.StorageWithPD)
+	if !ok {
+		return nil, errors.Errorf("TiKV store does not expose PD client")
+	}
+	callerPDAddrs := strings.Split(rc.cfg.TiDB.PdAddr, ",")
+	return metaservice.NewEtcdClientFromPDClient(
+		ctx,
+		kvStoreWithPD.GetPDClient(),
+		kvStore.GetCodec().GetKeyspaceMeta(),
+		callerPDAddrs,
+		clientv3.Config{
+			AutoSyncInterval: 30 * time.Second,
+			TLS:              rc.tls.TLSConfig(),
+		},
+	)
+}
+
 func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 	// output error summary
 	defer rc.outputErrorSummary()
@@ -1405,15 +1473,10 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		if err = kvStoreWithPD.GetPDClient().UpdateOption(opt.EnableRouterClient, false); err != nil {
 			return errors.Trace(err)
 		}
-		etcdCli, err = clientv3.New(clientv3.Config{
-			Endpoints:        urlsWithScheme,
-			AutoSyncInterval: 30 * time.Second,
-			TLS:              rc.tls.TLSConfig(),
-		})
+		etcdCli, err = rc.newEtcdClientForLocalBackend(ctx, kvStore)
 		if err != nil {
 			return errors.Trace(err)
 		}
-		etcd.SetEtcdCliByNamespace(etcdCli, keyspace.MakeKeyspaceEtcdNamespace(kvStore.GetCodec()))
 
 		manager, err := NewChecksumManager(ctx, rc, kvStore)
 		if err != nil {
@@ -1567,12 +1630,14 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		m.BytesCounter.WithLabelValues(metric.StateTotalRestore).Add(float64(totalDataSizeToRestore))
 	}
 
+submitLoop:
 	for i := range allTasks {
 		wg.Add(1)
 		select {
 		case taskCh <- allTasks[i]:
 		case <-ctx.Done():
-			return ctx.Err()
+			wg.Done()
+			break submitLoop
 		}
 	}
 
@@ -1612,7 +1677,7 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 }
 
 func (rc *Controller) registerTaskToPD(ctx context.Context) (undo func(), _ error) {
-	etcdCli, err := dialEtcdWithCfg(ctx, rc.cfg, rc.pdCli.GetServiceDiscovery().GetServiceURLs())
+	etcdCli, err := dialEtcdWithCfg(ctx, rc.cfg, rc.pdCli.GetServiceDiscovery().GetServiceURLs(), rc.keyspaceName)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

@@ -251,6 +251,402 @@ func TestPartitionTableRandomlyIndexLookUpReader(t *testing.T) {
 	}
 }
 
+func TestAdaptiveLimitExecution(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table adaptive_outer (
+		id int primary key, order_key int not null, join_key int not null,
+		filter_col int not null, payload varchar(32), key idx_order_key(order_key))`)
+	tk.MustExec(`create table adaptive_inner (
+		id int primary key, join_key int not null, v int not null,
+		key idx_join_key(join_key))`)
+	outerValues := make([]string, 0, 128)
+	for i := 1; i <= 128; i++ {
+		filterCol := 0
+		if i == 1 || i == 3 || i == 6 || i == 9 || i == 12 || i%16 == 0 {
+			filterCol = 1
+		}
+		outerValues = append(outerValues, fmt.Sprintf("(%d,%d,%d,%d,'payload_%d')", i, i, i, filterCol, i))
+	}
+	tk.MustExec("insert into adaptive_outer values " + strings.Join(outerValues, ","))
+	innerValues := make([]string, 0, 80)
+	for i := 1; i <= 64; i++ {
+		innerValues = append(innerValues, fmt.Sprintf("(%d,1,%d)", i, i))
+	}
+	innerValues = append(innerValues, "(65,3,3)", "(66,6,6)", "(67,9,9)", "(68,12,12)")
+	for i := 16; i <= 128; i += 16 {
+		innerValues = append(innerValues, fmt.Sprintf("(%d,%d,%d)", 1000+i, i, i))
+	}
+	tk.MustExec("insert into adaptive_inner values " + strings.Join(innerValues, ","))
+	tk.MustQuery("select @@tidb_enable_adaptive_limit_scan").Check(testkit.Rows("1"))
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+	tk.MustExec("set tidb_index_join_batch_size = 32")
+	tk.MustExec("set tidb_index_lookup_size = 32")
+	tk.MustExec("set tidb_index_lookup_join_concurrency = 2")
+	tk.MustExec("set tidb_index_lookup_concurrency = 2")
+	tk.MustExec("set tidb_init_chunk_size = 32")
+	tk.MustExec("set tidb_max_chunk_size = 32")
+
+	sql := `select /*+ inl_join(i) */ o.payload, i.v
+		from adaptive_outer o use index(idx_order_key)
+		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
+		where o.order_key between 1 and 4 and o.filter_col > 0
+		order by o.order_key limit 40`
+	plan := fmt.Sprint(tk.MustQuery("explain " + sql).Rows())
+	require.Contains(t, plan, "IndexJoin")
+	require.Contains(t, plan, "keep order:true")
+	onRows := tk.MustQuery(sql).Sort().Rows()
+	require.Len(t, onRows, 40)
+
+	analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+	require.Contains(t, analyze, "adaptive:{")
+	require.Contains(t, analyze, "outer:")
+	require.Contains(t, analyze, "lookup:")
+	require.Contains(t, analyze, "outstanding:")
+	require.Contains(t, analyze, "blocked:")
+	budgetSQL := `select /*+ inl_join(i) */ o.payload, i.v
+		from adaptive_outer o use index(idx_order_key)
+		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
+		where o.order_key between 1 and 128 and o.filter_col >= 0
+		order by o.order_key limit 4`
+	recordKeepOrderConcurrency := func(maxConcurrency *atomic.Int64, req *kv.Request) {
+		if !req.KeepOrder {
+			return
+		}
+		concurrency := int64(req.Concurrency)
+		for current := maxConcurrency.Load(); concurrency > current; current = maxConcurrency.Load() {
+			if maxConcurrency.CompareAndSwap(current, concurrency) {
+				return
+			}
+		}
+	}
+	var adaptiveRequestLimiterSeen atomic.Bool
+	var adaptiveRequestConcurrency atomic.Int64
+	budgetCtx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+		recordKeepOrderConcurrency(&adaptiveRequestConcurrency, req)
+		if req.CoprRequestLimiter != nil {
+			adaptiveRequestLimiterSeen.Store(true)
+		}
+	})
+	budgetAnalyze := fmt.Sprint(tk.MustQueryWithContext(budgetCtx, "explain analyze "+budgetSQL).Rows())
+	require.False(t, adaptiveRequestLimiterSeen.Load())
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+	var baselineRequestConcurrency atomic.Int64
+	baselineCtx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+		recordKeepOrderConcurrency(&baselineRequestConcurrency, req)
+	})
+	baselineAnalyze := fmt.Sprint(tk.MustQueryWithContext(baselineCtx, "explain analyze "+budgetSQL).Rows())
+	require.NotContains(t, baselineAnalyze, "adaptive:{")
+	require.Positive(t, baselineRequestConcurrency.Load())
+	require.Equal(t, baselineRequestConcurrency.Load(), adaptiveRequestConcurrency.Load())
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+	statsStart := strings.Index(budgetAnalyze, "adaptive:{outer:")
+	require.NotEqual(t, -1, statsStart)
+	require.Regexp(t, `adaptive:\{[^}]*outstanding:[0-9]+/[0-9]+, blocked:outer=[^,]+,lookup=[^}]+\}`, budgetAnalyze[statsStart:])
+	var outerFetched, outerConsumed, lookupHandles, lookupRows, outerOutstanding, lookupOutstanding uint64
+	_, err := fmt.Sscanf(
+		budgetAnalyze[statsStart:],
+		"adaptive:{outer:%d/%d, lookup:%d/%d, outstanding:%d/%d, blocked:",
+		&outerFetched, &outerConsumed, &lookupHandles, &lookupRows, &outerOutstanding, &lookupOutstanding,
+	)
+	require.NoError(t, err)
+	require.LessOrEqual(t, outerFetched, uint64(4))
+	require.LessOrEqual(t, lookupHandles, uint64(4))
+	require.LessOrEqual(t, outerConsumed, outerFetched)
+	require.LessOrEqual(t, lookupRows, lookupHandles)
+	require.LessOrEqual(t, outerOutstanding, uint64(4))
+	require.LessOrEqual(t, lookupOutstanding, uint64(4))
+	lowSelectivitySQL := `select /*+ inl_join(i) */ o.order_key, i.v
+		from adaptive_outer o use index(idx_order_key)
+		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
+		where o.order_key between 13 and 128 and o.filter_col = 1
+		order by o.order_key limit 4`
+	lowSelectivityPlan := fmt.Sprint(tk.MustQuery("explain " + lowSelectivitySQL).Rows())
+	require.Contains(t, lowSelectivityPlan, "IndexLookUp")
+	require.Contains(t, lowSelectivityPlan, "Selection")
+	require.Contains(t, lowSelectivityPlan, "TableRowIDScan")
+	lowSelectivityOnRows := tk.MustQuery(lowSelectivitySQL).Rows()
+	require.Equal(t, testkit.Rows("16 16", "32 32", "48 48", "64 64"), lowSelectivityOnRows)
+	lowSelectivityAnalyze := fmt.Sprint(tk.MustQuery("explain analyze " + lowSelectivitySQL).Rows())
+	smallLimitSQL := strings.Replace(lowSelectivitySQL, "limit 4", "limit 1", 1)
+	smallLimitOnRows := tk.MustQuery(smallLimitSQL).Rows()
+	require.Equal(t, testkit.Rows("16 16"), smallLimitOnRows)
+	smallLimitAnalyze := fmt.Sprint(tk.MustQuery("explain analyze " + smallLimitSQL).Rows())
+	tableTaskMatches := regexp.MustCompile(`table_task: \{[^}]*num: ([0-9]+)`).FindAllStringSubmatch(smallLimitAnalyze, -1)
+	require.NotEmpty(t, tableTaskMatches)
+	maxTableTasks := 0
+	for _, match := range tableTaskMatches {
+		taskCount, err := strconv.Atoi(match[1])
+		require.NoError(t, err)
+		maxTableTasks = max(maxTableTasks, taskCount)
+	}
+	require.Equal(t, 1, maxTableTasks)
+	statsStart = strings.Index(lowSelectivityAnalyze, "adaptive:{outer:")
+	require.NotEqual(t, -1, statsStart)
+	require.Regexp(t, `adaptive:\{[^}]*outstanding:[0-9]+/[0-9]+, blocked:outer=[^,]+,lookup=[^}]+\}`, lowSelectivityAnalyze[statsStart:])
+	_, err = fmt.Sscanf(
+		lowSelectivityAnalyze[statsStart:],
+		"adaptive:{outer:%d/%d, lookup:%d/%d, outstanding:%d/%d, blocked:",
+		&outerFetched, &outerConsumed, &lookupHandles, &lookupRows, &outerOutstanding, &lookupOutstanding,
+	)
+	require.NoError(t, err)
+	require.Greater(t, lookupHandles, lookupRows)
+	require.GreaterOrEqual(t, lookupRows, uint64(4))
+	require.LessOrEqual(t, outerConsumed, outerFetched)
+	require.LessOrEqual(t, lookupRows, lookupHandles)
+	orderedSQL := `select /*+ inl_join(i) */ o.order_key, i.v
+		from adaptive_outer o use index(idx_order_key)
+		join adaptive_inner i use index(idx_join_key) on o.join_key = i.join_key
+		where o.order_key between 2 and 12 and o.filter_col > 0
+		order by o.order_key limit 4`
+	orderedOnRows := tk.MustQuery(orderedSQL).Rows()
+	require.Equal(t, testkit.Rows("3 3", "6 6", "9 9", "12 12"), orderedOnRows)
+
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+	offRows := tk.MustQuery(sql).Sort().Rows()
+	require.Equal(t, onRows, offRows)
+	require.Equal(t, lowSelectivityOnRows, tk.MustQuery(lowSelectivitySQL).Rows())
+	require.Equal(t, smallLimitOnRows, tk.MustQuery(smallLimitSQL).Rows())
+	require.Equal(t, orderedOnRows, tk.MustQuery(orderedSQL).Rows())
+	require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sql).Rows()), "adaptive:{")
+}
+
+func TestAdaptiveLimitSingleReadIndexJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table adaptive_single_outer (
+		id bigint primary key clustered, ord int not null, join_key bigint not null,
+		key idx_ord(ord, id, join_key))`)
+	tk.MustExec("create table adaptive_single_inner (id bigint primary key clustered, v int not null)")
+	tk.MustExec("insert into adaptive_single_outer values (1,30,101),(2,10,102),(3,50,103),(4,20,104),(5,40,105),(6,60,106)")
+	tk.MustExec("insert into adaptive_single_inner values (101,1),(102,2),(104,4),(105,5),(106,6)")
+
+	for _, test := range []struct {
+		name, access, filter, order, limit, reader, scan string
+		rows                                             [][]any
+	}{
+		{"table", "primary", "o.id between 1 and 100", "o.id", "3",
+			"TableReader", "TableRangeScan", testkit.Rows("1", "2", "4")},
+		{"index", "idx_ord", "o.ord between 10 and 60", "o.ord, o.id", "3",
+			"IndexReader", "IndexRangeScan", testkit.Rows("2", "4", "1")},
+		{"index-desc-offset", "idx_ord", "o.ord between 10 and 60", "o.ord desc, o.id desc", "2 offset 1",
+			"IndexReader", "IndexRangeScan", testkit.Rows("5", "1")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_index_lookup_concurrency = 1")
+			sql := fmt.Sprintf(`select /*+ inl_join(i) */ o.id
+				from adaptive_single_outer o use index(%s) join adaptive_single_inner i on i.id = o.join_key
+				where %s order by %s limit %s`, test.access, test.filter, test.order, test.limit)
+			plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + sql).Rows())
+			require.Contains(t, plan, "IndexJoin")
+			require.Contains(t, plan, test.reader+"(Build)")
+			require.Regexp(t, test.scan+`.*keep order:true`, plan)
+
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+			tk.MustQuery(sql).Check(test.rows)
+			require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sql).Rows()), "adaptive:{")
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+			tk.MustQuery(sql).Check(test.rows)
+			analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+			require.Regexp(t, `adaptive:\{outer:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`, analyze)
+		})
+	}
+
+	t.Run("one empty outer batch", func(t *testing.T) {
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		sql := `select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_single_inner i on i.id = o.join_key where o.id between 3 and 5 order by o.id limit 1`
+		tk.MustQuery(sql).Check(testkit.Rows("4"))
+		analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+		require.Contains(t, analyze, "adaptive:{outer:2/2, outstanding:0,")
+	})
+
+	var outerValues []string
+	for id := 7; id <= 128; id++ {
+		outerValues = append(outerValues, fmt.Sprintf("(%d,%d,%d)", id, id+100, id+100))
+	}
+	tk.MustExec("insert into adaptive_single_outer values " + strings.Join(outerValues, ","))
+	tk.MustExec("insert into adaptive_single_inner values (228,128)")
+	sparse := `select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
+		join adaptive_single_inner i on i.id = o.join_key where o.id between 7 and 128 order by o.id limit 1`
+	tk.MustExec("prepare single_read from '" + sparse + "'")
+	for _, state := range []string{"on", "off", "on"} {
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = " + state)
+		tk.MustQuery("execute single_read").Check(testkit.Rows("128"))
+	}
+	tk.MustQuery(strings.Replace(sparse, "7 and 128", "7 and 127", 1)).Check(testkit.Rows())
+	require.Contains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sparse).Rows()), "adaptive:{outer:")
+	unordered := strings.Replace(sparse, "order by o.id ", "", 1)
+	require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+unordered).Rows()), "adaptive:{")
+
+	tk.MustExec("create table adaptive_single_multi (id int primary key, join_key bigint, key idx_join_key(join_key))")
+	tk.MustExec("insert into adaptive_single_multi values (1,101),(2,101),(3,102)")
+	oneToMany := `select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
+		join adaptive_single_multi i use index(idx_join_key) on i.join_key = o.join_key
+		where o.id between 1 and 3 order by o.id limit 2 offset 1`
+	tk.MustQuery(oneToMany).Check(testkit.Rows("1", "2"))
+	require.Contains(t, fmt.Sprint(tk.MustQuery("explain analyze "+oneToMany).Rows()), "adaptive:{outer:")
+
+	leftJoin := `select /*+ inl_join(i) */ o.id from adaptive_single_outer o use index(primary)
+		left join adaptive_single_multi i use index(idx_join_key) on i.join_key = o.join_key
+		where o.id between 1 and 3 order by o.id limit 2 offset 2`
+	tk.MustQuery(leftJoin).Check(testkit.Rows("2", "3"))
+	leftPlan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + leftJoin).Rows())
+	require.Contains(t, leftPlan, "Limit(Build)")
+	require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+leftJoin).Rows()), "adaptive:{")
+
+	t.Run("nested index joins", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table adaptive_nested_a (id bigint primary key clustered, keep int not null)")
+		tk.MustExec("create table adaptive_nested_b (id bigint primary key clustered, keep int not null)")
+		var aValues, bValues []string
+		for id := 101; id <= 228; id++ {
+			// The first join keeps every second outer row and the second join every third.
+			aValues = append(aValues, fmt.Sprintf("(%d,%d)", id, id%2))
+			bValues = append(bValues, fmt.Sprintf("(%d,%d)", id, id%3))
+		}
+		tk.MustExec("insert into adaptive_nested_a values " + strings.Join(aValues, ","))
+		tk.MustExec("insert into adaptive_nested_b values " + strings.Join(bValues, ","))
+		adaptiveStats := regexp.MustCompile(`adaptive:\{outer:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`)
+		nested := `select /*+ leading(o, a, b) inl_join(a, b) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = %s order by o.id limit %s`
+		for _, test := range []struct {
+			keep, limit string
+			rows        [][]any
+		}{
+			{"0", "3", testkit.Rows("2", "8", "14")},
+			{"0", "2 offset 20", testkit.Rows("122", "128")},
+			{"0", "100", nil},
+			// No row passes the second join, so both joins read their whole input.
+			{"7", "3", testkit.Rows()},
+		} {
+			sql := fmt.Sprintf(nested, test.keep, test.limit)
+			plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + sql).Rows())
+			require.Contains(t, plan, "IndexJoin(Build)")
+			require.Regexp(t, `TableRangeScan.*table:o.*keep order:true`, plan)
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+			expected := tk.MustQuery(sql).Rows()
+			if test.rows != nil {
+				tk.MustQuery(sql).Check(test.rows)
+			}
+			require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sql).Rows()), "adaptive:{")
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+			tk.MustQuery(sql).Check(expected)
+			// Both the join under the Limit and the join feeding it are admitted.
+			analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+			require.Len(t, adaptiveStats.FindAllString(analyze, -1), 2, analyze)
+		}
+
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		sql := fmt.Sprintf(nested, "0", "3")
+		tk.MustExec("prepare nested_read from '" + strings.ReplaceAll(sql, "'", "''") + "'")
+		for range 3 {
+			tk.MustQuery("execute nested_read").Check(testkit.Rows("2", "8", "14"))
+		}
+		// The joins below stop early: far fewer outer rows are admitted than the 128 available.
+		analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+		for _, stats := range adaptiveStats.FindAllStringSubmatch(analyze, -1) {
+			var fetched, consumed int
+			_, err := fmt.Sscanf(stats[0], "adaptive:{outer:%d/%d", &fetched, &consumed)
+			require.NoError(t, err)
+			require.Less(t, fetched, 64, analyze)
+		}
+
+		// Every join of a deeper chain is admitted.
+		threeJoins := `select /*+ leading(o, a, b, c) inl_join(a, b, c) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			join adaptive_single_inner c on c.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = 0 order by o.id limit 2`
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+		expected := tk.MustQuery(threeJoins).Rows()
+		require.Len(t, expected, 2)
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		tk.MustQuery(threeJoins).Check(expected)
+		require.Len(t, adaptiveStats.FindAllString(fmt.Sprint(tk.MustQuery("explain analyze "+threeJoins).Rows()), -1), 3)
+
+		// A nested join that does not keep its outer order leaves the whole chain unchanged.
+		hashNested := strings.Replace(sql, "inl_join(a, b)", "inl_hash_join(a) inl_join(b)", 1)
+		tk.MustQuery(hashNested).Check(testkit.Rows("2", "8", "14"))
+		require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+hashNested).Rows()), "adaptive:{")
+	})
+}
+
+func TestAdaptiveLimitDirectIndexLookUpExecution(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table adaptive_direct_lookup (
+		id int primary key, order_key int not null, filter_col int not null,
+		payload varchar(32), key idx_order_key(order_key))`)
+	values := make([]string, 0, 128)
+	for i := 1; i <= 128; i++ {
+		filterCol := 0
+		if i == 1 || i == 3 || i == 6 || i == 9 || i == 12 || i%16 == 0 {
+			filterCol = 1
+		}
+		values = append(values, fmt.Sprintf("(%d,%d,%d,'payload_%d')", i, i, filterCol, i))
+	}
+	tk.MustExec("insert into adaptive_direct_lookup values " + strings.Join(values, ","))
+	tk.MustExec("set tidb_index_lookup_size = 32")
+	tk.MustExec("set tidb_index_lookup_concurrency = 2")
+	tk.MustExec("set tidb_init_chunk_size = 32")
+	tk.MustExec("set tidb_max_chunk_size = 32")
+
+	sql := `select order_key, payload
+		from adaptive_direct_lookup use index(idx_order_key)
+		where order_key between 1 and 128 and filter_col = 1
+		order by order_key limit 4`
+	plan := fmt.Sprint(tk.MustQuery("explain " + sql).Rows())
+	require.Contains(t, plan, "IndexLookUp")
+	require.Contains(t, plan, "Selection")
+	require.Contains(t, plan, "keep order:true")
+
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+	onRows := tk.MustQuery(sql).Rows()
+	require.Equal(t, testkit.Rows(
+		"1 payload_1", "3 payload_3", "6 payload_6", "9 payload_9",
+	), onRows)
+	onAnalyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+	require.Contains(t, onAnalyze, "adaptive:{lookup:")
+	require.NotContains(t, onAnalyze, "outer:")
+	require.Regexp(t, `adaptive:\{lookup:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`, onAnalyze)
+
+	pagingSQL := `select order_key, payload
+		from adaptive_direct_lookup use index(idx_order_key)
+		where order_key between 1 and 128 and filter_col >= 0
+		order by order_key limit 1`
+	pagingPlan := fmt.Sprint(tk.MustQuery("explain " + pagingSQL).Rows())
+	require.Contains(t, pagingPlan, "IndexLookUp")
+	require.Contains(t, pagingPlan, "Selection")
+	require.Contains(t, pagingPlan, "keep order:true")
+	require.Equal(t, testkit.Rows("1 payload_1"), tk.MustQuery(pagingSQL).Rows())
+	pagingAnalyze := fmt.Sprint(tk.MustQuery("explain analyze " + pagingSQL).Rows())
+	require.Contains(t, pagingAnalyze, "adaptive:{lookup:1/1, outstanding:0,")
+
+	offsetSQL := strings.Replace(sql, "limit 4", "limit 2, 2", 1)
+	require.Equal(t, testkit.Rows("6 payload_6", "9 payload_9"), tk.MustQuery(offsetSQL).Rows())
+	emptySQL := strings.Replace(sql, "filter_col = 1", "filter_col = 2", 1)
+	tk.MustQuery(emptySQL).Check(testkit.Rows())
+	require.Contains(t, fmt.Sprint(tk.MustQuery("explain analyze "+emptySQL).Rows()), "adaptive:{lookup:")
+	largeLimitSQL := strings.Replace(sql, "limit 4", "limit 100", 1)
+	largeLimitRows := tk.MustQuery(largeLimitSQL).Rows()
+	require.Len(t, largeLimitRows, 13)
+
+	tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+	require.Equal(t, onRows, tk.MustQuery(sql).Rows())
+	require.Equal(t, testkit.Rows("1 payload_1"), tk.MustQuery(pagingSQL).Rows())
+	require.Equal(t, testkit.Rows("6 payload_6", "9 payload_9"), tk.MustQuery(offsetSQL).Rows())
+	tk.MustQuery(emptySQL).Check(testkit.Rows())
+	require.Equal(t, largeLimitRows, tk.MustQuery(largeLimitSQL).Rows())
+	require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sql).Rows()), "adaptive:{")
+}
+
 func TestIndexLookUpStats(t *testing.T) {
 	stats := &executor.IndexLookUpRunTimeStats{
 		FetchHandleTotal:         int64(5 * time.Second),
@@ -421,8 +817,8 @@ func TestAdaptiveClosestRead(t *testing.T) {
 	tk.MustExec("analyze table t all columns;")
 	// estimate cost is 38
 	checkMetrics("select s from t where id >= 1 and id < 3;", 1, 0)
-	// estimate cost is 39 with 2 cop request
-	checkMetrics("select s from t where id >= 2 and id < 4;", 0, 2)
+	// each of the 2 cop requests has the estimate of the query above
+	checkMetrics("select s from t where id >= 2 and id < 4;", 2, 0)
 
 	// index reader
 	tk.MustExec("drop table if exists t;")
@@ -656,12 +1052,102 @@ func TestIndexLookUpPushDownCopTask(t *testing.T) {
 	require.Equal(t, "3", localIndexLookUpRow[2], r.String())
 }
 
+func TestSkipScanCoprocessorRequest(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set session sql_mode = 'ONLY_FULL_GROUP_BY'")
+	tk.MustExec("create table skip_idx (a int, b int, n int, key idx(a, b, n))")
+	tk.MustExec("create table skip_pk (g int, n int, primary key(g, n) clustered)")
+	indexValues := make([]string, 0, 120)
+	for i := range 40 {
+		n := strconv.Itoa(i)
+		if i%2 == 0 {
+			n = "null"
+		}
+		indexValues = append(indexValues, "(null, 1, "+n+")", "(1, 1, null)", fmt.Sprintf("(2, null, %d)", i))
+	}
+	tk.MustExec("insert into skip_idx values " + strings.Join(indexValues, ","))
+	tableValues := make([]string, 0, 120)
+	for i := range 120 {
+		tableValues = append(tableValues, fmt.Sprintf("(%d, %d)", i%3, i))
+	}
+	tk.MustExec("insert into skip_pk values " + strings.Join(tableValues, ","))
+	tk.MustExec("analyze table skip_idx, skip_pk")
+
+	const sessionAlias = "test_skip_scan_cop"
+	const requestHook = "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx"
+	tk.MustExec("set session tidb_session_alias = '" + sessionAlias + "'")
+	queryAndCapture := func(sql string, want []string) [][]byte {
+		t.Helper()
+		var mu sync.Mutex
+		var requests [][]byte
+		require.NoError(t, failpoint.EnableCall(requestHook, func(req *tikvrpc.Request) {
+			copReq, ok := req.Req.(*coprocessor.Request)
+			if !ok || copReq.ConnectionAlias != sessionAlias || copReq.Tp != kv.ReqTypeDAG {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			requests = append(requests, bytes.Clone(copReq.Data))
+		}))
+		defer func() { require.NoError(t, failpoint.Disable(requestHook)) }()
+		tk.MustQuery(sql).Sort().Check(testkit.Rows(want...))
+		mu.Lock()
+		defer mu.Unlock()
+		return requests
+	}
+
+	cases := []struct {
+		sql        string
+		want       []string
+		scanType   tipb.ExecType
+		prefixCols uint32
+		desc       bool
+	}{
+		{"select /*+ stream_agg() */ a, b, min(n) from skip_idx group by a, b", []string{"1 1 <nil>", "2 <nil> 0", "<nil> 1 1"}, tipb.ExecType_TypeIndexScan, 2, false},
+		{"select /*+ stream_agg() */ a, b, max(n) from skip_idx group by a, b", []string{"1 1 <nil>", "2 <nil> 39", "<nil> 1 39"}, tipb.ExecType_TypeIndexScan, 2, true},
+		{"select /*+ stream_agg() */ g, min(n) from skip_pk group by g", []string{"0 0", "1 1", "2 2"}, tipb.ExecType_TypeTableScan, 1, false},
+		{"select /*+ stream_agg() */ g, max(n) from skip_pk group by g", []string{"0 117", "1 118", "2 119"}, tipb.ExecType_TypeTableScan, 1, true},
+	}
+	for _, enabled := range []int{1, 0} {
+		tk.MustExec(fmt.Sprintf("set session tidb_opt_enable_skip_scan = %d", enabled))
+		for _, tc := range cases {
+			requests := queryAndCapture(tc.sql, tc.want)
+			require.NotEmpty(t, requests, "expected a scan request for %s", tc.sql)
+			for _, data := range requests {
+				dag := &tipb.DAGRequest{}
+				require.NoError(t, dag.Unmarshal(data), "%s", tc.sql)
+				require.NotEmpty(t, dag.Executors, "%s", tc.sql)
+				scan := dag.Executors[0]
+				require.Equal(t, tc.scanType, scan.Tp, "%s", tc.sql)
+				var skipScan *tipb.SkipScan
+				var desc bool
+				if scan.Tp == tipb.ExecType_TypeIndexScan {
+					skipScan, desc = scan.IdxScan.SkipScan, scan.IdxScan.Desc
+				} else {
+					skipScan, desc = scan.TblScan.SkipScan, scan.TblScan.Desc
+				}
+				if enabled == 0 {
+					require.Nil(t, skipScan, "%s", tc.sql)
+					continue
+				}
+				require.NotNil(t, skipScan, "%s", tc.sql)
+				require.Equal(t, tc.prefixCols, skipScan.PrefixColumnCount, "%s", tc.sql)
+				require.Equal(t, tc.desc, desc, "%s", tc.sql)
+			}
+		}
+	}
+}
+
 func TestPartitionIndexLookUpMergeWithSkewedPartitions(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set @@tidb_partition_prune_mode='dynamic'")
 	tk.MustExec("set @@tidb_distsql_scan_concurrency=2")
+	// Disable the per-store limiter so this test exercises the merge-sort shared limiter.
+	tk.MustExec("set @@tidb_query_cop_store_limit=0")
 	tk.MustExec("set @@tidb_enable_collect_execution_info=1")
 	tk.MustExec("set @@tidb_max_chunk_size = 64")
 	sessionAlias := "test_partition_merge_skew"
