@@ -92,12 +92,12 @@ impl Session {
 
     /// Go `session.updateTelemetryMetric`, after the statement's `Exec`.
     pub(crate) fn update_telemetry_metric(&self) {
-        self.statement_telemetry().update_telemetry_metric();
+        update_telemetry_metric_of(&self.telemetry_info, self.vars.restricted_sql, self.vars.store_batch_size());
     }
 
     /// Go `ExecuteStmt`'s count of a statement that ran without error.
     pub(crate) fn count_executed_statement(&self) {
-        self.statement_telemetry().count_executed_statement();
+        count_executed_statement_of(&self.telemetry_info, self.vars.restricted_sql);
     }
 
     /// The running statement's telemetry, detached from the session for a
@@ -245,107 +245,118 @@ pub(crate) struct StatementTelemetry {
 impl StatementTelemetry {
     /// Go `session.updateTelemetryMetric`.
     pub(crate) fn update_telemetry_metric(&self) {
-        if self.internal {
-            return;
-        }
-        let ti = self.info.read();
-        if ti.use_recursive {
-            m::TELEMETRY_CTE_USAGE_RECUR_CTE.inc();
-        } else if ti.use_non_recursive {
-            m::TELEMETRY_CTE_USAGE_NON_RECUR_CTE.inc();
-        } else {
-            m::TELEMETRY_CTE_USAGE_NOT_CTE.inc();
-        }
-        if ti.use_index_merge {
-            m::TELEMETRY_INDEX_MERGE_USAGE.inc();
-        }
-        if ti.use_multi_schema_change {
-            m::TELEMETRY_MULTI_SCHEMA_CHANGE_CNT.inc();
-        }
-        if ti.use_flashback_to_cluster {
-            m::TELEMETRY_FLASHBACK_CLUSTER_CNT.inc();
-        }
-        if ti.use_exchange_partition {
-            m::TELEMETRY_EXCHANGE_PARTITION_CNT.inc();
-        }
-        if let Some(partition) = &ti.partition_telemetry {
-            if partition.use_table_partition {
-                m::TELEMETRY_TABLE_PARTITION_CNT.inc();
-                #[expect(clippy::cast_precision_loss, reason = "Go float64(uint64)")]
-                m::TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT
-                    .inc_by(partition.table_partition_max_partitions_num as f64);
-            }
-            for (used, counter) in [
-                (partition.use_table_partition_list, &*m::TELEMETRY_TABLE_PARTITION_LIST_CNT),
-                (partition.use_table_partition_range, &*m::TELEMETRY_TABLE_PARTITION_RANGE_CNT),
-                (partition.use_table_partition_hash, &*m::TELEMETRY_TABLE_PARTITION_HASH_CNT),
-                (
-                    partition.use_table_partition_range_columns,
-                    &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT,
-                ),
-                (
-                    partition.use_table_partition_range_columns_gt1,
-                    &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT,
-                ),
-                (
-                    partition.use_table_partition_range_columns_gt2,
-                    &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT,
-                ),
-                (
-                    partition.use_table_partition_range_columns_gt3,
-                    &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT,
-                ),
-                (
-                    partition.use_table_partition_list_columns,
-                    &*m::TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT,
-                ),
-                (
-                    partition.use_create_interval_partition,
-                    &*m::TELEMETRY_TABLE_PARTITION_CREATE_INTERVAL_PARTITIONS_CNT,
-                ),
-                (
-                    partition.use_add_interval_partition,
-                    &*m::TELEMETRY_TABLE_PARTITION_ADD_INTERVAL_PARTITIONS_CNT,
-                ),
-                (
-                    partition.use_drop_interval_partition,
-                    &*m::TELEMETRY_TABLE_PARTITION_DROP_INTERVAL_PARTITIONS_CNT,
-                ),
-                (partition.use_compact_table_partition, &*m::TELEMETRY_COMPACT_PARTITION_CNT),
-                (partition.use_reorganize_partition, &*m::TELEMETRY_REORGANIZE_PARTITION_CNT),
-            ] {
-                if used {
-                    counter.inc();
-                }
-            }
-        }
-        if let Some(account_lock) = &ti.account_lock_telemetry {
-            use crate::session_metrics as sm;
-            #[expect(clippy::cast_precision_loss, reason = "Go float64(int64)")]
-            {
-                sm::TELEMETRY_LOCK_USER_USAGE.inc_by(account_lock.lock_user as f64);
-                sm::TELEMETRY_UNLOCK_USER_USAGE.inc_by(account_lock.unlock_user as f64);
-                sm::TELEMETRY_CREATE_OR_ALTER_USER_USAGE.inc_by(account_lock.create_or_alter_user as f64);
-            }
-        }
-        if ti.use_table_lookup && self.store_batch_size > 0 {
-            m::TELEMETRY_STORE_BATCHED_QUERY_CNT.inc();
-        }
+        update_telemetry_metric_of(&self.info, self.internal, self.store_batch_size);
     }
 
     /// Go `ExecuteStmt`'s count of a statement that ran without error.
     pub(crate) fn count_executed_statement(&self) {
-        if self.internal || !tidb_config::config_tree::config::get_global_config().enable_telemetry {
-            return;
+        count_executed_statement_of(&self.info, self.internal);
+    }
+}
+
+/// Go `session.updateTelemetryMetric` over the session's telemetry, read in
+/// place (the session's own statements take no handle to it).
+fn update_telemetry_metric_of(info: &tidb_hack::go_plain::GoPlain<TelemetryInfo>, internal: bool, store_batch_size: i64) {
+    if internal {
+        return;
+    }
+    let ti = info.read();
+    if ti.use_recursive {
+        m::TELEMETRY_CTE_USAGE_RECUR_CTE.inc();
+    } else if ti.use_non_recursive {
+        m::TELEMETRY_CTE_USAGE_NON_RECUR_CTE.inc();
+    } else {
+        m::TELEMETRY_CTE_USAGE_NOT_CTE.inc();
+    }
+    if ti.use_index_merge {
+        m::TELEMETRY_INDEX_MERGE_USAGE.inc();
+    }
+    if ti.use_multi_schema_change {
+        m::TELEMETRY_MULTI_SCHEMA_CHANGE_CNT.inc();
+    }
+    if ti.use_flashback_to_cluster {
+        m::TELEMETRY_FLASHBACK_CLUSTER_CNT.inc();
+    }
+    if ti.use_exchange_partition {
+        m::TELEMETRY_EXCHANGE_PARTITION_CNT.inc();
+    }
+    if let Some(partition) = &ti.partition_telemetry {
+        if partition.use_table_partition {
+            m::TELEMETRY_TABLE_PARTITION_CNT.inc();
+            #[expect(clippy::cast_precision_loss, reason = "Go float64(uint64)")]
+            m::TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT
+                .inc_by(partition.table_partition_max_partitions_num as f64);
         }
-        tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let ti = self.info.read();
-        if ti.tiflash_push_down {
-            tidb_telemetry::CURRENT_TIFLASH_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+        for (used, counter) in [
+            (partition.use_table_partition_list, &*m::TELEMETRY_TABLE_PARTITION_LIST_CNT),
+            (partition.use_table_partition_range, &*m::TELEMETRY_TABLE_PARTITION_RANGE_CNT),
+            (partition.use_table_partition_hash, &*m::TELEMETRY_TABLE_PARTITION_HASH_CNT),
+            (
+                partition.use_table_partition_range_columns,
+                &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT,
+            ),
+            (
+                partition.use_table_partition_range_columns_gt1,
+                &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT,
+            ),
+            (
+                partition.use_table_partition_range_columns_gt2,
+                &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT,
+            ),
+            (
+                partition.use_table_partition_range_columns_gt3,
+                &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT,
+            ),
+            (
+                partition.use_table_partition_list_columns,
+                &*m::TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT,
+            ),
+            (
+                partition.use_create_interval_partition,
+                &*m::TELEMETRY_TABLE_PARTITION_CREATE_INTERVAL_PARTITIONS_CNT,
+            ),
+            (
+                partition.use_add_interval_partition,
+                &*m::TELEMETRY_TABLE_PARTITION_ADD_INTERVAL_PARTITIONS_CNT,
+            ),
+            (
+                partition.use_drop_interval_partition,
+                &*m::TELEMETRY_TABLE_PARTITION_DROP_INTERVAL_PARTITIONS_CNT,
+            ),
+            (partition.use_compact_table_partition, &*m::TELEMETRY_COMPACT_PARTITION_CNT),
+            (partition.use_reorganize_partition, &*m::TELEMETRY_REORGANIZE_PARTITION_CNT),
+        ] {
+            if used {
+                counter.inc();
+            }
         }
-        if ti.tiflash_exchange_push_down {
-            tidb_telemetry::CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(account_lock) = &ti.account_lock_telemetry {
+        use crate::session_metrics as sm;
+        #[expect(clippy::cast_precision_loss, reason = "Go float64(int64)")]
+        {
+            sm::TELEMETRY_LOCK_USER_USAGE.inc_by(account_lock.lock_user as f64);
+            sm::TELEMETRY_UNLOCK_USER_USAGE.inc_by(account_lock.unlock_user as f64);
+            sm::TELEMETRY_CREATE_OR_ALTER_USER_USAGE.inc_by(account_lock.create_or_alter_user as f64);
         }
+    }
+    if ti.use_table_lookup && store_batch_size > 0 {
+        m::TELEMETRY_STORE_BATCHED_QUERY_CNT.inc();
+    }
+}
+
+/// Go `ExecuteStmt`'s count of a statement that ran without error.
+fn count_executed_statement_of(info: &tidb_hack::go_plain::GoPlain<TelemetryInfo>, internal: bool) {
+    if internal || !tidb_config::config_tree::config::get_global_config().enable_telemetry {
+        return;
+    }
+    tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let ti = info.read();
+    if ti.tiflash_push_down {
+        tidb_telemetry::CURRENT_TIFLASH_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    if ti.tiflash_exchange_push_down {
+        tidb_telemetry::CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
