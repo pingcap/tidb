@@ -101,6 +101,7 @@ type visitInfo struct {
 	// have at least one privilege to pass the check.
 	dynamicPrivs     []string
 	dynamicWithGrant bool
+	ignoreTmpTable   bool
 }
 
 func (v *visitInfo) Equals(other *visitInfo) bool {
@@ -111,7 +112,8 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&
-		v.dynamicWithGrant == other.dynamicWithGrant
+		v.dynamicWithGrant == other.dynamicWithGrant &&
+		v.ignoreTmpTable == other.ignoreTmpTable
 }
 
 // clauseCode indicates in which clause the column is currently.
@@ -3891,7 +3893,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		if user := b.ctx.GetSessionVars().User; user != nil {
 			err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW", user.AuthUsername, user.AuthHostname, show.Table.Name.L)
 		}
-		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
+		b.visitInfo = appendVisitInfoIgnoreTmpTable(b.visitInfo, mysql.SelectPriv, show.Table.Schema.L, show.Table.Name.L, "", err)
 		if show.Tp == ast.ShowStatsMeta {
 			if extractor := newShowBaseExtractor(*show); extractor.Extract() {
 				p.Extractor = extractor
@@ -5768,7 +5770,7 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				}
 				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, v.Table.Schema.L,
 					v.Table.Name.L, "", selectErr)
-				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, mysql.SystemDB,
+				b.visitInfo = appendVisitInfoIgnoreTmpTable(b.visitInfo, mysql.InsertPriv, mysql.SystemDB,
 					"stats_extended", "", insertErr)
 			} else if spec.Tp == ast.AlterTableDropStatistics {
 				user := b.ctx.GetSessionVars().User
@@ -5776,7 +5778,7 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("DROP STATS_EXTENDED", user.AuthUsername,
 						user.AuthHostname, "stats_extended")
 				}
-				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.UpdatePriv, mysql.SystemDB,
+				b.visitInfo = appendVisitInfoIgnoreTmpTable(b.visitInfo, mysql.UpdatePriv, mysql.SystemDB,
 					"stats_extended", "", authErr)
 			} else if spec.Tp == ast.AlterTableAddConstraint {
 				if b.ctx.GetSessionVars().User != nil && spec.Constraint != nil &&
