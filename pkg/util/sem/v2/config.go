@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/util/sem/endpoint"
 )
 
 // Config defines the configuration for SEM
@@ -53,6 +54,18 @@ type Config struct {
 
 	// RestrictedSQL contains restricted SQL statements and rules
 	RestrictedSQL SQLRestriction `json:"restricted_sql"`
+<<<<<<< HEAD
+=======
+
+	// CloudStorageDomains extends the built-in cloud storage
+	// allowlist. Each "*.example.com" matches subdomains at any depth.
+	CloudStorageDomains []string `json:"cloud_storage_domains,omitempty"`
+
+	// RestrictedHints is the list of optimizer hints stripped from queries and
+	// bindings with a warning. A hint that overrides a system variable (see
+	// hintGuardVars) is only stripped while that variable is hidden or read-only.
+	RestrictedHints []string `json:"restricted_hints,omitempty"`
+>>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 }
 
 // TableRestriction defines the configuration for a restricted table
@@ -145,6 +158,12 @@ func validateSEMConfig(cfg *Config) error {
 		}
 		if varDef.Value != "" && sysVar.Scope != vardef.ScopeNone {
 			return fmt.Errorf("restricted variable %s has a value set, but it is not a readonly variable", varDef.Name)
+		}
+	}
+
+	for i, pattern := range cfg.CloudStorageDomains {
+		if !endpoint.ValidPattern(pattern) {
+			return fmt.Errorf("cloud_storage_domains[%d] must be a wildcard domain like *.example.com", i)
 		}
 	}
 
