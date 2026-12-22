@@ -245,7 +245,28 @@ impl BasePlan {
         if ignore_suffix {
             self.tp.clone()
         } else {
-            format!("{}_{}", self.tp, self.id)
+            // `{tp}_{id}` without the formatting machinery: every DAG built
+            // for a cop read names each of its executors this way.
+            let mut digits = [0u8; 11];
+            let mut at = digits.len();
+            let mut id = i64::from(self.id).unsigned_abs();
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (id % 10) as u8;
+                id /= 10;
+                if id == 0 {
+                    break;
+                }
+            }
+            if self.id < 0 {
+                at -= 1;
+                digits[at] = b'-';
+            }
+            let mut text = String::with_capacity(self.tp.len() + 1 + digits.len() - at);
+            text.push_str(&self.tp);
+            text.push('_');
+            text.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
+            text
         }
     }
 
@@ -573,6 +594,17 @@ pub fn possible_properties_equal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-built `{tp}_{id}` is exactly Go's `fmt.Sprintf("%s_%d")`.
+    #[test]
+    fn explain_id_spells_type_and_id() {
+        let mut plan = BasePlan::new(&PlanIdAllocator::new(), "TableRangeScan", 0);
+        for id in [0, 1, 9, 10, 42, 999_999, i32::MAX, -1, -10, i32::MIN] {
+            plan.set_id(id);
+            assert_eq!(plan.explain_id(false), format!("TableRangeScan_{id}"));
+        }
+        assert_eq!(plan.explain_id(true), "TableRangeScan");
+    }
 
     #[test]
     fn plan_id_allocator_matches_go_add_one() {
