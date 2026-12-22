@@ -96,11 +96,17 @@ Account for load on the DDL owner before choosing a batch size.
 - For **unique indexes with DXF local sorting**, the DDL owner checks for duplicates on TiKV after distributed backfill. Each job can check up to twice its `tidb_ddl_reorg_worker_cnt` Regions concurrently, outside DXF slot accounting. Start with a smaller batch of unique indexes and monitor the owner and TiKV during this phase. Non-unique indexes and DXF global sorting skip this owner-side check.
 - With `tidb_stats_update_during_ddl = ON` and `tidb_analyze_version = 2`, the owner can run `ANALYZE` after backfill on non-partitioned tables, even for non-unique indexes. These scans run outside DXF slot accounting. Each job uses the submitting session's `tidb_distsql_scan_concurrency` (default 15). If statistics can wait, keep `tidb_stats_update_during_ddl` at its default of `OFF` for the batch. Otherwise, allow for overlapping scans when sizing the batch.
 
-1. Record the current settings and check both the DDL and DXF queues. `ADMIN SHOW DDL JOBS` does not list independent DXF tasks such as `IMPORT INTO`. Raising the DXF limit can start queued imports even when application traffic has stopped.
+1. Record the persisted values of both flags and both limits from `mysql.global_variables` for use in step 5. A TiDB instance can still report an older value through `@@GLOBAL` while a change is propagating. If a variable has no row, record `DEFAULT` for it.
+
+   Check both the DDL and DXF queues. `ADMIN SHOW DDL JOBS` does not list independent DXF tasks such as `IMPORT INTO`. Raising the DXF limit can start queued imports even when application traffic has stopped.
 
    ```sql
-   SELECT @@GLOBAL.tidb_ddl_enable_fast_reorg, @@GLOBAL.tidb_enable_dist_task,
-          @@GLOBAL.tidb_ddl_reorg_task_concurrency_limit, @@GLOBAL.tidb_dxf_task_concurrency_limit;
+   SELECT variable_name, variable_value
+   FROM mysql.global_variables
+   WHERE variable_name IN (
+       'tidb_ddl_enable_fast_reorg', 'tidb_enable_dist_task',
+       'tidb_ddl_reorg_task_concurrency_limit', 'tidb_dxf_task_concurrency_limit'
+   );
    ADMIN SHOW DDL JOBS;
    SELECT type, state, COUNT(*) FROM mysql.tidb_global_task GROUP BY type, state;
    ```
@@ -143,14 +149,27 @@ Account for load on the DDL owner before choosing a batch size.
    SET GLOBAL tidb_ddl_reorg_task_concurrency_limit = 64;
    ```
 
-5. If local jobs appear, resource pressure rises, or the batch ends, stop submitting jobs and restore the previous limits. For the default limits, run the following statements. Lowering the limits does not cancel running jobs. Wait for the full batch, including any duplicate checks and `ANALYZE` operations, to finish before resuming application traffic. Restore the original session settings on each reused connection and any global flags changed for this batch.
+5. If local jobs appear, resource pressure rises, or the batch ends, stop submitting jobs and restore the DDL and DXF limits recorded in step 1. The following example assumes both limits were `0`.
 
    ```sql
    SET GLOBAL tidb_ddl_reorg_task_concurrency_limit = 0;
    SET GLOBAL tidb_dxf_task_concurrency_limit = 0;
    ```
 
-   Lowering the DDL limit restricts new jobs. The DDL owner keeps the expanded worker pool and any sessions held by its workers until it gives up ownership or shuts down.
+   Lowering the limits does not cancel running jobs. The DDL owner keeps the expanded worker pool and any sessions held by its workers until it gives up ownership or shuts down.
+
+   Wait for the full batch, including any duplicate checks and `ANALYZE` operations, to finish. Use `SET GLOBAL` to restore any flags changed in step 2 to the values recorded in step 1, restoring `tidb_enable_dist_task` before `tidb_ddl_enable_fast_reorg`. Restore the session settings recorded in step 3 on each reused connection.
+
+   Rerun the `mysql.global_variables` query from step 1 and confirm that both flags and both limits match the recorded values. For any variable recorded as `DEFAULT`, expect `ON` for a flag or `0` for a limit.
+
+   Before resuming application traffic, allow at least 30 seconds after the last `SET GLOBAL` for the changes to propagate. TiDB refreshes its system variable cache on etcd notifications and uses a 30-second fallback timer. Propagation can take longer if a refresh is delayed or fails.
+
+   **Optional per-instance check.** If you need to confirm propagation before resuming traffic, run the following query directly on each TiDB instance. Check that all four values match the restored settings. The query returns `1` for `ON` and `0` for `OFF`.
+
+   ```sql
+   SELECT @@GLOBAL.tidb_ddl_enable_fast_reorg, @@GLOBAL.tidb_enable_dist_task,
+          @@GLOBAL.tidb_ddl_reorg_task_concurrency_limit, @@GLOBAL.tidb_dxf_task_concurrency_limit;
+   ```
 
 ## Choosing a backfill process (txn vs txn-merge vs ingest)
 

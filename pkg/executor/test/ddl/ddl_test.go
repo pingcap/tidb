@@ -834,6 +834,14 @@ func TestLoadDDLDistributeVars(t *testing.T) {
 		require.Nil(t, variable.GetSysVar(vardef.TiDBDXFTaskConcurrencyLimit))
 		t.Skip("DXF is always enabled in nextgen")
 	}
+	// Register cleanup before creating the store so the limits are restored after domain shutdown.
+	prevDDLLimit := vardef.DDLReorgTaskConcurrencyLimit.Load()
+	prevDXFLimit := vardef.DXFTaskConcurrencyLimit.Load()
+	t.Cleanup(func() {
+		vardef.DDLReorgTaskConcurrencyLimit.Store(prevDDLLimit)
+		vardef.DXFTaskConcurrencyLimit.Store(prevDXFLimit)
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
