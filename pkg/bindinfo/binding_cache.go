@@ -75,6 +75,15 @@ type bindingCacheUpdater struct {
 	// lastSyncStart records the monotonic start time of the last successful
 	// LoadFromStorageToCache call (captured before querying storage).
 	lastSyncStart time.Time
+
+	nowFunc func() time.Time
+}
+
+func (u *bindingCacheUpdater) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
 }
 
 // LoadFromStorageToCache loads bindings from the storage into the cache.
@@ -89,7 +98,7 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 		u.SetMemCapacity(latestCacheSize)
 	}
 
-	syncStart := time.Now()
+	syncStart := u.now()
 	if !fullLoad && Lease > 0 && !u.lastSyncStart.IsZero() {
 		threshold := fullLoadLagLease * Lease
 		if elapsed := syncStart.Sub(u.lastSyncStart); elapsed >= threshold {
@@ -132,7 +141,7 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 		timeCondition = fmt.Sprintf("USE INDEX (time_index) WHERE update_time>'%s'", updateTimeBoundary.String())
 	}
 	condition := fmt.Sprintf(`%s ORDER BY update_time, create_time`, timeCondition)
-	bindings, err := readBindingsFromStorage(u.sPool, nil, condition)
+	bindings, skippedMaxTime, err := readBindingsFromStorageWithSkipped(u.sPool, nil, condition)
 	if err != nil {
 		return err
 	}
@@ -145,7 +154,7 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 			hasNewBinding = true
 		}
 	}
-	err = u.applyBindings(bindings, isFullLoad)
+	err = u.applyBindings(bindings, isFullLoad, skippedMaxTime)
 
 	// update last-update-time, last-sync-start, and metrics
 	u.lastUpdateTime.Store(lastUpdateTime)
@@ -182,13 +191,15 @@ func isSameBinding(a, b *Binding) bool {
 // applyBindings resolves each digest's ordered history before publishing changes.
 // In particular, a historical deletion must not remove a later recreation.
 // When fullLoad is true, bindings represents a full storage snapshot, so any
-// cached digest absent from storage (e.g. after GC) or resolved to deleted is evicted.
-func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool) (err error) {
+// cached digest absent from storage (e.g. after GC) or resolved to deleted is evicted,
+// except digests present in skippedMaxTime whose live storage row failed hint preparation.
+func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool, skippedMaxTime map[string]types.Time) (err error) {
 	type update struct {
-		binding      *Binding
-		insertion    int
-		needsRemoval bool
-		skip         bool
+		binding       *Binding
+		maxUpdateTime types.Time
+		insertion     int
+		needsRemoval  bool
+		skip          bool
 	}
 	selected := make(map[string]update, len(bindings))
 	digests := make([]string, 0, len(bindings))
@@ -197,6 +208,9 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool) 
 		current, seen := selected[binding.SQLDigest]
 		if !seen && !fullLoad {
 			current.binding = u.GetBinding(binding.SQLDigest)
+		}
+		if !seen || binding.UpdateTime.Compare(current.maxUpdateTime) > 0 {
+			current.maxUpdateTime = binding.UpdateTime
 		}
 		next := pickCachedBinding(current.binding, binding)
 		if next == nil {
@@ -217,7 +231,13 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool) 
 	removed := make([]string, 0, len(removedCandidates))
 	for _, digest := range removedCandidates {
 		current := selected[digest]
-		if fullLoad && current.binding != nil && isSameBinding(u.GetBinding(digest), current.binding) {
+		if current.binding == nil {
+			if skipTime, skipped := skippedMaxTime[digest]; skipped && skipTime.Compare(current.maxUpdateTime) >= 0 {
+				// A live storage row at least as new as the latest deletion failed
+				// hint preparation; do not evict the existing cached binding.
+				continue
+			}
+		} else if fullLoad && isSameBinding(u.GetBinding(digest), current.binding) {
 			// Cached binding already matches the latest storage version; keep it
 			// in place to preserve UsageInfo and avoid a lookup gap.
 			current.skip = true
@@ -229,7 +249,9 @@ func (u *bindingCacheUpdater) applyBindings(bindings []*Binding, fullLoad bool) 
 	if fullLoad {
 		for _, digest := range u.GetAllDigests() {
 			if _, seen := selected[digest]; !seen {
-				removed = append(removed, digest)
+				if _, skipped := skippedMaxTime[digest]; !skipped {
+					removed = append(removed, digest)
+				}
 			}
 		}
 	}

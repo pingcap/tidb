@@ -143,6 +143,11 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 }
 
 func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Binding) error, condition string, args ...any) (bindings []*Binding, err error) {
+	bindings, _, err = readBindingsFromStorageWithSkipped(sPool, check, condition, args...)
+	return bindings, err
+}
+
+func readBindingsFromStorageWithSkipped(sPool util.DestroyableSessionPool, check func(*Binding) error, condition string, args ...any) (bindings []*Binding, skippedMaxTime map[string]types.Time, err error) {
 	selectStmt := fmt.Sprintf(`SELECT original_sql, bind_sql, default_db, status, create_time,
        update_time, charset, collation, source, sql_digest, plan_digest FROM mysql.bind_info
        %s`, condition)
@@ -167,6 +172,14 @@ func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Bind
 			}
 			if hErr := prepareHints(sctx, binding); hErr != nil {
 				bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
+				if binding.SQLDigest != "" {
+					if skippedMaxTime == nil {
+						skippedMaxTime = make(map[string]types.Time)
+					}
+					if prev, ok := skippedMaxTime[binding.SQLDigest]; !ok || binding.UpdateTime.Compare(prev) > 0 {
+						skippedMaxTime[binding.SQLDigest] = binding.UpdateTime
+					}
+				}
 				continue
 			}
 			bindings = append(bindings, binding)

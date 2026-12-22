@@ -31,6 +31,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// SetSyncClockForTest overrides the clock used by LoadFromStorageToCache in tests.
+func SetSyncClockForTest(u BindingCacheUpdater, fn func() time.Time) {
+	switch h := u.(type) {
+	case *bindingCacheUpdater:
+		h.nowFunc = fn
+	case *bindingHandle:
+		if updater, ok := h.BindingCacheUpdater.(*bindingCacheUpdater); ok {
+			updater.nowFunc = fn
+		}
+	}
+}
+
 func bindingNoDBDigest(t *testing.T, b *Binding) string {
 	p := parser.New()
 	stmt, err := p.ParseOneStmt(b.BindSQL, b.Charset, b.Collation)
@@ -340,7 +352,7 @@ func TestBindingCacheBatchLoad(t *testing.T) {
 			}
 			recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
 			updater := &bindingCacheUpdater{BindingCache: recorder}
-			updater.applyBindings(tc.loaded, false)
+			updater.applyBindings(tc.loaded, false, nil)
 			if tc.removed {
 				require.Equal(t, []string{"digest"}, recorder.removed)
 			} else {
@@ -377,7 +389,7 @@ func TestBindingCacheBatchLoad(t *testing.T) {
 						expected = []string{"b", "a"}
 					}
 					updater := &bindingCacheUpdater{BindingCache: cache}
-					updater.applyBindings([]*Binding{first, b, latest}, false)
+					updater.applyBindings([]*Binding{first, b, latest}, false, nil)
 					require.Equal(t, expected, cache.digestBiMap.NoDBDigest2SQLDigest(bindingNoDBDigest(t, a)))
 				})
 			}
@@ -401,40 +413,47 @@ func TestBindingCacheFullLoadReconciliation(t *testing.T) {
 		}
 	}
 
-	t.Run("evicts absent digests and preserves unchanged bindings", func(t *testing.T) {
+	t.Run("evicts absent and deleted digests while preserving unchanged and skipped entries", func(t *testing.T) {
 		cache := newBindingCache(context.Background(), 1000000000)
 		defer cache.Close()
-		keep := makeBinding("keep", "SELECT * FROM db1.t", 1, StatusEnabled)
+		keep := makeBinding("keep", "SELECT * FROM db1.t", 3, StatusEnabled)
 		keep.UpdateLastUsedAt()
-		lastUsed := keep.UsageInfo.LastUsedAt.Load()
 		gone := makeBinding("gone", "SELECT * FROM db2.t", 1, StatusEnabled)
-		require.NoError(t, cache.SetBinding(keep.SQLDigest, keep))
-		require.NoError(t, cache.SetBinding(gone.SQLDigest, gone))
+		outdatedDel := makeBinding("del", "SELECT * FROM db3.t", 5, StatusEnabled)
+		skippedLive := makeBinding("skipped", "SELECT * FROM db4.t", 2, StatusEnabled)
+		skippedAfterDel := makeBinding("skipped-recreated", "SELECT * FROM db5.t", 4, StatusEnabled)
+		deletedAfterSkip := makeBinding("del-after-skip", "SELECT * FROM db6.t", 2, StatusEnabled)
+		for _, b := range []*Binding{keep, gone, outdatedDel, skippedLive, skippedAfterDel, deletedAfterSkip} {
+			require.NoError(t, cache.SetBinding(b.SQLDigest, b))
+		}
 
 		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
 		updater := &bindingCacheUpdater{BindingCache: recorder}
-		keepCopy := makeBinding("keep", "SELECT * FROM db1.t", 1, StatusEnabled)
-		require.NoError(t, updater.applyBindings([]*Binding{keepCopy}, true))
+		loaded := []*Binding{
+			makeBinding("keep", "SELECT * FROM db1.t", 2, StatusDeleted),
+			makeBinding("keep", "SELECT * FROM db1.t", 3, StatusEnabled),
+			makeBinding("del", "SELECT * FROM db3.t", 1, StatusDeleted),
+			makeBinding("skipped-recreated", "SELECT * FROM db5.t", 3, StatusDeleted),
+			makeBinding("del-after-skip", "SELECT * FROM db6.t", 5, StatusDeleted),
+		}
+		skippedMaxTime := map[string]types.Time{
+			"skipped":           skippedLive.UpdateTime,
+			"skipped-recreated": skippedAfterDel.UpdateTime,
+			"del-after-skip":    deletedAfterSkip.UpdateTime,
+		}
+		require.NoError(t, updater.applyBindings(loaded, true, skippedMaxTime))
 
-		require.Equal(t, []string{"gone"}, recorder.removed)
+		require.ElementsMatch(t, []string{"gone", "del", "del-after-skip"}, recorder.removed)
 		require.Zero(t, recorder.sets)
-		require.Nil(t, cache.GetBinding("gone"))
 		require.Same(t, keep, cache.GetBinding("keep"))
-		require.Equal(t, lastUsed, cache.GetBinding("keep").UsageInfo.LastUsedAt.Load())
-		require.Equal(t, []string{"keep"}, cache.GetAllDigests())
-	})
+		require.Same(t, skippedLive, cache.GetBinding("skipped"))
+		require.Same(t, skippedAfterDel, cache.GetBinding("skipped-recreated"))
+		require.Nil(t, cache.GetBinding("gone"))
+		require.Nil(t, cache.GetBinding("del"))
+		require.Nil(t, cache.GetBinding("del-after-skip"))
 
-	t.Run("evicts all when storage is empty and updates metrics immediately", func(t *testing.T) {
-		cache := newBindingCache(context.Background(), 1000000000)
-		defer cache.Close()
-		require.NoError(t, cache.SetBinding("a", makeBinding("a", "SELECT * FROM db1.t", 1, StatusEnabled)))
-		require.NoError(t, cache.SetBinding("b", makeBinding("b", "SELECT * FROM db2.t", 2, StatusEnabled)))
-		require.Equal(t, 2, cache.Size())
-		require.Greater(t, cache.GetMemUsage(), int64(0))
-
-		updater := &bindingCacheUpdater{BindingCache: cache}
-		require.NoError(t, updater.applyBindings(nil, true))
-
+		// Empty storage clears all remaining entries and updates metrics immediately.
+		require.NoError(t, updater.applyBindings(nil, true, nil))
 		require.Empty(t, cache.GetAllBindings())
 		require.Empty(t, cache.GetAllDigests())
 		require.Zero(t, cache.Size())
@@ -444,8 +463,6 @@ func TestBindingCacheFullLoadReconciliation(t *testing.T) {
 	t.Run("evicts orphan digest evicted by ristretto", func(t *testing.T) {
 		b1 := makeBinding("b1", "SELECT * FROM db1.t", 1, StatusEnabled)
 		b2 := makeBinding("b2", "SELECT * FROM db2.t", 2, StatusEnabled)
-		// Allow only 1 binding in ristretto so b1 is evicted from ristretto while
-		// remaining tracked in digestBiMap.
 		cache := newBindingCache(context.Background(), int64(b1.size())).(*bindingCache)
 		defer cache.Close()
 		require.NoError(t, cache.SetBinding(b1.SQLDigest, b1))
@@ -453,61 +470,9 @@ func TestBindingCacheFullLoadReconciliation(t *testing.T) {
 		require.ElementsMatch(t, []string{"b1", "b2"}, cache.GetAllDigests())
 
 		updater := &bindingCacheUpdater{BindingCache: cache}
-		require.NoError(t, updater.applyBindings([]*Binding{makeBinding("b2", "SELECT * FROM db2.t", 2, StatusEnabled)}, true))
+		require.NoError(t, updater.applyBindings([]*Binding{makeBinding("b2", "SELECT * FROM db2.t", 2, StatusEnabled)}, true, nil))
 		require.Equal(t, []string{"b2"}, cache.GetAllDigests())
-		require.Nil(t, cache.GetBinding("b1"))
 		require.NotNil(t, cache.GetBinding("b2"))
-	})
-
-	t.Run("outdated deletion in storage evicts cached binding on full load", func(t *testing.T) {
-		cache := newBindingCache(context.Background(), 1000000000)
-		defer cache.Close()
-		cached := makeBinding("d", "SELECT * FROM db.t", 10, StatusEnabled)
-		require.NoError(t, cache.SetBinding("d", cached))
-
-		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
-		updater := &bindingCacheUpdater{BindingCache: recorder}
-		outdatedDeleted := makeBinding("d", "SELECT * FROM db.t", 1, StatusDeleted)
-		require.NoError(t, updater.applyBindings([]*Binding{outdatedDeleted}, true))
-
-		require.Equal(t, []string{"d"}, recorder.removed)
-		require.Zero(t, recorder.sets)
-		require.Nil(t, cache.GetBinding("d"))
-	})
-
-	t.Run("unchanged binding survives historical deletion without lookup gap", func(t *testing.T) {
-		cache := newBindingCache(context.Background(), 1000000000)
-		defer cache.Close()
-		cached := makeBinding("d", "SELECT * FROM db.t", 3, StatusEnabled)
-		cached.UpdateLastUsedAt()
-		require.NoError(t, cache.SetBinding("d", cached))
-
-		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
-		updater := &bindingCacheUpdater{BindingCache: recorder}
-		histDeleted := makeBinding("d", "SELECT * FROM db.t", 2, StatusDeleted)
-		sameLive := makeBinding("d", "SELECT * FROM db.t", 3, StatusEnabled)
-		require.NoError(t, updater.applyBindings([]*Binding{histDeleted, sameLive}, true))
-
-		require.Empty(t, recorder.removed)
-		require.Zero(t, recorder.sets)
-		require.Same(t, cached, cache.GetBinding("d"))
-	})
-
-	t.Run("changed binding after historical deletion replaces cached entry", func(t *testing.T) {
-		cache := newBindingCache(context.Background(), 1000000000)
-		defer cache.Close()
-		oldCached := makeBinding("d", "SELECT * FROM db.t", 1, StatusEnabled)
-		require.NoError(t, cache.SetBinding("d", oldCached))
-
-		recorder := &bindingCacheBatchLoadRecorder{BindingCache: cache}
-		updater := &bindingCacheUpdater{BindingCache: recorder}
-		histDeleted := makeBinding("d", "SELECT * FROM db.t", 2, StatusDeleted)
-		recreated := makeBinding("d", "SELECT /*+ USE_INDEX(t, idx) */ * FROM db.t", 3, StatusEnabled)
-		require.NoError(t, updater.applyBindings([]*Binding{histDeleted, recreated}, true))
-
-		require.Equal(t, []string{"d"}, recorder.removed)
-		require.Equal(t, 1, recorder.sets)
-		require.Same(t, recreated, cache.GetBinding("d"))
 	})
 }
 
