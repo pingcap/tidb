@@ -202,7 +202,11 @@ field (as `WakeUpModeForceLock` does today).
   membuffer lock flags and `lockedCnt`. Needed by TiDB's unique-index executors: if
   the index key is locked but the row key is then skipped, the index lock must be
   released, otherwise concurrent skip-locked consumers of other rows would be blocked
-  by a stale index-key lock.
+  by a stale index-key lock. Callers must pass only keys that the current statement
+  newly locked: a key the transaction locked in an earlier statement is still relied
+  on (for example by a later `UPDATE` of a row read by an earlier `FOR UPDATE`), and
+  releasing it would allow a lost update. `LockKeys` already reports such keys
+  (`ReturnedValue.AlreadyLocked`), so the caller can exclude them.
 
 ### TiDB
 
@@ -242,7 +246,12 @@ Executor:
 - `PointGet`/`BatchPointGet`: a skipped row/index key produces no output row and does
   not enter the pessimistic lock cache. For unique-index access, the executor forms
   (index key → row key) pairs: if the index key locks but the row key skips,
-  `PessimisticRollbackKeys` releases the index key and the row is dropped.
+  `PessimisticRollbackKeys` releases the index key and the row is dropped. The
+  same holds the other way round (row key locked, index key skipped). The partner
+  key is released only if this statement newly locked it. If the transaction
+  already held it from an earlier statement — e.g. an earlier `FOR UPDATE` scan
+  locked the row key, and another transaction now holds the unique-index key — the
+  row is still dropped from the result, but the earlier lock is kept.
 - The pessimistic-retry loop is unchanged: skip-locked statements produce no
   lock-wait errors; `WriteConflict` retries recompute the skip set.
 
@@ -295,7 +304,9 @@ unsafe-for-SBR warning.
   a live lock is left alone).
 - TiDB `tests/realtikvtest/pessimistictest`: the queue-worker pattern (N sessions
   locking disjoint rows), RR + RC, clustered and nonclustered PK, unique-index
-  PointGet/BatchPointGet including index-lock rollback verification, snapshot-read
+  PointGet/BatchPointGet including index-lock rollback verification, a partner key
+  locked by an earlier statement of the same transaction staying locked when the
+  other key of the pair is skipped, snapshot-read
   visibility of skipped rows, write-conflict retry recomputing the skip set, sysvar
   and FOR SHARE matrices, EXPLAIN output.
 - Port the scenario catalog from MySQL's own MTR suites (`locking_clause.test`,
