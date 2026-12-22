@@ -111,6 +111,62 @@ func discardRevertibleSubJobFailure(
 	return 0, err
 }
 
+func stageMultiSchemaSubJob(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok || spec.mscStep == nil {
+		job.State = model.JobStateCancelled
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("unsupported multi-schema action %v", job.Type)
+	}
+	return spec.mscStep(w, jobCtx, job)
+}
+
+// Defer metadata changes to the atomic commit batch.
+func deferToCommit(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
+	job.MarkNonRevertible()
+	return 0, nil
+}
+
+func deferAfterCheck(fn mscPrecheckFunc) actionStepFunc {
+	return func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+		done, err := fn(w, jobCtx, job)
+		if err != nil {
+			return 0, err
+		}
+		if done {
+			// IF EXISTS converts a missing object's cancellation into a warning.
+			job.State = model.JobStateDone
+		} else if job.IsRunning() {
+			job.MarkNonRevertible()
+			failpoint.InjectCall("afterMultiSchemaPrecheck", job, &err)
+		}
+		return 0, err
+	}
+}
+
+func stageToWriteReorg(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+	// An older owner may have persisted this state before marking the boundary.
+	if job.SchemaState == model.StateWriteReorganization {
+		job.MarkNonRevertible()
+		return 0, nil
+	}
+	ver, err := stageWithBackfill(w, jobCtx, job)
+	if err == nil && job.IsRunning() && job.SchemaState == model.StateWriteReorganization {
+		job.MarkNonRevertible()
+	}
+	return ver, err
+}
+
+func stageWithBackfill(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+	spec := getActionSpecs()[job.Type]
+	ver, err := spec.runStep(w, jobCtx, job)
+	// A no-op can finish without publishing a schema version.
+	if err == nil && job.SchemaState == model.StatePublic && !(job.IsDone() && ver == 0) {
+		job.State = model.JobStateCancelling
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("multi-schema action %v became public during revertible staging", job.Type)
+	}
+	return ver, err
+}
+
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false
@@ -171,7 +227,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			prevSubState := sub.State
 			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			res := w.runOneJobStep(jobCtx, &proxyJob)
+			res := w.runJobStepWith(jobCtx, &proxyJob, stageMultiSchemaSubJob)
 			subKeptRollback := res.outcome != nil && !res.outcome.discardWrites
 			ver, err = res.ver, res.err
 			updateParentJobFromProxy(job, &proxyJob)

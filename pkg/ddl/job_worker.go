@@ -956,6 +956,12 @@ func (w *worker) runOneJobStep(
 	jobCtx *jobContext,
 	job *model.Job,
 ) (res runStepResult) {
+	return w.runJobStepWith(jobCtx, job, nil)
+}
+
+// runJobStepWith keeps MSC staging inside the same recovery, read-only checks,
+// error accounting and argument persistence rules as ordinary job steps.
+func (w *worker) runJobStepWith(jobCtx *jobContext, job *model.Job, stage actionStepFunc) (res runStepResult) {
 	entryState := job.State
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
@@ -1103,7 +1109,9 @@ func (w *worker) runOneJobStep(
 	// same KV transaction under the outer `stepSavepoint` in `transitOneJobStep`:
 	// unhandled errors, cancellations, and panics discard both KV writes and in-memory
 	// job mutations unless a rollback converter explicitly calls `keepRollbackTransition`.
-	if spec, ok := lookupActionSpec(job.Type); ok {
+	if stage != nil {
+		ver, err = stage(w, jobCtx, job)
+	} else if spec, ok := lookupActionSpec(job.Type); ok {
 		ver, err = spec.runStep(w, jobCtx, job)
 	} else {
 		// Invalid job, cancel it.

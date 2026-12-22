@@ -248,3 +248,53 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 		require.ErrorContains(t, planner.validate(info, is, nil, ast.NewCIStr("test"), refreshed), "required by materialized view mv")
 	})
 }
+
+func TestMultiSchemaActionSpecCompleteness(t *testing.T) {
+	supported := map[model.ActionType]bool{
+		model.ActionAddColumn:                       true,
+		model.ActionAddForeignKey:                   true,
+		model.ActionAddIndex:                        true,
+		model.ActionAddPrimaryKey:                   true,
+		model.ActionModifyColumn:                    true,
+		model.ActionDropColumn:                      true,
+		model.ActionDropForeignKey:                  true,
+		model.ActionDropIndex:                       true,
+		model.ActionDropPrimaryKey:                  true,
+		model.ActionRenameIndex:                     true,
+		model.ActionAlterIndexVisibility:            true,
+		model.ActionSetDefaultValue:                 true,
+		model.ActionRebaseAutoID:                    true,
+		model.ActionModifyTableComment:              true,
+		model.ActionModifyTableCharsetAndCollate:    true,
+		model.ActionModifyEngineAttribute:           true,
+		model.ActionAlterMaterializedViewRefresh:    true,
+		model.ActionAlterMaterializedViewLogPurge:   true,
+		model.ActionAlterMaterializedViewAttributes: true,
+	}
+	for i, spec := range getActionSpecs() {
+		tp := model.ActionType(i)
+		if supported[tp] {
+			require.NotNil(t, spec.mscStep, tp.String())
+			require.NotNil(t, spec.cancelStep, tp.String())
+		} else {
+			require.Nil(t, spec.mscStep, tp.String())
+		}
+	}
+
+	t.Run("reject a standalone action", func(t *testing.T) {
+		job := &model.Job{Type: model.ActionDropTable, State: model.JobStateRunning, MultiSchemaInfo: &model.MultiSchemaInfo{Revertible: true}}
+		_, err := stageMultiSchemaSubJob(nil, nil, job)
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err))
+		require.True(t, job.IsCancelled())
+	})
+	t.Run("resume before publication", func(t *testing.T) {
+		for _, tp := range []model.ActionType{model.ActionAddForeignKey, model.ActionAddColumn} {
+			job := &model.Job{Type: tp, State: model.JobStateRunning, SchemaState: model.StateWriteReorganization, MultiSchemaInfo: &model.MultiSchemaInfo{Revertible: true}}
+			ver, err := stageMultiSchemaSubJob(nil, nil, job)
+			require.NoError(t, err)
+			require.Zero(t, ver)
+			require.False(t, job.MultiSchemaInfo.Revertible)
+			require.Equal(t, model.StateWriteReorganization, job.SchemaState)
+		}
+	})
+}

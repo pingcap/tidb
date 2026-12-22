@@ -991,11 +991,6 @@ func onRebaseAutoID(jobCtx *jobContext, job *model.Job, tp autoid.AllocatorType)
 	schemaID := job.SchemaID
 	newBase, force := args.NewBase, args.Force
 
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
-
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, schemaID)
 	if err != nil {
 		job.State = model.JobStateCancelled
@@ -1478,11 +1473,6 @@ func onModifyTableComment(jobCtx *jobContext, job *model.Job) (ver int64, _ erro
 		return ver, errors.Trace(err)
 	}
 
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
-	}
-
 	tblInfo.Comment = args.Comment
 	ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	if err != nil {
@@ -1497,35 +1487,45 @@ func isColumnAffectedByCharsetConversion(col *model.ColumnInfo, toCharset, toCol
 		(!strings.EqualFold(col.GetCharset(), toCharset) || !strings.EqualFold(col.GetCollate(), toCollate))
 }
 
-func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func precheckModifyTableCharsetAndCollate(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, _, err := checkModifyTableCharsetAndCollate(jobCtx, job)
+	return false, err
+}
+
+func checkModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *model.ModifyTableCharsetAndCollateArgs, error) {
 	args, err := model.GetModifyTableCharsetAndCollateArgs(job)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 	toCharset, toCollate, needsOverwriteCols := args.ToCharset, args.ToCollate, args.NeedsOverwriteCols
 	metaMut := jobCtx.metaMut
 	dbInfo, err := checkSchemaExistAndCancelNotExistJob(metaMut, job)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
 	tblInfo, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
 	if err != nil {
-		return ver, errors.Trace(err)
+		return nil, nil, errors.Trace(err)
 	}
 
 	// double check.
 	_, err = checkAlterTableCharset(tblInfo, dbInfo, toCharset, toCollate, needsOverwriteCols)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
-	}
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return ver, nil
+		return nil, nil, errors.Trace(err)
 	}
 
+	return tblInfo, args, nil
+}
+
+func (w *worker) onModifyTableCharsetAndCollate(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+	tblInfo, args, err := checkModifyTableCharsetAndCollate(jobCtx, job)
+	if err != nil {
+		return ver, err
+	}
+	toCharset, toCollate, needsOverwriteCols := args.ToCharset, args.ToCollate, args.NeedsOverwriteCols
 	var affectedColumnIDs map[int64]struct{}
 	if needsOverwriteCols {
 		// Preceding DROP sub-jobs have already made their columns non-public

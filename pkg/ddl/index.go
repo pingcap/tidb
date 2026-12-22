@@ -910,19 +910,28 @@ func ValidateRenameIndex(from, to ast.CIStr, tbl *model.TableInfo) (ignore bool,
 	return false, nil
 }
 
+func checkIndexTableCache(tbl *model.TableInfo, op string) error {
+	if tbl.TableCacheStatusType != model.TableCacheStatusDisable {
+		return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs(op))
+	}
+	return nil
+}
+
+func precheckRenameIndex(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, _, _, err := checkRenameIndex(jobCtx.metaMut, job)
+	if err != nil || tbl == nil {
+		return tbl == nil, err
+	}
+	return false, checkIndexTableCache(tbl, "Rename Index")
+}
+
 func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	tblInfo, from, to, err := checkRenameIndex(jobCtx.metaMut, job)
 	if err != nil || tblInfo == nil {
 		return ver, errors.Trace(err)
 	}
-	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
-		return ver, errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Rename Index"))
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		// Store the mark and enter the next DDL handling loop.
-		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, false)
+	if err := checkIndexTableCache(tblInfo, "Rename Index"); err != nil {
+		return ver, err
 	}
 
 	renameIndexes(tblInfo, from, to)
@@ -958,15 +967,15 @@ func validateAlterIndexVisibility(multi bool, indexName ast.CIStr, invisible boo
 	return false, nil
 }
 
+func precheckAlterIndexVisibility(w *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, _, _, err := checkAlterIndexVisibility(w.sess.Session(), jobCtx.infoCache, jobCtx.metaMut, job)
+	return tbl == nil, err
+}
+
 func onAlterIndexVisibility(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	tblInfo, from, invisible, err := checkAlterIndexVisibility(sctx, jobCtx.infoCache, jobCtx.metaMut, job)
 	if err != nil || tblInfo == nil {
 		return ver, errors.Trace(err)
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		return updateVersionAndTableInfo(jobCtx, job, tblInfo, false)
 	}
 
 	setIndexVisibility(tblInfo, from, invisible)
@@ -2362,24 +2371,26 @@ func runReorgJobAndHandleErr(
 	return true, ver, nil
 }
 
+func precheckDropIndex(w *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	tbl, indices, ifExists, err := checkDropIndex(w.sess.Session(), jobCtx.infoCache, jobCtx.metaMut, job)
+	if err != nil {
+		return handleDropIfExists(job, ifExists, err)
+	}
+	job.SchemaState = indices[0].State
+	return false, checkIndexTableCache(tbl, "Drop Index")
+}
+
 func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	tblInfo, allIndexInfos, ifExists, err := checkDropIndex(sctx, jobCtx.infoCache, jobCtx.metaMut, job)
 	if err != nil {
-		if ifExists && dbterror.ErrCantDropFieldOrKey.Equal(err) {
-			job.Warning = toTError(err)
+		done, err := handleDropIfExists(job, ifExists, err)
+		if done {
 			job.State = model.JobStateDone
-			return ver, nil
 		}
-		return ver, errors.Trace(err)
+		return ver, err
 	}
-	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
-		return ver, errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Drop Index"))
-	}
-
-	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		job.SchemaState = allIndexInfos[0].State
-		return updateVersionAndTableInfo(jobCtx, job, tblInfo, false)
+	if err := checkIndexTableCache(tblInfo, "Drop Index"); err != nil {
+		return ver, err
 	}
 
 	originalState := allIndexInfos[0].State
