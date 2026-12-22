@@ -873,6 +873,30 @@ scheduling applies to every KV wait.
   name, HashAgg groups' results in place and its spill check one flag,
   lock_keys reads a key's flags once, one clock reading per scheduler
   turn, store health/token handles as references.
+  State at g56 (f305f87728, 2026-12-22): point select ~137k (1.54x),
+  write_only ~10.3k (1.34x), read_only ~4.6-4.9k (1.38-1.42x), read_write
+  ~3.09k (1.34x); g55 and g56 each beat their predecessor in every
+  alternating pair (+0.5..1.5%). Measured and ruled out since: jemalloc
+  percpu/decay/16 arenas, lld --icf=all (.text 142.9 -> 141.1 MB, mixed),
+  non-PIE (a cdylib dependency cannot link static). Contention is not the
+  cost: perf profiles of write_only at 4 and 256 sysbench threads give the
+  same per-stage CPU per transaction (glue 327/313 us, executor 163/155,
+  kv send 207/195). Against Go's stages per write transaction every stage
+  is 1.2-6x ahead except session/txn glue (313 against 241 us): with glue
+  at 1.5x Go the write gap closes. Same RPC counts as Go per transaction
+  (2 TSO, ~3 pessimistic locks, ~4.7 prewrite and ~4.7 commit RPCs).
+  Next, structural (each its own commit series, one gate and A/B):
+  (1) one bound statement: execute_general, StatementLifecycle,
+  plan_and_execute and the compile funnel each re-read session state (the
+  catalog lock ~7x per statement); bind it once as Go's ExecStmt does.
+  (2) the statement context references the session's handles instead of
+  copying ~40 of them in and out per statement. (3) flatten the
+  transaction driver (ClusterTableStorage, SwappableSnapshot,
+  SessionTransaction, SessionSnapshot, TikvTxn: 53 against Go's ~18 us per
+  write transaction). (4) the client's five pessimistic-lock layers (~25
+  against client-go's ~8 us). (5) the port's 60 s transaction deadline
+  (Go has none; client-go bounds each RPC with ReadTimeoutShort), which
+  keeps the RPC interceptor off its pass-through path.
 - [x] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS.
   Met with a profile-guided build (scripts/pgo-build.sh; profile from the
   four workloads): g51 with the profile ran point select 182.9k (2.07x),
