@@ -27,7 +27,7 @@ use tidb_goruntime::select;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_driver_error::ExecError;
-use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, PartialResult};
+use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, GroupPartialResults};
 use tidb_executor_aggfuncs::spill_serialize_helper::SerializeHelper;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -58,7 +58,7 @@ pub(crate) struct PartialWorkerSpillState {
     tmp_chk_for_spill: Option<Chunk>,
     /// Go `partitionedKeysBuf`: each partition's groups (Go keeps the keys
     /// and looks the results up; the moved entries are the same groups).
-    partitioned_keys_buf: Vec<Vec<(GoString, Vec<PartialResult>)>>,
+    partitioned_keys_buf: Vec<Vec<(GoString, GroupPartialResults)>>,
     serialize_helpers: SerializeHelper,
     /// Go `spilledChunksIO`.
     pub(crate) spilled_chunks_io: Vec<DataInDiskByChunks>,
@@ -378,8 +378,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                 key_bytes,
                 || GoString::from(key_bytes.to_vec()),
                 || {
-                    let mut results: Vec<PartialResult> =
-                        Vec::with_capacity(self.partial_result_num_in_row);
+                    let mut results = GroupPartialResults::with_capacity(self.partial_result_num_in_row);
                     for af in self.base.agg_funcs.iter() {
                         let (partial_result, mem_delta) = af.alloc_partial_result();
                         results.push(partial_result);

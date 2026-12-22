@@ -141,8 +141,62 @@ pub trait AggFunc: Send + Sync {
     fn set_truncated(&mut self, _t: std::sync::Arc<std::sync::atomic::AtomicI32>) {}
 }
 
+/// One group's partial results (Go `[]aggfuncs.PartialResult`), the first
+/// two in place: a group of one or two functions (`DISTINCT`, a `COUNT`, a
+/// `SUM`...) is the common case, and a hash aggregation makes one per group
+/// on each side of its workers.
+#[derive(Default)]
+pub struct GroupPartialResults(pub smallvec::SmallVec<[PartialResult; 2]>);
+
+impl GroupPartialResults {
+    /// Room for `capacity` results, in place up to two.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(smallvec::SmallVec::with_capacity(capacity))
+    }
+}
+
+impl std::ops::Deref for GroupPartialResults {
+    type Target = smallvec::SmallVec<[PartialResult; 2]>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GroupPartialResults {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl FromIterator<PartialResult> for GroupPartialResults {
+    fn from_iter<I: IntoIterator<Item = PartialResult>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl From<Vec<PartialResult>> for GroupPartialResults {
+    fn from(results: Vec<PartialResult>) -> Self {
+        Self(smallvec::SmallVec::from_vec(results))
+    }
+}
+
+impl IntoIterator for GroupPartialResults {
+    type Item = PartialResult;
+    type IntoIter = smallvec::IntoIter<[PartialResult; 2]>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Go's memory accounting sees the slice header it allocates.
+impl tidb_hack::MapValueLayout for GroupPartialResults {
+    const SOURCE_SIZE: usize = <Vec<PartialResult> as tidb_hack::MapValueLayout>::SOURCE_SIZE;
+    const SOURCE_ALIGN: usize = <Vec<PartialResult> as tidb_hack::MapValueLayout>::SOURCE_ALIGN;
+}
+
 /// Go `AggPartialResultMapper`: each group key's partial results.
-pub type AggPartialResultMapper = tidb_hack::MemAwareMap<tidb_goruntime::GoString, Vec<PartialResult>>;
+pub type AggPartialResultMapper = tidb_hack::MemAwareMap<tidb_goruntime::GoString, GroupPartialResults>;
 
 /// Go `NewAggPartialResultMapper`.
 #[must_use]

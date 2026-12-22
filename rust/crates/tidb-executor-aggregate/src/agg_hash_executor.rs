@@ -35,7 +35,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
-use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, PartialResult};
+use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, GroupPartialResults};
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -848,7 +848,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
     /// Go `getPartialResults`: the group's partial results, allocated the
     /// first time the group appears. Takes split fields so callers can hold
-    /// `&mut Vec<PartialResult>` alongside `&self.partial_agg_funcs` and
+    /// `&mut GroupPartialResults` alongside `&self.partial_agg_funcs` and
     /// `&self.child_result` without a second map lookup.
     fn get_partial_results<'a>(
         partial_result_map: &'a mut AggPartialResultMapper,
@@ -856,15 +856,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         mem_tracker: &Arc<Tracker>,
         key_bytes: &[u8],
         mut owned_key: Option<GoString>,
-    ) -> Result<&'a mut Vec<PartialResult>, ExecError> {
+    ) -> Result<&'a mut GroupPartialResults, ExecError> {
         let mut alloc_delta = 0i64;
         let (partial_results, delta_bytes, inserted) =
             partial_result_map.get_or_insert_with_borrowed(
                 key_bytes,
                 || owned_key.take().unwrap_or_else(|| GoString::from(key_bytes.to_vec())),
                 || {
-                    let mut partial_results: Vec<PartialResult> =
-                        Vec::with_capacity(partial_agg_funcs.len());
+                    let mut partial_results = GroupPartialResults::with_capacity(partial_agg_funcs.len());
                     for af in partial_agg_funcs.iter() {
                         let (partial_result, mem_delta) = af.alloc_partial_result();
                         partial_results.push(partial_result);
