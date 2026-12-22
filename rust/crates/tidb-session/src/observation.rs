@@ -989,6 +989,9 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.release_statement_hooks_phases();
+        // The statement's RU v2 metrics stay the session's last ones (moved,
+        // not counted: the observation ends here).
+        self.last_ruv2_metrics = Some(observation.ruv2_metrics);
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
@@ -1011,7 +1014,6 @@ impl Session {
                 affected_rows,
             ));
         }
-        self.last_ruv2_metrics = Some(Arc::clone(&observation.ruv2_metrics));
         // Go `doCommit`: `StmtCtx.MergeExecDetails(nil, commitDetail)` once
         // the commit (with its retries) returned.
         if let Some(commit_details) = self
