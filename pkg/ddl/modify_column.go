@@ -268,6 +268,24 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	// A generated column or functional index may have been added since submission.
+	// Reorg paths check this dependency in isGeneratedRelatedColumn below.
+	switch args.ModifyColumnType {
+	case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
+		if ok, _, hidden := hasDependentByGeneratedColumn(tblInfo, oldCol.Name); ok {
+			if hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			err := generatedColumnDependencyError(oldCol.Name, hidden)
+			if oldCol.Name.L == args.Column.Name.L {
+				return ver, dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs(err.Error())
+			}
+			return ver, err
+		}
+	}
+
 	// Reject invalid positions before migrating the allocator used by the
 	// unchanged AUTO_INCREMENT table.
 	if args.NewShardBits != 0 {
@@ -1879,6 +1897,13 @@ func isRetryableModifyColumnReorgJobError(err error, jobErrCnt int64) bool {
 	return isRetryableError(err, false)
 }
 
+func generatedColumnDependencyError(colName ast.CIStr, hidden bool) error {
+	if hidden {
+		return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(colName.O)
+	}
+	return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(colName.O)
+}
+
 func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, oldColName ast.CIStr) error {
 	for _, col := range allCols {
 		if col.GeneratedExpr == nil {
@@ -1887,10 +1912,7 @@ func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, ol
 		dependedColNames := FindColumnNamesInExpr(col.GeneratedExpr.Internal())
 		for _, name := range dependedColNames {
 			if name.Name.L == oldColName.L {
-				if col.Hidden {
-					return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(oldColName.O)
-				}
-				return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(oldColName.O)
+				return generatedColumnDependencyError(oldColName, col.Hidden)
 			}
 		}
 	}

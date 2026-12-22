@@ -910,6 +910,28 @@ func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
 	tk.MustQuery("select * from mv_gen").Check(expected)
 }
 
+func TestMaterializedViewModifyColumnConcurrentGeneratedDependency(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (v datetime(0))")
+	tk.MustExec("insert into t values ('2026-01-01 00:00:00')")
+
+	other := newMViewTestKit(t, store)
+	other.MustExec("use test")
+	const query = "select g, count(1) from t group by g"
+	// Add the dependency after MODIFY has checked the original table definition.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
+		other.MustExec("alter table t add column g int as (length(v)) virtual")
+		other.MustExec("create materialized view log on t (g)")
+		other.MustExec("create materialized view mv (g, cnt) as " + query)
+	})
+	// Widening v would change g from 19 to 26 without updating the MV.
+	tk.MustGetErrCode("alter table t modify column v datetime(6)", mysql.ErrUnsupportedOnGeneratedColumn)
+	tk.MustQuery(query).Check(testkit.Rows("19 1"))
+	tk.MustQuery("select * from mv").Check(testkit.Rows("19 1"))
+}
+
 func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
