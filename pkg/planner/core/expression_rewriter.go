@@ -2063,7 +2063,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		}
 		if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
 			ap.PreferCorrelate = preferCorrelate
-			ap.CanTreatUnknownAsFalse = preferCorrelate && filterMarker
+			ap.CanTreatUnknownAsFalse = filterMarker
 		}
 	}
 
