@@ -652,7 +652,7 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tblInfo 
 	for i, colDef := range colDefs {
 		for _, option := range colDef.Options {
 			if option.Tp == ast.ColumnOptionGenerated {
-				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tblInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
+				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tblInfo, colDef.Name.Name.L, typeColumn, colDef.Tp, option.Expr); err != nil {
 					return errors.Trace(err)
 				}
 				if err := checkEmbedTextGeneratedColumn(colDef.Name.Name.L, option.Expr, option.Stored); err != nil {
@@ -1798,7 +1798,7 @@ func precheckBuildHiddenColumnInfo(
 			return dbterror.ErrTooLongIdent.GenWithStackByArgs("hidden column")
 		}
 		// TODO: Refine the error message.
-		if err := checkIllegalFn4Generated(exprCtx, schemaName, tblInfo, indexName.L, typeIndex, idxPart.Expr); err != nil {
+		if err := checkIllegalFn4Generated(exprCtx, schemaName, tblInfo, indexName.L, typeIndex, nil, idxPart.Expr); err != nil {
 			return errors.Trace(err)
 		}
 	}
