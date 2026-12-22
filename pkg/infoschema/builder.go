@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/domainutil"
 	"github.com/pingcap/tidb/pkg/util/intest"
 )
@@ -1234,6 +1235,12 @@ func (b *Builder) initVirtualTables(schemaVersion int64) error {
 			dbInfo = dbInfo.Copy()
 			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
 				return tbl.Name.O == TableStorageClassTransitions
+			})
+		}
+		if dbInfo.ID == autoid.InformationSchemaDBID && !types.GeometryEnabled {
+			dbInfo = dbInfo.Copy()
+			dbInfo.Deprecated.Tables = slices.DeleteFunc(dbInfo.Deprecated.Tables, func(tbl *model.TableInfo) bool {
+				return tbl.Name.O == TableSTSpatialReferenceSystems
 			})
 		}
 		err := b.createSchemaTablesForDB(dbInfo, driver.TableFromMeta, schemaVersion)
