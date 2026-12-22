@@ -1683,7 +1683,13 @@ func GetCharsetAndDefaultCollation(ctx context.Context, db *sql.Conn) (map[strin
 		if scanErr := rows.Scan(&charset, &description, &collation, &maxlen); scanErr != nil {
 			return nil, errors.Annotatef(err, "sql: %s", query)
 		}
-		charsetAndDefaultCollation[strings.ToLower(charset)] = collation
+		charset = strings.ToLower(charset)
+		charsetAndDefaultCollation[charset] = collation
+		// MySQL 8 reports utf8mb3, but the parser canonicalizes it to utf8.
+		// Keep the source spelling and allow parsed DDL to find the same default.
+		if charset == "utf8mb3" {
+			charsetAndDefaultCollation["utf8"] = collation
+		}
 	}
 	if err = rows.Close(); err != nil {
 		return nil, errors.Annotatef(err, "sql: %s", query)
