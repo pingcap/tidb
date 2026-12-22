@@ -76,6 +76,40 @@ func TestPreparedMultiDeleteDatabaseBinding(t *testing.T) {
 				})
 			}
 		}
+		const join = " from bind_a.t join bind_b.t on bind_a.t.id = bind_b.t.id"
+		for _, target := range []struct {
+			name, sql string
+			readOnlyB bool
+		}{
+			{"unqualified", "delete t" + join, false},
+			{"qualified", "delete bind_a.t" + join, false},
+			{"alias", "delete x from bind_a.t x join bind_b.t y on x.id = y.id", false},
+			{"read-only source", "delete t" + join + " where database() = ''bind_b''", true},
+		} {
+			t.Run(fmt.Sprintf("cache=%d/trace/%s", cache, target.name), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("create database bind_a")
+				tk.MustExec("create database bind_b")
+				tk.MustExec("create table bind_a.t(id int primary key)")
+				tk.MustExec("create table bind_b.t(id int primary key)")
+				tk.MustExec("insert into bind_a.t values (1)")
+				tk.MustExec("insert into bind_b.t values (1)")
+				tk.MustExec(fmt.Sprintf("set tidb_enable_prepared_plan_cache = %d", cache))
+				tk.MustExec("use bind_a")
+				tk.MustExec("prepare d from 'trace " + target.sql + "'")
+				if target.readOnlyB {
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+					testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+					tk.MustExec("alter database bind_b read only = 1")
+				}
+				tk.MustExec("use bind_b")
+				// TRACE runs the DELETE only when its result is consumed.
+				tk.MustQuery("execute d")
+				tk.MustQuery("select (select count(*) from bind_a.t), (select count(*) from bind_b.t), database()").
+					Check(testkit.Rows("0 1 bind_b"))
+			})
+		}
 		t.Run(fmt.Sprintf("cache=%d/read-only target", cache), func(t *testing.T) {
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")

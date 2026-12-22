@@ -671,6 +671,19 @@ delete from ro_delete_prepare_b.t;
 deallocate prepare ro_multi_delete;
 set tidb_enable_prepared_plan_cache = @previous_prepared_cache;
 alter database ro_delete_prepare_b read only = 0;
+
+# TRACE compiles the DELETE after USE, when both targets are writable.
+insert into ro_delete_prepare_a.t(id) values(1);
+use ro_delete_prepare_a;
+prepare trace_delete from 'trace format = ''log'' delete t from ro_delete_prepare_a.t join ro_delete_prepare_b.t on ro_delete_prepare_a.t.id = ro_delete_prepare_b.t.id';
+use ro_delete_prepare_b;
+--disable_result_log
+execute trace_delete;
+--enable_result_log
+select id from ro_delete_prepare_a.t;
+select id from ro_delete_prepare_b.t;
+select database();
+deallocate prepare trace_delete;
 use test;
 drop database ro_delete_prepare_a;
 drop database ro_delete_prepare_b;
