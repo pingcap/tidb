@@ -942,12 +942,15 @@ func (er *expressionRewriter) enterWithoutOnDuplicateMemo(inNode ast.Node) bool 
 	case *ast.VariableExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		// A rebuild can repeat a user variable assignment or read the value it left behind.
 		if er.planCtx != nil && !v.IsSystem {
 			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
 		}
 	case *ast.FuncCallExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		// A scalar subquery can call NEXTVAL() during planning. Rebuilding for
+		// a different predicate would advance the sequence again.
 		if er.planCtx != nil {
 			vars := er.planCtx.builder.ctx.GetSessionVars()
 			if vars.EnableAlternativeLogicalPlans && !vars.StmtCtx.SkipAlternativeLogicalPlans &&
