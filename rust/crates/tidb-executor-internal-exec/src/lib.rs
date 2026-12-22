@@ -217,7 +217,9 @@ impl RowCount {
 #[derive(Clone)]
 pub struct ExecutorMeta {
     schema: Arc<Schema>,
-    ret_field_types: Vec<FieldType>,
+    /// Shared with the plan whose schema it was derived from (no copy per
+    /// execution of a cached plan).
+    ret_field_types: Arc<[FieldType]>,
     id: i64,
     init_cap: usize,
     max_chunk_size: usize,
@@ -254,7 +256,7 @@ impl ExecutorMeta {
 
     /// [`Self::new`] over a schema shared with its plan.
     pub fn new_shared(schema: Arc<Schema>, id: i64, init_cap: usize, max_chunk_size: usize) -> Self {
-        let ret_field_types = schema
+        let ret_field_types: Arc<[FieldType]> = schema
             .columns
             .iter()
             .map(|c| {
@@ -273,6 +275,20 @@ impl ExecutorMeta {
             max_chunk_size,
             alloc_pool: None,
         }
+    }
+
+    /// [`Self::new_shared`] with `schema`'s result types already derived
+    /// (a plan keeps them beside its schema).
+    #[must_use]
+    pub fn new_with_types(
+        schema: Arc<Schema>,
+        ret_field_types: Arc<[FieldType]>,
+        id: i64,
+        init_cap: usize,
+        max_chunk_size: usize,
+    ) -> Self {
+        debug_assert_eq!(schema.columns.len(), ret_field_types.len());
+        ExecutorMeta { schema, ret_field_types, id, init_cap, max_chunk_size, alloc_pool: None }
     }
 
     /// Go `newExecutorChunkAllocator`'s `AllocPool: vars.GetChunkAllocator()`.

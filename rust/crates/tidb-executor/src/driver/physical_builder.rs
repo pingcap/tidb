@@ -893,12 +893,18 @@ fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usiz
 
 fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: impl Into<Arc<Schema>>) -> ExecutorMeta {
     let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
-    ExecutorMeta::new_shared(
-        schema.into(),
-        i64::from(plan.base().base.id()),
-        init_cap,
-        max_chunk_size,
-    )
+    let schema = schema.into();
+    let id = i64::from(plan.base().base.id());
+    // The plan's own schema: its result types are kept beside it.
+    let base = &plan.base().base;
+    let kept = base
+        .schema_shared()
+        .filter(|own| Arc::ptr_eq(own, &schema))
+        .and_then(|_| base.ret_types());
+    match kept {
+        Some(types) => ExecutorMeta::new_with_types(schema, Arc::clone(types), id, init_cap, max_chunk_size),
+        None => ExecutorMeta::new_shared(schema, id, init_cap, max_chunk_size),
+    }
     .with_alloc_pool(ctx.chunk_allocator())
 }
 
