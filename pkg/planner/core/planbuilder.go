@@ -5077,9 +5077,51 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
+<<<<<<< HEAD
 		importFromServer, err = storage.IsLocalPath(ld.Path)
 		if err != nil {
 			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
+=======
+		u, err := objstore.ParseRawURL(ld.Path)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+		}
+		importFromServer = objstore.IsLocal(u)
+		if semv1.IsEnabled() {
+			if importFromServer {
+				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
+			}
+		}
+		if !importFromServer {
+			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			if err != nil {
+				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+			}
+			if !allowed {
+				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
+			}
+		}
+		// A NextGen cluster might be shared by multiple tenants that use the
+		// same AWS role. The external ID restricts access to the intended tenant.
+		if kerneltype.IsNextGen() && sem.IsEnabled() && objstore.IsS3Like(u) {
+			isStarter := deploymode.IsStarter()
+			// TODO: Unify Starter external ID handling with other NextGen deployment modes.
+			if isStarter {
+				if err := checkStarterS3Path(u); err != nil {
+					return nil, err
+				}
+			}
+			if err := checkNextGenS3PathWithSem(u); err != nil {
+				return nil, err
+			}
+			// Non-Starter deployments derive the external ID from the keyspace.
+			if !isStarter {
+				values := u.Query()
+				values.Set(s3like.S3ExternalID, config.GetGlobalKeyspaceName())
+				u.RawQuery = values.Encode()
+				ld.Path = u.String()
+			}
+>>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 		}
 	}
 

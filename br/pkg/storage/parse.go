@@ -194,6 +194,17 @@ func parseBackend(u *url.URL, rawURL string, options *BackendOptions) (*backuppb
 	}
 }
 
+// ParseQuery decodes all storage options without exposing query values in errors.
+func ParseQuery(u *url.URL) (url.Values, error) {
+	// URL.Query silently drops options it cannot decode, such as sse-kms-context.
+	values, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		// The decoder error may quote part of the query.
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "parse storage URL query failed: invalid format")
+	}
+	return values, nil
+}
+
 // ExtractQueryParameters moves the query parameters of the URL into the options
 // using reflection.
 //
@@ -205,11 +216,17 @@ func parseBackend(u *url.URL, rawURL string, options *BackendOptions) (*backuppb
 // If the query cannot be decoded or a recognized option is specified more than once,
 // the URL and options are left unchanged.
 func ExtractQueryParameters(u *url.URL, options any) error {
+<<<<<<< HEAD:br/pkg/storage/parse.go
 	// URL.Query silently drops undecodable parameters. Reject the entire query
 	// instead, without retaining decoder errors that may expose query contents.
 	values, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return errors.Annotate(berrors.ErrStorageInvalidConfig, "parse storage URL query failed: invalid format")
+=======
+	values, err := ParseQuery(u)
+	if err != nil {
+		return err
+>>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042)):pkg/objstore/parse.go
 	}
 
 	type field struct {
