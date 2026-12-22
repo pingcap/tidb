@@ -1850,11 +1850,12 @@ func checkForShareMode(vars *variable.SessionVars) error {
 		return nil
 	}
 	if vars.NoopFuncsMode != variable.OnInt {
-		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
 		if vars.NoopFuncsMode == variable.OffInt {
-			return err
+			return expression.ErrFunctionsNoopImpl.GenWithStack("FOR SHARE (LOCK IN SHARE MODE) is disabled; " +
+				"on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction " +
+				"(tidb_enable_noop_functions alone does not lock rows)")
 		}
-		vars.StmtCtx.AppendWarning(err)
+		vars.StmtCtx.AppendWarning(expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE"))
 	}
 	vars.StmtCtx.ForShareLockEnabledByNoop = true
 	return nil

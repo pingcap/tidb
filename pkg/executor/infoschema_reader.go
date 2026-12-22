@@ -3304,6 +3304,21 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 			return nil, err
 		}
 
+		// Prefer TiKV's tagged wait when the two snapshots overlap.
+		if len(r.lockWaits) > 0 && len(r.resolvingLocks) > 0 {
+			type waitEdge struct {
+				key            string
+				waiter, holder uint64
+			}
+			waits := make(map[waitEdge]struct{}, len(r.lockWaits))
+			for _, w := range r.lockWaits {
+				waits[waitEdge{string(w.Key), w.Txn, w.WaitForTxn}] = struct{}{}
+			}
+			r.resolvingLocks = slices.DeleteFunc(r.resolvingLocks, func(l txnlock.ResolvingLock) bool {
+				_, found := waits[waitEdge{string(l.Key), l.TxnID, l.LockTxnID}]
+				return found
+			})
+		}
 		r.batchRetrieverHelper.totalRows = len(r.lockWaits) + len(r.resolvingLocks)
 		r.batchRetrieverHelper.batchSize = 1024
 	}
@@ -3311,7 +3326,12 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 	var res [][]types.Datum
 
 	err := r.nextBatch(func(start, end int) error {
-		// Before getting rows, collect the SQL digests that needs to be retrieved first.
+		// TiKV waits precede resolver rows. Only TiKV waits in this batch have digests.
+		lockWaitsStart := min(start, len(r.lockWaits))
+		lockWaitsEnd := min(end, len(r.lockWaits))
+		lockWaits := r.lockWaits[lockWaitsStart:lockWaitsEnd]
+		resolvingLocks := r.resolvingLocks[start-lockWaitsStart : end-lockWaitsEnd]
+
 		var needDigest bool
 		var needSQLText bool
 		for _, c := range r.columns {
@@ -3324,8 +3344,8 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 		var digests []string
 		if needDigest || needSQLText {
-			digests = make([]string, end-start)
-			for i, lockWait := range r.lockWaits {
+			digests = make([]string, len(lockWaits))
+			for i, lockWait := range lockWaits {
 				digest, err := resourcegrouptag.DecodeResourceGroupTag(lockWait.ResourceGroupTag)
 				if err != nil {
 					// Ignore the error if failed to decode the digest from resource_group_tag. We still want to show
@@ -3356,15 +3376,7 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 		// Calculate rows.
 		res = make([][]types.Datum, 0, end-start)
-		// data_lock_waits contains both lockWaits (pessimistic lock waiting)
-		// and resolving (optimistic lock "waiting") info
-		// first we'll return the lockWaits, and then resolving, so we need to
-		// do some index calculation here
-		lockWaitsStart := min(start, len(r.lockWaits))
-		resolvingStart := start - lockWaitsStart
-		lockWaitsEnd := min(end, len(r.lockWaits))
-		resolvingEnd := end - lockWaitsEnd
-		for rowIdx, lockWait := range r.lockWaits[lockWaitsStart:lockWaitsEnd] {
+		for rowIdx, lockWait := range lockWaits {
 			row := make([]types.Datum, 0, len(r.columns))
 
 			for _, col := range r.columns {
@@ -3422,7 +3434,7 @@ func (r *dataLockWaitsTableRetriever) retrieve(ctx context.Context, sctx session
 
 			res = append(res, row)
 		}
-		for _, resolving := range r.resolvingLocks[resolvingStart:resolvingEnd] {
+		for _, resolving := range resolvingLocks {
 			row := make([]types.Datum, 0, len(r.columns))
 
 			for _, col := range r.columns {

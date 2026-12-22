@@ -3818,11 +3818,11 @@ func TestForShareWithPromotion(t *testing.T) {
 			tk.MustQuery("select * from t").Check(testkit.Rows("1 10"))
 		} else {
 			_, err := tk.Exec("select * from t where a = 1 for share nowait")
-			require.True(t, strings.Contains(err.Error(), "use tidb_enable_noop_functions to enable"))
+			require.ErrorContains(t, err, "set tidb_enable_select_for_share=ON")
 			_, err = tk.Exec("select * from t for share")
-			require.True(t, strings.Contains(err.Error(), "use tidb_enable_noop_functions to enable"))
+			require.ErrorContains(t, err, "set tidb_enable_select_for_share=ON")
 			_, err = tk.Exec("select * from t for share nowait")
-			require.True(t, strings.Contains(err.Error(), "use tidb_enable_noop_functions to enable"))
+			require.ErrorContains(t, err, "set tidb_enable_select_for_share=ON")
 		}
 		tk.MustExec("rollback")
 		tk1.MustExec("rollback")

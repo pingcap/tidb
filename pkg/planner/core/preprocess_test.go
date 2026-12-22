@@ -680,6 +680,7 @@ func TestSelectLockModes(t *testing.T) {
 	}
 	tk.MustExec("set tidb_enable_noop_functions=off")
 	tk.MustExec("insert into t values (1)")
+	tk.MustContainErrMsg("select * from t for share", "tidb_enable_noop_functions alone does not lock rows")
 	if kerneltype.IsNextGen() {
 		tk.MustGetErrCode("set tidb_enable_select_for_share = ON", mysql.ErrWrongValueForVar)
 		return

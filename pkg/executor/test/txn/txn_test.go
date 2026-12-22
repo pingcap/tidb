@@ -25,9 +25,11 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -35,7 +37,9 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/stretchr/testify/require"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
@@ -952,6 +956,63 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		tk.MustExec("set tidb_enable_select_for_share=off")
 		tk.MustExec("begin pessimistic")
 		tk.MustGetErrCode("execute s using @id", mysql.ErrTableaccessDenied)
+	})
+
+	t.Run("upgrade deadlock history", func(t *testing.T) {
+		deadlockhistory.GlobalDeadlockHistory.Resize(2)
+		defer deadlockhistory.GlobalDeadlockHistory.Resize(0)
+		tk := newSession(t)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+		key := tablecodec.EncodeRowKeyWithHandle(external.GetTableByName(t, tk, "test", "t").Meta().ID, kv.IntHandle(1))
+		const sql = "select id from t where id=1 for update"
+		tk.MustQuery(sql).Check(testkit.Rows("1"))
+		normalized, digest := parser.NormalizeDigest(sql)
+		for _, tc := range []struct {
+			reason        kvrpcpb.LockUpgradeConflict_Reason
+			victim, owner uint64
+			record        bool
+		}{
+			{kvrpcpb.LockUpgradeConflict_DuplicateInFlight, 41, 42, false},
+			{kvrpcpb.LockUpgradeConflict_Unknown, 41, 42, false},
+			{kvrpcpb.LockUpgradeConflict_SecondUpgrader, 0, 42, false},
+			{kvrpcpb.LockUpgradeConflict_SecondUpgrader, 41, 0, false},
+			{kvrpcpb.LockUpgradeConflict_SecondUpgrader, 41, 41, false},
+			{kvrpcpb.LockUpgradeConflict_SecondUpgrader, 41, 42, true},
+		} {
+			tk.MustExec("begin pessimistic")
+			tk.MustQuery("select id from t where id=1 for share").Check(testkit.Rows("1"))
+			txn, err := tk.Session().Txn(true)
+			require.NoError(t, err)
+			conflict := &kvrpcpb.LockUpgradeConflict{Key: key, StartTs: tc.victim, OwnerStartTs: tc.owner, Reason: tc.reason}
+			ctx := interceptor.WithRPCInterceptor(context.Background(), interceptor.NewRPCInterceptor("upgrade", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+				return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+					if req.Type == tikvrpc.CmdPessimisticLock {
+						return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{
+							Errors: []*kvrpcpb.KeyError{{LockUpgradeConflict: conflict}},
+						}}, nil
+					}
+					return next(target, req)
+				}
+			}))
+			lockCtx := &kv.LockCtx{ForUpdateTS: txn.StartTS(), AllowSharedLockUpgrade: true}
+			lockCtx.ResourceGroupTagger = func(req *kvrpcpb.PessimisticLockRequest) []byte {
+				return kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest).EncodeTagWithKey(req.Mutations[0].Key)
+			}
+			lockCtx.OnDeadlock = func(dl *tikverr.ErrDeadlock) {
+				require.True(t, tc.record, "unexpected deadlock callback for %+v", tc)
+				deadlockhistory.GlobalDeadlockHistory.Push(deadlockhistory.ErrDeadlockToDeadlockRecord(dl))
+			}
+			var dl *tikverr.ErrDeadlock
+			require.ErrorAs(t, txn.LockKeys(ctx, lockCtx, key), &dl)
+			require.ErrorAs(t, txn.LockKeys(context.Background(), lockCtx, key), &dl) // Sticky abort.
+			tk.MustExec("rollback")
+			rows := tk.MustQuery(fmt.Sprintf("select trx_holding_lock, retryable, `key`, key_info is not null, current_sql_digest, current_sql_digest_text from information_schema.deadlocks where try_lock_trx_id=%d", tc.victim))
+			if tc.record {
+				rows.Check(testkit.Rows(fmt.Sprintf("42 0 %X 1 %s %s", []byte(key), digest, normalized)))
+			} else {
+				rows.Check(testkit.Rows())
+			}
+		}
 	})
 
 	t.Run("cached lock timeout", func(t *testing.T) {

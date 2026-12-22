@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/mockstorage"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
@@ -58,6 +59,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
+	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	pd "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -167,25 +169,46 @@ func TestTestDataLockWaits(t *testing.T) {
 
 	_, digest1 := parser.NormalizeDigest("select * from test_data_lock_waits for update")
 	_, digest2 := parser.NormalizeDigest("update test_data_lock_waits set f1=1 where id=2")
-	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits([]*deadlock.WaitForEntry{
+	waits := []*deadlock.WaitForEntry{
 		{Txn: 1, WaitForTxn: 2, Key: []byte("key1"), RequestedLockMode: deadlock.RequestedLockMode_Shared, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest1).EncodeTagWithKey([]byte(""))},
 		{Txn: 3, WaitForTxn: 4, Key: []byte("key2"), RequestedLockMode: deadlock.RequestedLockMode_Exclusive, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).SetSQLDigest(digest2).EncodeTagWithKey([]byte(""))},
 		// Invalid digests
 		{Txn: 5, WaitForTxn: 6, Key: []byte("key3"), RequestedLockMode: deadlock.RequestedLockMode_Upgrade, ResourceGroupTag: kv.NewResourceGroupTagBuilder(nil).EncodeTagWithKey([]byte(""))},
 		{Txn: 7, WaitForTxn: 8, Key: []byte("key4"), ResourceGroupTag: []byte("asdfghjkl")},
-	})
+	}
+	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits(waits)
 	tk := s.newTestKitWithRoot(t)
 
 	// Execute one of the query once, so it's stored into statements_summary.
 	tk.MustExec("create table test_data_lock_waits (id int primary key, f1 int)")
 	tk.MustExec("select * from test_data_lock_waits for update")
 
+	resolver := s.store.(helper.Storage).GetLockResolver()
+	token := resolver.RecordResolvingLocks([]*txnlock.Lock{
+		{Key: []byte("key1"), TxnID: 2}, // Also reported by TiKV.
+		{Key: []byte("key1"), TxnID: 3},
+		{Key: []byte("key2"), TxnID: 2},
+	}, 1)
+	defer resolver.ResolveLocksDone(1, token)
 	tk.MustQuery("select * from information_schema.DATA_LOCK_WAITS").Check(testkit.Rows(
 		"6B657931 <nil> 1 2 "+digest1.String()+" select * from `test_data_lock_waits` for update S",
 		"6B657932 <nil> 3 4 "+digest2.String()+" <nil> X",
 		"6B657933 <nil> 5 6 <nil> <nil> S->X",
-		"6B657934 <nil> 7 8 <nil> <nil> <nil>"))
+		"6B657934 <nil> 7 8 <nil> <nil> <nil>",
+		"6B657931 <nil> 1 3 <nil> <nil> <nil>",
+		"6B657932 <nil> 1 2 <nil> <nil> <nil>"))
 
+	// Removing one overlap leaves a single resolver row in the second batch.
+	s.store.(mockstorage.MockLockWaitSetter).SetMockLockWaits(waits[:2])
+	locks := make([]*txnlock.Lock, 1024)
+	for i := range locks {
+		locks[i] = &txnlock.Lock{Key: []byte("key1"), TxnID: uint64(i + 2)}
+	}
+	resolver.UpdateResolvingLocks(locks, 1, token)
+	rows := tk.MustQuery("select trx_id, current_holding_trx_id, sql_digest from information_schema.data_lock_waits").Rows()
+	require.Len(t, rows, 1025)
+	require.Equal(t, testkit.Rows("1 2 "+digest1.String(), "3 4 "+digest2.String()), rows[:2])
+	require.Equal(t, []any{"1", "1025", "<nil>"}, rows[1024])
 }
 
 func TestDataLockWaitsPrivilege(t *testing.T) {
