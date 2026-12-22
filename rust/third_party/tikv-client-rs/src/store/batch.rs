@@ -452,6 +452,19 @@ pub(crate) struct BatchRequestStageMetrics {
 }
 
 impl BatchRequestStageMetrics {
+    /// The store's observers, built once per store ID for the process: every
+    /// request of every session refers to them without a count to write.
+    pub(crate) fn of_store(store_id: u64) -> &'static Self {
+        static STORES: std::sync::OnceLock<
+            std::sync::Mutex<crate::util::fx_hash::FxHashMap<u64, &'static BatchRequestStageMetrics>>,
+        > = std::sync::OnceLock::new();
+        let mut stores = STORES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stores.entry(store_id).or_insert_with(|| Box::leak(Box::new(Self::new(store_id))))
+    }
+
     pub(crate) fn new(store_id: u64) -> Self {
         let store = store_id.to_string();
         let observer = |stage: BatchRequestStage, outcome: BatchRequestOutcome| {
@@ -515,7 +528,7 @@ struct BatchRequestPublishedState {
 /// response/failure retirement. It is the owned Rust form of client-go's
 /// `batchCommandsEntry` plus `batchCommandsRequestState` atomics.
 pub(crate) struct BatchRequestTelemetry {
-    stage_metrics: Arc<BatchRequestStageMetrics>,
+    stage_metrics: &'static BatchRequestStageMetrics,
     arrived_at: Instant,
     selected_after_arrival_ns: AtomicU64,
     published: OnceLock<BatchRequestPublishedState>,
@@ -530,7 +543,7 @@ impl BatchRequestTelemetry {
     #[cfg(test)]
     pub(crate) fn new(store_id: u64, arrived_at: Instant) -> Self {
         Self::with_stage_metrics(
-            Arc::new(BatchRequestStageMetrics::new(store_id)),
+            BatchRequestStageMetrics::of_store(store_id),
             arrived_at,
         )
     }
@@ -538,7 +551,7 @@ impl BatchRequestTelemetry {
     /// A request whose stages report to `stage_metrics`, its store's
     /// observers.
     pub(crate) fn with_stage_metrics(
-        stage_metrics: Arc<BatchRequestStageMetrics>,
+        stage_metrics: &'static BatchRequestStageMetrics,
         arrived_at: Instant,
     ) -> Self {
         Self {
@@ -1370,7 +1383,7 @@ impl BatchCommandsWorker {
         request: impl Into<EncodedBatchCommand>,
         priority: u64,
         forwarded_host: impl Into<String>,
-        stage_metrics: Arc<BatchRequestStageMetrics>,
+        stage_metrics: &'static BatchRequestStageMetrics,
     ) -> std::result::Result<
         BatchCommandSubmission,
         (Box<BatchCommandEntry>, BatchCommandSubmission),
@@ -1439,7 +1452,7 @@ impl BatchCommandsWorker {
         priority: u64,
         forwarded_host: impl Into<String>,
         deadline: tokio::time::Instant,
-        stage_metrics: Arc<BatchRequestStageMetrics>,
+        stage_metrics: &'static BatchRequestStageMetrics,
     ) -> Result<BatchCommandSubmission> {
         match self.try_submit_with_stage_metrics(request, priority, forwarded_host, stage_metrics) {
             Ok(submission) => Ok(submission),
@@ -3043,7 +3056,7 @@ impl BatchCommandsBuilder {
         forwarded_host: impl Into<String>,
     ) -> (Box<BatchCommandEntry>, BatchCommandSubmission) {
         let request = request.into();
-        let stage_metrics = Arc::new(BatchRequestStageMetrics::new(request.store_id()));
+        let stage_metrics = BatchRequestStageMetrics::of_store(request.store_id());
         Self::entry_with_stage_metrics(request, priority, forwarded_host, stage_metrics)
     }
 
@@ -3053,7 +3066,7 @@ impl BatchCommandsBuilder {
         request: impl Into<EncodedBatchCommand>,
         priority: u64,
         forwarded_host: impl Into<String>,
-        stage_metrics: Arc<BatchRequestStageMetrics>,
+        stage_metrics: &'static BatchRequestStageMetrics,
     ) -> (Box<BatchCommandEntry>, BatchCommandSubmission) {
         let (response_sender, response) = oneshot::channel();
         let arrived_at = Instant::now();
@@ -3980,7 +3993,7 @@ mod tests {
     #[test]
     fn a_requests_stages_report_under_its_stores_labels() {
         const STORE: u64 = 9_025_001;
-        let metrics = Arc::new(BatchRequestStageMetrics::new(STORE));
+        let metrics = BatchRequestStageMetrics::of_store(STORE);
         let batch_wait_ok = || {
             crate::stats::batch_request_stage_observer(&STORE.to_string(), "batch_wait", "ok")
                 .sample_count()
@@ -4016,7 +4029,7 @@ mod tests {
                 0,
                 "",
                 tokio::time::Instant::now() + Duration::from_millis(5),
-                Arc::new(BatchRequestStageMetrics::new(0)),
+                BatchRequestStageMetrics::of_store(0),
             )
             .await
         {
@@ -4058,7 +4071,7 @@ mod tests {
                 0,
                 "",
                 tokio::time::Instant::now() + Duration::from_secs(1),
-                Arc::new(BatchRequestStageMetrics::new(0)),
+                BatchRequestStageMetrics::of_store(0),
             ),
             async {
                 tokio::task::yield_now().await;
