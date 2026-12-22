@@ -43,7 +43,7 @@ use std::pin::Pin;
 use std::panic::Location;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -325,18 +325,31 @@ struct Task {
 }
 
 impl Task {
-    /// One poll of the goroutine (Go `execute`); `current` is the worker's
-    /// [`RUNNING`] cell, read once by the caller for many polls.
-    fn resume(&mut self, cx: &mut Context<'_>, current: &Cell<*const Running>) -> Poll<()> {
+    /// One poll of the goroutine (Go `execute`) for tenant `tenant`, which
+    /// the caller started at `started` ([`crate::tenant::Ledger::mark`]);
+    /// answers when it ended too. `current` is the worker's [`RUNNING`]
+    /// cell, read once by the caller for many polls.
+    fn resume(
+        &mut self,
+        cx: &mut Context<'_>,
+        current: &Cell<*const Running>,
+        tenant: u16,
+        started: u64,
+    ) -> (Poll<()>, u64) {
         let task = self;
         task.running.cx.set(std::ptr::from_mut(cx).cast());
-        // Go `p.schedtick`: odd while this poll runs. Sysmon reads it with no
-        // clock read here (Go `execute` / `sysmon` / `retake`).
+        // Go `p.schedtick`: odd while this poll runs (Go `execute` /
+        // `sysmon` / `retake`). It also brackets the poll's start and tenant
+        // for sysmon's read of the tenant ledger (a sequence lock).
         let shared = &*task.running.shared;
         let tick = shared.schedtick.load(Ordering::Relaxed);
         shared.preempt.store(false, Ordering::Relaxed);
         shared.running_at.store(std::ptr::from_ref(task.spawned_at).cast_mut(), Ordering::Relaxed);
-        shared.schedtick.store(tick + 1, Ordering::Relaxed);
+        shared.ledger.poll_started.store(started, Ordering::Relaxed);
+        shared.ledger.poll_tenant.store(tenant, Ordering::Relaxed);
+        #[cfg(test)]
+        reference::start();
+        shared.schedtick.store(tick + 1, Ordering::Release);
         let previous = current.replace(&*task.running);
         reconcile_entered(&task.running.entered.borrow());
         #[cfg(feature = "count-allocations")]
@@ -350,11 +363,22 @@ impl Task {
         task.running.allocation_counts.set(tidb_jemalloc::exchange_thread_counts(worker_counts));
         current.set(previous);
         task.running.cx.set(std::ptr::null_mut());
-        shared.schedtick.store(tick + 2, Ordering::Relaxed);
-        match resumed {
+        // The poll's time to its tenant ([`set_tenant`] may have moved both
+        // within the poll, and stepped the tick). The tick is even first: a
+        // ledger value that includes this poll is never read as still
+        // running.
+        let ended = nanotime();
+        let tenant = shared.ledger.poll_tenant.load(Ordering::Relaxed);
+        #[cfg(test)]
+        reference::end(crate::tenant::index(tenant));
+        let used = shared.ledger.poll_cost(ended, || shared.thread_cpu());
+        shared.schedtick.store(shared.schedtick.load(Ordering::Relaxed) + 1, Ordering::Release);
+        shared.ledger.add(tenant, used);
+        let polled = match resumed {
             CoroutineResult::Yield(()) => Poll::Pending,
             CoroutineResult::Return(()) => Poll::Ready(()),
-        }
+        };
+        (polled, ended)
     }
 }
 
@@ -1210,6 +1234,15 @@ struct Shared {
     /// network loops ([`reserve_worker_for_netpoll`]): [`place`] puts other
     /// goroutines elsewhere.
     netpoll: AtomicBool,
+    /// The tenant ledger ([`crate::tenant`]), written by the worker alone.
+    ledger: crate::tenant::Ledger,
+}
+
+impl Shared {
+    /// The worker thread's CPU clock.
+    fn thread_cpu(&self) -> Option<u64> {
+        self.thread.get().and_then(|thread| thread.cpu.nanos())
+    }
 }
 
 /// A goroutine [`go`] started that has not run yet: its job, so any worker
@@ -1219,6 +1252,7 @@ struct Unstarted {
     stack_bytes: usize,
     spawned_at: &'static Location<'static>,
     priority: u8,
+    tenant: u16,
     /// [`nanotime`] as it was queued.
     queued_at: u64,
 }
@@ -1430,6 +1464,8 @@ pub fn background_runtime() -> std::io::Result<Arc<tokio::runtime::Runtime>> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(gomaxprocs().min(2))
             .thread_name("tidb-background")
+            // Its CPU serves every tenant: counted on its own.
+            .on_thread_start(|| crate::tenant::track_shared_thread("tidb-background"))
             .enable_all()
             .build()
             .map(Arc::new)
@@ -1693,6 +1729,8 @@ struct G {
     next_wake: AtomicPtr<G>,
     /// The scheduling class ([`Priority`]); written on the owning thread.
     priority: AtomicU8,
+    /// The tenant slot ([`set_tenant`]); written on the owning thread.
+    tenant: AtomicU16,
     /// A wake from another thread does not wake the parked worker
     /// ([`defer_remote_wakes`]).
     deferred: AtomicBool,
@@ -1701,6 +1739,8 @@ struct G {
     /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
     /// lane ([`LocalSched::push_woken`]).
     run_avg_ns: AtomicU32,
+    /// Its last poll was a long one, for the tenant ledger.
+    long_poll: crate::tenant::LongPoll,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
     /// recorded.
@@ -1724,15 +1764,17 @@ unsafe impl Sync for G {}
 
 impl G {
     /// A new goroutine entry, queued, for the calling worker.
-    fn new(task: Task, priority: u8, sched: &LocalSched) -> Arc<Self> {
+    fn new(task: Task, priority: u8, tenant: u16, sched: &LocalSched) -> Arc<Self> {
         if let Some(mut g) = sched.spare.take() {
             // A future can retain a waker past completion. Never reuse
             // its target while that waker or a remote wake still exists.
             if let Some(entry) = Arc::get_mut(&mut g) {
                 *entry.state.get_mut() = G_QUEUED;
                 *entry.priority.get_mut() = priority;
+                *entry.tenant.get_mut() = tenant;
                 *entry.deferred.get_mut() = false;
                 *entry.run_avg_ns.get_mut() = 0;
+                entry.long_poll = crate::tenant::LongPoll::default();
                 *entry.woken_at.get_mut() = 0;
                 *entry.woken_kind.get_mut() = 0;
                 debug_assert!(entry.next_wake.get_mut().is_null());
@@ -1746,8 +1788,10 @@ impl G {
             notified: AtomicBool::new(false),
             next_wake: AtomicPtr::new(std::ptr::null_mut()),
             priority: AtomicU8::new(priority),
+            tenant: AtomicU16::new(tenant),
             deferred: AtomicBool::new(false),
             run_avg_ns: AtomicU32::new(0),
+            long_poll: crate::tenant::LongPoll::default(),
             woken_at: AtomicU64::new(0),
             woken_kind: AtomicU8::new(0),
             shared: Arc::clone(&sched.shared),
@@ -1855,7 +1899,8 @@ impl Wake for G {
 /// An entry of a worker's inject queue.
 enum Inject {
     Wake(Arc<G>),
-    Spawn(Job, usize, &'static Location<'static>),
+    /// A job, its stack size, where it was started and its tenant.
+    Spawn(Job, usize, &'static Location<'static>, u16),
 }
 
 impl Shared {
@@ -2159,9 +2204,9 @@ impl LocalSched {
         if let Some(previous) = unsafe { (*self.runnext.get()).take() } {
             self.push(previous);
         }
-        for (index, Unstarted { job, stack_bytes, spawned_at, priority, .. }) in started.drain(..).enumerate() {
+        for (index, Unstarted { job, stack_bytes, spawned_at, priority, tenant, .. }) in started.drain(..).enumerate() {
             let g = match task(job, stack_bytes, spawned_at) {
-                Ok(task) => G::new(task, priority, self),
+                Ok(task) => G::new(task, priority, tenant, self),
                 Err(error) => {
                     eprintln!("goroutine stack: {error}");
                     continue;
@@ -2188,11 +2233,11 @@ impl LocalSched {
                 .filter(|victim| !Arc::ptr_eq(victim, &self.shared))
                 .find_map(|victim| victim.take_unstarted(Some(now)))
         });
-        let Some(Unstarted { job, stack_bytes, spawned_at, priority, .. }) = unstarted else {
+        let Some(Unstarted { job, stack_bytes, spawned_at, priority, tenant, .. }) = unstarted else {
             return false;
         };
         match task(job, stack_bytes, spawned_at) {
-            Ok(task) => self.push(G::new(task, priority, self)),
+            Ok(task) => self.push(G::new(task, priority, tenant, self)),
             Err(error) => eprintln!("goroutine stack: {error}"),
         }
         true
@@ -2322,8 +2367,8 @@ impl LocalSched {
                         self.push(g);
                     }
                 }
-                Inject::Spawn(job, stack_bytes, spawned_at) => match task(job, stack_bytes, spawned_at) {
-                    Ok(task) => self.push(G::new(task, Priority::Normal as u8, self)),
+                Inject::Spawn(job, stack_bytes, spawned_at, tenant) => match task(job, stack_bytes, spawned_at) {
+                    Ok(task) => self.push(G::new(task, Priority::Normal as u8, tenant, self)),
                     Err(error) => eprintln!("goroutine stack: {error}"),
                 },
             }
@@ -2554,6 +2599,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
         {
             let wait = shared.timers.remaining();
+            let parked_at = nanotime();
             // With a socket to wait for, sleep in the selector: the kernel
             // wakes this thread for its own sockets. Without one, park.
             let polled = shared.net.waiting() && shared.net.poll(wait, parking);
@@ -2564,6 +2610,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
                 }
             }
             last_poll = nanotime();
+            shared.ledger.parked(last_poll.saturating_sub(parked_at));
         }
         parking.state.store(RUNNING_WORKER, Ordering::SeqCst);
         shared.idle.store(false, Ordering::SeqCst);
@@ -2590,9 +2637,11 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
-    let started = nanotime();
-    let polled = task.resume(&mut cx, current);
-    g.note_run(nanotime().saturating_sub(started));
+    let long = g.long_poll.expected();
+    let started = sched.shared.ledger.mark(nanotime(), long, || sched.shared.thread_cpu().map(|cpu| (cpu, nanotime())));
+    let (polled, ended) = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed), started);
+    g.note_run(ended.saturating_sub(started));
+    g.long_poll.note(long, ended.saturating_sub(started));
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -2767,6 +2816,155 @@ pub fn set_priority(priority: Priority) {
     }
 }
 
+thread_local! {
+    /// The tenant of a plain thread ([`set_tenant`] off a goroutine): the
+    /// goroutines it starts inherit it.
+    static THREAD_TENANT: Cell<u16> = const { Cell::new(crate::tenant::UNTAGGED) };
+}
+
+/// Sets the tenant ([`crate::tenant`]) the running goroutine works for:
+/// its CPU from here on is charged to `slot`, and the goroutines it starts
+/// ([`go`], [`spawn_local`], [`spawn`]) inherit it. Off a goroutine it sets
+/// the thread's tenant, which the goroutines the thread starts inherit.
+pub fn set_tenant(slot: crate::tenant::TenantSlot) {
+    let slot = u16::try_from(crate::tenant::index(slot)).unwrap_or(crate::tenant::UNTAGGED);
+    let running = running();
+    if running.is_null() {
+        THREAD_TENANT.with(|tenant| tenant.set(slot));
+        return;
+    }
+    // SAFETY: the running goroutine's state and entry outlive this call.
+    let g = unsafe { (*running).g.get() };
+    if g.is_null() {
+        return;
+    }
+    // SAFETY: as above.
+    let previous = unsafe { &*g }.tenant.swap(slot, Ordering::Relaxed);
+    if previous == slot {
+        return;
+    }
+    // The poll so far goes to the previous tenant, the rest to `slot`: the
+    // running poll is this goroutine's, on its own worker. The tick is
+    // even while the ledger, start and tenant change, and odd again after:
+    // sysmon's read of them retries (a sequence lock).
+    // SAFETY: as above.
+    let shared = unsafe { &*(*running).shared };
+    let now = nanotime();
+    #[cfg(test)]
+    reference::split(usize::from(previous));
+    let used = shared.ledger.poll_cost(now, || shared.thread_cpu());
+    let tick = shared.schedtick.load(Ordering::Relaxed);
+    shared.schedtick.store(tick + 1, Ordering::Relaxed);
+    shared.ledger.add(previous, used);
+    shared.ledger.poll_started.store(now, Ordering::Release);
+    shared.ledger.poll_tenant.store(slot, Ordering::Release);
+    shared.schedtick.store(tick + 2, Ordering::Release);
+}
+
+/// The tenant [`enter_tenant`] set, until dropped: then the caller's
+/// previous tenant again. Bound to the goroutine or thread that entered it.
+#[must_use = "the caller leaves the tenant when the scope drops"]
+pub struct TenantScope {
+    previous: crate::tenant::TenantSlot,
+    _bound: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for TenantScope {
+    fn drop(&mut self) {
+        set_tenant(self.previous);
+    }
+}
+
+/// [`set_tenant`] for a scope: the caller works for `slot` until the
+/// returned scope drops.
+pub fn enter_tenant(slot: crate::tenant::TenantSlot) -> TenantScope {
+    let previous = tenant();
+    set_tenant(slot);
+    TenantScope { previous, _bound: std::marker::PhantomData }
+}
+
+/// The tenant the caller works for: the running goroutine's, else the
+/// thread's ([`set_tenant`]).
+#[must_use]
+pub fn tenant() -> crate::tenant::TenantSlot {
+    let running = running();
+    if running.is_null() {
+        return THREAD_TENANT.with(Cell::get);
+    }
+    // SAFETY: the running goroutine's state and entry outlive this call.
+    let g = unsafe { (*running).g.get() };
+    if g.is_null() {
+        return crate::tenant::UNTAGGED;
+    }
+    // SAFETY: as above.
+    unsafe { &*g }.tenant.load(Ordering::Relaxed)
+}
+
+/// How often the calling goroutine's worker read its CPU clock for the
+/// tenant ledger.
+#[cfg(test)]
+pub(crate) fn clock_reads() -> u64 {
+    SCHED.with(|sched| sched.get().expect("a goroutine runs on a worker").shared.ledger.reads.load(Ordering::Relaxed))
+}
+
+/// The test build's reference for the tenant ledger: the worker thread's
+/// own CPU clock read around every poll.
+#[cfg(test)]
+mod reference {
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    thread_local! {
+        static STARTED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn thread_cpu_ns() -> u64 {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `time` is a valid out-parameter.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(time.tv_nsec).unwrap_or(0)
+    }
+
+    pub(super) fn start() {
+        STARTED.with(|started| started.set(thread_cpu_ns()));
+    }
+
+    pub(super) fn end(tenant: usize) {
+        let used = thread_cpu_ns().saturating_sub(STARTED.with(Cell::get));
+        crate::tenant::REFERENCE_NS[tenant].fetch_add(used, Ordering::Relaxed);
+    }
+
+    /// A poll changing tenant: the part so far to `previous`.
+    pub(super) fn split(previous: usize) {
+        end(previous);
+        start();
+    }
+}
+
+/// Each tenant's ledger time on `shared` so far (polls that ended) into
+/// `wall`, and the running poll (part), if any, as of the returned
+/// [`nanotime`] (Go-style sequence lock on `schedtick`: a read that raced a
+/// poll's start, end or tenant change is retried; after a few races the
+/// running poll is left for the next look).
+fn read_tenant_wall(shared: &Shared, slots: usize, wall: &mut Vec<u64>) -> (Option<crate::tenant::RunningPoll>, u64) {
+    let mut now = nanotime();
+    for _ in 0..4 {
+        let tick = shared.schedtick.load(Ordering::Acquire);
+        let running = (tick % 2 == 1).then(|| crate::tenant::RunningPoll {
+            tick,
+            started: shared.ledger.poll_started.load(Ordering::Acquire),
+            tenant: crate::tenant::index(shared.ledger.poll_tenant.load(Ordering::Acquire)),
+        });
+        wall.clear();
+        wall.extend(shared.ledger.wall[..slots].iter().map(|wall| wall.load(Ordering::Acquire)));
+        now = nanotime();
+        if shared.schedtick.load(Ordering::Relaxed) == tick {
+            return (running, now);
+        }
+    }
+    (None, now)
+}
+
 /// A future a [`Dedicated`] thread runs.
 pub type DedicatedJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -2784,7 +2982,10 @@ impl Dedicated {
     /// Starts the thread, named `name`.
     pub fn start(name: &str) -> std::io::Result<Self> {
         let (jobs, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DedicatedJob>();
+        let tracked = name.to_owned();
         std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            // Its CPU serves every tenant: counted on its own.
+            crate::tenant::track_shared_thread(&tracked);
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dedicated runtime");
             tokio::task::LocalSet::new().block_on(&runtime, async move {
                 while let Some(job) = receiver.recv().await {
@@ -2914,6 +3115,7 @@ fn workers() -> &'static Workers {
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
                     netpoll: AtomicBool::new(false),
+                    ledger: crate::tenant::Ledger::default(),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -2968,7 +3170,7 @@ pub fn reserve_worker_for_netpoll() {
 }
 
 /// A thread's CPU clock, read from another thread (sysmon).
-struct ThreadCpu {
+pub(crate) struct ThreadCpu {
     #[cfg(target_os = "macos")]
     port: libc::mach_port_t,
     #[cfg(target_os = "linux")]
@@ -2983,7 +3185,7 @@ unsafe extern "C" {
 
 impl ThreadCpu {
     /// The calling thread's clock.
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: no preconditions; the port names the calling thread.
@@ -3003,7 +3205,7 @@ impl ThreadCpu {
     }
 
     /// CPU time the thread has used, in nanoseconds; `None` if unknown.
-    fn nanos(&self) -> Option<u64> {
+    pub(crate) fn nanos(&self) -> Option<u64> {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: plain-old-data out-parameter of the documented layout.
@@ -3098,6 +3300,8 @@ fn sysmon(workers: &[Arc<Shared>]) {
         .iter()
         .map(|_| Seen { tick: 0, cpu: None, spun: 0, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
         .collect();
+    let mut charges: Vec<crate::tenant::WorkerCharge> = workers.iter().map(|_| Default::default()).collect();
+    let mut ledger = Vec::new();
     let mut ticks = 0u64;
     let mut backlog = 0u64;
     let (mut seen_picks, mut seen_waiting) = (0u64, 0u64);
@@ -3112,16 +3316,22 @@ fn sysmon(workers: &[Arc<Shared>]) {
             crate::block_profile::dump();
             crate::sched_latency::dump();
         }
-        for (index, (shared, seen)) in workers.iter().zip(&mut seen).enumerate() {
+        let tenants = crate::tenant::len();
+        for (index, ((shared, seen), charge)) in workers.iter().zip(&mut seen).zip(&mut charges).enumerate() {
             let Some(thread) = shared.thread.get() else { continue };
             let now = std::time::Instant::now();
             let wall = now.duration_since(seen.at);
             let tick = shared.schedtick.load(Ordering::Acquire);
+            let (running, read_at) = read_tenant_wall(shared, tenants, &mut ledger);
             let cpu = thread.cpu.nanos();
+            // The period's CPU to the tenants polled in it (all of it: idle
+            // spinning is unattributed).
+            let period = cpu.zip(seen.cpu).map(|(cpu, before)| cpu.saturating_sub(before));
+            charge.charge(&ledger, period, running, read_at);
             let spun = shared.spun_ns.load(Ordering::Relaxed);
             // Idle spinning is not goroutine work.
             let spun_since = spun.saturating_sub(seen.spun);
-            let used = cpu.zip(seen.cpu).map(|(cpu, before)| cpu.saturating_sub(before).saturating_sub(spun_since));
+            let used = period.map(|period| period.saturating_sub(spun_since));
             if let Some(used) = used {
                 let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX).max(1);
                 let permille = (u128::from(used) * 1000 / u128::from(wall_ns)).min(1000);
@@ -3246,7 +3456,7 @@ where
         job();
         home.placed.fetch_sub(1, Ordering::Relaxed);
     };
-    shared.inject(Inject::Spawn(Box::new(job), stack_bytes, Location::caller()));
+    shared.inject(Inject::Spawn(Box::new(job), stack_bytes, Location::caller(), tenant()));
     Ok(handle)
 }
 
@@ -3324,10 +3534,11 @@ where
     let job = Box::new(job);
     let spawned_at = Location::caller();
     let priority = priority() as u8;
+    let tenant = tenant();
     WORKER.with(|worker| {
         let shared = &worker.get().expect("a goroutine runs on a worker").shared;
         let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
+        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, tenant, queued_at: nanotime() });
         shared.runq_len.store(runq.len(), Ordering::Release);
     });
     Ok(handle)
@@ -3355,7 +3566,7 @@ where
     let task = task(job, stack_bytes, Location::caller())?;
     SCHED.with(|sched| {
         let sched = sched.get().expect("a goroutine runs on a worker");
-        sched.push(G::new(task, priority() as u8, sched));
+        sched.push(G::new(task, priority() as u8, tenant(), sched));
     });
     Ok(handle)
 }

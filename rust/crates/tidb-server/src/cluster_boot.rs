@@ -134,9 +134,15 @@ pub(crate) fn run_cluster_session_node_with_spill(
     tidb_vardef::snapshot::require_entered_scope(multi_keyspace.is_some());
     // On a multi-keyspace node the configured keyspace's open is that
     // tenant's (design §6.1).
-    let tenant = multi_keyspace
-        .is_some()
-        .then(|| tidb_logutil::enter_tenant(&config.global_config.keyspace_name));
+    let tenant = multi_keyspace.is_some().then(|| {
+        (
+            tidb_logutil::enter_tenant(&config.global_config.keyspace_name),
+            tidb_goruntime::proc::enter_tenant(tidb_goruntime::tenant::register(
+                &config.global_config.keyspace_name,
+                None,
+            )),
+        )
+    });
     // One server ID and connection-ID allocator for every runtime of a
     // multi-keyspace node, reserved in SYSTEM first (design §6.6).
     let process_id = multi_keyspace
