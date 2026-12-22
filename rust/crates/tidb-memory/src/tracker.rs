@@ -562,6 +562,10 @@ pub struct Tracker {
     parent: arc_swap::ArcSwapWeak<Tracker>,
     // Published with the parent so unattached trackers can skip it.
     has_parent: AtomicBool,
+    /// The parent again, held strongly, when it is a global tracker (which
+    /// keeps no children, so no cycle): the consume walk reads it through
+    /// a guard instead of upgrading a count every session writes.
+    global_parent: arc_swap::ArcSwapOption<Tracker>,
     children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
@@ -620,6 +624,7 @@ impl Tracker {
         Tracker {
             parent: arc_swap::ArcSwapWeak::new(Weak::new()),
             has_parent: AtomicBool::new(false),
+            global_parent: arc_swap::ArcSwapOption::empty(),
             children: Mutex::new(Children::default()),
             action_for_hard_limit: ActionSlot::default_log(),
             action_for_soft_limit: ActionSlot::empty(),
@@ -1117,9 +1122,9 @@ impl Tracker {
         let mut session_root: Option<Arc<Tracker>> = None;
         let mut hard_limit_reached = false;
 
-        let mut parent;
-        let mut tracker = self;
-        loop {
+        // One level of Go's walk: its arbitration, the session root, the
+        // bytes, the limits and the peak.
+        let mut level = |tracker: &Arc<Tracker>| {
             if tracker.has_arbitration.load(SeqCst) {
                 if let Some(arbitration) = lock_unpoison(&tracker.arbitration).as_ref() {
                     arbitration.consume(bs, enforce);
@@ -1155,12 +1160,30 @@ impl Tracker {
                 }
                 break;
             }
+        };
+        let mut parent;
+        let mut tracker = self;
+        let global = loop {
+            level(tracker);
+            if !tracker.has_parent.load(SeqCst) {
+                break None;
+            }
+            // A global parent (which has no parent of its own) is read
+            // through its guard below: no count taken on it.
+            let global = tracker.global_parent.load();
+            if global.is_some() {
+                break Some(global);
+            }
             let Some(next) = tracker.get_parent() else {
-                break;
+                break None;
             };
             parent = next;
             tracker = &parent;
+        };
+        if let Some(global) = global.as_ref().and_then(|global| global.as_ref()) {
+            level(global);
         }
+        drop(level);
 
         if bs > 0 {
             if !super::using_global_mem_arbitration() {
@@ -1395,6 +1418,7 @@ impl Tracker {
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
         self.parent.store(parent.map(Arc::downgrade).unwrap_or_default());
+        self.global_parent.store(parent.filter(|parent| parent.is_global).cloned());
         self.has_parent.store(parent.is_some(), SeqCst);
     }
 
