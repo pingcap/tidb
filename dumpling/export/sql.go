@@ -1237,12 +1237,16 @@ func buildBetweenClause(buf *bytes.Buffer, quotaCols []string, low []string, up 
 	buf.WriteString(low[0])
 	buf.WriteString(" and(")
 	buildCompareClause(buf, quotaCols[1:], low[1:], greater, true)
+	buf.WriteString(") and(")
+	buildCompareClause(buf, quotaCols, up, less, false)
 	buf.WriteString("))or(")
 	buf.WriteString(quotaCols[0])
 	buf.WriteByte(equal)
 	buf.WriteString(up[0])
 	buf.WriteString(" and(")
 	buildCompareClause(buf, quotaCols[1:], up[1:], less, false)
+	buf.WriteString(") and(")
+	buildCompareClause(buf, quotaCols, low, greater, true)
 	buf.WriteString("))")
 }
 
