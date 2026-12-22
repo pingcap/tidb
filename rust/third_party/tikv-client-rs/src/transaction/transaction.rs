@@ -4582,7 +4582,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
                 continue;
             }
-            if self.buffer.is_shared_locked(&key) && !context.in_share_mode {
+            // client-go reads the key's flags once (`GetFlags`).
+            let flags = self.buffer.flags(&key);
+            if flags.has_locked_in_share_mode() && !context.in_share_mode {
                 if !self.is_pessimistic() || !context.allow_shared_lock_upgrade {
                     return Err(Error::StringError(
                         "upgrading a shared lock to an exclusive lock is not supported".to_owned(),
@@ -4597,11 +4599,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                 upgrade_keys.push(key);
                 continue;
             }
-            if self.buffer.is_locked(&key) {
-                if self.is_pessimistic()
-                    && self.buffer.needs_check_exists(&key)
-                    && self.buffer.locked_value_exists(&key)
-                {
+            if flags.has_locked() {
+                if self.is_pessimistic() && flags.has_need_check_exists() && flags.has_locked_value_exists() {
                     return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
                 }
                 if context.return_values {
