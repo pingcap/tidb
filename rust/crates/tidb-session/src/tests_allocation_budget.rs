@@ -541,15 +541,33 @@ fn allocation_sites_of_a_statement() {
     }
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
     // its `?`s bound to `TRACE_PARAMS` (comma-separated integers, default 3).
-    let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
+    // `sql` may hold several statements (`begin; update ...; commit`): a run
+    // is all of them, one transaction, its DML prepared and `BEGIN`/`COMMIT`
+    // sent as text, as sysbench sends them.
     let params: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
         .unwrap_or_else(|_| "3".to_owned())
         .split(',')
         .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
         .collect();
-    let run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params).unwrap()),
-        None => drop(session.run(&sql).unwrap()),
+    let prepare = std::env::var("TRACE_PREPARED").is_ok();
+    let statements: Vec<_> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(|stmt| {
+            let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+            let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+            let bound = stmt.matches('?').count();
+            (stmt.to_owned(), prepared, bound)
+        })
+        .collect();
+    let run = |session: &mut Session| {
+        for (stmt, prepared, bound) in &statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
+            }
+        }
     };
     const RUNS: usize = 10;
     for _ in 0..5 {
