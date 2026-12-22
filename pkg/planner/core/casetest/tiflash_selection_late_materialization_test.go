@@ -104,4 +104,15 @@ func TestTiFlashLateMaterialization(t *testing.T) {
 	require.Contains(t, plan, "pushed down filter:gt(test.t_lm_small.a, 1)")
 	require.Contains(t, plan, "Selection")
 	require.Contains(t, plan, "gt(test.t_lm_small.b, 1)")
+
+	// Repeated predicates on a should charge one column for a and leave b for the second scan.
+	for _, predicate := range []string{"a between 1 and 2", "a <> 2 and a <> 3 and a <> 4"} {
+		t.Run(predicate, func(t *testing.T) {
+			rows := tk.MustQuery("explain format='cost_trace' select /*+ tiflash_lm_filter(t_lm_small, a) */ b from t_lm_small where " + predicate).Rows()
+			scan := rows[len(rows)-1]
+			require.NotEqual(t, "NaN", scan[2])
+			require.Contains(t, scan[3], "lm_rest_col_scan")
+			require.Equal(t, 2, strings.Count(scan[3].(string), "logrowsize(16)"), scan[3])
+		})
+	}
 }
