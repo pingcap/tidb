@@ -60,6 +60,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -964,7 +965,7 @@ func VerifyDBAndTableInBackup(schemas []*metautil.Database, cfg *RestoreConfig) 
 		if dbCIStrName, ok := utils.GetSysDBCIStrName(db.Info.Name); utils.IsSysDB(dbCIStrName.O) && ok {
 			dbName = dbCIStrName.L
 		}
-		schemasMap[utils.EncloseName(dbName)] = struct{}{}
+		schemasMap[format.QuoteIdent(dbName)] = struct{}{}
 		for _, table := range db.Tables {
 			if table.Info == nil {
 				// we may back up empty database.

@@ -176,8 +176,7 @@ func alterTableSpecOf(replica model.TiFlashReplicaInfo, reset bool) (string, err
 	restoreCx := format.NewRestoreCtx(
 		format.RestoreKeyWordUppercase|
 			format.RestoreNameBackQuotes|
-			format.RestoreStringSingleQuotes|
-			format.RestoreStringEscapeBackslash,
+			format.RestoreStringSingleQuotes,
 		buf)
 	if err := spec.Restore(restoreCx); err != nil {
 		return "", err
