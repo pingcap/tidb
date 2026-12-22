@@ -84,7 +84,7 @@ From each node's read/write sets and name slot claims/releases, `buildGraph` det
 
 Capability checks are split into two granularities so unrelated clauses are not penalized by a dependency elsewhere in the same statement:
 
-- **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `bctx.submitOrCollect()` with zero standalone job escapes.
+- **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `e.submitOrCollect(bctx, ctx, w)` with zero standalone job escapes.
 - **Edge-level gating**: Validates only the endpoints of each dependency edge. Unrelated clauses (such as `MODIFY COLUMN u BIGINT` alongside `ADD COLUMN c INT, ADD INDEX ic(c)`) remain allowed.
 
 ### Stage 4: Two-Phase Compilation and Validation (`execute`)

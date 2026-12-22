@@ -2662,7 +2662,7 @@ func (e *executor) rebaseAutoID(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 		NewBase: newBase,
 		Force:   force,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -2791,7 +2791,7 @@ func (e *executor) addColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		Pos:                bctx.resolvePreRenamePosition(spec.Position),
 		IgnoreExistenceErr: spec.IfNotExists,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -3831,7 +3831,7 @@ func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context,
 		Col:                &model.ColumnInfo{Name: colName},
 		IgnoreExistenceErr: spec.IfExists,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4001,7 +4001,7 @@ func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
-	err = bctx.submitOrCollect(e, sctx, jobW)
+	err = e.submitOrCollect(bctx, sctx, jobW)
 	// column not exists, but if_exists flags is true, so we ignore this error.
 	if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 		sctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -4110,7 +4110,7 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 		OldColumnName: oldColName,
 		Position:      spec.Position,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4143,7 +4143,7 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	failpoint.InjectCall("beforeSubmitModifyColumnJob")
-	err = bctx.submitOrCollect(e, sctx, jobW)
+	err = e.submitOrCollect(bctx, sctx, jobW)
 	// column not exists, but if_exists flags is true, so we ignore this error.
 	if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 		sctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -4209,7 +4209,7 @@ func (e *executor) alterColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 	args := &model.SetDefaultValueArgs{
 		Col: col.ColumnInfo,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4243,7 +4243,7 @@ func (e *executor) alterTableComment(bctx *multiSchemaBuildCtx, ctx sessionctx.C
 	args := &model.ModifyTableCommentArgs{
 		Comment: spec.Comment,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4347,7 +4347,7 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 		NeedsOverwriteCols: needsOverwriteCols,
 	}
 	failpoint.InjectCall("beforeSubmitModifyTableCharsetAndCollateJob")
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4921,7 +4921,7 @@ func (e *executor) renameIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 			{IndexName: spec.ToKey},
 		},
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -5786,7 +5786,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return err
 	}
 
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -6157,7 +6157,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 	// If other indexes already have region split policy, warn user to set policy for new index
 	checkAndWarnMissingRegionSplitPolicy(ctx, tblInfo, indexName)
 
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	// key exists, but if_not_exists flags is true, so we ignore this error.
 	if dbterror.ErrDupKeyName.Equal(err) && ifNotExists {
 		ctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -6406,7 +6406,7 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		FkInfo:  fkInfo,
 		FkCheck: fkCheck,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	if err == nil && localPlanner != nil {
 		return e.submitMultiSchemaChange(ctx, ti, bctx.info, localPlanner)
 	}
@@ -6450,7 +6450,7 @@ func (e *executor) dropForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Cont
 	}
 
 	args := &model.DropForeignKeyArgs{FkName: fkName}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -6566,7 +6566,7 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		}},
 		OpType: model.OpDropIndex,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -7219,7 +7219,7 @@ func (e *executor) alterIndexVisibility(bctx *multiSchemaBuildCtx, ctx sessionct
 		IndexName: indexName,
 		Invisible: invisible,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 

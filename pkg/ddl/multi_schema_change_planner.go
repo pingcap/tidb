@@ -794,10 +794,14 @@ func (b *multiSchemaBuildCtx) resolvePreRenameIndexParts(parts []*ast.IndexPartS
 	return out
 }
 
-func (b *multiSchemaBuildCtx) submitOrCollect(e *executor, ctx sessionctx.Context, w *JobWrapper) error {
-	if b == nil {
+func (e *executor) submitOrCollect(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, w *JobWrapper) error {
+	if bctx == nil {
 		return e.DoDDLJobWrapper(ctx, w)
 	}
+	return bctx.collect(w)
+}
+
+func (b *multiSchemaBuildCtx) collect(w *JobWrapper) error {
 	p := b.planner
 	t := p.projectedTable
 	switch w.Type {

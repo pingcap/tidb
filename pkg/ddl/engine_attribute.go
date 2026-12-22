@@ -353,6 +353,6 @@ func (e *executor) alterTableEngineAttribute(bctx *multiSchemaBuildCtx, ctx sess
 	args := &model.ModifyTableEngineAttributeArgs{
 		EngineAttribute: engineAttribute,
 	}
-	err = bctx.submitOrCollect(e, ctx, NewJobWrapperWithArgs(job, args, false))
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }

@@ -116,7 +116,7 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	arg := &model.IndexArg{IndexName: ast.NewCIStr("iexpr"), IndexPartSpecifications: parts, HiddenCols: []*model.ColumnInfo{hidden}}
 	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
 	w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
-	require.NoError(t, b.submitOrCollect(nil, nil, w))
+	require.NoError(t, b.collect(w))
 	require.Empty(t, b.planner.projectedTable.Indices)
 	require.Len(t, b.info.SubJobs, 1)
 }
