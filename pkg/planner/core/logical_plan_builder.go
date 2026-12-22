@@ -5431,7 +5431,15 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 				b.hintProcessor.MarkViewQBNameUsed(qbName, b.hintState)
 			}
 		}
-		return b.BuildDataSourceFromView(ctx, dbName, tableInfo, currentQBNameMap4View, currentViewHints)
+		p, err := b.BuildDataSourceFromView(ctx, dbName, tableInfo, currentQBNameMap4View, currentViewHints)
+		if err != nil && len(b.buildingViewStack) == 0 && terror.ErrorEqual(err, plannererrors.ErrViewNoExplain) {
+			if pm := privilege.GetPrivilegeManager(b.ctx); pm != nil {
+				if selectErr := CheckPrivilege(sessionVars.ActiveRoles, pm, appendVisitInfo(nil, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)); selectErr != nil {
+					return nil, selectErr
+				}
+			}
+		}
+		return p, err
 	}
 
 	if tableInfo.IsSequence() {
@@ -5888,6 +5896,9 @@ func (b *PlanBuilder) checkRecursiveView(dbName ast.CIStr, tableName ast.CIStr) 
 func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CIStr, tableInfo *model.TableInfo, qbNameMap4View map[string][]ast.HintTable, viewHints map[string][]*ast.TableOptimizerHint) (base.LogicalPlan, error) {
 	viewDepth := b.ctx.GetSessionVars().StmtCtx.ViewDepth
 	b.ctx.GetSessionVars().StmtCtx.ViewDepth++
+	defer func() {
+		b.ctx.GetSessionVars().StmtCtx.ViewDepth--
+	}()
 	deferFunc, err := b.checkRecursiveView(dbName, tableInfo.Name)
 	if err != nil {
 		return nil, err
