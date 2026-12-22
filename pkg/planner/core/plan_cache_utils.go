@@ -922,8 +922,8 @@ func ExtractAndSortParamMarkers(stmtNode ast.StmtNode) []ast.ParamMarkerExpr {
 	return extractor.markers
 }
 
-func (stmt *PlanCacheStmt) isForUpdateRead(vars *variable.SessionVars) bool {
-	return stmt.ForUpdateRead || (stmt.hasForShare && vars.EnableSelectForShare)
+func (s *PlanCacheStmt) isForUpdateRead(vars *variable.SessionVars) bool {
+	return s.ForUpdateRead || (s.hasForShare && vars.EnableSelectForShare)
 }
 
 // CollectPlanCacheStmtInfo walks the AST to populate the limits, hasSubquery,

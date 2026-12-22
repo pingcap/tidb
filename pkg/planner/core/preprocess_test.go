@@ -116,6 +116,8 @@ func TestPreprocessRefreshMaterializedViewTargetResolution(t *testing.T) {
 }
 
 func TestValidator(t *testing.T) {
+	t.Run("SelectLockModes", testSelectLockModes)
+
 	tests := []struct {
 		sql       string
 		inPrepare bool
@@ -664,7 +666,7 @@ func TestPreprocessDeleteFromWithAlias(t *testing.T) {
 	tk.MustExec("create global binding for delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id using delete /*+ MAX_EXECUTION_TIME(10)*/ tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id;")
 }
 
-func TestSelectLockModes(t *testing.T) {
+func testSelectLockModes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
