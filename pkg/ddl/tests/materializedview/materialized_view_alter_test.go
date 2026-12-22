@@ -443,7 +443,7 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	showCreate = tk.MustQuery("show create table `$mlog$t`").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "`b` int(11)")
 
-	tk.MustExec("insert into t values (3, 30)")
+	tk.MustExec("insert into t values (3, 30), (4, -5)")
 	tk.MustExec("refresh materialized view mv_where fast")
 	tk.MustQuery("select a, cnt from mv_where order by a").Check(testkit.Rows("1 1", "3 1"))
 
