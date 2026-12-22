@@ -8,7 +8,6 @@ go_library(
     deps = [
         "//pkg/infoschema",
         "//pkg/meta/model",
-        "//pkg/parser/ast",
         "//pkg/sessionctx",
         "//pkg/sessionctx/stmtctx",
         "//pkg/statistics",

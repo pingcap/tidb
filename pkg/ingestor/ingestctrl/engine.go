@@ -31,22 +31,19 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/docker/go-units"
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
-	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
-	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -362,13 +359,8 @@ func (e *Engine) getRegionSplitKeys(regionSplitSize, regionSplitKeyCnt int64) ([
 }
 
 func (e *Engine) getEngineFileSize() backend.EngineFileSize {
-	db := e.getDB()
-
-	var total pebble.LevelMetrics
-	if db != nil {
-		metrics := db.Metrics()
-		total = metrics.Total()
-	}
+	// Sample in transfer order. A direct ingest publishes the SST to Pebble before
+	// subtracting its pending bytes, so a concurrent sample can count it twice but cannot miss it.
 	var memSize int64
 	e.localWriters.Range(func(k, _ any) bool {
 		w := k.(*Writer)
@@ -376,11 +368,15 @@ func (e *Engine) getEngineFileSize() backend.EngineFileSize {
 		return true
 	})
 
-	pendingSize := e.pendingFileSize.Load()
+	diskSize := e.pendingFileSize.Load()
+	if db := e.getDB(); db != nil {
+		diskSize += db.Metrics().Total().Size
+		failpoint.InjectCall("afterEnginePebbleMetrics")
+	}
 	// TODO: should also add the in-processing compaction sst writer size into MemSize
 	return backend.EngineFileSize{
 		UUID:        e.UUID,
-		DiskSize:    total.Size + pendingSize,
+		DiskSize:    diskSize,
 		MemSize:     memSize,
 		IsImporting: e.isLocked(),
 	}
@@ -425,18 +421,22 @@ func (e *Engine) ingestSSTLoop() {
 						return
 					}
 					ingestMetas := batch.metas
+					merged := false
 					if e.config.Compact {
 						newMeta, err := e.sstIngester.mergeSSTs(batch.metas, e.sstDir, e.config.BlockSize)
 						if err != nil {
 							e.setError(err)
 							return
 						}
-						ingestMetas = []*sstMeta{newMeta}
+						if newMeta != nil {
+							ingestMetas = []*sstMeta{newMeta}
+							merged = len(batch.metas) > 1
+						}
 					}
 					// batchIngestSSTs will change ingestMetas' order, so we record the max seq here
 					maxMetaSeq := ingestMetas[len(ingestMetas)-1].seq
 
-					if err := e.batchIngestSSTs(ingestMetas); err != nil {
+					if err := e.batchIngestSSTs(ingestMetas, merged); err != nil {
 						e.setError(err)
 						return
 					}
@@ -533,9 +533,8 @@ readMetaLoop:
 	}
 }
 
-func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
-	// set pending size after SST file is generated
-	e.pendingFileSize.Add(m.fileSize)
+// enqueueSST submits an SST after the caller accounts for its file size.
+func (e *Engine) enqueueSST(ctx context.Context, m *sstMeta) (int32, error) {
 	// make sure sstMeta is sent into the chan in order
 	e.seqLock.Lock()
 	defer e.seqLock.Unlock()
@@ -551,7 +550,7 @@ func (e *Engine) addSST(ctx context.Context, m *sstMeta) (int32, error) {
 	return seq, e.ingestErr.Get()
 }
 
-func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
+func (e *Engine) batchIngestSSTs(metas []*sstMeta, merged bool) error {
 	if len(metas) == 0 {
 		return nil
 	}
@@ -579,6 +578,12 @@ func (e *Engine) batchIngestSSTs(metas []*sstMeta) error {
 	for _, l := range metaLevels {
 		if err := e.ingestSSTs(l); err != nil {
 			return err
+		}
+		// For a merge, the cleanup of the source files accounts for their size.
+		if !merged {
+			for _, meta := range l {
+				e.pendingFileSize.Sub(meta.fileSize)
+			}
 		}
 	}
 	return nil
@@ -858,268 +863,6 @@ type sstMeta struct {
 	seq      int32
 }
 
-// Writer is used to write data into a SST file.
-type Writer struct {
-	sync.Mutex
-	engine            *Engine
-	memtableSizeLimit int64
-
-	// if the KVs are append in order, we can directly write the into SST file,
-	// else we must first store them in writeBatch and then batch flush into SST file.
-	isKVSorted bool
-	writer     atomic.Pointer[sstWriter]
-	writerSize atomic.Uint64
-
-	// bytes buffer for writeBatch
-	kvBuffer   *membuf.Buffer
-	writeBatch []common.KvPair
-	// if the kvs in writeBatch are in order, we can avoid doing a `sort.Slice` which
-	// is quite slow. in our bench, the sort operation eats about 5% of total CPU
-	isWriteBatchSorted bool
-	sortedKeyBuf       []byte
-
-	batchCount int
-	batchSize  atomic.Int64
-
-	lastMetaSeq int32
-
-	tikvCodec tikv.Codec
-}
-
-func (w *Writer) appendRowsSorted(kvs []common.KvPair) (err error) {
-	writer := w.writer.Load()
-	if writer == nil {
-		writer, err = w.createSSTWriter()
-		if err != nil {
-			return errors.Trace(err)
-		}
-		w.writer.Store(writer)
-	}
-
-	keyAdapter := w.engine.keyAdapter
-	totalKeySize := 0
-	for i := range kvs {
-		keySize := keyAdapter.EncodedLen(kvs[i].Key, kvs[i].RowID)
-		w.batchSize.Add(int64(keySize + len(kvs[i].Val)))
-		totalKeySize += keySize
-	}
-	w.batchCount += len(kvs)
-	// NoopKeyAdapter doesn't really change the key,
-	// skipping the encoding to avoid unnecessary alloc and copy.
-	if _, ok := keyAdapter.(common.NoopKeyAdapter); !ok {
-		if cap(w.sortedKeyBuf) < totalKeySize {
-			w.sortedKeyBuf = make([]byte, totalKeySize)
-		}
-		buf := w.sortedKeyBuf[:0]
-		newKvs := make([]common.KvPair, len(kvs))
-		for i := range kvs {
-			buf = keyAdapter.Encode(buf, kvs[i].Key, kvs[i].RowID)
-			newKvs[i] = common.KvPair{Key: buf, Val: kvs[i].Val}
-			buf = buf[len(buf):]
-		}
-		kvs = newKvs
-	}
-	if err := writer.writeKVs(kvs); err != nil {
-		return err
-	}
-	w.writerSize.Store(writer.writer.EstimatedSize())
-	return nil
-}
-
-func (w *Writer) appendRowsUnsorted(ctx context.Context, kvs []common.KvPair) error {
-	l := len(w.writeBatch)
-	cnt := w.batchCount
-	var lastKey []byte
-	if cnt > 0 {
-		lastKey = w.writeBatch[cnt-1].Key
-	}
-	keyAdapter := w.engine.keyAdapter
-	for _, pair := range kvs {
-		if w.isWriteBatchSorted && bytes.Compare(lastKey, pair.Key) > 0 {
-			w.isWriteBatchSorted = false
-		}
-		lastKey = pair.Key
-		w.batchSize.Add(int64(len(pair.Key) + len(pair.Val)))
-		buf := w.kvBuffer.AllocBytes(keyAdapter.EncodedLen(pair.Key, pair.RowID))
-		key := keyAdapter.Encode(buf[:0], pair.Key, pair.RowID)
-		val := w.kvBuffer.AddBytes(pair.Val)
-		if cnt < l {
-			w.writeBatch[cnt].Key = key
-			w.writeBatch[cnt].Val = val
-		} else {
-			w.writeBatch = append(w.writeBatch, common.KvPair{Key: key, Val: val})
-		}
-		cnt++
-	}
-	w.batchCount = cnt
-
-	if w.batchSize.Load() > w.memtableSizeLimit {
-		if err := w.flushKVs(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// AppendRows appends rows to the SST file.
-func (w *Writer) AppendRows(ctx context.Context, columnNames []string, rows encode.Rows) error {
-	kvs := kv.Rows2KvPairs(rows)
-	if len(kvs) == 0 {
-		return nil
-	}
-
-	if w.engine.closed.Load() {
-		return errorEngineClosed
-	}
-
-	for i := range kvs {
-		kvs[i].Key = w.tikvCodec.EncodeKey(kvs[i].Key)
-	}
-
-	w.Lock()
-	defer w.Unlock()
-
-	// if chunk has _tidb_rowid field, we can't ensure that the rows are sorted.
-	if w.isKVSorted && w.writer.Load() == nil {
-		for _, c := range columnNames {
-			if c == model.ExtraHandleName.L {
-				w.isKVSorted = false
-			}
-		}
-	}
-
-	if w.isKVSorted {
-		return w.appendRowsSorted(kvs)
-	}
-	return w.appendRowsUnsorted(ctx, kvs)
-}
-
-func (w *Writer) flush(ctx context.Context) error {
-	w.Lock()
-	defer w.Unlock()
-	if w.batchCount == 0 {
-		return nil
-	}
-
-	if len(w.writeBatch) > 0 {
-		if err := w.flushKVs(ctx); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
-	writer := w.writer.Load()
-	if writer != nil {
-		meta, err := writer.close()
-		if err != nil {
-			return errors.Trace(err)
-		}
-		w.writer.Store(nil)
-		w.writerSize.Store(0)
-		w.batchCount = 0
-		if meta != nil && meta.totalSize > 0 {
-			return w.addSST(ctx, meta)
-		}
-	}
-
-	return nil
-}
-
-// EstimatedSize returns the estimated size of the SST file.
-func (w *Writer) EstimatedSize() uint64 {
-	if size := w.writerSize.Load(); size > 0 {
-		return size
-	}
-	// if kvs are still in memory, only calculate half of the total size
-	// in our tests, SST file size is about 50% of the raw kv size
-	return uint64(w.batchSize.Load()) / 2
-}
-
-type flushStatus struct {
-	local *Engine
-	seq   int32
-}
-
-// Flushed implements common.ChunkFlushStatus.
-func (f flushStatus) Flushed() bool {
-	return f.seq <= f.local.finishedMetaSeq.Load()
-}
-
-// Close implements common.ChunkFlushStatus.
-func (w *Writer) Close(ctx context.Context) (common.ChunkFlushStatus, error) {
-	defer w.kvBuffer.Destroy()
-	defer w.engine.localWriters.Delete(w)
-	err := w.flush(ctx)
-	// FIXME: in theory this line is useless, but In our benchmark with go1.15
-	// this can resolve the memory consistently increasing issue.
-	// maybe this is a bug related to go GC mechanism.
-	w.writeBatch = nil
-	return flushStatus{local: w.engine, seq: w.lastMetaSeq}, err
-}
-
-// IsSynced implements common.ChunkFlushStatus.
-func (w *Writer) IsSynced() bool {
-	return w.batchCount == 0 && w.lastMetaSeq <= w.engine.finishedMetaSeq.Load()
-}
-
-func (w *Writer) flushKVs(ctx context.Context) error {
-	writer, err := w.createSSTWriter()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if !w.isWriteBatchSorted {
-		slices.SortFunc(w.writeBatch[:w.batchCount], func(i, j common.KvPair) int {
-			return bytes.Compare(i.Key, j.Key)
-		})
-		w.isWriteBatchSorted = true
-	}
-
-	err = writer.writeKVs(w.writeBatch[:w.batchCount])
-	if err != nil {
-		return errors.Trace(err)
-	}
-	meta, err := writer.close()
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	failpoint.Inject("orphanWriterGoRoutine", func() {
-		_ = common.KillMySelf()
-		// mimic we meet context cancel error when `addSST`
-		<-ctx.Done()
-		time.Sleep(5 * time.Second)
-		failpoint.Return(errors.Trace(ctx.Err()))
-	})
-
-	err = w.addSST(ctx, meta)
-	if err != nil {
-		return errors.Trace(err)
-	}
-
-	w.batchSize.Store(0)
-	w.batchCount = 0
-	w.kvBuffer.Reset()
-	return nil
-}
-
-func (w *Writer) addSST(ctx context.Context, meta *sstMeta) error {
-	seq, err := w.engine.addSST(ctx, meta)
-	if err != nil {
-		return err
-	}
-	w.lastMetaSeq = seq
-	return nil
-}
-
-func (w *Writer) createSSTWriter() (*sstWriter, error) {
-	path := filepath.Join(w.engine.sstDir, uuid.New().String()+".sst")
-	writer, err := newSSTWriter(path, w.engine.config.BlockSize)
-	if err != nil {
-		return nil, err
-	}
-	sw := &sstWriter{sstMeta: &sstMeta{path: path}, writer: writer, logger: w.engine.logger}
-	return sw, nil
-}
-
 var errorUnorderedSSTInsertion = errors.New("inserting KVs into SST without order")
 
 type sstWriter struct {
@@ -1292,12 +1035,100 @@ func (h *sstIterHeap) Next() (key, val []byte, err error) {
 // sstIngester is a interface used to merge and ingest SST files.
 // it's a interface mainly used for test convenience
 type sstIngester interface {
+	// A nil meta and nil error indicate that the original files should be ingested directly.
 	mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error)
 	ingest([]*sstMeta) error
 }
 
 type dbSSTIngester struct {
 	e *Engine
+}
+
+// Merge workers share this process-wide reservation to account for the space
+// their outputs need while the source SSTs are still on disk.
+var sstMergeDiskReservation struct {
+	sync.Mutex
+	bytes uint64
+}
+
+type sstMergeReservation struct {
+	outputBytes        uint64
+	totalKVBytes       uint64
+	processedKVBytes   uint64
+	lastCheckedKVBytes uint64
+	releasedBytes      uint64
+}
+
+const mergeReservationStep = 64 * units.MiB
+
+// advance releases estimated output space in coarse steps as input KVs are
+// processed. Written output already reduces available disk space, so keeping
+// its full reservation would double-count it and could skip other large merges.
+// Raw KV bytes are only a progress estimate for the on-disk output.
+func (r *sstMergeReservation) advance(kvBytes uint64) {
+	if r.totalKVBytes == 0 || r.releasedBytes == r.outputBytes {
+		return
+	}
+	r.processedKVBytes += min(kvBytes, r.totalKVBytes-r.processedKVBytes)
+	if r.processedKVBytes-r.lastCheckedKVBytes < mergeReservationStep {
+		return
+	}
+	r.lastCheckedKVBytes = r.processedKVBytes
+	target := uint64(float64(r.outputBytes) * float64(r.processedKVBytes) / float64(r.totalKVBytes))
+	// Keep one step reserved until the writer closes to cover buffered output.
+	if r.outputBytes > mergeReservationStep {
+		target = min(target, r.outputBytes-mergeReservationStep)
+	} else {
+		target = 0
+	}
+	if target <= r.releasedBytes || target-r.releasedBytes < mergeReservationStep {
+		return
+	}
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= target - r.releasedBytes
+	r.releasedBytes = target
+	sstMergeDiskReservation.Unlock()
+}
+
+func (r *sstMergeReservation) release() {
+	sstMergeDiskReservation.Lock()
+	sstMergeDiskReservation.bytes -= r.outputBytes - r.releasedBytes
+	r.releasedBytes = r.outputBytes
+	sstMergeDiskReservation.Unlock()
+}
+
+func reserveSSTMergeDiskSpace(dir string, outputBytes, totalKVBytes uint64) (*sstMergeReservation, error) {
+	sstMergeDiskReservation.Lock()
+	defer sstMergeDiskReservation.Unlock()
+
+	sz, err := common.GetStorageSize(dir)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	minFree := common.MinFreeDiskBytes(sz.Capacity)
+	// TODO: Account for buffered writer output when reserving merge space.
+	// DDL checks it separately, so a merge and concurrent writer flushes
+	// can still consume the same free space and fill the disk.
+	requiredFree := minFree + sstMergeDiskReservation.bytes + outputBytes
+	if sz.Available <= requiredFree {
+		return nil, errors.Errorf(
+			"insufficient disk space for SST merge: available %d, output estimate %d, other merges reserved %d, minimum free %d",
+			sz.Available, outputBytes, sstMergeDiskReservation.bytes, minFree)
+	}
+	sstMergeDiskReservation.bytes += outputBytes
+	return &sstMergeReservation{outputBytes: outputBytes, totalKVBytes: totalKVBytes}, nil
+}
+
+func reserveSSTMergeDiskSpaceForMetas(dir string, metas []*sstMeta) (*sstMergeReservation, error) {
+	// The merged SST temporarily coexists with its inputs. Use their on-disk
+	// size to estimate the extra space needed before starting the writer.
+	var outputBytes uint64
+	var totalKVBytes uint64
+	for _, m := range metas {
+		outputBytes += uint64(m.fileSize)
+		totalKVBytes += uint64(m.totalSize)
+	}
+	return reserveSSTMergeDiskSpace(dir, outputBytes, totalKVBytes)
 }
 
 func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*sstMeta, error) {
@@ -1312,6 +1143,16 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		return nil, errors.New("sst metas is empty")
 	} else if len(metas) == 1 {
 		return metas[0], nil
+	}
+	var reservation *sstMergeReservation
+	if i.e.config.SkipMergeOnLowDisk {
+		var err error
+		reservation, err = reserveSSTMergeDiskSpaceForMetas(dir, metas)
+		if err != nil {
+			i.e.logger.Warn("ingest SSTs without merging because disk headroom could not be reserved", zap.Error(err))
+			return nil, nil
+		}
+		defer reservation.release()
 	}
 
 	start := time.Now()
@@ -1397,6 +1238,9 @@ func (i dbSSTIngester) mergeSSTs(metas []*sstMeta, dir string, blockSize int) (*
 		}
 		lastKey = append(lastKey[:0], key...)
 	nextKey:
+		if reservation != nil {
+			reservation.advance(uint64(len(key) + len(val)))
+		}
 		key, val, err = mergeIter.Next()
 		if err != nil {
 			return nil, err

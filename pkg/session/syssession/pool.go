@@ -54,6 +54,7 @@ type AdvancedSessionPool struct {
 	ctx     context.Context
 	pool    chan *session
 	factory Factory
+	destroy func(SessionContext)
 	mu      struct {
 		sync.RWMutex
 		closed bool
@@ -75,6 +76,7 @@ func NewAdvancedSessionPool(capacity int, factory Factory) *AdvancedSessionPool 
 		ctx:     ctx,
 		pool:    make(chan *session, capacity),
 		factory: factory,
+		destroy: SessionContext.Close,
 	}
 	pool.mu.cancel = cancel
 	return pool
@@ -100,11 +102,11 @@ func (p *AdvancedSessionPool) getInternal() (s *session, _ error) {
 		if s == nil {
 			// s == nil means the internal session is not successfully created.
 			// close it instead.
-			sctx.Close()
+			p.destroy(sctx)
 		}
 	}()
 
-	return newInternalSession(sctx, p)
+	return newInternalSession(sctx, p, p.destroy)
 }
 
 // Get gets a session from the session pool.

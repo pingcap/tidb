@@ -463,6 +463,8 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		require.Same(t, cond1, cond2)
 
 		require.NoError(t, insertPlan.ResolveIndices())
+		require.Same(t, expr1, insertPlan.OnDuplicate[0].Expr)
+		require.Same(t, expr2, insertPlan.OnDuplicate[1].Expr)
 
 		resolvedCond1 := insertPlan.OnDuplicate[0].Expr.(*expression.ScalarFunction).GetArgs()[0]
 		resolvedCond2 := insertPlan.OnDuplicate[1].Expr.(*expression.ScalarFunction).GetArgs()[0]
@@ -476,11 +478,47 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 		require.NotSame(t, cond1, cond2)
 
 		require.NoError(t, insertPlan.ResolveIndices())
+		require.Same(t, expr1, insertPlan.OnDuplicate[0].Expr)
+		require.Same(t, expr2, insertPlan.OnDuplicate[1].Expr)
 
 		resolvedCond1 := insertPlan.OnDuplicate[0].Expr.(*expression.ScalarFunction).GetArgs()[0]
 		resolvedCond2 := insertPlan.OnDuplicate[1].Expr.(*expression.ScalarFunction).GetArgs()[0]
 		require.NotSame(t, resolvedCond1, resolvedCond2)
 	})
+
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reordered columns/reuse=%t", reuse), func(t *testing.T) {
+			p, expr1, expr2 := rewritePair(reuse, "abs(c2) + abs(c1)", "abs(c2) - abs(c1)")
+			cols := p.TableSchema.Columns
+			p.Schema4OnDuplicate = expression.NewSchema(cols[0], cols[2], cols[1])
+			// Generated columns can use the same expression against the table schema.
+			p.GenCols.Exprs = []expression.Expression{expr1}
+
+			require.NoError(t, p.ResolveIndices())
+			require.Same(t, expr1, p.GenCols.Exprs[0])
+			for i, original := range []expression.Expression{expr1, expr2} {
+				resolved := p.OnDuplicate[i].Expr
+				require.NotSame(t, original, resolved)
+				require.Same(t, expression.GetFuncArg(original, 1), expression.GetFuncArg(resolved, 1))
+				before := expression.GetFuncArg(original, 0)
+				after := expression.GetFuncArg(resolved, 0)
+				require.NotSame(t, before, after)
+				require.Equal(t, 1, expression.GetFuncArg(before, 0).(*expression.Column).Index)
+				require.Equal(t, 2, expression.GetFuncArg(after, 0).(*expression.Column).Index)
+			}
+			left := expression.GetFuncArg(p.OnDuplicate[0].Expr, 0)
+			right := expression.GetFuncArg(p.OnDuplicate[1].Expr, 0)
+			require.Equal(t, reuse, left == right)
+		})
+	}
+
+	t.Run("missing column", func(t *testing.T) {
+		p, expr, _ := rewritePair(false, "c3", "c1")
+		expr.(*expression.Column).Index = -1
+		p.Schema4OnDuplicate = expression.NewSchema(p.TableSchema.Columns[:2]...)
+		require.ErrorContains(t, p.ResolveIndices(), "Can't find column")
+	})
+
 	for _, exprSQL := range []string{"random_bytes(32)", "hex(random_bytes(32))"} {
 		t.Run(exprSQL, func(t *testing.T) {
 			_, expr1, expr2 := rewritePair(true, exprSQL, exprSQL)
@@ -1736,30 +1774,27 @@ func TestAnalyzeBucketAndTopNDefaultsFromGlobalVars(t *testing.T) {
 
 	vardef.AnalyzeDefaultNumBuckets.Store(512)
 	vardef.AnalyzeDefaultNumTopN.Store(150)
+	settings := loadAnalyzeSettings()
 
-	optMap, resetOpts, err := handleAnalyzeOptions(nil)
-	require.NoError(t, err)
-	require.Empty(t, optMap)
-	require.Empty(t, resetOpts)
+	// A later change must not affect a statement that already read its defaults.
+	vardef.AnalyzeDefaultNumTopN.Store(100)
+	hist := settings.resolve(nil).Histogram
+	require.Equal(t, uint64(512), hist.NumBuckets)
+	require.Equal(t, uint64(150), hist.NumTopN)
+	require.True(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	filledMap := fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(512), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{
+		ast.AnalyzeOptNumBuckets: 1024,
+		ast.AnalyzeOptNumTopN:    150,
+	}).Histogram
+	require.Equal(t, uint64(1024), hist.NumBuckets)
+	require.False(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	testDefaults := AnalyzeOptionDefault()
-	require.Equal(t, uint64(512), testDefaults[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), testDefaults[ast.AnalyzeOptNumTopN])
-
-	optMap, resetOpts, err = handleAnalyzeOptions([]ast.AnalyzeOpt{
-		{
-			Type:  ast.AnalyzeOptNumBuckets,
-			Value: ast.NewValueExpr(1024, "", ""),
-		},
-	})
-	require.NoError(t, err)
-	filledMap = fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(1024), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumTopN: 0}).Histogram
+	require.Zero(t, hist.NumTopN)
+	require.False(t, hist.AllowTopNPruning)
 }
 
 func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
@@ -1799,7 +1834,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	}
 
 	// Test case 1: AllColumns.
-	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, nil, nil, nil, false, false)
+	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, ast.AllColumns, nil, nil, nil, false, false)
 	require.NoError(t, err)
 	require.Equal(t, columns, cols)
 
@@ -1811,7 +1846,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	// Test case 3: ColumnList.
 	specifiedCols := []*model.ColumnInfo{columns[0], columns[2]}
 	mustAnalyzedCols.data[3] = struct{}{}
-	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, specifiedCols, nil, mustAnalyzedCols, false, false)
+	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, ast.AllColumns, specifiedCols, nil, mustAnalyzedCols, false, false)
 	require.NoError(t, err)
 	require.Equal(t, specifiedCols, cols)
 }
