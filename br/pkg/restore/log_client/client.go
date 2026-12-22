@@ -1705,6 +1705,8 @@ func colsToStr(cols []pmodel.CIStr) string {
 }
 
 const (
+	// Mark each internal repair at execution time, including SQL loaded from a BR checkpoint.
+	repairIndexDDLPrefix           = "/*br:repair-index*/ "
 	alterTableDropIndexSQL         = "ALTER TABLE %n.%n DROP INDEX %n"
 	alterTableAddIndexFormat       = "ALTER TABLE %%n.%%n ADD INDEX %%n(%s)"
 	alterTableAddUniqueIndexFormat = "ALTER TABLE %%n.%%n ADD UNIQUE KEY %%n(%s)"
@@ -1928,7 +1930,7 @@ func (rc *LogClient) RepairIngestIndex(
 		}
 		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
 			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, alterTableDropForeignKeyFormat, fk.SchemaName, fk.TableName, fk.FKName); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, repairIndexDDLPrefix+alterTableDropForeignKeyFormat, fk.SchemaName, fk.TableName, fk.FKName); err != nil {
 				return errors.Trace(err)
 			}
 			return nil
@@ -1968,7 +1970,7 @@ func (rc *LogClient) RepairIngestIndex(
 
 			// only when first execution or old index id is not dropped
 			if !fromCheckpoint || sql.OldIndexIDFound {
-				if err := indexSession.ExecuteInternal(ectx, alterTableDropIndexSQL, sql.SchemaName.O, sql.TableName.O, sql.IndexName); err != nil {
+				if err := indexSession.ExecuteInternal(ectx, repairIndexDDLPrefix+alterTableDropIndexSQL, sql.SchemaName.O, sql.TableName.O, sql.IndexName); err != nil {
 					return errors.Trace(err)
 				}
 			}
@@ -1978,7 +1980,7 @@ func (rc *LogClient) RepairIngestIndex(
 				}
 			})
 			// create the repaired index when first execution or not found it
-			if err := indexSession.ExecuteInternal(ectx, sql.AddSQL, sql.AddArgs...); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, repairIndexDDLPrefix+sql.AddSQL, sql.AddArgs...); err != nil {
 				return errors.Trace(err)
 			}
 			w.Increment()
@@ -1995,7 +1997,7 @@ func (rc *LogClient) RepairIngestIndex(
 		}
 		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
 			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, fk.AddSQL, fk.AddArgs...); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, repairIndexDDLPrefix+fk.AddSQL, fk.AddArgs...); err != nil {
 				return errors.Trace(err)
 			}
 			return nil
