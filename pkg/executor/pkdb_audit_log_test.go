@@ -80,6 +80,11 @@ func TestAuditLogTextRoundTrip(t *testing.T) {
 		{name: "escaped_sql", user: "审计用户", events: []string{"QUERY", "SELECT"}, sql: "SELECT 'quote\" slash\\ tab\t newline\n return\r control\x01'"},
 		{name: "unknown_field", user: "audit_user", events: []string{"QUERY", "SELECT"}, sql: "SELECT 1", alias: "unknown field ] [USER=spoof"},
 		{name: "trailing_backslash", user: "audit_user", events: []string{"QUERY", "SELECT"}, sql: "SELECT 1 -- \\"},
+		{name: "bracket_in_string_literal", user: "root", events: []string{"QUERY", "SELECT"}, sql: "select 'x] [' as y"},
+		{name: "json_filter", user: "root", events: []string{"QUERY", "SELECT"}, sql: `select audit_log_create_filter('dml', '{"filter":[{"class":["QUERY_DML"]}]}')`},
+		{name: "array_subscripts", user: "root", events: []string{"QUERY", "SELECT"}, sql: "select a from t where a in [1,2] or b in [3]"},
+		{name: "adjacent_subscripts", user: "root", events: []string{"QUERY", "SELECT"}, sql: "select a[1] [2] from t"},
+		{name: "quoting_bracket", user: "root", events: []string{"QUERY", "SELECT"}, sql: `select "] [" as c`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,6 +202,9 @@ func TestAuditLogTextMalformed(t *testing.T) {
 		{name: "invalid_escape", line: strings.Replace(line, `\n`, `\q`, 1)},
 		{name: "missing_separator", line: strings.Replace(line, "] [USER", "][USER", 1)},
 		{name: "missing_equals", line: strings.Replace(line, "[ID=record-id]", "[ID]", 1)},
+		{name: "unterminated", line: "[2026/10/13 23:56:27.620 +08:00] [ID=record-id] [SQL_TEXT=unterminated"},
+		{name: "missing_start_bracket", line: "2026/10/13 23:56:27.620 +08:00] [ID=record-id]"},
+		{name: "unexpected_open_bracket", line: "[2026/10/13 23:56:27.620 +08:00] [ID=a[b]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -348,6 +356,52 @@ func TestAuditLogTornTail(t *testing.T) {
 			require.Len(t, rows, tt.wantRows)
 			require.Equal(t, "whole", rows[0][0].GetString())
 			require.Len(t, sctx.GetSessionVars().StmtCtx.GetWarnings(), tt.wantWarn)
+		})
+	}
+}
+
+// TestAuditLogCompleteLastLine checks that a last line that ends with a
+// newline is kept for an active or verified file. The torn-tail check must
+// only drop a line the file really ends without a newline (which the old
+// strings.HasSuffix check could not tell, because the line returned by the
+// reader does not include the newline).
+func TestAuditLogCompleteLastLine(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		active   bool
+		verified bool
+	}{
+		{name: "active file", active: true},
+		{name: "verified rotated file", verified: true},
+		{name: "unverified rotated file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "audit")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, f.Close()) })
+			_, err = f.WriteString(encodeAuditLogText(t, []zap.Field{zap.String(auditLogID, "first")}) + "\n" +
+				encodeAuditLogText(t, []zap.Field{zap.String(auditLogID, "last")}) + "\n")
+			require.NoError(t, err)
+			e := &auditLogRetriever{checker: &auditLogChecker{}, outputCols: []*model.ColumnInfo{{}}}
+			factory, err := e.getColumnValueFactoryByNameAuditLog(auditLogID, 0)
+			require.NoError(t, err)
+			e.columnValueFactoryMap = map[string]auditLogColumnValueFactory{auditLogID: factory}
+			e.files = []logFile{{file: f, path: f.Name(), verified: tt.verified}}
+			e.activeLogPath = "another-file"
+			if tt.active {
+				e.activeLogPath = f.Name()
+			}
+			reader, err := e.getNextReader()
+			require.NoError(t, err)
+			logs, err := e.getBatchLog(t.Context(), reader, &offset{}, 10)
+			require.NoError(t, err)
+			sctx := mock.NewContext()
+			rows, err := e.parseLog(t.Context(), sctx, logs[0], offset{})
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			require.Equal(t, "first", rows[0][0].GetString())
+			require.Equal(t, "last", rows[1][0].GetString())
+			require.Empty(t, sctx.GetSessionVars().StmtCtx.GetWarnings())
 		})
 	}
 }

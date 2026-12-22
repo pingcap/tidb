@@ -27,12 +27,12 @@ import (
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
-	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logcrypt"
 	"github.com/pingcap/tidb/pkg/util/logintegrity"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -79,6 +79,10 @@ const (
 	auditLogAuditOPArgs   = "AUDIT_OP_ARGS"
 
 	auditLogInfo = "INFO"
+
+	// auditLogLevelToken is the zap level token the TEXT encoder writes
+	// between the timestamp and the fields, e.g. "[INFO]". It has no value.
+	auditLogLevelToken = "INFO"
 )
 
 type auditLog struct {
@@ -396,16 +400,17 @@ func (e *auditLogRetriever) getBatchLog(ctx context.Context, reader *bufio.Reade
 	var line string
 	log := make([]string, 0, num)
 	var err error
+	lastHasNewline := true
 	for i := 0; i < num; i++ {
 		for {
 			if isCtxDone(ctx) {
 				return nil, ctx.Err()
 			}
 			e.fileLine++
-			lineByte, err := getOneLine(reader)
+			lineByte, hasNewline, err := readAuditLogLine(reader)
 			if err != nil {
 				if err == io.EOF {
-					log = e.dropTornTail(log)
+					log = e.dropTornTail(log, lastHasNewline)
 					e.fileLine = 0
 					newReader, err := e.getNextReader()
 					if newReader == nil || err != nil {
@@ -417,8 +422,9 @@ func (e *auditLogRetriever) getBatchLog(ctx context.Context, reader *bufio.Reade
 				}
 				return [][]string{log}, err
 			}
-			line = string(hack.String(lineByte))
+			line = lineByte
 			log = append(log, line)
+			lastHasNewline = hasNewline
 			break
 		}
 	}
@@ -443,17 +449,18 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 	var log []string
 	var err error
 	scanPreviousFile := false
+	lastHasNewline := true
 	for {
 		if isCtxDone(ctx) {
 			return nil, ctx.Err()
 		}
 		e.fileLine++
-		lineByte, err := getOneLine(reader)
+		lineByte, hasNewline, err := readAuditLogLine(reader)
 		if err != nil {
 			if err == io.EOF {
 				if n := len(logs); n > 0 {
 					// The last block is the current block itself.
-					logs[n-1] = e.dropTornTail(logs[n-1])
+					logs[n-1] = e.dropTornTail(logs[n-1], lastHasNewline)
 					log = logs[n-1]
 				}
 				if len(log) == 0 {
@@ -471,8 +478,9 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 			}
 			return nil, err
 		}
-		line = string(hack.String(lineByte))
+		line = lineByte
 		log = append(log, line)
+		lastHasNewline = hasNewline
 
 		logs = append(logs, log)
 		if scanPreviousFile {
@@ -483,14 +491,45 @@ func (e *auditLogRetriever) getBatchLogForReversedScan(ctx context.Context, read
 	return decomposeToAuditLogTasks(logs, num), err
 }
 
+// readAuditLogLine reads one line from an audit log file and reports whether
+// it ended with a newline. bufio.Reader.ReadLine (and util.ReadLine built on
+// it) strips the line ending, so the newline has to be observed while reading
+// to tell a complete last line from a torn tail.
+func readAuditLogLine(reader *bufio.Reader) (line string, hasNewline bool, err error) {
+	var buf []byte
+	for {
+		part, err := reader.ReadSlice('\n')
+		buf = append(buf, part...)
+		if err == bufio.ErrBufferFull {
+			if len(buf) > int(variable.MaxOfMaxAllowedPacket) {
+				return "", false, errors.Errorf("single line length exceeds limit: %v", variable.MaxOfMaxAllowedPacket)
+			}
+			continue
+		}
+		if err != nil {
+			if err == io.EOF && len(buf) > 0 {
+				return string(buf), false, nil
+			}
+			return "", false, err
+		}
+		if len(buf) > int(variable.MaxOfMaxAllowedPacket) {
+			return "", false, errors.Errorf("single line length exceeds limit: %v", variable.MaxOfMaxAllowedPacket)
+		}
+		return string(buf[:len(buf)-1]), true, nil
+	}
+}
+
 // dropTornTail removes the last line of the file that was just read when that
 // line has no newline at its end, which means it is incomplete. Such a line is
 // expected at the end of the active file, which is still being written, and at
 // the end of a file that passed integrity verification, which a crash cut
 // short. In both cases the line is not a record and is not reported. Any
 // other file keeps its incomplete line, so that parsing reports it.
-func (e *auditLogRetriever) dropTornTail(log []string) []string {
-	if len(log) == 0 || strings.HasSuffix(log[len(log)-1], "\n") {
+//
+// hasNewline reports whether the last line read ended with a newline; a line
+// that ends the file with a newline is a complete record and is kept.
+func (e *auditLogRetriever) dropTornTail(log []string, hasNewline bool) []string {
+	if len(log) == 0 || hasNewline {
 		return log
 	}
 	idx := e.fileIdx - 1
@@ -624,10 +663,10 @@ func (*auditLogRetriever) getRowText(line string, al *auditLog) error {
 		}
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
-			if field == "INFO" {
+			if field == auditLogLevelToken {
 				continue
 			}
-			return fmt.Errorf("audit log field has no value")
+			return fmt.Errorf("audit log field %q has no value", field)
 		}
 		if strings.HasPrefix(value, "\"") {
 			if err := json.Unmarshal([]byte(value), &value); err != nil {
@@ -699,8 +738,11 @@ func (*auditLogRetriever) getRowText(line string, al *auditLog) error {
 	return nil
 }
 
-// nextAuditLogTextField reads an outer [field] without splitting inside the
-// JSON-escaped strings produced by pingcap/log's TEXT encoder.
+// nextAuditLogTextField reads one outer [field] from a TEXT audit log record.
+// pingcap/log's TEXT encoder wraps a value in double quotes whenever it
+// contains a character that matters to the format (including "[", "]" and
+// "=") and JSON-escapes it, so "]" and "] [" inside a quoted value do not end
+// the field. It returns the inside of the brackets and the rest of the record.
 func nextAuditLogTextField(line string) (field, rest string, err error) {
 	if !strings.HasPrefix(line, "[") {
 		return "", "", fmt.Errorf("audit log field must start with '['")
@@ -710,7 +752,7 @@ func nextAuditLogTextField(line string) (field, rest string, err error) {
 		switch line[i] {
 		case '\\':
 			if quoted {
-				i++ // An escaped quote cannot end the string.
+				i++ // An escaped character cannot end the string.
 			}
 		case '"':
 			quoted = !quoted
