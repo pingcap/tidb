@@ -857,6 +857,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	fullBackupStorage     "FULL_BACKUP_STORAGE"
 	gcTTL                 "GC_TTL"
 	getFormat             "GET_FORMAT"
+	gramSize              "GRAM_SIZE"
 	groupConcat           "GROUP_CONCAT"
 	high                  "HIGH"
 	inplace               "INPLACE"
@@ -880,6 +881,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	metadata              "METADATA"
 	min                   "MIN"
 	hnsw                  "HNSW"
+	ngramBloom            "NGRAM_BLOOM"
 	next_row_id           "NEXT_ROW_ID"
 	now                   "NOW"
 	optRuleBlacklist      "OPT_RULE_BLACKLIST"
@@ -2522,6 +2524,26 @@ AlterTableSpec:
 		$$ = &ast.AlterTableSpec{
 			Tp:      ast.AlterTableOption,
 			Options: $1.([]*ast.TableOption),
+		}
+	}
+|	"SET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier "GRAM_SIZE" LengthNum
+	{
+		size := $8.(uint64)
+		if size != 2 && size != 3 {
+			yylex.AppendError(yylex.Errorf("GRAM_SIZE must be 2 or 3"))
+			return 1
+		}
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableSetTiFlashNgramBloom,
+			Name: $6,
+			Num:  size,
+		}
+	}
+|	"UNSET" "TIFLASH" "NGRAM_BLOOM" "ON" "COLUMN" Identifier
+	{
+		$$ = &ast.AlterTableSpec{
+			Tp:   ast.AlterTableUnsetTiFlashNgramBloom,
+			Name: $6,
 		}
 	}
 |	"SET" "TIFLASH" "REPLICA" LengthNum LocationLabelList
@@ -8702,8 +8724,10 @@ NotKeywordToken:
 |	"EXTRACT"
 |	"END_TIME"
 |	"GET_FORMAT"
+|	"GRAM_SIZE"
 |	"GROUP_CONCAT"
 |	"HNSW"
+|	"NGRAM_BLOOM"
 |	"INPLACE"
 |	"INSTANT"
 |	"INTERNAL"

@@ -178,6 +178,7 @@ go_test(
         "//pkg/objstore/s3like",
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
+        "//pkg/sessionctx/vardef",
         "//pkg/statistics/util",
         "//pkg/store/mockstore",
         "//pkg/tablecodec",

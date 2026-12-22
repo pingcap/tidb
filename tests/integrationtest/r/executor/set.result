@@ -373,6 +373,19 @@ select @@global.tiflash_fastscan;
 0
 set global tiflash_fastscan=default;
 set @@tiflash_fastscan=default;
+select @@global.tidb_enable_tiflash_ngram_bloom, @@session.tidb_enable_tiflash_ngram_bloom;
+@@global.tidb_enable_tiflash_ngram_bloom	@@session.tidb_enable_tiflash_ngram_bloom
+1	1
+set @@session.tidb_enable_tiflash_ngram_bloom=off;
+select /*+ set_var(tidb_enable_tiflash_ngram_bloom=on) */ @@session.tidb_enable_tiflash_ngram_bloom;
+@@session.tidb_enable_tiflash_ngram_bloom
+1
+set @@session.tidb_enable_tiflash_ngram_bloom=2;
+Error 1231 (42000): Variable 'tidb_enable_tiflash_ngram_bloom' can't be set to the value of '2'
+select @@global.tidb_enable_tiflash_ngram_bloom, @@session.tidb_enable_tiflash_ngram_bloom;
+@@global.tidb_enable_tiflash_ngram_bloom	@@session.tidb_enable_tiflash_ngram_bloom
+1	0
+set @@session.tidb_enable_tiflash_ngram_bloom=default;
 select @@session.tidb_enable_prepared_plan_cache_memory_monitor;
 @@session.tidb_enable_prepared_plan_cache_memory_monitor
 1

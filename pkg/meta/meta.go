@@ -1331,6 +1331,7 @@ var checkAttributesInOrder = []MustLoadFilterAttr{
 	{Attr: `"partition":null`, LoadIfMissing: true},
 	{Attr: `"Lock":null`, LoadIfMissing: true},
 	{Attr: `"tiflash_replica":null`, LoadIfMissing: true},
+	{Attr: `"tiflash_ngram_bloom":[`, LoadIfMissing: false},
 	{Attr: `"temp_table_type":0`, LoadIfMissing: true},
 	{Attr: `"policy_ref_info":null`, LoadIfMissing: true},
 	{Attr: `"ttl_info":null`, LoadIfMissing: true},
@@ -2247,6 +2248,16 @@ func (*Mutator) schemaDiffKey(schemaVersion int64) []byte {
 	return fmt.Appendf(nil, "%s:%d", mSchemaDiffPrefix, schemaVersion)
 }
 
+// TiFlash reads schema diffs directly from TiKV and expects 201 for NGRAM_BLOOM.
+// TiDB reserves [200, 256) for downstream jobs. Keep this encoding local to
+// the persisted diff and distinguish it from unrelated downstream uses of 201.
+const tiFlashNgramBloomDiffType = 201
+
+type persistedSchemaDiff struct {
+	model.SchemaDiff
+	TiDBActionType model.ActionType `json:"tidb_action_type,omitempty"`
+}
+
 // GetSchemaDiff gets the modification information on a given schema version.
 func (m *Mutator) GetSchemaDiff(schemaVersion int64) (*model.SchemaDiff, error) {
 	diffKey := m.schemaDiffKey(schemaVersion)
@@ -2256,14 +2267,22 @@ func (m *Mutator) GetSchemaDiff(schemaVersion int64) (*model.SchemaDiff, error) 
 	if err != nil || len(data) == 0 {
 		return nil, errors.Trace(err)
 	}
-	diff := &model.SchemaDiff{}
-	err = json.Unmarshal(data, diff)
-	return diff, errors.Trace(err)
+	var diff persistedSchemaDiff
+	err = json.Unmarshal(data, &diff)
+	if diff.Type == tiFlashNgramBloomDiffType && diff.TiDBActionType == model.ActionModifyTiFlashNgramBloom {
+		diff.Type = diff.TiDBActionType
+	}
+	return &diff.SchemaDiff, errors.Trace(err)
 }
 
 // SetSchemaDiff sets the modification information on a given schema version.
 func (m *Mutator) SetSchemaDiff(diff *model.SchemaDiff) error {
-	data, err := json.Marshal(diff)
+	stored := persistedSchemaDiff{SchemaDiff: *diff}
+	if diff.Type == model.ActionModifyTiFlashNgramBloom {
+		stored.TiDBActionType = diff.Type
+		stored.Type = tiFlashNgramBloomDiffType
+	}
+	data, err := json.Marshal(&stored)
 	if err != nil {
 		return errors.Trace(err)
 	}

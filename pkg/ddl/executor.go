@@ -1818,6 +1818,9 @@ func ResolveAlterTableSpec(ctx sessionctx.Context, specs []*ast.AlterTableSpec) 
 	validSpecs := make([]*ast.AlterTableSpec, 0, len(specs))
 	algorithm := ast.AlgorithmTypeDefault
 	for _, spec := range specs {
+		if len(specs) != 1 && (spec.Tp == ast.AlterTableSetTiFlashNgramBloom || spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom) {
+			return nil, dbterror.ErrRunMultiSchemaChanges.GenWithStackByArgs("TIFLASH NGRAM_BLOOM")
+		}
 		if spec.Tp == ast.AlterTableAlgorithm {
 			// Find the last AlterTableAlgorithm.
 			algorithm = spec.Algorithm
@@ -2506,6 +2509,8 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			if placementPolicyRef != nil {
 				err = e.AlterTablePlacement(sctx, ident, placementPolicyRef)
 			}
+		case ast.AlterTableSetTiFlashNgramBloom, ast.AlterTableUnsetTiFlashNgramBloom:
+			err = e.modifyTiFlashNgramBloom(sctx, ident, spec)
 		case ast.AlterTableSetTiFlashReplica:
 			err = e.AlterTableSetTiFlashReplica(sctx, ident, spec.TiFlashReplica)
 		case ast.AlterTableOrderByColumns:
@@ -8651,6 +8656,12 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 							ctx.GetSessionVars().StmtCtx.AppendWarning(newWarning)
 						}
 					}
+				}
+			}
+			switch historyJob.Type {
+			case model.ActionModifyTiFlashNgramBloom, model.ActionModifyColumn, model.ActionModifyTableCharsetAndCollate:
+				if historyJob.Warning != nil {
+					sessVars.StmtCtx.AppendWarning(historyJob.Warning)
 				}
 			}
 			appendMultiChangeWarningsToOwnerCtx(ctx, historyJob)

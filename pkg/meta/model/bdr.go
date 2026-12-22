@@ -83,6 +83,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionLockTable,
 		ActionUnlockTable,
 		ActionRepairTable,
+		ActionModifyTiFlashNgramBloom,
 		ActionSetTiFlashReplica,
 		ActionUpdateTiFlashReplicaStatus,
 		ActionAddPrimaryKey,

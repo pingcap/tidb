@@ -582,6 +582,31 @@ func TestMeta(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, schemaDiff, readDiff)
 
+	// Only the persisted Bloom diff uses TiFlash's action number. Ordinary
+	// diffs, including a downstream action with the same number, round-trip unchanged.
+	for _, action := range []model.ActionType{model.ActionModifyTiFlashNgramBloom, 201, model.ActionSetTiFlashReplica} {
+		diff := &model.SchemaDiff{Version: 101, SchemaID: 5, TableID: 42, Type: action}
+		require.NoError(t, m.SetSchemaDiff(diff))
+		require.Equal(t, action, diff.Type)
+		data, err := kv.GetValue(t.Context(), txn, m.EncodeSchemaDiffKey(diff.Version))
+		require.NoError(t, err)
+		if action == model.ActionModifyTiFlashNgramBloom {
+			var wire model.SchemaDiff
+			require.NoError(t, json.Unmarshal(data, &wire))
+			require.EqualValues(t, 201, wire.Type)
+			require.Contains(t, string(data), `"tidb_action_type":97`)
+			require.Equal(t, diff.SchemaID, wire.SchemaID)
+			require.Equal(t, diff.TableID, wire.TableID)
+		} else {
+			expected, err := json.Marshal(diff)
+			require.NoError(t, err)
+			require.Equal(t, expected, data)
+		}
+		decoded, err := m.GetSchemaDiff(diff.Version)
+		require.NoError(t, err)
+		require.Equal(t, diff, decoded)
+	}
+
 	// Test for BDR role
 	role, err := m.GetBDRRole()
 	require.NoError(t, err)
@@ -1001,6 +1026,17 @@ func TestIsTableInfoMustLoad(t *testing.T) {
 	b, err = json.Marshal(tableInfo)
 	require.NoError(t, err)
 	require.True(t, meta.IsTableInfoMustLoad(b))
+
+	// Replica removal must not evict the independent pruning settings on full reload.
+	tableInfo.TiFlashReplica = nil
+	tableInfo.TiFlashNgramBloom = []model.TiFlashNgramBloomColumn{{ColumnID: 2, GramSize: 3}}
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.True(t, meta.IsTableInfoMustLoad(b))
+	tableInfo.TiFlashNgramBloom = nil
+	b, err = json.Marshal(tableInfo)
+	require.NoError(t, err)
+	require.False(t, meta.IsTableInfoMustLoad(b))
 
 	tableInfo = &model.TableInfo{
 		PlacementPolicyRef: &model.PolicyRefInfo{ID: 1},

@@ -160,6 +160,10 @@ func (w *worker) onDropColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	case model.StatePublic:
 		// public -> write only
 		colInfo.State = model.StateWriteOnly
+		// Remove the configuration in the same schema version that hides the column.
+		tblInfo.TiFlashNgramBloom = slices.DeleteFunc(tblInfo.TiFlashNgramBloom, func(c model.TiFlashNgramBloomColumn) bool {
+			return c.ColumnID == colInfo.ID
+		})
 		setIndicesState(idxInfos, model.StateWriteOnly)
 		tblInfo.MoveColumnInfo(colInfo.Offset, len(tblInfo.Columns)-1)
 		err = checkDropColumnForStatePublic(colInfo)
