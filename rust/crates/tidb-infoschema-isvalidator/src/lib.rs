@@ -66,7 +66,6 @@
 use tidb_jemalloc as _;
 
 use std::collections::BTreeMap;
-use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_vardef::defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT;
@@ -264,7 +263,10 @@ impl ValidatorState {
 /// Go `validator`: the schema validator behind `validatorapi.Validator`.
 #[derive(Debug)]
 pub struct SchemaValidator {
-    state: RwLock<ValidatorState>,
+    /// Every statement's commit-time check reads it; leases and DDL write
+    /// it. Readers take their thread's shard, not a reader count every
+    /// core shares (Go's `RWMutex.RLock` writes one).
+    state: tidb_goruntime::sync::ShardedRwLock<ValidatorState>,
 }
 
 impl SchemaValidator {
@@ -273,7 +275,7 @@ impl SchemaValidator {
     pub fn new(lease: Duration) -> Self {
         debug_assert!(!lease.is_zero(), "lease should be greater than 0");
         Self {
-            state: RwLock::new(ValidatorState {
+            state: tidb_goruntime::sync::ShardedRwLock::new(ValidatorState {
                 is_started: true,
                 lease,
                 latest_schema_ver: 0,
@@ -301,11 +303,11 @@ impl SchemaValidator {
         self.write().mdl_enabled = enabled;
     }
 
-    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, ValidatorState> {
+    fn read(&self) -> tidb_goruntime::sync::ShardedRwLockReadGuard<'_, ValidatorState> {
         self.state.read().expect("schema validator state")
     }
 
-    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, ValidatorState> {
+    fn write(&self) -> tidb_goruntime::sync::ShardedRwLockWriteGuard<'_, ValidatorState> {
         self.state.write().expect("schema validator state")
     }
 }
