@@ -19,6 +19,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/version"
 	tcontext "github.com/pingcap/tidb/dumpling/context"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/promutil"
 	"github.com/spf13/pflag"
@@ -33,11 +34,11 @@ func TestDumpExit(t *testing.T) {
 		require.NoError(t, db.Close())
 	}()
 
-	mock.ExpectQuery(fmt.Sprintf("SHOW CREATE DATABASE `%s`", escapeString(database))).
+	mock.ExpectQuery(fmt.Sprintf("SHOW CREATE DATABASE %s", format.QuoteIdent(database))).
 		WillDelayFor(time.Second).
 		WillReturnRows(sqlmock.NewRows([]string{"Database", "Create Database"}).
 			AddRow("test", "CREATE DATABASE `test` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"))
-	mock.ExpectQuery(fmt.Sprintf("SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '%s'", escapeString(database))).
+	mock.ExpectQuery(fmt.Sprintf("SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = %s", format.QuoteString(database))).
 		WillReturnRows(sqlmock.NewRows([]string{"DEFAULT_COLLATION_NAME"}).
 			AddRow("utf8mb4_bin"))
 

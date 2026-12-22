@@ -130,6 +130,19 @@ func TestWriteInsert(t *testing.T) {
 	})
 }
 
+func TestWriteInsertBacktickEdgeTableName(t *testing.T) {
+	cfg := createMockConfig()
+	data := [][]driver.Value{{"2"}}
+	tableIR := newMockTableIR("test", "`a", data, nil, []string{"INT"})
+	bf := NewBufferWriter()
+	conf := configForWriteSQL(cfg, UnspecifiedSize, UnspecifiedSize)
+	m := newMetrics(conf.PromFactory, conf.Labels)
+	n, err := WriteInsert(tcontext.Background(), conf, tableIR, tableIR, bf, m)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), n)
+	require.Equal(t, "INSERT INTO ```a` VALUES\n(2);\n", bf.String())
+}
+
 func TestWriteInsertReturnsError(t *testing.T) {
 	cfg := createMockConfig()
 

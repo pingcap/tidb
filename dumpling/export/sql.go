@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	pd "github.com/tikv/pd/client/http"
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
@@ -66,7 +67,7 @@ func ShowCreateDatabase(tctx *tcontext.Context, db *BaseConn, database string) (
 	handleOneRow := func(rows *sql.Rows) error {
 		return rows.Scan(&oneRow[0], &oneRow[1])
 	}
-	query := fmt.Sprintf("SHOW CREATE DATABASE `%s`", escapeString(database))
+	query := fmt.Sprintf("SHOW CREATE DATABASE %s", format.QuoteIdent(database))
 	err := db.QuerySQL(tctx, handleOneRow, func() {
 		oneRow[0], oneRow[1] = "", ""
 	}, query)
@@ -76,7 +77,7 @@ func ShowCreateDatabase(tctx *tcontext.Context, db *BaseConn, database string) (
 				// Falling back to simple create statement for MemSQL/SingleStore, because of this:
 				// ERROR 1706 (HY000): Feature 'SHOW CREATE DATABASE' is not supported by MemSQL.
 				if strings.Contains(mysqlErr.Error(), "SHOW CREATE DATABASE") {
-					return fmt.Sprintf("CREATE DATABASE `%s`", escapeString(database)), nil
+					return fmt.Sprintf("CREATE DATABASE %s", format.QuoteIdent(database)), nil
 				}
 			}
 		}
@@ -91,7 +92,7 @@ func ShowCreateTable(tctx *tcontext.Context, db *BaseConn, database, table strin
 	handleOneRow := func(rows *sql.Rows) error {
 		return rows.Scan(&oneRow[0], &oneRow[1])
 	}
-	query := fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", escapeString(database), escapeString(table))
+	query := fmt.Sprintf("SHOW CREATE TABLE %s.%s", format.QuoteIdent(database), format.QuoteIdent(table))
 	err := db.QuerySQL(tctx, handleOneRow, func() {
 		oneRow[0], oneRow[1] = "", ""
 	}, query)
@@ -108,7 +109,7 @@ func ShowCreatePlacementPolicy(tctx *tcontext.Context, db *BaseConn, policy stri
 	handleOneRow := func(rows *sql.Rows) error {
 		return rows.Scan(&oneRow[0], &oneRow[1])
 	}
-	query := fmt.Sprintf("SHOW CREATE PLACEMENT POLICY `%s`", escapeString(policy))
+	query := fmt.Sprintf("SHOW CREATE PLACEMENT POLICY %s", format.QuoteIdent(policy))
 	err := db.QuerySQL(tctx, handleOneRow, func() {
 		oneRow[0], oneRow[1] = "", ""
 	}, query)
@@ -126,7 +127,7 @@ func ShowCreateView(tctx *tcontext.Context, db *BaseConn, database, view string)
 			return errors.Trace(scanErr)
 		}
 		if oneRow[0].Valid {
-			fieldNames = append(fieldNames, fmt.Sprintf("`%s` int", escapeString(oneRow[0].String)))
+			fieldNames = append(fieldNames, fmt.Sprintf("%s int", format.QuoteIdent(oneRow[0].String)))
 		}
 		return nil
 	}
@@ -137,21 +138,21 @@ func ShowCreateView(tctx *tcontext.Context, db *BaseConn, database, view string)
 	var createTableSQL, createViewSQL strings.Builder
 
 	// Build createTableSQL
-	query := fmt.Sprintf("SHOW FIELDS FROM `%s`.`%s`", escapeString(database), escapeString(view))
+	query := fmt.Sprintf("SHOW FIELDS FROM %s.%s", format.QuoteIdent(database), format.QuoteIdent(view))
 	err = db.QuerySQL(tctx, handleFieldRow, func() {
 		fieldNames = []string{}
 	}, query)
 	if err != nil {
 		return "", "", err
 	}
-	fmt.Fprintf(&createTableSQL, "CREATE TABLE `%s`(\n", escapeString(view))
+	fmt.Fprintf(&createTableSQL, "CREATE TABLE %s(\n", format.QuoteIdent(view))
 	createTableSQL.WriteString(strings.Join(fieldNames, ",\n"))
 	createTableSQL.WriteString("\n)ENGINE=MyISAM;\n")
 
 	// Build createViewSQL
-	fmt.Fprintf(&createViewSQL, "DROP TABLE IF EXISTS `%s`;\n", escapeString(view))
-	fmt.Fprintf(&createViewSQL, "DROP VIEW IF EXISTS `%s`;\n", escapeString(view))
-	query = fmt.Sprintf("SHOW CREATE VIEW `%s`.`%s`", escapeString(database), escapeString(view))
+	fmt.Fprintf(&createViewSQL, "DROP TABLE IF EXISTS %s;\n", format.QuoteIdent(view))
+	fmt.Fprintf(&createViewSQL, "DROP VIEW IF EXISTS %s;\n", format.QuoteIdent(view))
+	query = fmt.Sprintf("SHOW CREATE VIEW %s.%s", format.QuoteIdent(database), format.QuoteIdent(view))
 	err = db.QuerySQL(tctx, handleOneRow, func() {
 		for i := range oneRow {
 			oneRow[i] = ""
@@ -186,7 +187,7 @@ func ShowCreateSequence(tctx *tcontext.Context, db *BaseConn, database, sequence
 		createSequenceSQL  strings.Builder
 		nextNotCachedValue int64
 	)
-	query := fmt.Sprintf("SHOW CREATE SEQUENCE `%s`.`%s`", escapeString(database), escapeString(sequence))
+	query := fmt.Sprintf("SHOW CREATE SEQUENCE %s.%s", format.QuoteIdent(database), format.QuoteIdent(sequence))
 	err := db.QuerySQL(tctx, handleOneRow, func() {
 		oneRow[0], oneRow[1] = "", ""
 	}, query)
@@ -199,7 +200,7 @@ func ShowCreateSequence(tctx *tcontext.Context, db *BaseConn, database, sequence
 	switch conf.ServerInfo.ServerType {
 	case version.ServerTypeTiDB:
 		// Get next not allocated auto increment id of the whole cluster
-		query := fmt.Sprintf("SHOW TABLE `%s`.`%s` NEXT_ROW_ID", escapeString(database), escapeString(sequence))
+		query := fmt.Sprintf("SHOW TABLE %s.%s NEXT_ROW_ID", format.QuoteIdent(database), format.QuoteIdent(sequence))
 		results, err := db.QuerySQLWithColumns(tctx, []string{"NEXT_GLOBAL_ROW_ID", "ID_TYPE"}, query)
 		if err != nil {
 			return "", err
@@ -210,13 +211,13 @@ func ShowCreateSequence(tctx *tcontext.Context, db *BaseConn, database, sequence
 				nextNotCachedValue, _ = strconv.ParseInt(nextGlobalRowID, 10, 64)
 			}
 		}
-		fmt.Fprintf(&createSequenceSQL, "SELECT SETVAL(`%s`,%d);\n", escapeString(sequence), nextNotCachedValue)
+		fmt.Fprintf(&createSequenceSQL, "SELECT SETVAL(%s,%d);\n", format.QuoteIdent(sequence), nextNotCachedValue)
 	case version.ServerTypeMariaDB:
 		var oneRow1 string
 		handleOneRow1 := func(rows *sql.Rows) error {
 			return rows.Scan(&oneRow1)
 		}
-		query := fmt.Sprintf("SELECT NEXT_NOT_CACHED_VALUE FROM `%s`.`%s`", escapeString(database), escapeString(sequence))
+		query := fmt.Sprintf("SELECT NEXT_NOT_CACHED_VALUE FROM %s.%s", format.QuoteIdent(database), format.QuoteIdent(sequence))
 		err := db.QuerySQL(tctx, handleOneRow1, func() {
 			oneRow1 = ""
 		}, query)
@@ -224,7 +225,7 @@ func ShowCreateSequence(tctx *tcontext.Context, db *BaseConn, database, sequence
 			return "", err
 		}
 		nextNotCachedValue, _ = strconv.ParseInt(oneRow1, 10, 64)
-		fmt.Fprintf(&createSequenceSQL, "SELECT SETVAL(`%s`,%d);\n", escapeString(sequence), nextNotCachedValue)
+		fmt.Fprintf(&createSequenceSQL, "SELECT SETVAL(%s,%d);\n", format.QuoteIdent(sequence), nextNotCachedValue)
 	}
 	return createSequenceSQL.String(), nil
 }
@@ -259,7 +260,7 @@ func updateSpecifiedTablesMeta(tctx *tcontext.Context, db *sql.Conn, dbTables Da
 	case listTableByInfoSchema:
 		dbNames := make([]string, 0, len(dbTables))
 		for db := range dbTables {
-			dbNames = append(dbNames, fmt.Sprintf("'%s'", db))
+			dbNames = append(dbNames, format.QuoteString(db))
 		}
 		query := fmt.Sprintf("SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,AVG_ROW_LENGTH FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA IN (%s)", strings.Join(dbNames, ","))
 		if err := simpleQueryWithArgs(tctx, db, func(rows *sql.Rows) error {
@@ -297,8 +298,8 @@ func updateSpecifiedTablesMeta(tctx *tcontext.Context, db *sql.Conn, dbTables Da
 		return nil
 	case listTableByShowFullTables:
 		for schema, tbls := range dbTables {
-			query := fmt.Sprintf("SHOW FULL TABLES FROM `%s`",
-				escapeString(schema))
+			query := fmt.Sprintf("SHOW FULL TABLES FROM %s",
+				format.QuoteIdent(schema))
 			if err := simpleQueryWithArgs(tctx, db, func(rows *sql.Rows) error {
 				var err2 error
 				if err2 = rows.Scan(&table, &tableTypeStr); err != nil {
@@ -320,9 +321,9 @@ func updateSpecifiedTablesMeta(tctx *tcontext.Context, db *sql.Conn, dbTables Da
 		}
 		return nil
 	default:
-		const queryTemplate = "SHOW TABLE STATUS FROM `%s`"
+		const queryTemplate = "SHOW TABLE STATUS FROM %s"
 		for schema, tbls := range dbTables {
-			query := fmt.Sprintf(queryTemplate, escapeString(schema))
+			query := fmt.Sprintf(queryTemplate, format.QuoteIdent(schema))
 			rows, err := db.QueryContext(tctx, query)
 			if err != nil {
 				return errors.Annotatef(err, "sql: %s", query)
@@ -410,8 +411,8 @@ func ListAllDatabasesTables(tctx *tcontext.Context, db *sql.Conn, databaseNames 
 	case listTableByShowFullTables:
 		for _, schema := range databaseNames {
 			dbTables[schema] = make([]*TableInfo, 0)
-			query := fmt.Sprintf("SHOW FULL TABLES FROM `%s` WHERE %s",
-				escapeString(schema), strings.Join(tableTypeConditions, " OR "))
+			query := fmt.Sprintf("SHOW FULL TABLES FROM %s WHERE %s",
+				format.QuoteIdent(schema), strings.Join(tableTypeConditions, " OR "))
 			if err = simpleQueryWithArgs(tctx, db, func(rows *sql.Rows) error {
 				var err2 error
 				if err2 = rows.Scan(&table, &tableTypeStr); err != nil {
@@ -429,14 +430,14 @@ func ListAllDatabasesTables(tctx *tcontext.Context, db *sql.Conn, databaseNames 
 			}
 		}
 	default:
-		const queryTemplate = "SHOW TABLE STATUS FROM `%s`"
+		const queryTemplate = "SHOW TABLE STATUS FROM %s"
 		selectedTableType := make(map[TableType]struct{})
 		for _, tableType = range tableTypes {
 			selectedTableType[tableType] = struct{}{}
 		}
 		for _, schema := range databaseNames {
 			dbTables[schema] = make([]*TableInfo, 0)
-			query := fmt.Sprintf(queryTemplate, escapeString(schema))
+			query := fmt.Sprintf(queryTemplate, format.QuoteIdent(schema))
 			rows, err := db.QueryContext(tctx, query)
 			if err != nil {
 				return nil, errors.Annotatef(err, "sql: %s", query)
@@ -523,15 +524,14 @@ func buildSelectQuery(database, table, fields, partition, where, orderByClause s
 		fields = "''"
 	}
 	query.WriteString(fields)
-	query.WriteString(" FROM `")
-	query.WriteString(escapeString(database))
-	query.WriteString("`.`")
-	query.WriteString(escapeString(table))
-	query.WriteByte('`')
+	query.WriteString(" FROM ")
+	query.WriteString(format.QuoteIdent(database))
+	query.WriteByte('.')
+	query.WriteString(format.QuoteIdent(table))
 	if partition != "" {
-		query.WriteString(" PARTITION(`")
-		query.WriteString(escapeString(partition))
-		query.WriteString("`)")
+		query.WriteString(" PARTITION(")
+		query.WriteString(format.QuoteIdent(partition))
+		query.WriteByte(')')
 	}
 
 	if where != "" {
@@ -563,7 +563,7 @@ func buildOrderByClause(tctx *tcontext.Context, conf *Config, db *BaseConn, data
 
 // SelectTiDBRowID checks whether this table has _tidb_rowid column
 func SelectTiDBRowID(tctx *tcontext.Context, db *BaseConn, database, table string) (bool, error) {
-	tiDBRowIDQuery := fmt.Sprintf("SELECT _tidb_rowid from `%s`.`%s` LIMIT 1", escapeString(database), escapeString(table))
+	tiDBRowIDQuery := fmt.Sprintf("SELECT _tidb_rowid from %s.%s LIMIT 1", format.QuoteIdent(database), format.QuoteIdent(table))
 	hasImplictRowID := false
 	err := db.ExecSQL(tctx, func(_ sql.Result, err error) error {
 		if err != nil {
@@ -599,7 +599,7 @@ func GetSuitableRows(avgRowLength uint64) uint64 {
 
 // GetColumnTypes gets *sql.ColumnTypes from a specified table
 func GetColumnTypes(tctx *tcontext.Context, db *BaseConn, fields, database, table string) ([]*sql.ColumnType, error) {
-	query := fmt.Sprintf("SELECT %s FROM `%s`.`%s` LIMIT 1", fields, escapeString(database), escapeString(table))
+	query := fmt.Sprintf("SELECT %s FROM %s.%s LIMIT 1", fields, format.QuoteIdent(database), format.QuoteIdent(table))
 	var colTypes []*sql.ColumnType
 	err := db.queryRows(tctx, func(rows *sql.Rows) error {
 		var err error
@@ -639,7 +639,7 @@ func GetPrimaryKeyAndColumnTypes(tctx *tcontext.Context, conn *BaseConn, meta Ta
 
 // GetPrimaryKeyColumns gets all primary columns in ordinal order
 func GetPrimaryKeyColumns(tctx *tcontext.Context, db *BaseConn, database, table string) ([]string, error) {
-	priKeyColsQuery := fmt.Sprintf("SHOW INDEX FROM `%s`.`%s`", escapeString(database), escapeString(table))
+	priKeyColsQuery := fmt.Sprintf("SHOW INDEX FROM %s.%s", format.QuoteIdent(database), format.QuoteIdent(table))
 	results, err := db.QuerySQLWithColumns(tctx, []string{"KEY_NAME", "COLUMN_NAME"}, priKeyColsQuery)
 	if err != nil {
 		return nil, err
@@ -661,7 +661,7 @@ func GetPrimaryKeyColumns(tctx *tcontext.Context, db *BaseConn, database, table 
 func getNumericIndex(tctx *tcontext.Context, db *BaseConn, meta TableMeta) (string, error) {
 	database, table := meta.DatabaseName(), meta.TableName()
 	colName2Type := string2Map(tableSourceColumnNames(meta), tableSourceColumnTypes(meta))
-	keyQuery := fmt.Sprintf("SHOW INDEX FROM `%s`.`%s`", escapeString(database), escapeString(table))
+	keyQuery := fmt.Sprintf("SHOW INDEX FROM %s.%s", format.QuoteIdent(database), format.QuoteIdent(table))
 	results, err := db.QuerySQLWithColumns(tctx, []string{"NON_UNIQUE", "SEQ_IN_INDEX", "KEY_NAME", "COLUMN_NAME", "CARDINALITY"}, keyQuery)
 	if err != nil {
 		return "", err
@@ -731,7 +731,7 @@ func FlushTableWithReadLock(ctx context.Context, db *sql.Conn) error {
 
 // LockTables locks table with read lock
 func LockTables(ctx context.Context, db *sql.Conn, database, table string) error {
-	lockTableQuery := fmt.Sprintf("LOCK TABLES `%s`.`%s` READ", escapeString(database), escapeString(table))
+	lockTableQuery := fmt.Sprintf("LOCK TABLES %s.%s READ", format.QuoteIdent(database), format.QuoteIdent(table))
 	_, err := db.ExecContext(ctx, lockTableQuery)
 	return errors.Annotatef(err, "sql: %s", lockTableQuery)
 }
@@ -1009,7 +1009,7 @@ func resetDBWithSessionParams(tctx *tcontext.Context, db *sql.DB, cfg *mysql.Con
 		// Wrap string with quote to handle string with space. For example, '2020-10-20 13:41:40'
 		// For --params argument, quote doesn't matter because it doesn't affect the actual value
 		if str, ok := v.(string); ok {
-			s = wrapStringWith(str, "'")
+			s = format.QuoteString(str)
 		} else {
 			s = fmt.Sprintf("%v", v)
 		}
@@ -1089,7 +1089,7 @@ func getWritableColumnNames(
 	dbName, tableName string,
 	includeStoredGenerated bool,
 ) (columns []string, needExplicitFields bool, err error) {
-	query := fmt.Sprintf("SHOW COLUMNS FROM `%s`.`%s`", escapeString(dbName), escapeString(tableName))
+	query := fmt.Sprintf("SHOW COLUMNS FROM %s.%s", format.QuoteIdent(dbName), format.QuoteIdent(tableName))
 	results, err := db.QuerySQLWithColumns(tctx, []string{"FIELD", "EXTRA"}, query)
 	if err != nil {
 		return nil, false, err
@@ -1121,7 +1121,7 @@ func buildWhereClauses(handleColNames []string, handleVals [][]string) []string 
 	}
 	quotaCols := make([]string, len(handleColNames))
 	for i, s := range handleColNames {
-		quotaCols[i] = fmt.Sprintf("`%s`", escapeString(s))
+		quotaCols[i] = format.QuoteIdent(s)
 	}
 	where := make([]string, 0, len(handleVals)+1)
 	buf := &bytes.Buffer{}
@@ -1263,7 +1263,7 @@ func buildOrderByClauseString(handleColNames []string) string {
 	separator := ","
 	quotaCols := make([]string, len(handleColNames))
 	for i, col := range handleColNames {
-		quotaCols[i] = fmt.Sprintf("`%s`", escapeString(col))
+		quotaCols[i] = format.QuoteIdent(col)
 	}
 	return fmt.Sprintf("ORDER BY %s", strings.Join(quotaCols, separator))
 }
@@ -1274,7 +1274,7 @@ func buildLockTablesSQL(allTables DatabaseTables, blockList map[string]map[strin
 	s := bytes.NewBuffer(make([]byte, 0, estimatedCap))
 	n := false
 	for dbName, tables := range allTables {
-		escapedDBName := escapeString(dbName)
+		escapedDBName := format.QuoteIdent(dbName)
 		for _, table := range tables {
 			// Lock views will lock related tables. However, we won't dump data only the create sql of view, so we needn't lock view here.
 			// Besides, mydumper also only lock base table here. https://github.com/maxbube/mydumper/blob/1fabdf87e3007e5934227b504ad673ba3697946c/mydumper.c#L1568
@@ -1287,10 +1287,10 @@ func buildLockTablesSQL(allTables DatabaseTables, blockList map[string]map[strin
 				}
 			}
 			if !n {
-				fmt.Fprintf(s, "LOCK TABLES `%s`.`%s` READ", escapedDBName, escapeString(table.Name))
+				fmt.Fprintf(s, "LOCK TABLES %s.%s READ", escapedDBName, format.QuoteIdent(table.Name))
 				n = true
 			} else {
-				fmt.Fprintf(s, ",`%s`.`%s` READ", escapedDBName, escapeString(table.Name))
+				fmt.Fprintf(s, ",%s.%s READ", escapedDBName, format.QuoteIdent(table.Name))
 			}
 		}
 	}
@@ -1356,9 +1356,9 @@ func pickupPossibleField(tctx *tcontext.Context, meta TableMeta, db *BaseConn) (
 func estimateCount(tctx *tcontext.Context, dbName, tableName string, db *BaseConn, field string, conf *Config) uint64 {
 	var query string
 	if strings.TrimSpace(field) == "*" || strings.TrimSpace(field) == "" {
-		query = fmt.Sprintf("EXPLAIN SELECT * FROM `%s`.`%s`", escapeString(dbName), escapeString(tableName))
+		query = fmt.Sprintf("EXPLAIN SELECT * FROM %s.%s", format.QuoteIdent(dbName), format.QuoteIdent(tableName))
 	} else {
-		query = fmt.Sprintf("EXPLAIN SELECT `%s` FROM `%s`.`%s`", escapeString(field), escapeString(dbName), escapeString(tableName))
+		query = fmt.Sprintf("EXPLAIN SELECT %s FROM %s.%s", format.QuoteIdent(field), format.QuoteIdent(dbName), format.QuoteIdent(tableName))
 	}
 
 	if conf.Where != "" {
@@ -1483,10 +1483,6 @@ func buildWhereCondition(conf *Config, where string) string {
 		query.WriteString(rightBracket)
 	}
 	return query.String()
-}
-
-func escapeString(s string) string {
-	return strings.ReplaceAll(s, "`", "``")
 }
 
 // GetPartitionNames get partition names from a specified table

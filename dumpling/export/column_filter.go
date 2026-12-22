@@ -8,6 +8,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 )
 
@@ -129,9 +130,9 @@ func (c *columnFilterConfig) applyToColumns(database, table string, sourceColumn
 	}
 	if len(selectedColumns) == 0 {
 		return nil, nil, errors.Errorf(
-			"column filter selects no writable columns from table `%s`.`%s`",
-			escapeString(database),
-			escapeString(table),
+			"column filter selects no writable columns from table %s.%s",
+			format.QuoteIdent(database),
+			format.QuoteIdent(table),
 		)
 	}
 

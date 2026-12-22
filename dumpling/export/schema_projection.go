@@ -215,19 +215,19 @@ func validateForeignKeyParent(reference *ast.ReferenceDef, childDB string, schem
 	for _, key := range reference.IndexPartSpecifications {
 		if _, ok := parent.retainedColumns[key.Column.Name.L]; !ok {
 			return errors.Errorf(
-				"foreign key references removed column `%s`.`%s`.`%s`",
-				escapeString(parentDB),
-				escapeString(parentTable),
-				escapeString(key.Column.Name.O),
+				"foreign key references removed column %s.%s.%s",
+				format.QuoteIdent(parentDB),
+				format.QuoteIdent(parentTable),
+				format.QuoteIdent(key.Column.Name.O),
 			)
 		}
 		parentColumns = append(parentColumns, key.Column.Name)
 	}
 	if !hasParentIndex(parent, parentColumns) {
 		return errors.Errorf(
-			"foreign key referenced columns are not indexed in table `%s`.`%s`",
-			escapeString(parentDB),
-			escapeString(parentTable),
+			"foreign key referenced columns are not indexed in table %s.%s",
+			format.QuoteIdent(parentDB),
+			format.QuoteIdent(parentTable),
 		)
 	}
 	return nil
@@ -245,9 +245,9 @@ func (schemas projectedTableSchemas) lookup(database, table string) (*projectedT
 		}
 		if matched != nil {
 			return nil, false, errors.Errorf(
-				"foreign key reference `%s`.`%s` is ambiguous under case-insensitive matching",
-				escapeString(database),
-				escapeString(table),
+				"foreign key reference %s.%s is ambiguous under case-insensitive matching",
+				format.QuoteIdent(database),
+				format.QuoteIdent(table),
 			)
 		}
 		matched = schema
