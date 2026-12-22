@@ -672,3 +672,103 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
         reader.join().unwrap();
     }
 }
+
+/// Wall time per statement of the sysbench OLTP statement shapes, prepared,
+/// on a goroutine over the in-process store: the local yardstick for generic
+/// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
+/// the `bench` profile, which optimizes as a release build does).
+#[test]
+#[ignore = "benchmark: prints microseconds per statement shape"]
+fn sysbench_statement_shapes_cost() {
+    tidb_goruntime::go::spawn(sysbench_statement_shapes_cost_on_a_goroutine).join().unwrap();
+}
+
+fn sysbench_statement_shapes_cost_on_a_goroutine() {
+    use tidb_param::PreparedValue::{SignedLongLong as Int, String as Str};
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session
+        .run("create table sbtest1 (id int not null auto_increment, k int not null default 0, c char(120) not null default '', pad char(60) not null default '', primary key (id), key k_1 (k))")
+        .unwrap();
+    const ROWS: i64 = 1000;
+    for first in (1..=ROWS).step_by(100) {
+        let values: Vec<String> =
+            (first..first + 100).map(|id| format!("({id}, {}, '{:0>119}', '{:0>59}')", id * 7 % ROWS, id, id)).collect();
+        session.run(&format!("insert into sbtest1 values {}", values.join(","))).unwrap();
+    }
+    let loops: usize = std::env::var("STMT_LOOPS").ok().and_then(|loops| loops.parse().ok()).unwrap_or(20_000);
+    let shapes: [(&str, &str); 9] = [
+        ("point", "select c from sbtest1 where id = ?"),
+        ("simple_range", "select c from sbtest1 where id between ? and ?"),
+        ("sum_range", "select sum(k) from sbtest1 where id between ? and ?"),
+        ("order_range", "select c from sbtest1 where id between ? and ? order by c"),
+        ("distinct_range", "select distinct c from sbtest1 where id between ? and ? order by c"),
+        ("update_index", "update sbtest1 set k = k + 1 where id = ?"),
+        ("update_non_index", "update sbtest1 set c = ? where id = ?"),
+        ("delete", "delete from sbtest1 where id = ?"),
+        ("insert", "insert into sbtest1 (id, k, c, pad) values (?, ?, ?, ?)"),
+    ];
+    let prepared: Vec<_> = shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect();
+    let pad = || Str(vec![b'7'; 59]);
+    let c = || Str(vec![b'3'; 119]);
+    let params = |shape: usize, i: usize| -> Vec<tidb_param::PreparedValue> {
+        let id = (i as i64 * 37) % (ROWS - 100) + 1;
+        match shape {
+            0 | 5 => vec![Int(id)],
+            1..=4 => vec![Int(id), Int(id + 99)],
+            6 => vec![c(), Int(id)],
+            // The delete and the insert move one row out and back, as
+            // sysbench's write transaction does.
+            7 => vec![Int(ROWS)],
+            _ => vec![Int(ROWS), Int(id), c(), pad()],
+        }
+    };
+    let only = std::env::var("STMT_ONLY").ok();
+    let mut report = String::new();
+    for (shape, (name, _)) in shapes.iter().enumerate() {
+        let run = |session: &mut Session, i: usize| {
+            if shape == 7 {
+                drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
+                drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
+            } else {
+                drop(session.execute_prepared_stmt(&prepared[shape], &params(shape, i)).unwrap());
+            }
+        };
+        if shape == 8 {
+            continue; // timed with the delete it pairs with
+        }
+        // `STMT_ONLY=name,name`: only these shapes (`write` for the write
+        // transaction), as for a profile of one.
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == *name)) {
+            continue;
+        }
+        let loops = if (1..=4).contains(&shape) { loops / 10 } else { loops };
+        for i in 0..loops / 10 {
+            run(&mut session, i);
+        }
+        let started = std::time::Instant::now();
+        for i in 0..loops {
+            run(&mut session, i);
+        }
+        let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+        let name = if shape == 7 { "delete+insert" } else { name };
+        report.push_str(&format!("{us:>9.2} us  {name}\n"));
+    }
+    // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
+    if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
+        eprint!("{report}");
+        return;
+    }
+    let started = std::time::Instant::now();
+    for i in 0..loops / 4 {
+        session.run("begin").unwrap();
+        drop(session.execute_prepared_stmt(&prepared[5], &params(5, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[6], &params(6, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
+        session.run("commit").unwrap();
+    }
+    let us = started.elapsed().as_secs_f64() * 1e6 / (loops / 4) as f64;
+    report.push_str(&format!("{us:>9.2} us  write transaction\n"));
+    eprint!("{report}");
+}
