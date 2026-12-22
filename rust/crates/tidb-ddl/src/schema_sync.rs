@@ -85,11 +85,11 @@ struct ConnPins {
     /// The catalog version of the OUTERMOST live hold.
     version: i64,
     /// Go `GetRelatedTableForMDL`: table id -> version at first use.
-    tables: HashMap<i64, i64>,
+    tables: HashMap<i64, i64, foldhash::fast::RandomState>,
     /// Go `TransactionContext.skippedMDLTables` (fd418040e3b): table IDs
     /// whose MDL lock the transaction skipped -> whether a read-only access
     /// skipped it.
-    skipped: HashMap<i64, bool>,
+    skipped: HashMap<i64, bool, foldhash::fast::RandomState>,
 }
 
 /// One connection's pins, under a lock of its own ([`SchemaPinRegistry`]).
@@ -124,9 +124,10 @@ impl ConnPinSlot {
         entry.count = entry.count.saturating_sub(1);
         if entry.count == 0 {
             // Go `TransactionContext.Cleanup` (`session.go:451`): the
-            // related-table map dies with the transaction.
-            entry.tables = HashMap::new();
-            entry.skipped = HashMap::new();
+            // related-table map dies with the transaction. Emptied in
+            // place: the next transaction fills the same tables again.
+            entry.tables.clear();
+            entry.skipped.clear();
         }
     }
 
