@@ -103,15 +103,6 @@ func discardRevertibleSubJobFailure(
 			preserveRetryableSubJobProgress(restored, subIdx, prevSnapshotVer, postSubSnapshot, res.err)
 		}
 		if !postSubSnapshot.IsNormal() && restored.MultiSchemaInfo != nil {
-			if subIdx < len(restored.MultiSchemaInfo.SubJobs) {
-				dstSub := restored.MultiSchemaInfo.SubJobs[subIdx]
-				// A cancelled sub-job with staged metadata still needs its cancel
-				// handler. Preserve an explicit rollback only if there is work to undo.
-				if (postSubSnapshot.State == model.JobStateCancelled && dstSub.SchemaState == model.StateNone) ||
-					(postSubSnapshot.State == model.JobStateRollingback && dstSub.SchemaState != model.StateNone) {
-					dstSub.State = postSubSnapshot.State
-				}
-			}
 			handleRevertibleException(restored, &model.SubJob{State: postSubSnapshot.State}, failedSubErr)
 		}
 	})
