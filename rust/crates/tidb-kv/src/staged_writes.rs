@@ -14,6 +14,10 @@
 
 //! Go `txn.GetMemBuffer()` narrowed to the record keys row writes stage.
 
+/// The tables a transaction staged writes under: a statement asks for them
+/// on every plan-cache lookup, and they are few (no heap for up to four).
+pub type DirtyTableIds = smallvec::SmallVec<[i64; 4]>;
+
 /// One staged record key, stored inline rather than as a fresh heap
 /// allocation.
 ///
@@ -86,7 +90,7 @@ impl StagedWrites {
 
     /// Every table id this transaction has staged anything under, in order.
     #[must_use]
-    pub fn dirty_table_ids(&self) -> Vec<i64> {
+    pub fn dirty_table_ids(&self) -> DirtyTableIds {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -1245,7 +1245,7 @@ pub trait PlanCacheSessionContext {
     /// Go `sctx.GetSessionVars().InTxn()`.
     fn txn_active(&self) -> bool;
     /// The tables this transaction staged writes for.
-    fn txn_dirty_table_ids(&self) -> Vec<i64>;
+    fn txn_dirty_table_ids(&self) -> tidb_kv::staged_writes::DirtyTableIds;
     /// The effective historical read timestamp, if any.
     fn effective_read_ts(&self) -> Option<u64>;
     /// Go `EnableExternalTSRead`.
@@ -1285,11 +1285,11 @@ pub enum SnapshotTsEvaluator {
 /// Go `TblInfo2UnionScan`'s dirty tables, as the physical plan cache keys
 /// them: what this transaction has staged, none inside a statement
 /// snapshot.
-pub fn plan_cache_dirty_tables<S: PlanCacheSessionContext + ?Sized>(session: &S) -> Vec<i64> {
+pub fn plan_cache_dirty_tables<S: PlanCacheSessionContext + ?Sized>(session: &S) -> tidb_kv::staged_writes::DirtyTableIds {
     // Nothing is dirty outside a transaction: the tracker keeps what the
     // last autocommit statement staged until the next one opens.
     if session.has_stmt_snapshot() || !session.txn_active() {
-        Vec::new()
+        tidb_kv::staged_writes::DirtyTableIds::new()
     } else {
         session.txn_dirty_table_ids()
     }

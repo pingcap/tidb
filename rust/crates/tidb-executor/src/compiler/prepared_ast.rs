@@ -239,7 +239,7 @@ pub use tidb_planner::plan_cache::GenerateNewPlanError;
 pub trait PreparedAstCompile: super::CompilerSession {
     /// Go `TblInfo2UnionScan`'s dirty tables
     /// ([`tidb_planner::plan_cache_utils::plan_cache_dirty_tables`]).
-    fn plan_cache_dirty_tables(&self) -> Vec<i64> {
+    fn plan_cache_dirty_tables(&self) -> tidb_kv::staged_writes::DirtyTableIds {
         tidb_planner::plan_cache_utils::plan_cache_dirty_tables(self)
     }
 

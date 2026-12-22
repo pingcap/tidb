@@ -42,7 +42,7 @@ pub struct PlannerCatalog {
     hypo_tiflash_replicas: Option<Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>>,
     /// The table ids the open transaction has staged writes under, which Go
     /// reads through `Context.HasDirtyContent` (`tableHasDirtyContent`).
-    dirty_tables: Vec<i64>,
+    dirty_tables: tidb_kv::staged_writes::DirtyTableIds,
     /// Go's privilege manager as the planner sees it (`pm.RequestVerificationWithUser`).
     privilege_verifier: Option<DefinerVerifier>,
     /// The statement's metadata-lock map, which `buildDataSource` fills.
@@ -98,8 +98,8 @@ impl PlannerCatalog {
     /// statement inside an open transaction can see a table as dirty; an
     /// autocommit statement starts from a clean one.
     #[must_use]
-    pub fn with_dirty_tables(mut self, dirty_tables: Vec<i64>) -> Self {
-        self.dirty_tables = dirty_tables;
+    pub fn with_dirty_tables(mut self, dirty_tables: impl Into<tidb_kv::staged_writes::DirtyTableIds>) -> Self {
+        self.dirty_tables = dirty_tables.into();
         self
     }
 
@@ -682,7 +682,7 @@ impl SessionExtendedInfoSchema {
             schema_meta_version: self.metadata_version(),
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
-            dirty_tables: Vec::new(),
+            dirty_tables: tidb_kv::staged_writes::DirtyTableIds::new(),
             privilege_verifier: None,
             mdl_related_table: None,
             related_table_ids: None,
