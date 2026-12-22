@@ -71,10 +71,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 break;
             }
         }
+        // Apply must distinguish a real singleton from a default row on
+        // empty input. Recompute this on every open, before moving the prefix.
+        let empty = chunks.is_empty();
         self.lookahead = Some(Lookahead {
             chunks: chunks.into_iter(),
         });
         if eof {
+            self.is_child_return_empty = empty;
             self.is_unparallel_exec = true;
             self.init_for_unparallel_exec()?;
             self.is_child_drained = true;

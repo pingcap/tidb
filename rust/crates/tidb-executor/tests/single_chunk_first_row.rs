@@ -64,3 +64,42 @@ fn single_chunk_first_row_matches_serial_across_types() {
         mixed.rows()
     );
 }
+
+#[test]
+fn apply_singleton_hashagg_runs_the_correlated_count() {
+    let mut tk = TestKit::new();
+    tk.must_exec("create table sums (id int primary key, c int, d decimal(10,2))");
+    tk.must_exec("insert into sums values (1,7,3.50),(2,7,5.50),(1001,9,null)");
+    tk.must_exec("create table e2 (a int)");
+    tk.must_exec("insert into e2 values (5),(8),(10),(12)");
+
+    // A single group from a short input and a builder-selected serial
+    // aggregate are both real outer rows. A serial control alone can
+    // mask the bug, so check the counts against the data.
+    for concurrency in [5, 1] {
+        tk.must_exec(&format!(
+            "set tidb_hashagg_partial_concurrency={concurrency}, tidb_hashagg_final_concurrency={concurrency}"
+        ));
+        for (expr, expected) in [("distinct c", "3"), ("count(*)", "4"), ("sum(d)", "2")] {
+            let sql = format!(
+                "select (select count(1) from e2 where e2.a > x.s)
+                 from (select /*+ HASH_AGG() */ {expr} as s from sums where id between 1 and 1000) x"
+            );
+            let plan = tk.must_query(&format!("explain analyze {sql}"));
+            let rows = plan.rows();
+            assert!(rows.iter().any(|r| r[0].contains("Apply_")), "{rows:?}");
+            let outer = rows
+                .iter()
+                .find(|r| r[0].contains("HashAgg_") && r[0].contains("(Build)"))
+                .unwrap_or_else(|| panic!("{rows:?}"));
+            if expr == "distinct c" || concurrency == 1 {
+                assert!(!outer[5].contains("partial_worker:"), "{rows:?}");
+            }
+            assert_eq!(
+                tk.must_query(&sql).rows(),
+                [vec![expected.to_string()]],
+                "{concurrency}: {sql}"
+            );
+        }
+    }
+}
