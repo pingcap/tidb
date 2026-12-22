@@ -217,3 +217,51 @@ func TestOrderedIndexMergeLimitCost(t *testing.T) {
 		require.Less(t, scanRows(unordered+" limit 1"), scanRows(unordered))
 	})
 }
+
+// TestIndexMergeRowCountBoundedByPartialPaths checks that the row estimate of a union IndexMerge is
+// never larger than the sum of its partial paths.
+//
+// For `a = 0 AND (b = 1 OR c = 2)` with indexes (a, b) and (a, c), both partial paths are point
+// lookups, but their access conditions form the DNF `(a = 0 AND b = 1) OR (a = 0 AND c = 2)`.
+// Selectivity() estimates such a DNF from the point of view of a single index: on index (a, b), the
+// second item can only use the prefix `a = 0`, so the union of the DNF ranges is almost the whole
+// prefix, and the rest of the item is discounted by a default factor. The estimate is then far more
+// than the two rows the IndexMerge really reads, and IndexMerge loses to a table full scan.
+func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, a int, b int, c int, pad varchar(255), key ab(a, b), key ac(a, c))")
+		values := make([]string, 0, 2000)
+		for i := range 2000 {
+			a := 0
+			if i%10 == 0 {
+				a = 1
+			}
+			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s')", i, a, i, i, strings.Repeat("x", 200)))
+		}
+		tk.MustExec("insert into t values " + strings.Join(values, ","))
+		tk.MustExec("analyze table t")
+
+		// Each branch matches a single row out of the 1800 rows with a = 0, so the rows to look up
+		// can't be more than what the two partial paths read in total. The hint keeps IndexMerge in
+		// the plan even when its row count is overestimated.
+		where := " from t where a = 0 and (b = 1 or c = 2)"
+		hinted := "explain format = 'brief' select /*+ use_index_merge(t, ab, ac) */ *" + where
+		var partialRows, tableRows float64
+		for _, row := range tk.MustQuery(hinted).Rows() {
+			n, err := strconv.ParseFloat(row[1].(string), 64)
+			require.NoError(t, err)
+			switch {
+			case strings.Contains(row[0].(string), "IndexRangeScan"):
+				partialRows += n
+			case strings.Contains(row[0].(string), "TableRowIDScan"):
+				tableRows = n
+			}
+		}
+		require.Positive(t, tableRows)
+		require.LessOrEqual(t, tableRows, partialRows+0.01)
+
+		// With the right row count, IndexMerge is chosen without the hint.
+		tk.MustHavePlan("select *"+where, "IndexMerge")
+	})
+}
