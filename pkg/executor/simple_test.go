@@ -238,7 +238,10 @@ func TestRefreshStatsWithFullMode(t *testing.T) {
 	require.NotSame(t, statsBeforeRefresh, statsAfterDefaultRefresh)
 	require.Nil(t, statsAfterDefaultRefresh.GetIdx(1), "index stats should not be loaded in lite mode")
 
+	// The default 100 ms wait can let SELECT fall back to pseudo stats before the index is cached.
+	tk.MustExec("set @@session.tidb_stats_load_sync_wait = 20000")
 	tk.MustExec("select * from t1 where a = 1")
+	require.False(t, tk.Session().GetSessionVars().StmtCtx.IsSyncStatsFailed, "select should load stats synchronously")
 	statsAfterSelect := handle.GetPhysicalTableStats(tbl1Meta.ID, tbl1Meta)
 	require.NotSame(t, statsBeforeRefresh, statsAfterSelect, "stats versuon should not be changed after select")
 	require.NotNil(t, statsAfterSelect.GetIdx(1), "index stats will be loaded after select")
