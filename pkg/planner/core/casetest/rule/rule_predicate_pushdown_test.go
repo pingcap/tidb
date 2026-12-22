@@ -15,6 +15,7 @@
 package rule
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -249,6 +250,24 @@ func testNestedInnerJoinPredicatePropagation(t *testing.T) {
 			"select straight_join t3.a from t5 join t2 on t5.a = t2.a and get_lock(t5.b, 0) "+
 			"join t3 on t2.a = t3.a where t5.b = _binary'k'").Rows()), "\n")
 		require.Equal(t, 1, strings.Count(plan, "get_lock("), plan)
+		// The solver gives up above MaxPropagateColsCnt columns, so a wide region must
+		// neither cost the root its own propagation nor stop narrower regions below it.
+		cols := make([]string, 0, 50)
+		eqs := make([]string, 0, 50)
+		for i := 1; i <= 50; i++ {
+			cols = append(cols, fmt.Sprintf("c%d int", i))
+			eqs = append(eqs, fmt.Sprintf("w1.c%d = w2.c%d", i, i))
+		}
+		tk.MustExec("create table w1 (" + strings.Join(cols, ", ") + ")")
+		tk.MustExec("create table w2 (" + strings.Join(cols, ", ") + ")")
+		wide := "(w1 join w2 on " + strings.Join(eqs, " and ") + ")"
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from "+wide+" join t3 on w2.c1 = t3.a where w2.c1 = 1").Rows()), "\n")
+		require.Contains(t, plan, "eq(test.t3.a, 1)")
+		plan = strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' "+
+			"select straight_join t3.a from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a "+
+			"join "+wide+" on t3.a = w1.c1 where t1.a = 1").Rows()), "\n")
+		require.Contains(t, plan, "eq(test.t3.a, 1)")
 		runPredicatePushdownTestDataWithResult(t, tk, cascades, "TestNestedInnerJoinPredicatePropagation")
 	})
 }

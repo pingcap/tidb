@@ -262,10 +262,7 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 		// LogicalApply embeds LogicalJoin but must not borrow across its correlated boundary.
 		var borrowed []expression.Expression
 		if _, isPlainJoin := p.Self().(*LogicalJoin); isPlainJoin && p.JoinType == base.InnerJoin && !innerJoinRegionCovered {
-			evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
-			for _, child := range p.Children() {
-				borrowed, _ = appendRegionConditions(evalCtx, borrowed, child, false)
-			}
+			borrowed = p.borrowRegionConditions(tempCond)
 			tempCond = append(tempCond, borrowed...)
 		}
 		tempCond = expression.ExtractFiltersFromDNFs(p.SCtx().GetExprCtx(), tempCond)
@@ -334,39 +331,66 @@ func (p *LogicalJoin) PredicatePushDown(predicates []expression.Expression) (ret
 	return ret, newnChild, err
 }
 
-// appendRegionConditions collects comparisons from a contiguous inner-join region.
-// The root sees every descendant leaf, so one solver pass covers the region.
+// borrowRegionConditions returns the conditions of the inner-join region below p
+// and marks the region's joins as covered. The solver skips propagation entirely
+// above MaxPropagateColsCnt columns, so when the region would push p past that
+// limit, p borrows nothing and the region's joins stay eligible to borrow from
+// their own regions.
+func (p *LogicalJoin) borrowRegionConditions(ownConditions []expression.Expression) []expression.Expression {
+	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
+	var borrowed []expression.Expression
+	var regionJoins []*LogicalJoin
+	for _, child := range p.Children() {
+		borrowed, regionJoins = appendRegionConditions(evalCtx, borrowed, regionJoins, child, false)
+	}
+	if len(borrowed) > 0 {
+		columns := expression.ExtractColumnSet(ownConditions...)
+		columns.UnionWith(expression.ExtractColumnSet(borrowed...))
+		if columns.Len() > expression.MaxPropagateColsCnt {
+			return nil
+		}
+	}
+	for _, join := range regionJoins {
+		join.innerJoinRegionCovered = true
+	}
+	return borrowed
+}
+
+// appendRegionConditions collects comparisons from a contiguous inner-join region,
+// together with the region's joins. The root sees every descendant leaf, so one
+// solver pass covers the region.
 func appendRegionConditions(
 	evalCtx expression.EvalContext,
 	conditions []expression.Expression,
+	regionJoins []*LogicalJoin,
 	plan base.LogicalPlan,
 	insideInnerJoinRegion bool,
-) ([]expression.Expression, bool) {
+) ([]expression.Expression, []*LogicalJoin) {
 	if selection, ok := plan.(*LogicalSelection); ok {
-		start := len(conditions)
+		start, startJoins := len(conditions), len(regionJoins)
 		conditions = appendSafeConditions(evalCtx, conditions, selection.Conditions, selection.Schema())
-		conditions, foundInnerJoin := appendRegionConditions(
-			evalCtx, conditions, selection.Children()[0], insideInnerJoinRegion,
+		conditions, regionJoins = appendRegionConditions(
+			evalCtx, conditions, regionJoins, selection.Children()[0], insideInnerJoinRegion,
 		)
-		if !insideInnerJoinRegion && !foundInnerJoin {
+		if !insideInnerJoinRegion && len(regionJoins) == startJoins {
 			conditions = conditions[:start]
 		}
-		return conditions, foundInnerJoin
+		return conditions, regionJoins
 	}
 	join, ok := plan.(*LogicalJoin)
 	if !ok || join.JoinType != base.InnerJoin {
-		return conditions, false
+		return conditions, regionJoins
 	}
 	if _, isPlainJoin := join.Self().(*LogicalJoin); !isPlainJoin {
-		return conditions, false
+		return conditions, regionJoins
 	}
-	join.innerJoinRegionCovered = true
+	regionJoins = append(regionJoins, join)
 	conditions = appendSafeConditions(evalCtx, conditions, expression.ScalarFuncs2Exprs(join.EqualConditions), join.Schema())
 	conditions = appendSafeConditions(evalCtx, conditions, join.OtherConditions, join.Schema())
 	for _, child := range join.Children() {
-		conditions, _ = appendRegionConditions(evalCtx, conditions, child, true)
+		conditions, regionJoins = appendRegionConditions(evalCtx, conditions, regionJoins, child, true)
 	}
-	return conditions, true
+	return conditions, regionJoins
 }
 
 // appendSafeConditions keeps the comparisons the constant solver can use: a
