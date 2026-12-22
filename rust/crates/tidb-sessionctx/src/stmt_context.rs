@@ -7828,7 +7828,7 @@ impl StmtContext {
             .runaway
             .checker
             .get_or_init(|| {
-                Arc::clone(&deriver.manager).derive_checker(
+                deriver.manager.derive_checker(
                     &self.scope.resource_group_name,
                     &deriver.original_sql,
                     &self.runaway.sql_digest,
@@ -9665,7 +9665,7 @@ mod tests {
             }
             impl tidb_kv::RunawayCheckerDeriver for Deriving {
                 fn derive_checker(
-                    self: Arc<Self>,
+                    &self,
                     group: &str,
                     _: &str,
                     sql_digest: &str,

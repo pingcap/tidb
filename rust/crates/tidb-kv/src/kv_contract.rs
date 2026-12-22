@@ -780,7 +780,7 @@ pub trait RunawayCheckerDeriver: Send + Sync {
     /// Go `DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
     /// planDigest, startTime)`.
     fn derive_checker(
-        self: Arc<Self>,
+        &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
