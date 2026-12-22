@@ -344,9 +344,9 @@ impl Session {
                 pending.exec_details,
             ),
             None => {
-                let (normalized, digest) = normalize_statement_digest(&text);
+                let (normalized, digest) = self.statement_handles.recent_digests.borrow_mut().digest(&text);
                 (
-                    Arc::<str>::from(normalized),
+                    normalized,
                     digest,
                     Arc::new(tikv_client::RuDetails::new()),
                     Arc::default(),
@@ -624,8 +624,7 @@ impl Session {
         let (normalized, digest) = match prepared {
             Some((norm, dig)) if text.as_ref() == &**sql => (Arc::clone(norm), dig.clone()),
             _ => {
-                let (normalized, digest) = normalize_statement_digest(&text);
-                (Arc::<str>::from(normalized), digest)
+                self.statement_handles.recent_digests.borrow_mut().digest(&text)
             }
         };
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);

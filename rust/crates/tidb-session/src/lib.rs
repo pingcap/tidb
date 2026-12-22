@@ -4451,6 +4451,10 @@ impl PipelinedDmlDecision {
 /// callbacks over them, built once rather than per statement (Go's
 /// `StmtCtx` reaches them through the session).
 pub(crate) struct StatementHandles {
+    /// The last few statement texts digested (a text statement's
+    /// normalized form and digest, a pure function of the text): BEGIN and
+    /// COMMIT repeat on every transaction.
+    recent_digests: std::cell::RefCell<RecentDigests>,
     /// The resource group and goroutine priority the statement last
     /// published (`publish_statement_resource_group`): its second
     /// publication, after its hints, is skipped when neither changed.
@@ -4537,12 +4541,36 @@ pub(crate) struct StatementHandles {
     pub(crate) statement_chunk_pool_allocator: std::cell::RefCell<Option<(usize, std::sync::Arc<tidb_chunk::alloc::ReuseHookAllocator>)>>,
 }
 
+/// [`StatementHandles::recent_digests`]: a few texts with their normalized
+/// form and digest, replaced round-robin.
+#[derive(Default)]
+pub(crate) struct RecentDigests {
+    entries: [Option<(Box<str>, Arc<str>, tidb_parser::Digest)>; 4],
+    next: usize,
+}
+
+impl RecentDigests {
+    /// `text`'s normalized form and digest, computed once while it stays
+    /// among the recent texts.
+    pub(crate) fn digest(&mut self, text: &str) -> (Arc<str>, tidb_parser::Digest) {
+        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| &**kept == text) {
+            return (Arc::clone(normalized), digest.clone());
+        }
+        let (normalized, digest) = normalize_statement_digest(text);
+        let normalized: Arc<str> = normalized.into();
+        self.entries[self.next] = Some((text.into(), Arc::clone(&normalized), digest.clone()));
+        self.next = (self.next + 1) % self.entries.len();
+        (normalized, digest)
+    }
+}
+
 impl Default for StatementHandles {
     fn default() -> Self {
         let stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>> =
             std::sync::Arc::default();
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
+            recent_digests: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
