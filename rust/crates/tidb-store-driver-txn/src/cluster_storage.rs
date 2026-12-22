@@ -1205,6 +1205,16 @@ impl SwappableSnapshot {
             .is_some()
     }
 
+    /// Runs `f` on the bound snapshot under the slot's read lock, with no
+    /// handle taken: for the setters and counters that neither wait nor
+    /// reach this slot again (a read or lock that can park takes
+    /// [`Self::bound`]'s handle instead).
+    fn with_bound(&self, f: impl FnOnce(&dyn ClusterSnapshot)) {
+        if let Some(snapshot) = self.bound.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref() {
+            f(snapshot);
+        }
+    }
+
     /// The bound snapshot, if any.
     #[track_caller]
     fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
@@ -1225,15 +1235,11 @@ impl SwappableSnapshot {
 
 impl ClusterSnapshot for SwappableSnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_snapshot_read_options(options);
-        }
+        self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_check_ts_in_write_stmt(check_ts);
-        }
+        self.with_bound(|snapshot| snapshot.set_check_ts_in_write_stmt(check_ts));
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
@@ -1248,14 +1254,13 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_statement_kv_context(context);
-        }
+        self.with_bound(|snapshot| snapshot.set_statement_kv_context(context));
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.snapshot()
-            .map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
+        let mut counts = (0, 0);
+        self.with_bound(|snapshot| counts = snapshot.point_rpc_counts());
+        counts
     }
 
     fn lock_keys(
