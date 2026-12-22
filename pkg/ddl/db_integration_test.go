@@ -130,6 +130,25 @@ func TestUniqueKeyNullValueClusterIndex(t *testing.T) {
 	tk.MustExec("admin check index t c;")
 }
 
+func testMultiSchemaGlobalIndexRollback(t *testing.T) {
+	ddlutil.EmulatorGCDisable()
+	defer ddlutil.EmulatorGCEnable()
+
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t(p int not null, b int) partition by hash(p) partitions 2")
+	tk.MustExec("insert into t values (1,10),(1,20)")
+	tbl := external.GetTableByName(t, tk, "test", "t").Meta()
+	// gi is the first index allocated by the ALTER.
+	indexPrefix := func(id int64) string {
+		return fmt.Sprintf("%x", []byte(tablecodec.EncodeTableIndexPrefix(id, tbl.MaxIndexID+1)))
+	}
+	tk.MustGetErrCode("alter table t add c int not null default 1, add unique index gi(b,c) global, add primary key(p,c) nonclustered", errno.ErrDupEntry)
+	partitions := tbl.Partition.Definitions
+	tk.MustQuery("select start_key from mysql.gc_delete_range where start_key in (?, ?, ?)", indexPrefix(tbl.ID), indexPrefix(partitions[0].ID), indexPrefix(partitions[1].ID)).
+		Check(testkit.Rows(indexPrefix(tbl.ID)))
+}
+
 // TestModifyColumnAfterAddIndex Issue 5134
 func TestModifyColumnAfterAddIndex(t *testing.T) {
 	store := testkit.CreateMockStore(t, mockstore.WithDDLChecker())
