@@ -459,4 +459,10 @@ func TestExpressionDeepEqualRestoresSharedNodes(t *testing.T) {
 	// Distinct operands that share a descendant.
 	require.True(t, ExpressionDeepEqual(&ParenthesesExpr{Expr: inner}, &ParenthesesExpr{Expr: inner}))
 	check()
+
+	// The same node twice within one operand, as `GROUP BY x+x` produces when x is a select-field alias.
+	require.True(t, ExpressionDeepEqual(&BinaryOperationExpr{L: inner, R: inner}, &BinaryOperationExpr{L: inner, R: inner}))
+	check()
+	require.False(t, ExpressionDeepEqual(&BinaryOperationExpr{L: inner, R: inner}, inner))
+	check()
 }
