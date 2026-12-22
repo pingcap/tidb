@@ -397,8 +397,11 @@ unsafe-for-SBR warning.
 
 - Each incremental skip-locked lock batch is a separate `LockKeys` round trip; a scan
   over a heavily locked region issues more, smaller pessimistic lock RPCs than the
-  wait-based lock types. The batch size follows the parent's required rows, so the
-  overhead concentrates on small-limit statements, which are also the cheap ones.
+  wait-based lock types. The batch size follows the parent's required rows, so a
+  `LIMIT 1` queue worker behind `k` locked rows sends about `k` sequential
+  single-key RPCs, and with `N` workers the total grows with `N²`. This is the main
+  use case, so the cost is measured by the queue benchmark and a protocol
+  extension is kept open (see Unresolved Questions).
 - RPC-retry idempotency: a re-sent skip-locked request does not skip a key that the
   lost first attempt locked. The lock belongs to the same transaction, so the retry
   reports the key as locked (Semantics 3), and the client acts on the retry's
@@ -427,3 +430,20 @@ unsafe-for-SBR warning.
 - Whether TiKV's in-memory pessimistic lock optimization needs a separate audit for
   skipped keys (no lock is written, so presumably not).
 - Exact minimum TiKV version constant (set when the TiKV PR lands in a release).
+- Whether the request should carry a "stop after N keys are locked" limit, so that
+  TiKV walks a larger candidate batch in one RPC instead of the client sending one
+  small batch per round trip. To be decided from the queue benchmark (lock RPCs per
+  statement against the number of workers) before the kvproto change is merged,
+  because adding it later needs a second TiKV version gate. A limit field alone is
+  not enough:
+    - The request names the primary key. A queue pop is usually the first locking
+      statement of its transaction, so the primary is not known until a key is
+      locked. TiKV would have to make the first locked key of the request the
+      primary.
+    - Keys after the limit need a result of their own ("not attempted"), distinct
+      from `LockResultSkipped`.
+    - client-go groups keys by region. To keep "the first N in candidate order", a
+      request can only cover a run of consecutive candidates in one region.
+
+  Locking a larger batch and rolling back the surplus without a protocol change is
+  not an option: the surplus locks make other workers skip rows that are free.
