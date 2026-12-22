@@ -941,6 +941,7 @@ func TestAddGlobalIndex(t *testing.T) {
 		"  partition p1 values less than (maxvalue));")
 	tk.MustExec("insert test_t2 values (2, 1)")
 	tk.MustExec("alter table test_t2 add key p_a (a) global")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
 	tk.MustExec("insert test_t2 values (1, 11)")
 	tbl = external.GetTableByName(t, tk, "test", "test_t2")
 	tblInfo = tbl.Meta()
@@ -966,6 +967,10 @@ func TestAddGlobalIndex(t *testing.T) {
 	checkGlobalIndexRow(t, tk.Session(), tblInfo, indexInfo, pid, idxVals, rowVals)
 
 	require.NoError(t, txn.Commit(context.Background()))
+
+	tk.MustExec("alter table test_t2 add index idx_expr ((a + 1)) global")
+	tk.MustQuery("show warnings").Check(testkit.RowsWithSep("|",
+		"Warning|8265|Auto analyze is not effective for index 'idx_expr', need analyze manually"))
 
 	// `sanity_check.go` will check the del_range numbers are correct or not.
 	// normal index

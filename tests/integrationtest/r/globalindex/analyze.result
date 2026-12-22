@@ -38,6 +38,7 @@ IndexReader	root	partition:all	index:IndexRangeScan
 alter table t add unique index idx2((`c` + 2)) global;
 show warnings;
 Level	Code	Message
+Warning	8265	Auto analyze is not effective for index 'idx2', need analyze manually
 analyze table t index idx2;
 #Test special global index after analyze index
 explain format='plan_tree' select c+2 from t where (c+2)>3;
