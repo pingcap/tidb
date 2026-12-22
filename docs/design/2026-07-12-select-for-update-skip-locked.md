@@ -223,6 +223,28 @@ field (as `WakeUpModeForceLock` does today).
   on (for example by a later `UPDATE` of a row read by an earlier `FOR UPDATE`), and
   releasing it would allow a lost update. `LockKeys` already reports such keys
   (`ReturnedValue.AlreadyLocked`), so the caller can exclude them.
+- **The primary is never released while other locks refer to it.** A unique-index
+  read as the first locking statement makes the index key the primary (index keys
+  sort before row keys). If the row key is then skipped, releasing the index key
+  would leave the other locks of the transaction pointing at a primary that holds
+  no lock: the TTL keepalive only extends the primary, so once the TTL of a
+  secondary lock expires, another transaction that meets it finds no primary and
+  rolls the lock back while its owner is still running. `PessimisticRollbackKeys`
+  therefore treats the primary key specially:
+    - if the primary is the only lock of the transaction, it is rolled back, the
+      primary selection is reverted and the TTL keepalive is stopped — the same end
+      state as "all keys skipped";
+    - otherwise the primary lock is kept until the transaction ends. The row is
+      still dropped from the result. The cost is a unique-index key that stays
+      locked: skip-locked reads through that index keep skipping the row until the
+      transaction ends, even after the row lock's owner released it. Reads that
+      lock only the row key are not affected.
+- Optional optimization to make the kept lock rare: let the caller name the
+  primary candidates, and have the unique-index executors pass row keys first. A
+  skipped row key then leaves nothing behind, and the kept-primary case is limited
+  to "row key locked, index key skipped", which needs another transaction to hold
+  the index key without the row key. It adds a client-go API for the candidate
+  order (keys are sorted today), so it is not required for v1.
 
 ### TiDB
 
@@ -268,7 +290,9 @@ Executor:
   key is released only if this statement newly locked it. If the transaction
   already held it from an earlier statement — e.g. an earlier `FOR UPDATE` scan
   locked the row key, and another transaction now holds the unique-index key — the
-  row is still dropped from the result, but the earlier lock is kept.
+  row is still dropped from the result, but the earlier lock is kept. A partner key
+  that is the transaction's primary is kept as well unless it is the only lock
+  (see the client-go section).
 - The pessimistic-retry loop is unchanged: skip-locked statements produce no
   lock-wait errors; `WriteConflict` retries recompute the skip set.
 
@@ -328,7 +352,10 @@ unsafe-for-SBR warning.
   skipped keys, WriteConflict still failing the request, illegal combination rejected.
 - client-go integration tests (unistore + real TiKV): two-session skip scenarios,
   partial skip, commit excludes skipped keys, `PessimisticRollbackKeys` releases only
-  targeted keys, skipped-primary handling (primary reselection; all-skipped resets
+  targeted keys, rollback of the primary (the only lock: released and the primary
+  selection reverted; with other locks: kept, and those locks survive a resolve
+  attempt by another transaction after their TTL), skipped-primary handling
+  (primary reselection; all-skipped resets
   primary), old-TiKV backstop via mock RPC, abandoned-lock handling (a lock whose
   owner stopped without rolling back is skipped until its TTL expires, then
   resolved, and a later skip-locked statement locks the row without waiting for GC;
