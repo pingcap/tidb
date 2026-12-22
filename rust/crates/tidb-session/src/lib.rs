@@ -655,10 +655,6 @@ pub struct Session {
     /// [`Self::resource_group`] at every statement boundary and may be
     /// replaced by that statement's last `RESOURCE_GROUP` hint.
     active_resource_group: String,
-    /// The group and goroutine priority the statement last published
-    /// ([`Self::publish_statement_resource_group`]): the statement's second
-    /// publication, after its hints, is skipped when neither changed.
-    published_resource_group: (String, tidb_goruntime::proc::Priority),
     /// Go: the statement's accepted `RESOURCE_GROUP` hint (`optimize.go`)
     /// or the rebind of a dropped session group
     /// (`rebindDroppedResourceGroup`), the statement events that move an
@@ -1246,7 +1242,6 @@ impl Session {
             exec_stmt: None,
             pessimistic_retry: false,
             active_resource_group: "default".to_owned(),
-            published_resource_group: (String::new(), tidb_goruntime::proc::Priority::Normal),
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
@@ -4456,6 +4451,10 @@ impl PipelinedDmlDecision {
 /// callbacks over them, built once rather than per statement (Go's
 /// `StmtCtx` reaches them through the session).
 pub(crate) struct StatementHandles {
+    /// The resource group and goroutine priority the statement last
+    /// published (`publish_statement_resource_group`): its second
+    /// publication, after its hints, is skipped when neither changed.
+    published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4544,6 +4543,7 @@ impl Default for StatementHandles {
             std::sync::Arc::default();
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
+            published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),

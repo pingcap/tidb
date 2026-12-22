@@ -289,7 +289,7 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 10] = [174, 475, 529, 333, 347, 392, 1194, 161, 304, 396];
+const LOCK_BUDGETS: [u64; 10] = [171, 468, 519, 328, 343, 388, 1180, 160, 300, 391];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):

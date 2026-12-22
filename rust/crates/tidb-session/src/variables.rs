@@ -309,8 +309,11 @@ impl Session {
         // The statement published the session's group when it began; with no
         // hint or rebinding since, that publication stands (unless something
         // run on this goroutine meanwhile changed its priority).
-        let (group, priority) = &self.published_resource_group;
-        if *group != self.active_resource_group || *priority != tidb_goruntime::proc::priority() {
+        let unchanged = {
+            let published = self.statement_handles.published_resource_group.borrow();
+            published.0 == self.active_resource_group && published.1 == tidb_goruntime::proc::priority()
+        };
+        if !unchanged {
             self.publish_statement_resource_group();
         }
     }
@@ -323,8 +326,9 @@ impl Session {
         }
         let priority = self.statement_goroutine_priority();
         tidb_goruntime::proc::set_priority(priority);
-        self.published_resource_group.0.clone_from(&self.active_resource_group);
-        self.published_resource_group.1 = priority;
+        let mut published = self.statement_handles.published_resource_group.borrow_mut();
+        published.0.clone_from(&self.active_resource_group);
+        published.1 = priority;
     }
 
     /// The scheduling class of the session's goroutine for this statement

@@ -174,8 +174,6 @@ struct ValidatorState {
     /// Go `deltaSchemaInfos`: the history of changes, ordered by ascending
     /// schema version.
     delta_schema_infos: std::collections::VecDeque<DeltaSchemaInfo>,
-    /// boundary: Go `vardef.IsMDLEnabled()`.
-    mdl_enabled: bool,
 }
 
 impl ValidatorState {
@@ -267,6 +265,9 @@ pub struct SchemaValidator {
     /// it. Readers take their thread's shard, not a reader count every
     /// core shares (Go's `RWMutex.RLock` writes one).
     state: tidb_goruntime::sync::ShardedRwLock<ValidatorState>,
+    /// Go `vardef.IsMDLEnabled()` as the last commit's check read it: every
+    /// commit stores it, so it is a flag beside the state, not a write of it.
+    mdl_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl SchemaValidator {
@@ -284,8 +285,8 @@ impl SchemaValidator {
                 delta_schema_infos: std::collections::VecDeque::with_capacity(
                     usize::try_from(DEF_TIDB_MAX_DELTA_SCHEMA_COUNT).unwrap_or_default(),
                 ),
-                mdl_enabled: false,
             }),
+            mdl_enabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -300,7 +301,7 @@ impl SchemaValidator {
     /// waits for the transaction instead, so [`Validator::check`] skips the
     /// delta scan unless the caller asks for it.
     pub fn set_mdl_enabled(&self, enabled: bool) {
-        self.write().mdl_enabled = enabled;
+        self.mdl_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn read(&self) -> tidb_goruntime::sync::ShardedRwLockReadGuard<'_, ValidatorState> {
@@ -413,7 +414,7 @@ impl Validator for SchemaValidator {
             // `need_check_schema_by_delta` is false exactly when MDL was on,
             // and the MDL read covers MDL being switched mid-transaction in
             // either direction.
-            if (need_check_schema_by_delta || !state.mdl_enabled)
+            if (need_check_schema_by_delta || !self.mdl_enabled.load(std::sync::atomic::Ordering::Relaxed))
                 && state.is_related_tables_changed(schema_ver, related_physical_table_ids)
             {
                 return (None, Result::Fail);
