@@ -471,6 +471,9 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 	switch funcName {
 	case ast.If, ast.Ifnull, ast.Nullif:
 		// Do nothing. Because it will call InferType4ControlFuncs.
+	case ast.Field:
+		// MySQL includes a literal NULL in FIELD type aggregation. Inferring its
+		// type from a numeric neighbor would change REAL comparison to INT or DECIMAL.
 	case ast.RowFunc:
 		// Do nothing. Because it shouldn't use ROW's args to infer null type.
 		// For example, expression ('abc', 1) = (null, 0). Null's type should be STRING, not INT.

@@ -92,7 +92,9 @@ func (b *builtinField{{ .TypeName }}Sig) vecEvalInt(ctx EvalContext, input *chun
 			if i64s[j] > 0 || buf0.IsNull(j) || buf1.IsNull(j) {
 				continue
 			}
-{{ if .Fixed }}
+{{ if eq .TypeName "Decimal" }}
+			if arg0[j].Compare(&arg1[j]) == 0 {
+{{ else if .Fixed }}
 			if arg0[j] == arg1[j] {
 {{ else }}
 	{{ if eq .TypeName "String" }}
@@ -149,6 +151,7 @@ func BenchmarkVectorizedGeneratedBuiltinStringFunc(b *testing.B) {
 var typesMap = []TypeContext{
 	TypeInt,
 	TypeReal,
+	TypeDecimal,
 	TypeString,
 }
 
