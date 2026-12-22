@@ -66,11 +66,13 @@ which is exactly the workload TiDB users request it for (#18207 is `feature/acce
 3. Keys already locked by the same transaction are never skipped.
 4. Rows whose keys were skipped are removed from the statement's result set. Snapshot
    reads in the same transaction still see those rows (same as MySQL InnoDB).
-5. `SELECT ... FOR SHARE SKIP LOCKED` is out of scope for v1: when FOR SHARE is a noop
-   (default), it stays a noop with the usual warning; when shared locks are actually in
-   effect (`tidb_enable_shared_lock_promotion`), it returns `ErrNotSupportedYet`.
-   Shared-lock skipping interacts with the shrink-only lock conversion and deserves a
-   separate design.
+5. `SELECT ... FOR SHARE SKIP LOCKED` is out of scope for v1 and follows the existing
+   `FOR SHARE` handling. Without `tidb_enable_shared_lock_promotion`, `FOR SHARE`
+   takes no locks: it returns an error by default (`tidb_enable_noop_functions=OFF`)
+   and is a noop with `WARN` (plus a warning) or `ON`; `SKIP LOCKED` does not change
+   that. With `tidb_enable_shared_lock_promotion`, `FOR SHARE` runs as `FOR UPDATE`
+   and would need the skip-locked path, so `FOR SHARE SKIP LOCKED` returns
+   `ErrNotSupportedYet`. `SELECT ... FOR SHARE` takes no shared locks in either case.
 6. Fair (aggressive) locking is disabled for skip-locked statements: its
    `WakeUpModeForceLock` path forces locking through write conflicts, which is
    incompatible with (2), and it is a hot-single-row optimization while SKIP LOCKED
