@@ -4481,7 +4481,9 @@ pub(crate) struct StatementHandles {
     /// The domain's runaway manager, which the domain starts once and never
     /// replaces: each statement's runaway deriver takes it from here, not by
     /// upgrading the domain (a count every session writes).
-    pub(crate) runaway_manager: std::cell::OnceCell<std::sync::Arc<tidb_resourcegroup_runaway::Manager>>,
+    /// The node's runaway manager behind this session's own handle: each
+    /// statement's deriver counts on the session's line, not the node's.
+    pub(crate) runaway_manager: std::cell::OnceCell<std::sync::Arc<dyn tidb_kv::RunawayCheckerDeriver>>,
     /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
     /// sent to the DDL owner ask for the owner (`getDDLOwner`).
     ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,

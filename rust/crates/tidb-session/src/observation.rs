@@ -316,7 +316,8 @@ impl Session {
         let manager = match self.statement_handles.runaway_manager.get() {
             Some(manager) => Arc::clone(manager),
             None => {
-                let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+                let node = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+                let manager: Arc<dyn tidb_kv::RunawayCheckerDeriver> = Arc::new(SessionRunawayManager(node));
                 let _ = self.statement_handles.runaway_manager.set(Arc::clone(&manager));
                 manager
             }
@@ -1843,5 +1844,30 @@ mod printable_ascii_tests {
             }
         }
         assert!(super::is_printable_ascii(b""));
+    }
+}
+
+/// The node's runaway manager as one session holds it: the per-statement
+/// deriver clones this handle (a line the session owns), and the checker
+/// is derived through the node's manager.
+struct SessionRunawayManager(Arc<tidb_resourcegroup_runaway::Manager>);
+
+impl tidb_kv::RunawayCheckerDeriver for SessionRunawayManager {
+    fn derive_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+        tidb_kv::RunawayCheckerDeriver::derive_checker(
+            &*self.0,
+            resource_group_name,
+            original_sql,
+            sql_digest,
+            plan_digest,
+            start_time,
+        )
     }
 }
