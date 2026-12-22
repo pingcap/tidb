@@ -854,6 +854,25 @@ scheduling applies to every KV wait.
   sort comparisons ~67 (80303c58a4); start-ts registry lock (692f06cb7c).
   The per-statement glue (~41 us point select, ~58 read_only, against Go's
   ~28) is the common gap: a flat tail of Arc clones and lock pairs.
+- [ ] G4 (2026-12-22) goal: G3's 1.5x Go on every workload WITHOUT PGO, by
+  generic code changes (no workload-specific settings). Normal-build state
+  (g53nofp/g52): point select ~141k (1.59x), write_only ~9.8k (1.28x),
+  read_only ~4.78k (1.39x), read_write ~2.9k (1.25x). Build settings
+  measured and kept as they are: opt-level 2 is 2-6% slower on every
+  workload, frame pointers cost 1-2%, inline-threshold 500 no gain, huge
+  text already on. What PGO's 35-45% CPU cut points at is layout and
+  inlining, not one function: even untouched C (memcmp, malloc) ran ~40%
+  faster per transaction under it. In the normal build, refcount and lock
+  atomics are the largest generic pool: Arc/atomic leaves 164 us and drop
+  glue 146 us of a write transaction's ~1,290 us user CPU (Arc drops 31,
+  Option drops 28, lock guards 26; golock acquire/release ~46), with
+  shared singletons cloned per request (PD client, KV clients, lock
+  resolver, store handles) the costliest because their counts bounce
+  between cores. Done so far: SipHash/byte-wise FNV maps on hot paths
+  moved to foldhash/FxHash, FieldType's resolved charset kept with its
+  name, HashAgg groups' results in place and its spill check one flag,
+  lock_keys reads a key's flags once, one clock reading per scheduler
+  turn, store health/token handles as references.
 - [x] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS.
   Met with a profile-guided build (scripts/pgo-build.sh; profile from the
   four workloads): g51 with the profile ran point select 182.9k (2.07x),
