@@ -17,6 +17,8 @@ package parquetfile
 import (
 	"database/sql"
 	"math/big"
+	"math/rand/v2"
+	"strconv"
 	"testing"
 	"time"
 
@@ -39,6 +41,58 @@ func TestParseDecimalToScaledInteger(t *testing.T) {
 
 	_, err = parseDecimalToScaledInteger("1", -1)
 	require.ErrorContains(t, err, "invalid decimal scale")
+
+	t.Run("matches arbitrary precision parsing", func(t *testing.T) {
+		check := func(raw string, scale int) {
+			t.Helper()
+			actual, err := parseDecimalToScaledInteger(raw, scale)
+			if scale < 0 {
+				require.ErrorContains(t, err, "invalid decimal scale")
+				return
+			}
+			reference, ok := new(big.Rat).SetString(raw)
+			if !ok {
+				require.ErrorContains(t, err, "invalid decimal value", "value=%q scale=%d", raw, scale)
+				return
+			}
+			require.NoError(t, err, "value=%q scale=%d", raw, scale)
+			multiplier := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+			reference.Mul(reference, new(big.Rat).SetInt(multiplier))
+			expected := new(big.Int).Quo(reference.Num(), reference.Denom())
+			require.Equal(t, expected.String(), actual.String(), "value=%q scale=%d", raw, scale)
+		}
+		for _, raw := range []string{
+			"", "+", "-", ".", "+.", "0", "-0", "00012.340", "1.", ".125", "+.125", "-12.349",
+			"9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
+			"92233720368547758.079", "-92233720368547758.089", "99999999999999999999999999999999999999.99",
+			"1e3", "1e-3", "0x1.fp3", "1/3", "0b101", "0o77", "012", "1_000.25", " 1", "1 ", "NaN", "Inf", "1..2",
+		} {
+			for _, scale := range []int{-1, 0, 2, 18, 19, 30} {
+				check(raw, scale)
+			}
+		}
+		random := rand.New(rand.NewPCG(1, 2))
+		for range 2000 {
+			raw := strconv.FormatUint(random.Uint64()%1_000_000_000_000, 10) + "." +
+				strconv.FormatUint(random.Uint64(), 10)
+			if random.IntN(2) == 0 {
+				raw = "-" + raw
+			}
+			scale := random.IntN(31)
+			check(raw, scale)
+			check(raw+"e-2", scale)
+		}
+	})
+
+	t.Run("ordinary fixed point avoids rational allocations", func(t *testing.T) {
+		allocations := testing.AllocsPerRun(200, func() {
+			value, err := parseDecimalToScaledInteger("123.45", 2)
+			if err != nil || value.Int64() != 12345 {
+				panic("unexpected decimal conversion")
+			}
+		})
+		require.LessOrEqual(t, allocations, float64(3))
+	})
 }
 
 func TestToFixedLenTwoComplementHandlesBoundariesAndOverflow(t *testing.T) {
