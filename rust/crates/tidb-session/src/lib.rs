@@ -2036,14 +2036,14 @@ impl Session {
     #[must_use]
     pub fn table_delta_savepoint(
         &self,
-    ) -> std::collections::HashMap<i64, tidb_variable::table_delta::TableDelta> {
+    ) -> tidb_variable::table_delta::TableDeltas {
         self.transaction_table_delta.snapshot()
     }
 
     /// Restores Go's table-delta part of one transaction savepoint.
     pub fn restore_table_delta_savepoint(
         &self,
-        savepoint: std::collections::HashMap<i64, tidb_variable::table_delta::TableDelta>,
+        savepoint: tidb_variable::table_delta::TableDeltas,
     ) {
         self.transaction_table_delta.restore(savepoint);
     }

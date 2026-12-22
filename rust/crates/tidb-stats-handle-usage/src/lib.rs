@@ -143,7 +143,7 @@ pub struct SessionStatsItem {
 }
 
 struct SessionStatsItemState {
-    mapper: HashMap<i64, TableDelta>,
+    mapper: tidb_variable::table_delta::TableDeltas,
     stats_usage: HashMap<TableItemID, SystemTime>,
     deleted: bool,
 }
@@ -152,7 +152,7 @@ impl SessionStatsItem {
     fn new() -> Self {
         Self {
             state: Mutex::new(SessionStatsItemState {
-                mapper: HashMap::new(),
+                mapper: Default::default(),
                 stats_usage: HashMap::new(),
                 deleted: false,
             }),
@@ -328,7 +328,7 @@ impl Drop for ColumnStatsUsageDump<'_> {
 /// Go `DumpStatsDeltaToKV`'s reset map and deferred merge.
 pub struct TableDeltaDump<'a> {
     target: &'a TableDeltaMap,
-    delta: HashMap<i64, TableDelta>,
+    delta: tidb_variable::table_delta::TableDeltas,
 }
 
 impl TableDeltaDump<'_> {
@@ -565,7 +565,7 @@ mod tests {
         let deltas = TableDeltaMap::new();
         let first = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let later = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
-        deltas.merge(HashMap::from([(
+        deltas.merge(tidb_variable::table_delta::TableDeltas::from_iter([(
             11,
             TableDelta {
                 delta: 1,
@@ -577,7 +577,7 @@ mod tests {
             target: &deltas,
             delta: deltas.get_delta_and_reset(),
         };
-        deltas.merge(HashMap::from([(
+        deltas.merge(tidb_variable::table_delta::TableDeltas::from_iter([(
             11,
             TableDelta {
                 delta: 1,

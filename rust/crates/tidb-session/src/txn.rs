@@ -167,7 +167,7 @@ pub(crate) struct Savepoint {
     /// no store transaction backs (a stale read).
     buffer: Option<BufferCheckpoint>,
     /// The Go `TxnCtx.TableDeltaMap` alongside the row checkpoint.
-    table_delta: std::collections::HashMap<i64, tidb_variable::table_delta::TableDelta>,
+    table_delta: tidb_variable::table_delta::TableDeltas,
 }
 
 /// The session's LOCAL temporary tables while they are OFF the catalog, and
