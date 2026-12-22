@@ -509,15 +509,22 @@ impl Session {
             const KEPT: usize = 8;
             let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
             let kept = &mut taggers[usize::from(plan.is_some())];
-            match kept
-                .iter()
-                .find(|tagger| {
-                    tagger.keyspace_name == keyspace_name
-                        && tagger.sql_digest.as_ref() == sql_digest
-                        && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
-                })
-            {
-                Some(tagger) => Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>,
+            // Each kept tagger is filed under its digest's leading bytes, so
+            // a miss is decided without following the tagger's pointer.
+            let prefix = sql_digest.map_or(0, |digest| {
+                let bytes = digest.as_bytes();
+                let mut head = [0u8; 8];
+                let n = bytes.len().min(8);
+                head[..n].copy_from_slice(&bytes[..n]);
+                u64::from_ne_bytes(head)
+            });
+            match kept.iter().rev().find(|(kept_prefix, tagger)| {
+                *kept_prefix == prefix
+                    && tagger.keyspace_name == keyspace_name
+                    && tagger.sql_digest.as_ref() == sql_digest
+                    && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
+            }) {
+                Some((_, tagger)) => Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>,
                 None => {
                     let tagger = Arc::new(SessionStatementTagger {
                         keyspace_name,
@@ -527,7 +534,7 @@ impl Session {
                     if kept.len() == KEPT {
                         kept.remove(0);
                     }
-                    kept.push(Arc::clone(&tagger));
+                    kept.push((prefix, Arc::clone(&tagger)));
                     tagger
                 }
             }
