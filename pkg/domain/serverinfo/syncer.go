@@ -40,7 +40,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/versioninfo"
-	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
@@ -66,7 +65,6 @@ type Syncer struct {
 
 	leaseMu          sync.RWMutex
 	leaseID          clientv3.LeaseID
-	leaseConfirmed   bool
 	leaseValidUntil  time.Time
 	leaseWatchCancel context.CancelFunc
 	onLeaseLost      func()
@@ -175,9 +173,9 @@ func (s *Syncer) NewSessionAndStoreServerInfo(ctx context.Context) error {
 	// Endpoint claim attempts are best-effort; conflicts and operation errors must not block server info registration.
 	s.endpointClaim.tryAcquireAndReport(ctx, session.Lease())
 
-	storeRev, storeErr := s.putInitialServerInfo(ctx, session.Lease())
+	storeErr := s.putInitialServerInfo(ctx, session.Lease())
 	if storeErr == nil {
-		s.startLeaseWatch(ctx, session, grantStart, storeRev)
+		s.startLeaseWatch(ctx, session, grantStart)
 		return nil
 	}
 
@@ -205,37 +203,18 @@ func (s *Syncer) cleanupFailedRegistration(session *concurrency.Session) {
 	}
 }
 
-// putInitialServerInfo writes the initial /tidb/server/info/<id> key bound to
-// leaseID and returns the etcd revision at which it was stored.
-func (s *Syncer) putInitialServerInfo(ctx context.Context, leaseID clientv3.LeaseID) (int64, error) {
+// putInitialServerInfo writes the initial /tidb/server/info/<id> key bound to leaseID.
+func (s *Syncer) putInitialServerInfo(ctx context.Context, leaseID clientv3.LeaseID) error {
 	if diagnosticmode.Enabled() || s.etcdCli == nil {
-		return 0, nil
+		return nil
 	}
 	info := s.info.Load()
 	infoBuf, err := info.Marshal()
 	if err != nil {
-		return 0, errors.Trace(err)
+		return errors.Trace(err)
 	}
 	str := string(hack.String(infoBuf))
-	var lastErr error
-	for range KeyOpDefaultRetryCnt {
-		if err = ctx.Err(); err != nil {
-			return 0, errors.Trace(err)
-		}
-		opCtx, cancel := context.WithTimeout(ctx, etcd.KeyOpDefaultTimeout)
-		resp, putErr := s.etcdCli.Put(opCtx, s.serverInfoPath, str, clientv3.WithLease(leaseID))
-		cancel()
-		if putErr == nil {
-			var rev int64
-			if resp != nil && resp.Header != nil {
-				rev = resp.Header.Revision
-			}
-			return rev, nil
-		}
-		lastErr = putErr
-		time.Sleep(etcd.KeyOpRetryInterval)
-	}
-	return 0, errors.Trace(lastErr)
+	return util.PutKVToEtcd(ctx, s.etcdCli, KeyOpDefaultRetryCnt, s.serverInfoPath, str, clientv3.WithLease(leaseID))
 }
 
 // putServerInfoWithLeaseCAS updates /tidb/server/info/<id> only if the key is
@@ -528,7 +507,7 @@ func (s *Syncer) SetLeaseCallbacks(onLost func(), onRestored func()) {
 }
 
 // RunIfCurrentLease executes fn serialized against lease-loss notifications if
-// and only if leaseID is still the active, watch-confirmed server-info lease.
+// and only if leaseID is still the active server-info lease.
 func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 	if leaseID == 0 {
 		return false
@@ -536,7 +515,7 @@ func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	s.leaseMu.RLock()
-	current := s.leaseID == leaseID && s.leaseConfirmed
+	current := s.leaseID == leaseID
 	s.leaseMu.RUnlock()
 	if !current {
 		return false
@@ -546,14 +525,13 @@ func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 }
 
 // IsLeaseValid reports whether this server's /tidb/server/info etcd lease is
-// currently confirmed live (watch-established and key-verified) within its
-// fail-closed safety margin at now.
+// currently confirmed live within its fail-closed safety margin at now.
 func (s *Syncer) IsLeaseValid(now time.Time) bool {
 	if s.etcdCli == nil || diagnosticmode.Enabled() {
 		return true
 	}
 	s.leaseMu.RLock()
-	valid := s.leaseID != 0 && s.leaseConfirmed && !s.leaseValidUntil.IsZero() && !now.After(s.leaseValidUntil)
+	valid := s.leaseID != 0 && !s.leaseValidUntil.IsZero() && !now.After(s.leaseValidUntil)
 	s.leaseMu.RUnlock()
 	return valid
 }
@@ -574,7 +552,7 @@ func leaseValidDeadline(reqStart time.Time, ttl time.Duration) time.Time {
 	return reqStart.Add(ttl - margin)
 }
 
-func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Session, grantStart time.Time, storeRev int64) {
+func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Session, grantStart time.Time) {
 	if s.etcdCli == nil || diagnosticmode.Enabled() {
 		return
 	}
@@ -586,7 +564,6 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 	prevCancel := s.leaseWatchCancel
 	s.leaseWatchCancel = watchCancel
 	s.leaseID = leaseID
-	s.leaseConfirmed = false
 	s.leaseValidUntil = leaseValidDeadline(grantStart, initialTTL)
 	s.leaseMu.Unlock()
 	if prevCancel != nil {
@@ -594,228 +571,35 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 	}
 
 	renewInterval := max(initialTTL/3, 100*time.Millisecond)
-	var watchRev int64
-	if storeRev > 0 {
-		watchRev = storeRev + 1
-	}
-	// Establish the revision-anchored watch inside the worker goroutine so
-	// registration and ServerInfoSyncLoop never block on watch stream setup.
-	// Validation stays fail-closed (leaseConfirmed=false) until the watch is
-	// established and ownership is reconciled.
-	go s.watchLeaseLoop(watchCtx, watchCancel, session, leaseID, watchRev, renewInterval)
-}
-
-func (s *Syncer) openWatchAsync(attemptCtx context.Context, rev int64) <-chan clientv3.WatchChan {
-	ch := make(chan clientv3.WatchChan, 1)
 	go func() {
-		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
-		if rev > 0 {
-			opts = append(opts, clientv3.WithRev(rev))
-		}
-		ch <- s.etcdCli.Watch(attemptCtx, s.serverInfoPath, opts...)
-	}()
-	return ch
-}
-
-func (s *Syncer) confirmLease(leaseID clientv3.LeaseID) bool {
-	s.leaseMu.Lock()
-	if s.leaseID != leaseID {
-		s.leaseMu.Unlock()
-		return false
-	}
-	newlyConfirmed := !s.leaseConfirmed
-	s.leaseConfirmed = true
-	s.leaseMu.Unlock()
-	return newlyConfirmed
-}
-
-func (s *Syncer) unconfirmLease(leaseID clientv3.LeaseID) {
-	s.leaseMu.Lock()
-	if s.leaseID != leaseID || !s.leaseConfirmed {
-		s.leaseMu.Unlock()
-		return
-	}
-	s.leaseConfirmed = false
-	s.leaseMu.Unlock()
-
-	s.notifyLostIfUnconfirmed()
-}
-
-func (s *Syncer) watchLeaseLoop(
-	watchCtx context.Context,
-	watchCancel context.CancelFunc,
-	session *concurrency.Session,
-	leaseID clientv3.LeaseID,
-	initialRev int64,
-	renewInterval time.Duration,
-) {
-	defer watchCancel()
-	ticker := time.NewTicker(renewInterval)
-	defer ticker.Stop()
-
-	var keyWatchCh clientv3.WatchChan
-	var currentWatchCancel context.CancelFunc
-	cancelCurrentWatch := func() {
-		if currentWatchCancel != nil {
-			currentWatchCancel()
-			currentWatchCancel = nil
-		}
-		keyWatchCh = nil
-	}
-	defer cancelCurrentWatch()
-
-	startWatchAttempt := func(rev int64) <-chan clientv3.WatchChan {
-		cancelCurrentWatch()
-		attemptCtx, attemptCancel := context.WithCancel(watchCtx)
-		currentWatchCancel = attemptCancel
-		return s.openWatchAsync(attemptCtx, rev)
-	}
-
-	pendingWatchCh := startWatchAttempt(initialRev)
-	var retryWatchTimer *time.Timer
-	var retryWatchCh <-chan time.Time
-	stopRetryTimer := func() {
-		if retryWatchTimer != nil {
-			retryWatchTimer.Stop()
-			retryWatchTimer = nil
-			retryWatchCh = nil
-		}
-	}
-	defer stopRetryTimer()
-
-	scheduleWatchRetry := func() {
-		if retryWatchTimer == nil {
-			retryWatchTimer = time.NewTimer(min(time.Second, renewInterval))
-			retryWatchCh = retryWatchTimer.C
-		}
-	}
-
-	reconcileAndRewatch := func() bool {
-		rev, alive, err := s.reconcileKeyOwnership(watchCtx, leaseID, renewInterval)
-		if err != nil {
-			scheduleWatchRetry()
-			return true
-		}
-		if !alive {
-			if s.CurrentLeaseID() == leaseID {
+		defer watchCancel()
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-session.Done():
 				s.handleLeaseLost(leaseID)
-				session.Orphan()
-			}
-			return false
-		}
-		pendingWatchCh = startWatchAttempt(rev + 1)
-		return true
-	}
-
-	for {
-		select {
-		case <-session.Done():
-			s.handleLeaseLost(leaseID)
-			return
-		case <-watchCtx.Done():
-			s.handleLeaseLost(leaseID)
-			return
-		case wch := <-pendingWatchCh:
-			pendingWatchCh = nil
-			keyWatchCh = wch
-		case <-retryWatchCh:
-			stopRetryTimer()
-			if !reconcileAndRewatch() {
 				return
-			}
-		case wresp, ok := <-keyWatchCh:
-			if !ok || wresp.Err() != nil {
-				cancelCurrentWatch()
-				if watchCtx.Err() != nil {
-					s.handleLeaseLost(leaseID)
-					return
-				}
-				// Fence validation while watch coverage is interrupted; it will
-				// resume via notifyLeaseRestored after reconciliation and re-watch.
-				s.unconfirmLease(leaseID)
-				if !reconcileAndRewatch() {
-					return
-				}
-				continue
-			}
-			for _, ev := range wresp.Events {
-				if ev.Type == mvccpb.DELETE || (ev.Kv != nil && ev.Kv.Lease != int64(leaseID)) {
-					// Ignore events caused by a newer local Restart replacing this watcher.
-					if s.CurrentLeaseID() != leaseID {
-						return
-					}
-					logutil.BgLogger().Warn("server info key deleted or reassigned in etcd, invalidating lease",
-						zap.String("key", s.serverInfoPath),
-						zap.Int64("expectedLease", int64(leaseID)),
-						zap.Stringer("eventType", ev.Type))
-					s.handleLeaseLost(leaseID)
-					session.Orphan()
-					return
-				}
-			}
-			if wresp.Created {
-				// Confirm current ownership before opening the membership gate and
-				// notifying SyncLoop to resume validation.
-				_, alive, err := s.reconcileKeyOwnership(watchCtx, leaseID, renewInterval)
-				if err != nil {
-					cancelCurrentWatch()
-					s.unconfirmLease(leaseID)
-					scheduleWatchRetry()
-					continue
-				}
-				if !alive {
+			case <-watchCtx.Done():
+				s.handleLeaseLost(leaseID)
+				return
+			case <-ticker.C:
+				if !s.renewAndVerifyLease(watchCtx, leaseID, renewInterval) {
 					if s.CurrentLeaseID() == leaseID {
 						s.handleLeaseLost(leaseID)
 						session.Orphan()
 					}
 					return
 				}
-				if s.confirmLease(leaseID) {
-					s.notifyLeaseRestored()
-				}
-			}
-		case <-ticker.C:
-			getRev, ok := s.renewAndVerifyLease(watchCtx, leaseID, renewInterval)
-			if !ok {
-				if s.CurrentLeaseID() == leaseID {
-					s.handleLeaseLost(leaseID)
-					session.Orphan()
-				}
-				return
-			}
-			if keyWatchCh == nil && pendingWatchCh == nil && getRev > 0 {
-				stopRetryTimer()
-				pendingWatchCh = startWatchAttempt(getRev + 1)
 			}
 		}
-	}
-}
-
-func (s *Syncer) reconcileKeyOwnership(ctx context.Context, leaseID clientv3.LeaseID, renewInterval time.Duration) (rev int64, alive bool, err error) {
-	opTimeout := min(KeyOpDefaultTimeout*3, renewInterval)
-	reqCtx, cancel := context.WithTimeout(ctx, opTimeout)
-	defer cancel()
-
-	getResp, err := s.etcdCli.Get(reqCtx, s.serverInfoPath)
-	if err != nil {
-		return 0, false, err
-	}
-	if getResp.Header != nil {
-		rev = getResp.Header.Revision
-	}
-	if len(getResp.Kvs) == 0 || getResp.Kvs[0].Lease != int64(leaseID) {
-		logutil.BgLogger().Warn("server info key missing or owned by different lease during watch reconciliation",
-			zap.String("key", s.serverInfoPath),
-			zap.Int64("expectedLease", int64(leaseID)))
-		return rev, false, nil
-	}
-	return rev, true, nil
+	}()
 }
 
 // renewAndVerifyLease renews leaseID with a known request-start timestamp and
 // verifies /tidb/server/info/<id> is still attached to leaseID.
-// Returns (getRev, false) only when etcd confirms the lease or key ownership is lost.
-func (s *Syncer) renewAndVerifyLease(ctx context.Context, leaseID clientv3.LeaseID, renewInterval time.Duration) (int64, bool) {
+// Returns false only when etcd confirms the lease or key ownership is lost.
+func (s *Syncer) renewAndVerifyLease(ctx context.Context, leaseID clientv3.LeaseID, renewInterval time.Duration) bool {
 	reqStart := time.Now()
 	opTimeout := min(KeyOpDefaultTimeout*3, renewInterval)
 	reqCtx, cancel := context.WithTimeout(ctx, opTimeout)
@@ -823,30 +607,26 @@ func (s *Syncer) renewAndVerifyLease(ctx context.Context, leaseID clientv3.Lease
 
 	resp, err := s.etcdCli.KeepAliveOnce(reqCtx, leaseID)
 	if err != nil {
-		return 0, !stderrors.Is(err, rpctypes.ErrLeaseNotFound)
+		return !stderrors.Is(err, rpctypes.ErrLeaseNotFound)
 	}
 	if resp == nil || resp.TTL <= 0 {
-		return 0, false
+		return false
 	}
 
 	getResp, err := s.etcdCli.Get(reqCtx, s.serverInfoPath)
 	if err != nil {
 		// Transient read error: do not advance leaseValidUntil, but keep retrying
 		// until leaseValidUntil expires or ownership is confirmed.
-		return 0, true
-	}
-	var rev int64
-	if getResp.Header != nil {
-		rev = getResp.Header.Revision
+		return true
 	}
 	if len(getResp.Kvs) == 0 || getResp.Kvs[0].Lease != int64(leaseID) {
 		logutil.BgLogger().Warn("server info key missing or owned by different lease during keepalive check",
 			zap.String("key", s.serverInfoPath),
 			zap.Int64("expectedLease", int64(leaseID)))
-		return rev, false
+		return false
 	}
 	s.refreshLeaseValidUntil(leaseID, reqStart, time.Duration(resp.TTL)*time.Second)
-	return rev, true
+	return true
 }
 
 func (s *Syncer) refreshLeaseValidUntil(leaseID clientv3.LeaseID, reqStart time.Time, ttl time.Duration) {
@@ -865,11 +645,10 @@ func (s *Syncer) handleLeaseLost(leaseID clientv3.LeaseID) {
 		return
 	}
 	s.leaseID = 0
-	s.leaseConfirmed = false
 	s.leaseValidUntil = time.Time{}
 	s.leaseMu.Unlock()
 
-	s.notifyLostIfUnconfirmed()
+	s.notifyLostIfInvalid()
 }
 
 func (s *Syncer) invalidateCurrentLease(notify bool) {
@@ -877,25 +656,24 @@ func (s *Syncer) invalidateCurrentLease(notify bool) {
 	prevCancel := s.leaseWatchCancel
 	s.leaseWatchCancel = nil
 	s.leaseID = 0
-	s.leaseConfirmed = false
 	s.leaseValidUntil = time.Time{}
 	s.leaseMu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
 	if notify {
-		s.notifyLostIfUnconfirmed()
+		s.notifyLostIfInvalid()
 	}
 }
 
-func (s *Syncer) notifyLostIfUnconfirmed() {
+func (s *Syncer) notifyLostIfInvalid() {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	s.leaseMu.RLock()
-	unconfirmed := s.leaseID == 0 || !s.leaseConfirmed
+	stillInvalid := s.leaseID == 0
 	onLost := s.onLeaseLost
 	s.leaseMu.RUnlock()
-	if unconfirmed && onLost != nil {
+	if stillInvalid && onLost != nil {
 		onLost()
 	}
 }
@@ -957,8 +735,7 @@ func (s *Syncer) handleSessionDone(ctx context.Context, exitCh <-chan struct{}) 
 		return false
 	}
 	logutil.BgLogger().Info("server info syncer restarted")
-	// notifyLeaseRestored is invoked by watchLeaseLoop once the revision-anchored
-	// watch is established and key ownership is confirmed.
+	s.notifyLeaseRestored()
 	return false
 }
 

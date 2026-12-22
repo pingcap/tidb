@@ -347,6 +347,24 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 	}()
 	syncer := s.schemaVerSyncer
 
+	var restoreRetryTimer *time.Timer
+	var restoreRetryCh <-chan time.Time
+	stopRestoreRetry := func() {
+		if restoreRetryTimer != nil {
+			restoreRetryTimer.Stop()
+			restoreRetryTimer = nil
+			restoreRetryCh = nil
+		}
+	}
+	defer stopRestoreRetry()
+	tryHandleServerInfoRestored := func() {
+		stopRestoreRetry()
+		if !s.tryReloadForServerInfoRestore(ctx) && ctx.Err() == nil {
+			restoreRetryTimer = time.NewTimer(200 * time.Millisecond)
+			restoreRetryCh = restoreRetryTimer.C
+		}
+	}
+
 	for {
 		// Prioritize shutdown, schema-version session loss, and server-info restore
 		// before running ticker/watch reloads, because Go's select picks randomly
@@ -359,9 +377,9 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 				return
 			}
 		case <-s.serverInfoRestoredCh:
-			if s.handleServerInfoRestored(ctx) {
-				return
-			}
+			tryHandleServerInfoRestored()
+		case <-restoreRetryCh:
+			tryHandleServerInfoRestored()
 		default:
 			select {
 			case <-ticker.C:
@@ -388,9 +406,9 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 					return
 				}
 			case <-s.serverInfoRestoredCh:
-				if s.handleServerInfoRestored(ctx) {
-					return
-				}
+				tryHandleServerInfoRestored()
+			case <-restoreRetryCh:
+				tryHandleServerInfoRestored()
 			case <-ctx.Done():
 				return
 			}
@@ -405,34 +423,24 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 	}
 }
 
-func (s *Syncer) handleServerInfoRestored(ctx context.Context) (exitLoop bool) {
+// tryReloadForServerInfoRestore performs a single non-blocking reload attempt
+// after server-info recovery, returning true when no further retry is needed.
+func (s *Syncer) tryReloadForServerInfoRestore(ctx context.Context) bool {
 	if s.svrInfoSyncer == nil {
-		return false
+		return true
 	}
 	targetLeaseID := s.svrInfoSyncer.CurrentLeaseID()
 	if targetLeaseID == 0 {
-		return false
+		return true
 	}
-	for {
-		if s.svrInfoSyncer.CurrentLeaseID() != targetLeaseID {
-			// Lease was lost again or replaced; wait for the newer notification.
-			return false
-		}
-		err := s.reload(ctx, validatorapi.StopReasonServerInfo, targetLeaseID)
-		if err == nil {
-			s.logger.Info("mustReload for server info restore succeed")
-			return false
-		}
-		s.logger.Info("reload the schema for server info restore failed", zap.Error(err))
-		if ctx.Err() != nil {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return true
-		case <-time.After(200 * time.Millisecond):
-		}
+	err := s.reload(ctx, validatorapi.StopReasonServerInfo, targetLeaseID)
+	if err == nil {
+		s.logger.Info("mustReload for server info restore succeed")
+		return true
 	}
+	s.logger.Info("reload the schema for server info restore failed", zap.Error(err))
+	// Stop retrying if the lease was already lost or superseded.
+	return s.svrInfoSyncer.CurrentLeaseID() != targetLeaseID
 }
 
 func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
