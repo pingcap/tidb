@@ -1,7 +1,7 @@
 # Next-gen integration tests for `multi-keyspace`: upstream's SQL corpus
 # (tests/integrationtest) run against the Rust tidb-server built with the
 # nextgen kernel, on a next-gen cluster (3 PD, 3 TiKV with the cloud storage
-# engine, tikv-worker, MinIO) started by
+# engine, tikv-worker) backed by RustFS. The cluster starts with
 # tests/realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh, the script
 # PingCAP's own next-gen CI uses.
 #
@@ -208,6 +208,7 @@ jobs:
           # The cluster script ends with `make failpoint-disable` (a step for the Go
           # tree); skip it without editing the script.
           mkdir -p "$RUNNER_TEMP/shim"
+          # shellcheck disable=SC2016
           printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
           chmod +x "$RUNNER_TEMP/shim/make"
           export PATH="$RUNNER_TEMP/shim:$PATH"
@@ -255,8 +256,10 @@ jobs:
             echo "setup SQL: $IT_SETUP_SQL"
             mysql -h127.0.0.1 -P4000 -uroot -e "$IT_SETUP_SQL" || { echo "::error::setup SQL failed"; exit 2; }
           fi
-          ./run-tests.sh -P 4000 -d y -t "$IT_CASES" > "$RUNNER_TEMP/it-main.out" 2>&1
-          echo "main run exit $?"
+          if [ -n "$IT_CASES" ]; then
+            ./run-tests.sh -P 4000 -d y -t "$IT_CASES" > "$RUNNER_TEMP/it-main.out" 2>&1
+            echo "main run exit $?"
+          fi
           if [ -n "$IT_LAST" ]; then
             ./run-tests.sh -P 4000 -d y -t "$IT_LAST" > "$RUNNER_TEMP/it-last.out" 2>&1
             echo "last run ($IT_LAST) exit $?"
@@ -276,10 +279,34 @@ jobs:
           # runner has 16 GB. The script finds the configs relative to itself.
           rt="$RUNNER_TEMP/realtikvtest"
           mkdir -p "$rt/scripts" "$rt/configs"
-          cp -r ../realtikvtest/scripts/next-gen "$rt/scripts/"
-          cp -r ../realtikvtest/configs/next-gen "$rt/configs/"
+          cp -R ../realtikvtest/scripts/next-gen "$rt/scripts/"
+          cp -R ../realtikvtest/configs/next-gen "$rt/configs/"
           { echo 'memory-usage-limit = "3GiB"'; cat ../realtikvtest/configs/next-gen/tikv.toml
             printf '\n[storage.block-cache]\ncapacity = "1GiB"\n'; } > "$rt/configs/next-gen/tikv.toml"
+          # Replace only the object store in the temporary copy of the cluster setup.
+          bootstrap="$rt/scripts/next-gen/bootstrap-test-with-cluster.sh"
+          grep -q '^    start_minio ' "$bootstrap"
+          sed -i '/^    start_minio /d; /^function start_minio()/,/^}/d; /killall .* minio /d' "$bootstrap"
+          if grep -q 'start_minio' "$bootstrap"; then exit 1; fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rustfs.zip" \
+            https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-linux-x86_64-gnu-v1.0.6.zip
+          (cd "$RUNNER_TEMP" && echo '4f0bf3fecbe861467427ff506aee22c302cfd5ac8b7dcbde71714f8e5e680dea  rustfs.zip' | sha256sum -c - && unzip -q rustfs.zip rustfs)
+          chmod +x "$RUNNER_TEMP/rustfs"
+          # Generate a fresh S3 identity for this shard. Only the local test configs use it.
+          id=$(openssl rand -hex 10)
+          secret=$(openssl rand -hex 20)
+          for cfg in "$rt"/configs/next-gen/{tikv,tikv-worker}.toml; do
+            sed -i -e "s/^s3-key-id = .*/s3-key-id = \"$id\"/" \
+                   -e "s/^s3-secret-key = .*/s3-secret-key = \"$secret\"/" "$cfg"
+          done
+          mkdir "$RUNNER_TEMP/objects"
+          RUSTFS_ACCESS_KEY="$id" RUSTFS_SECRET_KEY="$secret" RUSTFS_CONSOLE_ENABLE=false \
+            "$RUNNER_TEMP/rustfs" server --address 127.0.0.1:9000 "$RUNNER_TEMP/objects" > "$RUNNER_TEMP/rustfs.log" 2>&1 &
+          store_pid=$!
+          trap 'kill "$store_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 12 --retry-delay 1 --retry-connrefused --max-time 5 \
+            --aws-sigv4 aws:amz:us-east-1:s3 --user "$id:$secret" -X PUT http://127.0.0.1:9000/next-gen-test
+          kill -0 "$store_pid"
           # Memory and disk once a minute, so a runner that dies shows why.
           ( while sleep 60; do
               mem=$(free -m | awk '/^Mem:/ {print $7}'); disk=$(df -m --output=avail / | tail -1)
