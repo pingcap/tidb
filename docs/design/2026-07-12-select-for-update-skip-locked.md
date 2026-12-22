@@ -346,9 +346,10 @@ unsafe-for-SBR warning.
   over a heavily locked region issues more, smaller pessimistic lock RPCs than the
   wait-based lock types. The batch size follows the parent's required rows, so the
   overhead concentrates on small-limit statements, which are also the cheap ones.
-- RPC-retry idempotency: a re-sent skip-locked request may skip a key it had locked in
-  a lost response, leaving an owned-but-unreported lock until TTL expiry — the same
-  exposure class as the existing `LockedWithConflict` lost-response TODO in client-go.
+- RPC-retry idempotency: a re-sent skip-locked request does not skip a key that the
+  lost first attempt locked. The lock belongs to the same transaction, so the retry
+  reports the key as locked (Semantics 3), and the client acts on the retry's
+  response only.
 - The per-key `Skipped` variant adds match arms in TiKV; Rust exhaustiveness covers
   the audit.
 
