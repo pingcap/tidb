@@ -7024,8 +7024,8 @@ fn build_with_state(
             let mut keys = join_key_offsets(
                 &join.left_join_keys,
                 &join.right_join_keys,
-                &plan_schema_owned(left)?,
-                &plan_schema_owned(right)?,
+                &*plan_schema(left)?,
+                &*plan_schema(right)?,
             )?;
             // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
             for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
@@ -7830,7 +7830,7 @@ fn union_scan_source(
     // reader is a dummy (`setDummy`); its schema may not hold the commit
     // timestamp.
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
-        validate_cached_table_schema(&plan_schema_owned(plan)?)?;
+        validate_cached_table_schema(&*plan_schema(plan)?)?;
     }
     let cache_table = cached_table_data(&table, ctx, true);
     // Go `getSnapIter`: the session's temporary table data, when it has any,
