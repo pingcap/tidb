@@ -17,9 +17,11 @@ package issyncer
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -40,8 +42,10 @@ import (
 
 type priorityTestSchemaVerSyncer struct {
 	schemaver.Syncer
-	doneCh   chan struct{}
-	globalCh chan clientv3.WatchResponse
+	doneCh       chan struct{}
+	globalCh     chan clientv3.WatchResponse
+	restartCount atomic.Int32
+	onRestart    func()
 }
 
 func (s *priorityTestSchemaVerSyncer) Done() <-chan struct{} {
@@ -53,6 +57,10 @@ func (s *priorityTestSchemaVerSyncer) GlobalVersionCh() clientv3.WatchChan {
 }
 
 func (s *priorityTestSchemaVerSyncer) Restart(ctx context.Context) error {
+	s.restartCount.Add(1)
+	if s.onRestart != nil {
+		s.onRestart()
+	}
 	if err := s.Syncer.Restart(ctx); err != nil {
 		return err
 	}
@@ -176,15 +184,23 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		_, res = validator.Check(commitTS, staleVer, []int64{tblID}, false)
 		require.Equal(t, validatorapi.ResultUnknown, res)
 
-		// Now ServerInfoSyncLoop restarts /tidb/server/info and runs its restore callback.
-		exitCh, loopDone := make(chan struct{}), make(chan struct{})
+		// Start both SyncLoop and ServerInfoSyncLoop so recovery runs asynchronously.
+		loopCtx, cancelLoops := context.WithCancel(ctx)
+		syncLoopDone := make(chan struct{})
 		go func() {
-			defer close(loopDone)
-			svrInfoSyncer.ServerInfoSyncLoop(ctx, nil, exitCh)
+			defer close(syncLoopDone)
+			syncer.SyncLoop(loopCtx)
+		}()
+		exitCh, svrLoopDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(svrLoopDone)
+			svrInfoSyncer.ServerInfoSyncLoop(loopCtx, nil, exitCh)
 		}()
 		defer func() {
 			close(exitCh)
-			<-loopDone
+			cancelLoops()
+			<-svrLoopDone
+			<-syncLoopDone
 		}()
 
 		require.Eventually(t, func() bool {
@@ -262,15 +278,23 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		// DDL advances again to verAfterServerInfo while /tidb/server/info is still absent.
 		verAfterServerInfo := bumpTestTableSchemaVersion(t, store, dbID, tblID)
 
-		// Now serverinfo re-registers and reloads.
-		exitCh, loopDone := make(chan struct{}), make(chan struct{})
+		// Now start SyncLoop and ServerInfoSyncLoop so serverinfo re-registers and reloads.
+		loopCtx, cancelLoops := context.WithCancel(ctx)
+		syncLoopDone := make(chan struct{})
 		go func() {
-			defer close(loopDone)
-			svrInfoSyncer.ServerInfoSyncLoop(ctx, nil, exitCh)
+			defer close(syncLoopDone)
+			syncer.SyncLoop(loopCtx)
+		}()
+		exitCh, svrLoopDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(svrLoopDone)
+			svrInfoSyncer.ServerInfoSyncLoop(loopCtx, nil, exitCh)
 		}()
 		defer func() {
 			close(exitCh)
-			<-loopDone
+			cancelLoops()
+			<-svrLoopDone
+			<-syncLoopDone
 		}()
 
 		require.Eventually(t, func() bool {
@@ -307,10 +331,15 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 
 		doneCh := make(chan struct{})
 		globalCh := make(chan clientv3.WatchResponse, 1)
+		restartedBeforeGlobalRead := make(chan bool, 1)
 		schemaVerSyncer := &priorityTestSchemaVerSyncer{
 			Syncer:   baseSyncer,
 			doneCh:   doneCh,
 			globalCh: globalCh,
+			onRestart: func() {
+				// GlobalVersionCh must still hold its unread event when Done() runs first.
+				restartedBeforeGlobalRead <- (len(globalCh) == 1)
+			},
 		}
 
 		validator := isvalidator.New(45 * time.Second)
@@ -341,8 +370,14 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 			<-loopDone
 		}()
 
-		// SyncLoop must handle Done() first and advance restartSchemaVer to v2,
-		// so v1 is rejected with ResultFail (not ResultSucc from a racing GlobalVersionCh reload).
+		// Verify the very first action taken by SyncLoop was handling Done(), before reading GlobalVersionCh.
+		select {
+		case firstWasDone := <-restartedBeforeGlobalRead:
+			require.True(t, firstWasDone, "SyncLoop must handle closed Done() before draining GlobalVersionCh()")
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected SyncLoop to call schemaVerSyncer.Restart")
+		}
+
 		require.Eventually(t, func() bool {
 			if !validator.IsStarted() || syncer.InfoSchema().SchemaMetaVersion() < v2 {
 				return false
@@ -350,5 +385,70 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 			_, res := validator.Check(oracle.GoTimeToTS(time.Now()), v1, []int64{tblID}, false)
 			return res == validatorapi.ResultFail
 		}, 5*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("MDL-disabled simultaneous session expiry does not deadlock UpdateSelfVersion", func(t *testing.T) {
+		if kerneltype.IsNextGen() {
+			t.Skip("MDL is permanently enabled in nextgen")
+		}
+		vardef.SetEnableMDL(false)
+		defer vardef.SetEnableMDL(true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 1})
+		defer cluster.Terminate(t)
+		client := cluster.RandClient()
+
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+		const dbID, tblID = int64(1), int64(103)
+		seedTestDBAndTable(t, store, dbID, tblID)
+
+		svrInfoSyncer := serverinfo.NewCrossKSSyncer("mdl-off-tidb", func() uint64 { return 1 }, client, nil, "tenant")
+		require.NoError(t, svrInfoSyncer.NewSessionAndStoreServerInfo(ctx))
+		defer svrInfoSyncer.RevokeSession()
+
+		schemaVerSyncer := schemaver.NewEtcdSyncer(client, "mdl-off-tidb")
+		require.NoError(t, schemaVerSyncer.Init(ctx))
+		defer schemaVerSyncer.Close()
+
+		validator := isvalidator.New(45 * time.Second)
+		cache := infoschema.NewCache(store, 16)
+		syncer := New(store, cache, 45*time.Second, nil, validator, nil)
+		syncer.InitRequiredFields(
+			func() sessmgr.InfoSchemaCoordinator { return nil },
+			schemaVerSyncer,
+			svrInfoSyncer,
+			nil,
+			nil,
+		)
+		require.NoError(t, syncer.Reload())
+
+		// Revoke all leases in etcd (both schemaVerSyncer and serverinfo) and bump schema version.
+		leases, err := client.Leases(ctx)
+		require.NoError(t, err)
+		for _, l := range leases.Leases {
+			_, err = client.Revoke(ctx, l.ID)
+			require.NoError(t, err)
+		}
+		v2 := bumpTestTableSchemaVersion(t, store, dbID, tblID)
+
+		// Reload with an expired schemaVerSyncer lease when MDL is OFF must return promptly
+		// (bounded UpdateSelfVersion timeout) instead of hanging forever on s.m.
+		reloadDone := make(chan error, 1)
+		go func() {
+			reloadDone <- syncer.reload(ctx, 0, 0)
+		}()
+		select {
+		case err := <-reloadDone:
+			require.NoError(t, err)
+			require.Equal(t, v2, syncer.InfoSchema().SchemaMetaVersion())
+		case <-time.After(10 * time.Second):
+			t.Fatal("reload hung indefinitely on expired schemaVerSyncer lease with MDL disabled")
+		}
 	})
 }

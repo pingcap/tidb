@@ -1306,17 +1306,16 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	// Before registration, etcd-backed membership is fail-closed.
 	require.False(t, syncer.IsLeaseValid(time.Now()))
 
-	lostCh := make(chan struct{}, 4)
-	restoredCh := make(chan bool, 4)
+	lostCh := make(chan struct{}, 8)
+	restoredCh := make(chan bool, 8)
 	syncer.SetLeaseCallbacks(
 		func() {
 			lostCh <- struct{}{}
 		},
-		func(cbCtx context.Context) bool {
+		func() {
 			// Server info must already be registered in etcd before onLeaseRestored runs.
-			all, err := syncer.GetAllServerInfo(cbCtx)
+			all, err := syncer.GetAllServerInfo(ctx)
 			restoredCh <- (err == nil && all["lease-validity-node"] != nil)
-			return false
 		},
 	)
 
@@ -1329,6 +1328,13 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	ttl := time.Duration(util.SessionTTL) * time.Second
 	require.False(t, syncer.IsLeaseValid(now.Add(ttl-time.Second)))
 
+	// Delayed keepalive responses must anchor validity to reqStart, not receipt time.
+	delayedReqStart := now.Add(-40 * time.Second)
+	syncer.refreshLeaseValidUntil(syncer.CurrentLeaseID(), delayedReqStart, ttl)
+	require.True(t, syncer.IsLeaseValid(now))
+	// At delayedReqStart + ttl - margin + 1s (i.e. now + 36s for 90s TTL), must be expired.
+	require.False(t, syncer.IsLeaseValid(delayedReqStart.Add(ttl-ttl/6+time.Second)))
+
 	exitCh, loopDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(loopDone)
@@ -1336,11 +1342,13 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	}()
 	defer func() {
 		close(exitCh)
+		cancel()
 		<-loopDone
 	}()
 
 	// Orphan the current lease to trigger loss detection and ServerInfoSyncLoop recovery.
-	syncer.session.Orphan()
+	oldLease := syncer.CurrentLeaseID()
+	syncer.currentSession().Orphan()
 	select {
 	case <-lostCh:
 	case <-time.After(5 * time.Second):
@@ -1351,6 +1359,62 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 		require.True(t, registeredBeforeCallback, "server info must be stored in etcd before onLeaseRestored runs")
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected onLeaseRestored callback after ServerInfoSyncLoop restarted")
+	}
+	require.True(t, syncer.IsLeaseValid(time.Now()))
+	newLease := syncer.CurrentLeaseID()
+	require.NotEqual(t, oldLease, newLease)
+
+	// A delayed stale-lease handleLeaseLost for oldLease must never invoke onLeaseLost
+	// or invalidate the newly recovered lease.
+	syncer.handleLeaseLost(oldLease)
+	syncer.notifyLostIfInvalid()
+	require.True(t, syncer.IsLeaseValid(time.Now()))
+	require.True(t, syncer.RunIfCurrentLease(newLease, func() {}))
+	require.False(t, syncer.RunIfCurrentLease(oldLease, func() {}))
+
+	// External deletion of /tidb/server/info/<id> while the lease is healthy must
+	// immediately invalidate membership and trigger ServerInfoSyncLoop recovery.
+drainLost:
+	for {
+		select {
+		case <-lostCh:
+		default:
+			break drainLost
+		}
+	}
+	_, err := client.Delete(ctx, syncer.serverInfoPath)
+	require.NoError(t, err)
+	select {
+	case <-lostCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected external deletion of server-info key to trigger onLeaseLost")
+	}
+	select {
+	case registeredBeforeCallback := <-restoredCh:
+		require.True(t, registeredBeforeCallback)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected ServerInfoSyncLoop to re-register server-info key after external deletion")
+	}
+	require.True(t, syncer.IsLeaseValid(time.Now()))
+
+	// UpdateServerLabel CAS must succeed on current lease and fail if key lease changed.
+	require.NoError(t, syncer.UpdateServerLabel(ctx, map[string]string{"zone": "a"}))
+	require.Equal(t, "a", syncer.GetLocalServerInfo().Labels["zone"])
+	otherLease, err := client.Grant(ctx, 30)
+	require.NoError(t, err)
+	_, err = client.Put(ctx, syncer.serverInfoPath, "{}", clientv3.WithLease(otherLease.ID))
+	require.NoError(t, err)
+	// Watcher detects lease reassignment and triggers recovery; verify key is restored to syncer's own lease.
+	select {
+	case <-lostCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected lease reassignment of server-info key to trigger onLeaseLost")
+	}
+	select {
+	case registeredBeforeCallback := <-restoredCh:
+		require.True(t, registeredBeforeCallback)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected ServerInfoSyncLoop to re-register server-info key after lease reassignment")
 	}
 	require.True(t, syncer.IsLeaseValid(time.Now()))
 }
