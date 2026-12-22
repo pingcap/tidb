@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 )
 
 // ShadowTablePrefix identifies candidate tables for abandoned refresh-shadow cleanup.
@@ -56,6 +57,11 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 	if sel.SelectIntoOpt != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SELECT INTO")
 	}
+	// DEFAULT(col) can change without generating log rows. FAST refresh also
+	// evaluates the predicate against the log, which has its own column defaults.
+	if _, ok := sel.Accept(defaultExprChecker{}); !ok {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions")
+	}
 	if sel.From == nil || sel.From.TableRefs == nil || sel.From.TableRefs.Right != nil {
 		return nil
 	}
@@ -72,6 +78,52 @@ func CheckMaterializedViewSelect(selectNode ast.ResultSetNode) error {
 	}
 	if tbl.TableSample != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support TABLESAMPLE")
+	}
+	return nil
+}
+
+type defaultExprChecker struct{}
+
+func (defaultExprChecker) Enter(n ast.Node) (ast.Node, bool) { return n, false }
+
+func (defaultExprChecker) Leave(n ast.Node) (ast.Node, bool) {
+	_, isDefault := n.(*ast.DefaultExpr)
+	return n, !isDefault
+}
+
+// CheckVirtualColumnDefaults rejects DEFAULT(column) reachable through virtual
+// columns used by the view. Stored values are not recomputed when a default changes.
+func CheckVirtualColumnDefaults(cols map[string]*model.ColumnInfo, usedCols map[string]struct{}) error {
+	checked := make(map[string]struct{})
+	var check func(string) error
+	check = func(name string) error {
+		col := cols[name]
+		if col == nil || !col.IsVirtualGenerated() {
+			return nil
+		}
+		if _, ok := checked[name]; ok {
+			return nil
+		}
+		checked[name] = struct{}{}
+		// Dependences records references to other columns but omits DEFAULT's argument.
+		expr, err := generatedexpr.ParseExpression(col.GeneratedExprString)
+		if err != nil {
+			return err
+		}
+		if _, ok := expr.Accept(defaultExprChecker{}); !ok {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column %s", col.Name.O)
+		}
+		for dep := range col.Dependences {
+			if err := check(dep); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for name := range usedCols {
+		if err := check(name); err != nil {
+			return err
+		}
 	}
 	return nil
 }

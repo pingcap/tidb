@@ -249,14 +249,62 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int not null, b int not null)")
+	tk.MustExec("create table t (a int not null, b int not null default 1, v int default null)")
 	tk.MustExec("create materialized view log on t (a, b)")
+	tk.MustExec("insert into t (a) values (1)")
+	tk.MustQuery("select b, default(b) from t").Check(testkit.Rows("1 1"))
+
+	tk.MustExec(`create table t_gen (
+		k int not null, v int default 1,
+		g int as (default(v)) virtual,
+		x int as (coalesce(default(v), 0)) virtual, h int as (x + 1) virtual,
+		s int as (default(v)) stored, i int as (s + 1) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (k, v, g, h, s, i)")
+	tk.MustExec("insert into t_gen (k) values (1)")
+	// Stored values stop the dependency chain. The unused virtual columns must not block this view.
+	tk.MustExec("create materialized view mv_stored (k, cnt) as select k, count(1) from t_gen where s = 1 and i = 2 group by k")
+	tk.MustQuery("select * from mv_stored").Check(testkit.Rows("1 1"))
 
 	tests := []struct {
 		name    string
 		sql     string
 		errPart string
 	}{
+		{
+			name:    "default comparison",
+			sql:     "create materialized view mv_default_cmp (a, cnt) as select a, count(1) from t where b <=> default(b) group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "nested default on unlogged column",
+			sql:     "create materialized view mv_default_nested (a, cnt) as select a, count(1) from t where coalesce(default(v), 0) = 0 group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default aggregate argument",
+			sql:     "create materialized view mv_default_agg (a, s, cnt) as select a, sum(default(b)), count(1) from t group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default group key",
+			sql:     "create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual predicate column",
+			sql:     "create materialized view mv_gen_filter (k, cnt) as select k, count(1) from t_gen where v = 1 and g = 1 group by k",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default through an unlogged virtual column",
+			sql:     "create materialized view mv_gen_key (h, cnt) as select h, count(1) from t_gen group by h",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual aggregate input",
+			sql:     "create materialized view mv_gen_count (k, c, cnt) as select k, count(h), count(1) from t_gen group by k",
+			errPart: "does not support DEFAULT",
+		},
 		{
 			name:    "cte",
 			sql:     "create materialized view mv_cte (a, s, cnt) as with cte as (select a from t) select a, sum(b), count(1) from t group by a",
@@ -1002,6 +1050,47 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 			tk.MustQuery("select * from sibling order by q").Check(testkit.Rows("1 10 1", "2147483648 20 1"))
 		})
 	}
+
+	t.Run("generated group keys", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table t (
+			v int, ts datetime(6), g int as (t.v + 1) virtual,
+			d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,
+			unused int as (v) virtual)`)
+		tk.MustExec("create materialized view log on t (g, d, s, unused)")
+		tk.MustExec("insert into t (v, ts) values (0, '2026-01-01 00:00:00.123456')")
+		const query = "select g, d, s, count(1) from t group by g, d, s"
+		tk.MustExec("create materialized view mv1 (g, d, s, cnt) as " + query)
+		tk.MustExec("create materialized view log on mv1 (g, d, s)")
+		tk.MustExec("create materialized view mv2 (g, d, s, cnt) as select g, d, s, count(1) from mv1 group by g, d, s")
+		// CREATE strips the table qualifier and MODIFY retains it. Exercise both directions.
+		tk.MustExec("alter table t modify column g int as (t.v + 1) virtual comment 'qualified'")
+		tk.MustExec("alter table t modify column g int as (v + 1) virtual comment 'same expression'")
+		tk.MustGetErrCode("alter table t modify column g int as (other.v + 1) virtual", mysql.ErrWrongTableName)
+		tk.MustExec("alter table t modify column unused int as (v + 2) virtual")
+		// Widening the stored group key only pads the existing value with zeros.
+		tk.MustExec("alter table t modify column s datetime(6) as (ts) stored")
+		for _, alter := range []string{
+			"modify column g int as (v + 2) virtual",
+			"modify column g int as (t.v + 2) virtual",
+			"change column g g bigint as (v + 1) virtual",
+			// Recomputing the virtual group key would expose the fractional seconds.
+			"modify column d datetime(6) as (ts) virtual",
+		} {
+			t.Run(alter, func(t *testing.T) {
+				err := tk.ExecToErr("alter table t " + alter)
+				require.ErrorContains(t, err, "materialized view expression")
+			})
+		}
+		tk.MustExec("refresh materialized view mv1 fast")
+		tk.MustExec("refresh materialized view mv2 fast")
+		expected := testkit.RowsWithSep("|", "1|2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1")
+		tk.MustQuery(query).Check(expected)
+		tk.MustQuery("select * from mv1").Check(expected)
+		tk.MustQuery("select * from mv2").Check(expected)
+	})
 }
 
 func TestNestedMaterializedViewModifyColumnUnreferencedOutput(t *testing.T) {
