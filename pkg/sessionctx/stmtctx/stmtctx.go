@@ -503,9 +503,6 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
-	// HasNextValInSubquery blocks alternative builds that could advance a
-	// sequence again while evaluating a subquery during optimization.
-	HasNextValInSubquery bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
 	AlternativeLogicalPlanDecorrelatedApply bool
@@ -781,7 +778,6 @@ const (
 // ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
 // alternative logical plan feature.
 func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
-	sc.HasNextValInSubquery = false
 	sc.AlternativeLogicalPlanDecorrelatedApply = false
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = false

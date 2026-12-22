@@ -892,13 +892,9 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// upfront ensures each round's eligibility is determined solely by the
 	// original build's signals.
 	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
-	// Rebuilding can evaluate NEXTVAL again. Skip even the FTS fallback
-	// when the first round produced no usable plan.
-	if !sessVars.StmtCtx.HasNextValInSubquery {
-		for _, round := range alternativeRounds {
-			if round.enabled(sessVars) {
-				enabledRounds = append(enabledRounds, round)
-			}
+	for _, round := range alternativeRounds {
+		if round.enabled(sessVars) {
+			enabledRounds = append(enabledRounds, round)
 		}
 	}
 	var lastAltRoundErr error

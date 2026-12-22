@@ -678,28 +678,11 @@ func (er *expressionRewriter) constructBinaryOpFunction(l expression.Expression,
 	}
 }
 
-// nextValChecker stops the AST walk at the first explicit NEXTVAL call.
-type nextValChecker struct{}
-
-func (nextValChecker) Enter(ast.Node) bool { return false }
-
-func (nextValChecker) Leave(n ast.Node) bool {
-	fn, ok := n.(*ast.FuncCallExpr)
-	return !ok || fn.FnName.L != ast.NextVal
-}
-
 // buildSubquery translates the subquery ast to plan.
 // Subquery related hints are returned through hintFlags. Please see comments around HintFlagSemiJoinRewrite and PlanBuilder.subQueryHintFlags for details.
 func (er *expressionRewriter) buildSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, subq *ast.SubqueryExpr, subqueryCtx subQueryCtx) (np base.LogicalPlan, hintFlags uint64, err error) {
 	intest.AssertNotNil(planCtx)
 	b := planCtx.builder
-	// Inspect the original subtree before the builder can discard expressions
-	// (e.g. ORDER BY) or evaluate them with a separate builder (window bounds).
-	sessVars := b.ctx.GetSessionVars()
-	if sessVars.EnableAlternativeLogicalPlans && !sessVars.StmtCtx.HasNextValInSubquery {
-		sessVars.StmtCtx.HasNextValInSubquery = !ast.Walk(subq.Query, nextValChecker{})
-	}
-
 	b.maskingOuterPlans = append(b.maskingOuterPlans, planCtx.plan)
 	defer func() { b.maskingOuterPlans = b.maskingOuterPlans[:len(b.maskingOuterPlans)-1] }()
 	// The inner query block is not a value context of the outer statement.
