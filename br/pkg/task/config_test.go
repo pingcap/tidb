@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/stretchr/testify/require"
@@ -111,7 +112,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 	}{
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("test"): {},
+				format.QuoteIdent("test"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("test", "t"):  {},
@@ -123,7 +124,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("mysql"): {},
+				format.QuoteIdent("mysql"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("mysql", "t"):  {},
@@ -135,7 +136,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("test"): {},
+				format.QuoteIdent("test"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("test", "T"):  {},
@@ -147,7 +148,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("TEST"): {},
+				format.QuoteIdent("TEST"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("TEST", "t"):  {},
@@ -159,7 +160,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("TeSt"): {},
+				format.QuoteIdent("TeSt"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("TeSt", "tabLe"):  {},
@@ -171,8 +172,8 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("TeSt"):  {},
-				utils.EncloseName("MYSQL"): {},
+				format.QuoteIdent("TeSt"):  {},
+				format.QuoteIdent("MYSQL"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("TeSt", "tabLe"):  {},
@@ -186,7 +187,7 @@ func TestCheckRestoreDBAndTable(t *testing.T) {
 		},
 		{
 			cfgSchemas: map[string]struct{}{
-				utils.EncloseName("sys"): {},
+				format.QuoteIdent("sys"): {},
 			},
 			cfgTables: map[string]struct{}{
 				utils.EncloseDBAndTable("sys", "t"):  {},

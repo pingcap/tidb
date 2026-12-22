@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/worker"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
@@ -1435,7 +1436,7 @@ func (tr *TableImporter) dropIndexes(ctx context.Context, db *sql.DB) error {
 					continue
 				}
 			}
-			return common.ErrDropIndexFailed.Wrap(err).GenWithStackByArgs(common.EscapeIdentifier(idxInfo.Name.O), tr.tableName)
+			return common.ErrDropIndexFailed.Wrap(err).GenWithStackByArgs(format.QuoteIdent(idxInfo.Name.O), tr.tableName)
 		}
 	}
 	if len(remainIndexes) < len(tblInfo.Core.Indices) {

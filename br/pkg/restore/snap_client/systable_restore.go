@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
@@ -449,7 +450,7 @@ func buildSystemTableReplaceColumns(
 			columnConfig, recognized := getCompatibleMissingBackupSystemTableColumn(tableName, col.Name.L)
 			if recognized {
 				if canLoadSystemTableWithMissingBackupColumn(dbName, tableName, col.Name.L, upstreamColMap) {
-					columnNames = append(columnNames, utils.EncloseName(col.Name.L))
+					columnNames = append(columnNames, format.QuoteIdent(col.Name.L))
 					columnExpressions = append(columnExpressions, columnConfig.selectExpression)
 					continue
 				}
@@ -459,8 +460,8 @@ func buildSystemTableReplaceColumns(
 			}
 			continue
 		}
-		columnNames = append(columnNames, utils.EncloseName(col.Name.L))
-		columnExpressions = append(columnExpressions, utils.EncloseName(col.Name.L))
+		columnNames = append(columnNames, format.QuoteIdent(col.Name.L))
+		columnExpressions = append(columnExpressions, format.QuoteIdent(col.Name.L))
 	}
 	if len(columnNames) == 0 {
 		return nil, nil, errors.Annotatef(berrors.ErrRestoreIncompatibleSys,
@@ -739,7 +740,7 @@ func (rc *SnapClient) replaceTemporaryTableToSystable(ctx context.Context, ti *m
 func (rc *SnapClient) cleanTemporaryDatabase(ctx context.Context, originDB string) {
 	database := utils.TemporaryDBName(originDB)
 	log.Debug("dropping temporary database", zap.Stringer("database", database))
-	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s", utils.EncloseName(database.L))
+	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s", format.QuoteIdent(database.L))
 	if err := rc.db.Session().Execute(ctx, sql); err != nil {
 		logutil.WarnTerm("failed to drop temporary database, it should be dropped manually",
 			zap.Stringer("database", database),
@@ -883,7 +884,7 @@ func (rc *SnapClient) checkNoNullInUpgradedNullableColumns(
 			continue
 		}
 		columns = append(columns, backupCol.Name.O)
-		conditions = append(conditions, utils.EncloseName(backupCol.Name.L)+" IS NULL")
+		conditions = append(conditions, format.QuoteIdent(backupCol.Name.L)+" IS NULL")
 	}
 	if len(conditions) == 0 {
 		return nil

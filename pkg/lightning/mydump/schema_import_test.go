@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -520,6 +521,22 @@ func TestCreateTableIfNotExistsStmt(t *testing.T) {
 	// renaming a table
 	require.Equal(t, []string{"CREATE TABLE IF NOT EXISTS `testdb`.`ba``r` (`x` INT);"},
 		createSQLIfNotExistsStmt("create table foo(x int);", "ba`r"))
+
+	// backslashes in ENUM and SET members must be preserved on restore
+	enumSetRes := createSQLIfNotExistsStmt(
+		"CREATE TABLE `foo` (`e` enum('plain','h\\\\i','\\\\N','a''b','a\\\\''b','a\\\\'), `s` set('a','i\\\\j','k\\\\'));",
+		"foo",
+	)
+	require.Equal(t, []string{
+		"CREATE TABLE IF NOT EXISTS `testdb`.`foo` (`e` ENUM('plain','h\\\\i','\\\\N','a''b','a\\\\''b','a\\\\'),`s` SET('a','i\\\\j','k\\\\'));",
+	}, enumSetRes)
+	reparsed, err := p.ParseOneStmt(enumSetRes[0], "", "")
+	require.NoError(t, err)
+	createStmt, ok := reparsed.(*ast.CreateTableStmt)
+	require.True(t, ok)
+	cols := createStmt.Cols
+	require.Equal(t, []string{"plain", "h\\i", "\\N", "a'b", "a\\'b", "a\\"}, cols[0].Tp.GetElems())
+	require.Equal(t, []string{"a", "i\\j", "k\\"}, cols[1].Tp.GetElems())
 
 	// conditional comments
 	require.Equal(t, []string{

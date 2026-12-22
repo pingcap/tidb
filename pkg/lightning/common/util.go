@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	tmysql "github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -43,7 +44,6 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
-	"github.com/pingcap/tidb/pkg/util/format"
 	"go.uber.org/zap"
 )
 
@@ -314,17 +314,13 @@ func IsContextCanceledError(err error) bool {
 
 // UniqueTable returns an unique table name.
 func UniqueTable(schema string, table string) string {
-	var builder strings.Builder
-	WriteMySQLIdentifier(&builder, schema)
-	builder.WriteByte('.')
-	WriteMySQLIdentifier(&builder, table)
-	return builder.String()
+	return format.QuoteIdent(schema) + "." + format.QuoteIdent(table)
 }
 
 func escapeIdentifiers(identifier []string) []any {
 	escaped := make([]any, len(identifier))
 	for i, id := range identifier {
-		escaped[i] = EscapeIdentifier(id)
+		escaped[i] = format.QuoteIdent(id)
 	}
 	return escaped
 }
@@ -339,50 +335,6 @@ func SprintfWithIdentifiers(format string, identifiers ...string) string {
 // identifiers must not be escaped.
 func FprintfWithIdentifiers(w io.Writer, format string, identifiers ...string) (int, error) {
 	return fmt.Fprintf(w, format, escapeIdentifiers(identifiers)...)
-}
-
-// EscapeIdentifier quote and escape an sql identifier
-func EscapeIdentifier(identifier string) string {
-	var builder strings.Builder
-	WriteMySQLIdentifier(&builder, identifier)
-	return builder.String()
-}
-
-// WriteMySQLIdentifier writes a MySQL identifier into the string builder.
-// Writes a MySQL identifier into the string builder.
-// The identifier is always escaped into the form "`foo`".
-func WriteMySQLIdentifier(builder *strings.Builder, identifier string) {
-	builder.Grow(len(identifier) + 2)
-	builder.WriteByte('`')
-
-	// use a C-style loop instead of range loop to avoid UTF-8 decoding
-	for i := range len(identifier) {
-		b := identifier[i]
-		if b == '`' {
-			builder.WriteString("``")
-		} else {
-			builder.WriteByte(b)
-		}
-	}
-
-	builder.WriteByte('`')
-}
-
-// InterpolateMySQLString interpolates a string into a MySQL string literal.
-func InterpolateMySQLString(s string) string {
-	var builder strings.Builder
-	builder.Grow(len(s) + 2)
-	builder.WriteByte('\'')
-	for i := range len(s) {
-		b := s[i]
-		if b == '\'' {
-			builder.WriteString("''")
-		} else {
-			builder.WriteByte(b)
-		}
-	}
-	builder.WriteByte('\'')
-	return builder.String()
 }
 
 // TableExists return whether table with specified name exists in target db
@@ -542,7 +494,7 @@ loop:
 		}
 		// "primary" is a special name for primary key, we should not use it as index name.
 		if desiredIdxInfo.Name.L != "primary" {
-			buf.WriteString(EscapeIdentifier(desiredIdxInfo.Name.O))
+			buf.WriteString(format.QuoteIdent(desiredIdxInfo.Name.O))
 		}
 
 		colStrs := make([]string, 0, len(desiredIdxInfo.Columns))
@@ -551,7 +503,7 @@ loop:
 			if desiredTblInfo.Columns[col.Offset].Hidden {
 				colStr = fmt.Sprintf("(%s)", desiredTblInfo.Columns[col.Offset].GeneratedExprString)
 			} else {
-				colStr = EscapeIdentifier(col.Name.O)
+				colStr = format.QuoteIdent(col.Name.O)
 				if col.Length != types.UnspecifiedLength {
 					colStr = fmt.Sprintf("%s(%s)", colStr, strconv.Itoa(col.Length))
 				}
@@ -564,7 +516,7 @@ loop:
 			fmt.Fprint(&buf, " INVISIBLE")
 		}
 		if desiredIdxInfo.Comment != "" {
-			fmt.Fprintf(&buf, ` COMMENT '%s'`, format.OutputFormat(desiredIdxInfo.Comment))
+			fmt.Fprintf(&buf, ` COMMENT %s`, format.QuoteString(desiredIdxInfo.Comment))
 		}
 		addIndexSpecs = append(addIndexSpecs, buf.String())
 	}
