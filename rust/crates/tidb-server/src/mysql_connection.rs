@@ -299,14 +299,15 @@ enum AppendParamError {
 
 struct PreparedStatementRegistry {
     next_id: Option<u32>,
-    statements: HashMap<u32, ConnectionPreparedStatement>,
+    /// Every EXECUTE looks its statement up by ID: foldhash, not SipHash.
+    statements: HashMap<u32, ConnectionPreparedStatement, foldhash::fast::RandomState>,
 }
 
 impl Default for PreparedStatementRegistry {
     fn default() -> Self {
         Self {
             next_id: Some(1),
-            statements: HashMap::new(),
+            statements: HashMap::default(),
         }
     }
 }
