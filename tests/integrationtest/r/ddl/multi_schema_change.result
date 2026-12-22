@@ -64,10 +64,11 @@ a	b	c	d
 1	2	3	4
 drop table if exists t;
 create table t (a int);
-alter table t add column b int after a, add column c int after b;
-Error 1054 (42S22): Unknown column 'b' in 't'
 alter table t add column c int after b, add column b int;
 Error 1054 (42S22): Unknown column 'b' in 't'
+alter table t add column b int after a, add column c int after b;
+select * from t;
+a	b	c
 drop table if exists t;
 create table t (a int, b int, c int);
 insert into t values (1, 2, 3);

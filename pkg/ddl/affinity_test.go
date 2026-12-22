@@ -79,7 +79,6 @@ type truncateAffinityPDClient struct {
 	fail503Reads           atomic.Int64
 	getCalls               atomic.Int64
 	getPrefixCalls         atomic.Int64
-	getAllTimeouts         atomic.Int64
 	failPolicy             atomic.Bool
 	policyChunkSize        atomic.Int64 // Commit this many groups before injecting a policy failure.
 	policyCalls            atomic.Int64
@@ -284,7 +283,6 @@ func (c *truncateAffinityPDClient) UpdateAffinityGroupPolicies(ctx context.Conte
 func (c *truncateAffinityPDClient) GetAffinityGroupsByPrefix(ctx context.Context, prefix string) (map[string]*pdhttp.AffinityGroupState, error) {
 	c.getPrefixCalls.Add(1)
 	if err := c.readAPIError(); err != nil {
-		c.getAllTimeouts.Add(1)
 		return nil, err
 	}
 	return c.manager.GetAffinityGroupsByPrefix(ctx, prefix)
@@ -2451,8 +2449,12 @@ func (c *affinity404PDClient) BatchDeleteAffinityGroups(context.Context, []strin
 	return c.notFoundErr()
 }
 
+func (c *affinity404PDClient) GetAffinityGroupsByPrefix(context.Context, string) (map[string]*pdhttp.AffinityGroupState, error) {
+	return nil, c.notFoundErr()
+}
+
 func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t_existing_aff(a int) affinity='table'")
@@ -2471,6 +2473,9 @@ func TestShowAffinityAndDDLOnOldPDWithoutAffinityAPI(t *testing.T) {
 	tk.MustContainErrMsg("create table t_new_aff(a int) affinity='table'", "404 page not found")
 	tk.MustQuery("show tables like 't_new_aff'").Check(testkit.Rows())
 	tk.MustContainErrMsg("alter table t_plain affinity='table'", "404 page not found")
+
+	// Reconciler recognizes unsupported PD and skips silently without error.
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
 }
 
 func TestParseAffinityGroupID(t *testing.T) {
@@ -2560,7 +2565,7 @@ func TestParseAffinityGroupID(t *testing.T) {
 	}
 }
 
-func TestAffinityMixedVersionClusterFallback(t *testing.T) {
+func TestAffinityDeferredGCAndRecoverPreservesPolicy(t *testing.T) {
 	ddlutil.EmulatorGCDisable()
 	t.Cleanup(ddlutil.EmulatorGCEnable)
 
@@ -2568,189 +2573,71 @@ func TestAffinityMixedVersionClusterFallback(t *testing.T) {
 	codec := s.store.GetCodec()
 	ctx := context.Background()
 
-	// Phase 1: Simulate a mixed-version rolling upgrade where an older TiDB node
-	// without gc_affinity_groups can still hold GC leadership. Retired affinity
-	// groups must be deleted post-commit while active replacement groups remain.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
-
-	s.tk.MustExec("create table t_mix_drop(a int) affinity='table'")
-	dropGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_mix_drop").ID)
-	s.tk.MustExec("drop table t_mix_drop")
-	groups, err := affinity.GetGroups(ctx, []string{dropGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete dropped table group post-commit")
-
-	s.tk.MustExec("create table t_mix_trunc(a int) affinity='table'")
-	oldTruncGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_mix_trunc").ID)
-	s.tk.MustExec("truncate table t_mix_trunc")
-	groups, err = affinity.GetGroups(ctx, []string{oldTruncGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete old truncated table group post-commit")
-	checkAffinityGroupsInPD(t, s.dom, "test", "t_mix_trunc", true)
-
-	s.tk.MustExec("create table tp_mix(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
-	tpBefore := s.tableInfo(t, "tp_mix")
-	oldPartGroup := ddl.GetPartitionAffinityGroupID(codec, tpBefore.ID, tpBefore.Partition.Definitions[0].ID)
-	s.tk.MustExec("alter table tp_mix truncate partition p0")
-	groups, err = affinity.GetGroups(ctx, []string{oldPartGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete old truncated partition group post-commit")
-	checkAffinityGroupsInPD(t, s.dom, "test", "tp_mix", true)
-
-	s.tk.MustExec("create database db_mix")
-	s.tk.MustExec("create table db_mix.t1(a int) affinity='table'")
-	s.tk.MustExec("create table db_mix.tp1(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
-	s.tk.MustExec("alter table db_mix.tp1 partition p0 affinity_policy = 'fixed'")
-	dbTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("t1"))
-	require.NoError(t, err)
-	dbGroup := ddl.GetTableAffinityGroupID(codec, dbTbl.Meta().ID)
-	dbPartBefore, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("tp1"))
-	require.NoError(t, err)
-	earlierTruncPartGroup := ddl.GetPartitionAffinityGroupID(codec, dbPartBefore.Meta().ID, dbPartBefore.Meta().Partition.Definitions[0].ID)
-
-	// Truncate p0 under an unknown topology so earlierTruncPartGroup stays in PD
-	// with its fixed balance policy for flashback within the GC window.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("{}")`)
-	s.tk.MustExec("alter table db_mix.tp1 truncate partition p0")
-	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}))
-
-	// When a subsequent DROP DATABASE runs with a confirmed older server visible,
-	// post-commit cleanup must remove the database's current table and partition
-	// groups without deleting earlierTruncPartGroup before the safe point.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
-	dbPartCurrent, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix"), ast.NewCIStr("tp1"))
-	require.NoError(t, err)
-	currentDBGroups := []string{dbGroup}
-	for _, def := range dbPartCurrent.Meta().Partition.Definitions {
-		currentDBGroups = append(currentDBGroups, ddl.GetPartitionAffinityGroupID(codec, dbPartCurrent.Meta().ID, def.ID))
-	}
-	s.tk.MustExec("drop database db_mix")
-	groups, err = affinity.GetGroups(ctx, currentDBGroups)
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete dropped schema's current groups post-commit")
-	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
-		"eager DROP DATABASE cleanup must not delete partition groups retired by an earlier truncate")
-
-	// Ordinary DROP DATABASE without affinity tables must skip PD affinity listing.
-	s.tk.MustExec("create database db_mix_plain")
-	s.tk.MustExec("create table db_mix_plain.t_plain(a int)")
-	plainTimeoutsBefore := s.cli.getAllTimeouts.Load()
-	s.cli.failAffinityAPI.Store(true)
-	s.tk.MustExec("drop database db_mix_plain")
-	s.cli.failAffinityAPI.Store(false)
-	require.Equal(t, plainTimeoutsBefore, s.cli.getAllTimeouts.Load(), "non-affinity DROP DATABASE must not call GetAffinityGroupsByPrefix")
-
-	// PD keeps timing out. Cleanup logs the error and the job still reaches
-	// synced with its delete-range rows. After PD recovers, GC deletes the groups.
-	s.tk.MustExec("create database db_mix_timeout")
-	s.tk.MustExec("create table db_mix_timeout.t_tbl(a int) affinity='table'")
-	s.tk.MustExec("create table db_mix_timeout.t_part(a int) affinity='partition' partition by hash(a) partitions 2")
-	timeoutTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix_timeout"), ast.NewCIStr("t_tbl"))
-	require.NoError(t, err)
-	timeoutPart, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_mix_timeout"), ast.NewCIStr("t_part"))
-	require.NoError(t, err)
-	timeoutGroups := []string{ddl.GetTableAffinityGroupID(codec, timeoutTbl.Meta().ID)}
-	for _, def := range timeoutPart.Meta().Partition.Definitions {
-		timeoutGroups = append(timeoutGroups, ddl.GetPartitionAffinityGroupID(codec, timeoutPart.Meta().ID, def.ID))
-	}
-	timeoutsBefore := s.cli.getAllTimeouts.Load()
-	s.cli.failAffinityAPI.Store(true)
-	s.tk.MustExec("drop database db_mix_timeout")
-	s.cli.failAffinityAPI.Store(false)
-	require.Greater(t, s.cli.getAllTimeouts.Load(), timeoutsBefore, "DROP DATABASE must observe the injected GetAffinityGroupsByPrefix timeout")
-	timeoutJob := latestHistoryJobByType(t, s.tk, model.ActionDropSchema)
-	require.Equal(t, model.JobStateSynced, timeoutJob.State)
-	s.tk.MustQuery("select count(*) > 0 from mysql.gc_delete_range where job_id = ?", timeoutJob.ID).Check(testkit.Rows("1"))
-	groups, err = affinity.GetGroups(ctx, timeoutGroups)
-	require.NoError(t, err)
-	require.Len(t, groups, len(timeoutGroups), "timed-out cleanup must leave retired groups for GC")
-	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed", "return")
-	gcWorker, err := gcworker.NewMockGCWorker(s.store)
-	require.NoError(t, err)
-	require.NoError(t, gcWorker.DeleteRanges(ctx, math.MaxUint64))
-	groups, err = affinity.GetGroups(ctx, timeoutGroups)
-	require.NoError(t, err)
-	require.Empty(t, groups, "recovered PD must let the GC worker delete the retired groups")
-	require.Equal(t, []string{"missing"}, affinityPolicies(t, []string{earlierTruncPartGroup}),
-		"GC after safe point must delete the earlier truncated partition group")
-	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"new\":{\"gc_affinity_groups\":true},\"old\":{}}`)")
-
-	s.tk.MustExec("set tidb_mview_enable = on")
-	s.tk.MustExec("create table mv_mix_src (a int not null)")
-	s.tk.MustExec("create materialized view log on mv_mix_src (a)")
-	s.tk.MustExec("create materialized view mv_mix (a, cnt) as select a, count(*) from mv_mix_src group by a")
-	oldMV := s.tableInfo(t, "mv_mix")
-	oldMV.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, kv.RunInNewTxn(ctx, s.store, true, func(_ context.Context, txn kv.Transaction) error {
-		return meta.NewMutator(txn).UpdateTable(s.schemaID, oldMV)
-	}))
-	require.NoError(t, affinity.CreateGroupsIfNotExists(ctx, s.groupsOf(t, oldMV)))
-	require.NoError(t, s.dom.Reload())
-	shadowName := ast.NewCIStr("__mv_shadow_mix")
-	shadow, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowName}, oldMV, &ast.CreateTableStmt{})
-	require.NoError(t, err)
-	shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: oldMV.ID}
-	shadow.Affinity = &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable}
-	require.NoError(t, s.dom.DDLExecutor().CreateMaterializedViewShadowTable(s.tk.Session(), s.schemaID, ast.NewCIStr("test"), shadow))
-	shadow = s.tableInfo(t, shadowName.O)
-	mvSrc := s.tableInfo(t, "mv_mix_src")
-	s.tk.MustExec("update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = ?", oldMV.ID)
-	s.tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW mv_mix COMPLETE OUT OF PLACE")
-	require.NoError(t, s.dom.DDLExecutor().RefreshMaterializedViewCompleteOutOfPlaceCutover(
-		s.tk.Session(), s.schemaID, ast.NewCIStr("test"), oldMV.Name, oldMV.ID, shadow.ID,
-		123456789, []model.MViewRefreshSource{{TableID: mvSrc.ID, MLogID: mvSrc.MaterializedViewBase.MLogID}},
-		nil, 0, true, nil, false,
-	))
-	oldMVGroup := ddl.GetTableAffinityGroupID(codec, oldMV.ID)
-	groups, err = affinity.GetGroups(ctx, []string{oldMVGroup})
-	require.NoError(t, err)
-	require.Empty(t, groups, "mixed cluster must delete retired MV group post-commit")
-	checkAffinityGroupsInPD(t, s.dom, "test", "mv_mix", true)
-
-	// Phase 2: Once every eligible serving TiDB node advertises gc_affinity_groups
-	// (even when standalone BR disable_rpc or cross-keyspace assumed entries omit it),
-	// DDL defers deletion to GC so RECOVER/FLASHBACK retain affinity.
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
-		"return(`{\"n1\":{\"gc_affinity_groups\":true},\"n2\":{\"gc_affinity_groups\":true},\"br\":{\"disable_rpc\":true},\"assumed\":{\"assumed_keyspace\":\"SYSTEM\"}}`)")
-
-	s.tk.MustExec("create table t_upgraded(a int) affinity='table'")
-	upgradedGroup := ddl.GetTableAffinityGroupID(codec, s.tableInfo(t, "t_upgraded").ID)
-	s.tk.MustExec("drop table t_upgraded")
-	groups, err = affinity.GetGroups(ctx, []string{upgradedGroup})
-	require.NoError(t, err)
-	require.Contains(t, groups, upgradedGroup, "upgraded cluster must defer deletion to GC")
-
-	// Phase 3: Unknown topology (such as a topology lookup error) also preserves
-	// retired table-level and partition-level groups so RECOVER TABLE before the
-	// GC safe point retains both the groups and their PD balance policies.
 	safePoint := time.Now().Add(-48 * time.Hour).Format("20060102-15:04:05 -0700 MST")
 	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_safe_point', ?, '') on duplicate key update variable_value = values(variable_value)", safePoint)
 	s.tk.MustExec("insert into mysql.tidb values ('tikv_gc_enable', 'true', '') on duplicate key update variable_value = values(variable_value)")
 
-	s.tk.MustExec("create table t_topo_err(a int) affinity='table'")
-	s.tk.MustExec("alter table t_topo_err affinity_policy = 'fixed'")
-	tblIDs := affinityGroupIDsOf(t, s.dom, "t_topo_err")
+	// 1. DROP TABLE defers PD group deletion until GC so RECOVER TABLE within
+	// the GC window retains both table- and partition-level groups and their
+	// PD-only balance policies.
+	s.tk.MustExec("create table t_recover_policy(a int) affinity='table'")
+	s.tk.MustExec("alter table t_recover_policy affinity_policy = 'fixed'")
+	tblIDs := affinityGroupIDsOf(t, s.dom, "t_recover_policy")
 	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
 
-	s.tk.MustExec("create table tp_topo_err(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
-	s.tk.MustExec("alter table tp_topo_err partition p0 affinity_policy = 'fixed'")
-	s.tk.MustExec("alter table tp_topo_err partition p1 affinity_policy = 'auto'")
-	partIDs := affinityGroupIDsOf(t, s.dom, "tp_topo_err")
+	s.tk.MustExec("create table tp_recover_policy(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	s.tk.MustExec("alter table tp_recover_policy partition p0 affinity_policy = 'fixed'")
+	s.tk.MustExec("alter table tp_recover_policy partition p1 affinity_policy = 'auto'")
+	partIDs := affinityGroupIDsOf(t, s.dom, "tp_recover_policy")
 	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
 
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo", `return("invalid json")`)
-	s.tk.MustExec("drop table t_topo_err")
-	s.tk.MustExec("drop table tp_topo_err")
-
-	s.tk.MustExec("recover table t_topo_err")
-	s.tk.MustExec("recover table tp_topo_err")
-	require.Equal(t, tblIDs, affinityGroupIDsOf(t, s.dom, "t_topo_err"))
+	s.tk.MustExec("drop table t_recover_policy")
+	s.tk.MustExec("drop table tp_recover_policy")
 	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
-	require.Equal(t, partIDs, affinityGroupIDsOf(t, s.dom, "tp_topo_err"))
 	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
+
+	s.tk.MustExec("recover table t_recover_policy")
+	s.tk.MustExec("recover table tp_recover_policy")
+	require.Equal(t, tblIDs, affinityGroupIDsOf(t, s.dom, "t_recover_policy"))
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, tblIDs))
+	require.Equal(t, partIDs, affinityGroupIDsOf(t, s.dom, "tp_recover_policy"))
+	require.Equal(t, []string{"fixed", "auto"}, affinityPolicies(t, partIDs))
+
+	// 2. TRUNCATE PARTITION followed by DROP DATABASE keeps both the database's
+	// current groups and the earlier truncated partition group until GC runs,
+	// after which delete-range GC removes all of them.
+	s.tk.MustExec("create database db_deferred_gc")
+	s.tk.MustExec("create table db_deferred_gc.t1(a int) affinity='table'")
+	s.tk.MustExec("create table db_deferred_gc.tp1(a int) affinity='partition' partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)")
+	s.tk.MustExec("alter table db_deferred_gc.tp1 partition p0 affinity_policy = 'fixed'")
+	dbTbl, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_deferred_gc"), ast.NewCIStr("t1"))
+	require.NoError(t, err)
+	dbGroup := ddl.GetTableAffinityGroupID(codec, dbTbl.Meta().ID)
+	dbPartBefore, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_deferred_gc"), ast.NewCIStr("tp1"))
+	require.NoError(t, err)
+	earlierTruncPartGroup := ddl.GetPartitionAffinityGroupID(codec, dbPartBefore.Meta().ID, dbPartBefore.Meta().Partition.Definitions[0].ID)
+
+	s.tk.MustExec("alter table db_deferred_gc.tp1 truncate partition p0")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}))
+
+	dbPartCurrent, err := s.dom.InfoSchema().TableByName(ctx, ast.NewCIStr("db_deferred_gc"), ast.NewCIStr("tp1"))
+	require.NoError(t, err)
+	allDBGroups := []string{dbGroup, earlierTruncPartGroup}
+	for _, def := range dbPartCurrent.Meta().Partition.Definitions {
+		allDBGroups = append(allDBGroups, ddl.GetPartitionAffinityGroupID(codec, dbPartCurrent.Meta().ID, def.ID))
+	}
+
+	s.tk.MustExec("drop database db_deferred_gc")
+	groups, err := affinity.GetGroups(ctx, allDBGroups)
+	require.NoError(t, err)
+	require.Len(t, groups, len(allDBGroups), "DROP DATABASE must defer retired groups until delete-range GC")
+	require.Equal(t, []string{"fixed"}, affinityPolicies(t, []string{earlierTruncPartGroup}))
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed", "return")
+	gcWorker, err := gcworker.NewMockGCWorker(s.store)
+	require.NoError(t, err)
+	require.NoError(t, gcWorker.DeleteRanges(ctx, math.MaxUint64))
+	groups, err = affinity.GetGroups(ctx, allDBGroups)
+	require.NoError(t, err)
+	require.Empty(t, groups, "GC after safe point must delete both current database groups and earlier truncated partition groups")
 }
