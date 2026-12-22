@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,6 +181,72 @@ func TestCorrelateInOuterAggregation(t *testing.T) {
 		require.Equal(t, mode == "on", tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
 		tk.MustQuery("select c" + derived + " where c in (select a from u)").Check(testkit.Rows("0"))
 	}
+}
+
+func TestAlternativeLogicalPlanNextVal(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, g int, key(g))")
+	tk.MustExec("create table s (a int, key(a))")
+	tk.MustExec("insert into t values (1,7)")
+	tk.MustExec("insert into s values (1)")
+	tk.MustExec("create table w (dt date)")
+	tk.MustExec("insert into w values ('2026-01-01'), ('2026-01-03')")
+
+	// A second build changes the scalar result from 1 to 2 and loses the row.
+	for _, tc := range []struct{ name, query string }{
+		{"nested IN", "select id from t where g = 7 and id in (select a from s where a = (select nextval(seq)))"},
+		// A separate PlanBuilder evaluates the window frame bound.
+		{"window bound", `select id from t where g = 7 and (id in (select a from s) or id in (select a from s where a > 1))
+			and id = (select count(*) over (order by dt range between interval nextval(seq) day preceding and current row)
+				from w order by dt desc limit 1)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			for _, mode := range []string{"off", "on"} {
+				tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+				tk.MustExec("drop sequence if exists seq")
+				tk.MustExec("create sequence seq start with 1")
+				rows := tk.MustQuery(tc.query)
+				tk.MustQuery("select lastval(seq)").Check(testkit.Rows("1"))
+				rows.Check(testkit.Rows("1"))
+			}
+		})
+	}
+
+	t.Run("removed order by", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+		tk.MustExec("create sequence seq_empty start with 1")
+		// The sibling NOT IN requests correlate even though the ORDER BY is discarded.
+		const query = "select (select a from s where false order by next value for seq_empty) " +
+			"from t where g = 7 and id not in (select id from t where id > 1) limit 1"
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/planner/failIfAlternativeLogicalPlanRoundTriggered",
+			fmt.Sprintf("return(%q)", "correlate:"+query))
+		tk.MustQuery(query).Check(testkit.Rows("<nil>"))
+		require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+		tk.MustQuery("select lastval(seq_empty)").Check(testkit.Rows("<nil>"))
+
+		// The next statement has NEXTVAL only in the outer projection.
+		tk.MustHavePlan("select nextval(seq_empty) from t where g = 7 and (id in (select a from s) or id = 9)", "Apply")
+	})
+
+	t.Run("no first plan", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+		tk.MustExec("create table docs (body text)")
+		tk.MustExec("insert into docs values ('tidb')")
+		tk.MustExec("create sequence seq_fts start with 1")
+		// A missing full-text index would normally trigger the ILIKE fallback.
+		const match = " from docs where match(body) against ('tidb')"
+		tk.MustGetErrMsg("select (select nextval(seq_fts))"+match, "failed to build logical plan")
+		tk.MustQuery("select lastval(seq_fts)").Check(testkit.Rows("1"))
+		tk.MustQuery("select body" + match).Check(testkit.Rows("tidb"))
+	})
 }
 
 func TestCorrelateInVolatileSubquery(t *testing.T) {
