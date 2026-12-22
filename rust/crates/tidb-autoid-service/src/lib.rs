@@ -711,6 +711,10 @@ async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stat
 
 /// Go `mockClient`: the in-process service as an `AutoIDAllocClient`.
 impl AutoIdServiceRpc for Service {
+    fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+
     fn alloc_auto_id(
         &self,
         _call: &AutoIdCall,
