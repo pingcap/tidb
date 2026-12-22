@@ -4514,7 +4514,9 @@ pub(crate) struct StatementHandles {
     pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
     /// The last few statements' taggers, by plan kind: a transaction's
     /// statements alternate digests, so one slot would miss every time.
-    pub(crate) statement_taggers: std::cell::RefCell<[Vec<(u64, Arc<crate::observation::SessionStatementTagger>)>; 2]>,
+    pub(crate) statement_taggers: std::cell::RefCell<
+        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, Arc<dyn tidb_kv::StatementTagger>)>; 2],
+    >,
     /// The last statement's observation hooks, reset in place for the next
     /// statement once nothing holds them ([`Session::statement_hooks`]).
     pub(crate) statement_hooks: std::cell::RefCell<Option<Arc<crate::observation::SessionStatementHooks>>>,

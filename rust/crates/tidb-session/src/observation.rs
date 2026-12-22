@@ -506,9 +506,11 @@ impl Session {
         // A tagger holds nothing but these values (the plan digest is read
         // from the session's cell when a request is tagged), so the one the
         // previous statement with the same digest published serves again.
-        let tagger: Arc<dyn tidb_kv::StatementTagger> = {
+        // The ring keeps each tagger also as the KV context's handle type,
+        // which the context borrows: no count is taken unless it changes.
+        let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
+        let tagger: &Arc<dyn tidb_kv::StatementTagger> = {
             const KEPT: usize = 8;
-            let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
             let kept = &mut taggers[usize::from(plan.is_some())];
             // Each kept tagger is filed under its digest's leading bytes, so
             // a miss is decided without following the tagger's pointer.
@@ -519,13 +521,13 @@ impl Session {
                 head[..n].copy_from_slice(&bytes[..n]);
                 u64::from_ne_bytes(head)
             });
-            match kept.iter().rev().find(|(kept_prefix, tagger)| {
+            let index = match kept.iter().rposition(|(kept_prefix, tagger, _)| {
                 *kept_prefix == prefix
                     && tagger.keyspace_name == keyspace_name
                     && tagger.sql_digest.as_ref() == sql_digest
                     && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
             }) {
-                Some((_, tagger)) => Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>,
+                Some(index) => index,
                 None => {
                     let tagger = Arc::new(SessionStatementTagger {
                         keyspace_name,
@@ -535,10 +537,12 @@ impl Session {
                     if kept.len() == KEPT {
                         kept.remove(0);
                     }
-                    kept.push((prefix, Arc::clone(&tagger)));
-                    tagger
+                    let shared = Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>;
+                    kept.push((prefix, tagger, shared));
+                    kept.len() - 1
                 }
-            }
+            };
+            &kept[index].2
         };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
@@ -580,8 +584,8 @@ impl Session {
             keep_or_set(context_ru, Some(ru_details));
             keep_or_set(context_exec, Some(exec_details));
             *txn_start_ts = None;
-            keep_or_set(resource_group_tagger, Some(&tagger));
-            keep_or_set(pessimistic_lock_resource_group_tagger, Some(&tagger));
+            keep_or_set(resource_group_tagger, Some(tagger));
+            keep_or_set(pessimistic_lock_resource_group_tagger, Some(tagger));
             keep_or_set(commit_details, Some(&self.statement_commit_details));
             match (user_source, request_source_type.as_ref()) {
                 (true, Some(current)) if current == source_type => {}
