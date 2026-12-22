@@ -124,6 +124,26 @@ func TestShowDistributionJobs(t *testing.T) {
 	tk.MustQuery("show distribution jobs where `job_id`=1").Check(tk.MustQuery("show distribution jobs").Rows())
 	tk.MustQuery("show distribution jobs where `job_id`=1").Check(tk.MustQuery("show distribution job 1").Rows())
 	tk.MustQuery("show distribution jobs where `job_id`=0").Check(tk.MustQuery("show distribution job 0").Rows())
+
+	// A partition name may contain '.', which must not break the alias parsing.
+	cli.jobs = []map[string]any{{
+		"job-id":  float64(2),
+		"alias":   "test.t2.partition(p.dot,p1)",
+		"engine":  "tikv",
+		"rule":    "leader-scatter",
+		"status":  "pending",
+		"timeout": 30 * time.Minute,
+	}, {
+		"job-id":  float64(3),
+		"alias":   "test.partition(x).partition(p0)",
+		"engine":  "tikv",
+		"rule":    "leader-scatter",
+		"status":  "pending",
+		"timeout": 30 * time.Minute,
+	}}
+	tk.MustQuery("show distribution jobs").Check(testkit.Rows(
+		"2 test t2 partition(p.dot,p1) tikv leader-scatter pending 30m0s <nil> <nil> <nil>",
+		"3 test partition(x) partition(p0) tikv leader-scatter pending 30m0s <nil> <nil> <nil>"))
 }
 
 func TestDistributeTable(t *testing.T) {
