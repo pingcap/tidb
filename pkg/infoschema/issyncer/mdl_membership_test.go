@@ -161,8 +161,9 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		// Simulate server-info lease expiring in etcd while the node is partitioned,
 		// so DDL advances ADD INDEX through multiple schema versions without waiting for it.
 		svrInfoSyncer.RevokeSession()
-		require.False(t, svrInfoSyncer.IsLeaseValid(time.Now()))
-		require.False(t, validator.IsStarted())
+		curLease, _, enforced := svrInfoSyncer.CurrentMembership()
+		require.True(t, enforced)
+		require.Zero(t, curLease)
 
 		bumpTestTableSchemaVersion(t, store, dbID, tblID)
 		bumpTestTableSchemaVersion(t, store, dbID, tblID)
@@ -178,9 +179,9 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		_, res := validator.Check(commitTS, staleVer, []int64{tblID}, false)
 		require.Equal(t, validatorapi.ResultUnknown, res)
 
-		// Full load Reset() while server-info is still down must not resume validation.
+		// Full load Reset() while server-info is still down must not allow stale commits.
 		validator.Reset()
-		require.False(t, validator.IsStarted())
+		require.NoError(t, syncer.Reload())
 		_, res = validator.Check(commitTS, staleVer, []int64{tblID}, false)
 		require.Equal(t, validatorapi.ResultUnknown, res)
 
@@ -203,8 +204,14 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 			<-syncLoopDone
 		}()
 
+		// Wait until SyncLoop reloads under the replacement lease and advances the fence.
 		require.Eventually(t, func() bool {
-			return validator.IsStarted() && svrInfoSyncer.IsLeaseValid(time.Now())
+			id, validUntil, _ := svrInfoSyncer.CurrentMembership()
+			if id == 0 || time.Now().After(validUntil) {
+				return false
+			}
+			_, r := validator.Check(oracle.GoTimeToTS(time.Now()), latestVer, []int64{tblID}, false)
+			return r == validatorapi.ResultSucc
 		}, 5*time.Second, 20*time.Millisecond)
 
 		allInfo, err := svrInfoSyncer.GetAllServerInfo(ctx)
@@ -260,17 +267,17 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		require.NoError(t, syncer.Reload())
 
 		// Both sessions lose their leases.
-		validator.StopFor(validatorapi.StopReasonSchemaSyncer)
+		validator.Stop()
 		svrInfoSyncer.RevokeSession()
 		require.False(t, validator.IsStarted())
 
 		// DDL advances to verAfterSchemaSyncer; schemaVerSyncer recovers first.
 		verAfterSchemaSyncer := bumpTestTableSchemaVersion(t, store, dbID, tblID)
-		require.False(t, syncer.mustReloadAndRestart(ctx, validatorapi.StopReasonSchemaSyncer))
+		require.False(t, syncer.mustReloadAndRestart(ctx))
 		require.Equal(t, verAfterSchemaSyncer, syncer.InfoSchema().SchemaMetaVersion())
 
-		// Validator must STILL remain stopped because /tidb/server/info is still absent.
-		require.False(t, validator.IsStarted())
+		// Even though schemaVerSyncer resumed validator, Check() must STILL fail closed
+		// because /tidb/server/info is still absent (curLease == 0).
 		commitTS := oracle.GoTimeToTS(time.Now())
 		_, res := validator.Check(commitTS, verAfterSchemaSyncer, []int64{tblID}, false)
 		require.Equal(t, validatorapi.ResultUnknown, res)
@@ -298,7 +305,11 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		}()
 
 		require.Eventually(t, func() bool {
-			return validator.IsStarted() && syncer.InfoSchema().SchemaMetaVersion() == verAfterServerInfo
+			if syncer.InfoSchema().SchemaMetaVersion() != verAfterServerInfo {
+				return false
+			}
+			_, r := validator.Check(oracle.GoTimeToTS(time.Now()), verAfterServerInfo, []int64{tblID}, false)
+			return r == validatorapi.ResultSucc
 		}, 5*time.Second, 20*time.Millisecond)
 
 		// A transaction started at verAfterSchemaSyncer (during the serverinfo-absent window)
@@ -441,7 +452,7 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		// (bounded UpdateSelfVersion timeout) instead of hanging forever on s.m.
 		reloadDone := make(chan error, 1)
 		go func() {
-			reloadDone <- syncer.reload(ctx, 0, 0)
+			reloadDone <- syncer.reload(ctx, false)
 		}()
 		select {
 		case err := <-reloadDone:

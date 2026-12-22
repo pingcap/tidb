@@ -219,15 +219,17 @@ func subTestEnqueueActionType(t *testing.T) {
 	require.True(t, isTablesChanged)
 }
 
-type mockMembershipChecker struct {
-	valid bool
+type mockMembershipProvider struct {
+	leaseID    int64
+	validUntil time.Time
+	enforced   bool
 }
 
-func (m *mockMembershipChecker) IsLeaseValid(_ time.Time) bool {
-	return m.valid
+func (m *mockMembershipProvider) CurrentMembership() (int64, time.Time, bool) {
+	return m.leaseID, m.validUntil, m.enforced
 }
 
-func TestValidatorStopReasonsAndMonotonicRestartFence(t *testing.T) {
+func TestValidatorRestartFenceAndResetInvariants(t *testing.T) {
 	v := New(time.Second).(*validator)
 	now := time.Now()
 	nowTS := oracle.GoTimeToTS(now)
@@ -235,32 +237,20 @@ func TestValidatorStopReasonsAndMonotonicRestartFence(t *testing.T) {
 	v.Update(nowTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
 	require.True(t, v.IsStarted())
 
-	// Stopping for both reasons keeps validation paused until both restart.
-	v.StopFor(validatorapi.StopReasonSchemaSyncer)
-	v.StopFor(validatorapi.StopReasonServerInfo)
-	require.False(t, v.IsStarted())
-
 	// Reset (triggered by full schema load) must not resume a stopped validator.
+	v.Stop()
+	require.False(t, v.IsStarted())
 	v.Reset()
 	require.False(t, v.IsStarted())
 	v.Update(nowTS, 71, 79, nil)
 	_, res := v.Check(nowTS, 71, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultUnknown, res)
 
-	// Restarting only schema syncer advances the fence to 79, but leaves the
-	// validator stopped because server-info has not restarted yet.
-	v.RestartFor(validatorapi.StopReasonSchemaSyncer, 79)
-	require.False(t, v.IsStarted())
-	_, res = v.Check(nowTS, 79, []int64{10}, false)
-	require.Equal(t, validatorapi.ResultUnknown, res)
-
-	// Restarting server-info with a newer version resumes validation and raises
-	// the monotonic restart fence to 80.
-	v.RestartFor(validatorapi.StopReasonServerInfo, 80)
+	// Restart resumes validation and sets restartSchemaVer monotonically.
+	v.Restart(80)
 	require.True(t, v.IsStarted())
 	v.Update(nowTS, 79, 80, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
 
-	// A stale schema version from before recovery must fail even under MDL.
 	_, res = v.Check(nowTS, 71, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultFail, res)
 	_, res = v.Check(nowTS, 79, []int64{10}, false)
@@ -268,9 +258,8 @@ func TestValidatorStopReasonsAndMonotonicRestartFence(t *testing.T) {
 	_, res = v.Check(nowTS, 80, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultSucc, res)
 
-	// A subsequent RestartFor with a lower version or Reset() must never lower
-	// restartSchemaVer.
-	v.RestartFor(validatorapi.StopReasonSchemaSyncer, 75)
+	// A lower Restart version or Reset() must never lower restartSchemaVer.
+	v.Restart(75)
 	v.Reset()
 	v.Update(nowTS, 80, 80, nil)
 	_, res = v.Check(nowTS, 79, []int64{10}, false)
@@ -288,29 +277,56 @@ func TestValidatorMDLMembershipAndLeaseExpiry(t *testing.T) {
 
 	lease := 100 * time.Millisecond
 	v := New(lease).(*validator)
-	membership := &mockMembershipChecker{valid: true}
-	v.SetMembershipChecker(membership)
+	now := time.Now()
+	membership := &mockMembershipProvider{
+		leaseID:    1001,
+		validUntil: now.Add(time.Minute),
+		enforced:   true,
+	}
+	v.SetMembershipProvider(membership)
 
-	grantTime := time.Now()
-	grantTS := oracle.GoTimeToTS(grantTime)
+	grantTS := oracle.GoTimeToTS(now)
+	v.SyncMembershipLease(1001, 71)
 	v.Update(grantTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{1}, ActionTypes: []uint64{1}})
 	v.Update(grantTS, 71, 79, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
 
-	// Valid membership + valid schema lease allows MDL old-schema commit.
+	// Valid synced membership + valid schema lease allows MDL old-schema commit.
 	_, res := v.Check(grantTS, 71, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultSucc, res)
 
-	// Invalid server-info membership must fail closed even when schemaVer < latestSchemaVer
+	// Expired membership deadline fails closed even when schemaVer < latestSchemaVer
 	// and latestSchemaExpire was freshly renewed by Reload().
-	membership.valid = false
+	membership.validUntil = now.Add(-time.Second)
 	_, res = v.Check(grantTS, 71, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultUnknown, res)
 
-	// Even with valid membership, an expired schema lease must not return ResultSucc
+	// Rapid lease replacement (L1 -> L2) fails closed until Reload() syncs L2.
+	membership.leaseID = 1002
+	membership.validUntil = now.Add(time.Minute)
+	_, res = v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Syncing L2 at v79 advances restartSchemaVer to 79 and accepts v79 while rejecting v71.
+	v.SyncMembershipLease(1002, 79)
+	// Full-load Reset() must preserve lastSyncedLeaseID and restartSchemaVer.
+	v.Reset()
+	v.Update(grantTS, 79, 79, nil)
+	_, res = v.Check(grantTS, 71, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultFail, res)
+	_, res = v.Check(grantTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultSucc, res)
+
+	// Another immediate lease change (L2 -> L3) fails closed again automatically.
+	membership.leaseID = 1003
+	_, res = v.Check(grantTS, 79, []int64{10}, false)
+	require.Equal(t, validatorapi.ResultUnknown, res)
+
+	// Even with valid synced membership, an expired schema lease must not return ResultSucc
 	// when schemaVer < latestSchemaVer.
-	membership.valid = true
-	expiredTS := oracle.GoTimeToTS(grantTime.Add(2 * lease))
-	_, res = v.Check(expiredTS, 71, []int64{10}, false)
+	membership.leaseID = 1002
+	v.Update(grantTS, 79, 80, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
+	expiredTS := oracle.GoTimeToTS(now.Add(2 * lease))
+	_, res = v.Check(expiredTS, 79, []int64{10}, false)
 	require.Equal(t, validatorapi.ResultUnknown, res)
 }
 

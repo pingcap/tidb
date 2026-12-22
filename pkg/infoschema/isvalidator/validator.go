@@ -36,8 +36,8 @@ type deltaSchemaInfo struct {
 }
 
 type validator struct {
+	isStarted          bool
 	mux                sync.RWMutex
-	stopMask           validatorapi.StopReason
 	lease              time.Duration
 	latestSchemaVer    int64
 	restartSchemaVer   int64
@@ -45,13 +45,15 @@ type validator struct {
 	// deltaSchemaInfos is a queue that maintain the history of changes.
 	// it's ordered by schema version in ascending order.
 	deltaSchemaInfos  []deltaSchemaInfo
-	membershipChecker validatorapi.MembershipChecker
+	lastSyncedLeaseID int64
+	membership        validatorapi.MembershipProvider
 }
 
 // New returns a Validator structure.
 func New(lease time.Duration) validatorapi.Validator {
 	intest.Assert(lease > 0, "lease should be greater than 0")
 	return &validator{
+		isStarted:        true,
 		lease:            lease,
 		deltaSchemaInfos: make([]deltaSchemaInfo, 0, vardef.DefTiDBMaxDeltaSchemaCount),
 	}
@@ -59,43 +61,27 @@ func New(lease time.Duration) validatorapi.Validator {
 
 func (v *validator) IsStarted() bool {
 	v.mux.RLock()
-	isStarted := v.stopMask == 0
+	isStarted := v.isStarted
 	v.mux.RUnlock()
 	return isStarted
 }
 
 func (v *validator) Stop() {
-	v.StopFor(validatorapi.StopReasonSchemaSyncer)
-}
-
-func (v *validator) StopFor(reason validatorapi.StopReason) {
-	if reason == 0 {
-		reason = validatorapi.StopReasonSchemaSyncer
-	}
-	logutil.BgLogger().Info("the schema validator stops", zap.Uint8("reason", uint8(reason)))
+	logutil.BgLogger().Info("the schema validator stops")
 	metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorStop).Inc()
 	v.mux.Lock()
 	defer v.mux.Unlock()
-	v.stopMask |= reason
+	v.isStarted = false
 	v.latestSchemaVer = 0
 	v.deltaSchemaInfos = v.deltaSchemaInfos[:0]
 }
 
 func (v *validator) Restart(currSchemaVer int64) {
-	v.RestartFor(validatorapi.StopReasonSchemaSyncer, currSchemaVer)
-}
-
-func (v *validator) RestartFor(reason validatorapi.StopReason, currSchemaVer int64) {
-	if reason == 0 {
-		reason = validatorapi.StopReasonSchemaSyncer
-	}
 	metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorRestart).Inc()
-	logutil.BgLogger().Info("the schema validator restarts",
-		zap.Uint8("reason", uint8(reason)),
-		zap.Int64("currSchemaVer", currSchemaVer))
+	logutil.BgLogger().Info("the schema validator restarts", zap.Int64("currSchemaVer", currSchemaVer))
 	v.mux.Lock()
 	defer v.mux.Unlock()
-	v.stopMask &^= reason
+	v.isStarted = true
 	// When this instance reconnects PD/etcd, record the latest schema version
 	// monotonically after mustReload(), to prevent write txns using a stale
 	// schema version by aborting them before commit.
@@ -110,23 +96,40 @@ func (v *validator) Reset() {
 	v.mux.Lock()
 	defer v.mux.Unlock()
 	// Full reload clears cached schema deltas, but must never resume a stopped
-	// validator or lower the monotonic restartSchemaVer fence.
+	// validator, lower restartSchemaVer, or clear lastSyncedLeaseID.
 	v.latestSchemaVer = 0
 	v.deltaSchemaInfos = v.deltaSchemaInfos[:0]
 }
 
-func (v *validator) SetMembershipChecker(checker validatorapi.MembershipChecker) {
+func (v *validator) SetMembershipProvider(provider validatorapi.MembershipProvider) {
 	v.mux.Lock()
-	v.membershipChecker = checker
+	v.membership = provider
 	v.mux.Unlock()
+}
+
+func (v *validator) SyncMembershipLease(leaseID int64, currSchemaVer int64) {
+	if leaseID == 0 {
+		return
+	}
+	v.mux.Lock()
+	defer v.mux.Unlock()
+	if !v.isStarted {
+		return
+	}
+	if leaseID != v.lastSyncedLeaseID {
+		if currSchemaVer > v.restartSchemaVer {
+			v.restartSchemaVer = currSchemaVer
+		}
+		v.lastSyncedLeaseID = leaseID
+	}
 }
 
 func (v *validator) Update(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange) {
 	v.mux.Lock()
 	defer v.mux.Unlock()
 
-	if v.stopMask != 0 {
-		logutil.BgLogger().Info("the schema validator stopped before updating", zap.Uint8("stopMask", uint8(v.stopMask)))
+	if !v.isStarted {
+		logutil.BgLogger().Info("the schema validator stopped before updating")
 		return
 	}
 
@@ -221,8 +224,8 @@ func (v *validator) findNewerDeltas(currVer int64) []deltaSchemaInfo {
 func (v *validator) Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs []int64, needCheckSchemaByDelta bool) (*transaction.RelatedSchemaChange, validatorapi.Result) {
 	v.mux.RLock()
 	defer v.mux.RUnlock()
-	if v.stopMask != 0 {
-		logutil.BgLogger().Info("the schema validator stopped before checking", zap.Uint8("stopMask", uint8(v.stopMask)))
+	if !v.isStarted {
+		logutil.BgLogger().Info("the schema validator stopped before checking")
 		return nil, validatorapi.ResultUnknown
 	}
 
@@ -233,12 +236,19 @@ func (v *validator) Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs
 	}
 
 	// Under MDL, commit-time delta checks are skipped only because DDL waits for
-	// every live server in /tidb/server/info. Fail closed if this server's
-	// server-info lease is not confirmed valid within its safety margin.
-	if vardef.IsMDLEnabled() && v.membershipChecker != nil && !v.membershipChecker.IsLeaseValid(time.Now()) {
-		logutil.BgLogger().Info("the server info lease is not valid before checking",
-			zap.Int64("schemaVer", schemaVer), zap.Int64("latestSchemaVer", v.latestSchemaVer))
-		return nil, validatorapi.ResultUnknown
+	// every live server in /tidb/server/info. Fail closed unless this server's
+	// current membership lease is valid within its safety margin AND matches the
+	// lease epoch synced by Reload().
+	if vardef.IsMDLEnabled() && v.membership != nil {
+		curLease, validUntil, enforced := v.membership.CurrentMembership()
+		if enforced && (curLease == 0 || time.Now().After(validUntil) || curLease != v.lastSyncedLeaseID) {
+			logutil.BgLogger().Info("the server info lease is not synced before checking",
+				zap.Int64("schemaVer", schemaVer),
+				zap.Int64("latestSchemaVer", v.latestSchemaVer),
+				zap.Int64("curLease", curLease),
+				zap.Int64("lastSyncedLease", v.lastSyncedLeaseID))
+			return nil, validatorapi.ResultUnknown
+		}
 	}
 
 	// Schema changed, result decided by whether related tables change.

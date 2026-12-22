@@ -1303,30 +1303,30 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	client := cluster.RandClient()
 
 	syncer := NewCrossKSSyncer("lease-validity-node", func() uint64 { return 1 }, client, nil, "tenant")
-	// Before registration, etcd-backed membership is fail-closed.
-	require.False(t, syncer.IsLeaseValid(time.Now()))
+	// Before registration, etcd-backed membership reports leaseID=0 (fail-closed).
+	id, validUntil, enforced := syncer.CurrentMembership()
+	require.True(t, enforced)
+	require.Zero(t, id)
+	require.True(t, validUntil.IsZero())
 
-	lostCh := make(chan struct{}, 8)
-	restoredCh := make(chan bool, 8)
-	syncer.SetLeaseCallbacks(
-		func() {
-			lostCh <- struct{}{}
-		},
-		func() {
-			// Server info must already be registered in etcd before onLeaseRestored runs.
-			all, err := syncer.GetAllServerInfo(ctx)
-			restoredCh <- (err == nil && all["lease-validity-node"] != nil)
-		},
-	)
+	reloadHintCh := make(chan bool, 8)
+	syncer.SetReloadHint(func() {
+		// Server info must already be registered in etcd before the reload hint fires.
+		all, err := syncer.GetAllServerInfo(ctx)
+		reloadHintCh <- (err == nil && all["lease-validity-node"] != nil)
+	})
 
 	require.NoError(t, syncer.NewSessionAndStoreServerInfo(ctx))
 	defer syncer.RevokeSession()
 
 	now := time.Now()
-	require.True(t, syncer.IsLeaseValid(now))
+	id, validUntil, enforced = syncer.CurrentMembership()
+	require.True(t, enforced)
+	require.NotZero(t, id)
+	require.False(t, now.After(validUntil))
 	// Must fail closed before server-side TTL expiry due to safety margin.
 	ttl := time.Duration(util.SessionTTL) * time.Second
-	require.False(t, syncer.IsLeaseValid(now.Add(ttl-time.Second)))
+	require.True(t, now.Add(ttl-time.Second).After(validUntil))
 
 	// Delayed keepalive responses must anchor validity to reqStart, not receipt time.
 	delayedClient, err := cluster.NewClientV3(0)
@@ -1338,18 +1338,18 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	require.NoError(t, delayedSyncer.NewSessionAndStoreServerInfo(ctx))
 	defer delayedSyncer.RevokeSession()
 	beforeRenew := time.Now()
-	require.True(t, delayedSyncer.renewAndVerifyLease(ctx, delayedSyncer.CurrentLeaseID(), 5*time.Second))
+	renewed, alive := delayedSyncer.renewAndVerifyLease(ctx, delayedSyncer.CurrentLeaseID(), 5*time.Second)
 	afterRenew := time.Now()
+	require.True(t, renewed)
+	require.True(t, alive)
 	require.GreaterOrEqual(t, afterRenew.Sub(beforeRenew), keepAliveDelay)
-	delayedSyncer.leaseMu.RLock()
-	validUntil := delayedSyncer.leaseValidUntil
-	delayedSyncer.leaseMu.RUnlock()
+	_, delayedValidUntil, _ := delayedSyncer.CurrentMembership()
 	maxExpectedDeadline := beforeRenew.Add(ttl - ttl/6 + 100*time.Millisecond)
-	require.True(t, !validUntil.After(maxExpectedDeadline),
-		"leaseValidUntil %v must be anchored to reqStart (%v), not receipt time (%v)", validUntil, beforeRenew, afterRenew)
+	require.True(t, !delayedValidUntil.After(maxExpectedDeadline),
+		"leaseValidUntil %v must be anchored to reqStart (%v), not receipt time (%v)", delayedValidUntil, beforeRenew, afterRenew)
 
 	// Failed lease CAS with a stale lease must reject the update without reattaching the key.
-	// And renewAndVerifyLease must report false if key ownership changed or key was deleted.
+	// And renewAndVerifyLease must report alive=false if key ownership changed.
 	casSyncer := NewCrossKSSyncer("cas-stale-node", func() uint64 { return 1 }, client, nil, "tenant")
 	require.NoError(t, casSyncer.NewSessionAndStoreServerInfo(ctx))
 	defer casSyncer.RevokeSession()
@@ -1366,7 +1366,9 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, getResp.Kvs, 1)
 	require.Equal(t, int64(newerLease.ID), getResp.Kvs[0].Lease, "stale CAS must not reattach key to old lease")
-	require.False(t, casSyncer.renewAndVerifyLease(ctx, staleLease, 5*time.Second))
+	renewed, alive = casSyncer.renewAndVerifyLease(ctx, staleLease, 5*time.Second)
+	require.False(t, renewed)
+	require.False(t, alive)
 
 	exitCh, loopDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -1379,31 +1381,25 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 		<-loopDone
 	}()
 
-	// Orphan the current lease to trigger loss detection and ServerInfoSyncLoop recovery.
+	// Orphan the current lease to trigger ServerInfoSyncLoop recovery and reload hint.
 	oldLease := syncer.CurrentLeaseID()
 	syncer.currentSession().Orphan()
 	select {
-	case <-lostCh:
+	case registeredBeforeHint := <-reloadHintCh:
+		require.True(t, registeredBeforeHint, "server info must be stored in etcd before reload hint fires")
 	case <-time.After(5 * time.Second):
-		t.Fatal("expected onLeaseLost callback when server-info session ended")
+		t.Fatal("expected reload hint after ServerInfoSyncLoop restarted")
 	}
-	select {
-	case registeredBeforeCallback := <-restoredCh:
-		require.True(t, registeredBeforeCallback, "server info must be stored in etcd before onLeaseRestored runs")
-	case <-time.After(5 * time.Second):
-		t.Fatal("expected onLeaseRestored callback after ServerInfoSyncLoop restarted")
-	}
-	require.True(t, syncer.IsLeaseValid(time.Now()))
-	newLease := syncer.CurrentLeaseID()
-	require.NotEqual(t, oldLease, newLease)
+	newID, newValidUntil, _ := syncer.CurrentMembership()
+	require.NotZero(t, newID)
+	require.NotEqual(t, int64(oldLease), newID)
+	require.False(t, time.Now().After(newValidUntil))
 
-	// A delayed stale-lease handleLeaseLost for oldLease must never invoke onLeaseLost
-	// or invalidate the newly recovered lease.
+	// A delayed handleLeaseLost for oldLease must never clear the newly recovered lease.
 	syncer.handleLeaseLost(oldLease)
-	syncer.notifyLostIfInvalid()
-	require.True(t, syncer.IsLeaseValid(time.Now()))
-	require.True(t, syncer.RunIfCurrentLease(newLease, func() {}))
-	require.False(t, syncer.RunIfCurrentLease(oldLease, func() {}))
+	curID, curValidUntil, _ := syncer.CurrentMembership()
+	require.Equal(t, newID, curID)
+	require.False(t, time.Now().After(curValidUntil))
 }
 
 type delayedKeepAliveLease struct {

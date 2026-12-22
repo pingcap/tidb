@@ -32,21 +32,11 @@ const (
 	ResultUnknown
 )
 
-// StopReason identifies a lifecycle owner that paused schema validation.
-// Validation remains stopped until every active reason has restarted.
-type StopReason uint8
-
-const (
-	// StopReasonSchemaSyncer is set when the schema-version etcd session stops.
-	StopReasonSchemaSyncer StopReason = 1 << iota
-	// StopReasonServerInfo is set when the server-info (/tidb/server/info) etcd session stops.
-	StopReasonServerInfo
-)
-
-// MembershipChecker reports whether this server's MDL membership lease
-// (/tidb/server/info) is currently confirmed live at now.
-type MembershipChecker interface {
-	IsLeaseValid(now time.Time) bool
+// MembershipProvider reports the local server's /tidb/server/info etcd
+// membership lease snapshot. When enforced is false (e.g. mockstore without
+// etcd or diagnostic mode), membership gating is skipped.
+type MembershipProvider interface {
+	CurrentMembership() (leaseID int64, validUntil time.Time, enforced bool)
 }
 
 // Validator is the interface for checking the validity of schema version.
@@ -58,21 +48,21 @@ type Validator interface {
 	Update(leaseGrantTime uint64, oldSchemaVer, newSchemaVer int64, change *transaction.RelatedSchemaChange)
 	// Check is it valid for a transaction to use schemaVer and related tables, at timestamp txnTS.
 	Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs []int64, needCheckSchema bool) (*transaction.RelatedSchemaChange, Result)
-	// Stop stops checking the valid of transaction for the default schema-syncer reason.
+	// Stop stops checking the valid of transaction.
 	Stop()
-	// StopFor stops checking the validity of transactions for the given lifecycle reason.
-	StopFor(reason StopReason)
-	// Restart restarts the schema validator for the default schema-syncer reason.
+	// Restart restarts the schema validator after it is stopped and monotonically advances the restart fence.
 	Restart(currSchemaVer int64)
-	// RestartFor clears the given stop reason and monotonically advances the restart schema fence.
-	RestartFor(reason StopReason, currSchemaVer int64)
-	// Reset clears cached schema deltas after a full schema reload without resuming a stopped validator
-	// or lowering the restart schema fence.
+	// Reset clears cached schema deltas after a full schema reload without resuming a stopped validator,
+	// lowering the restart schema fence, or clearing the synced membership lease.
 	Reset()
 	// IsStarted indicates whether Validator is started.
 	IsStarted() bool
 	// IsLeaseExpired checks whether the current lease has expired
 	IsLeaseExpired() bool
-	// SetMembershipChecker attaches the MDL membership lease checker (/tidb/server/info).
-	SetMembershipChecker(checker MembershipChecker)
+	// SetMembershipProvider attaches the MDL membership lease provider (/tidb/server/info).
+	SetMembershipProvider(provider MembershipProvider)
+	// SyncMembershipLease records that a schema reload started after leaseID was
+	// registered has completed at currSchemaVer, monotonically advancing the
+	// restart schema fence whenever the membership lease epoch changes.
+	SyncMembershipLease(leaseID int64, currSchemaVer int64)
 }

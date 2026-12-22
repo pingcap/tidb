@@ -48,7 +48,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
@@ -73,14 +72,14 @@ type Syncer struct {
 	// Deprecated: Use `advancedSysSessionPool` instead.
 	sysSessionPool util.DestroyableSessionPool
 	// deferFn is used to release infoschema object lazily during v1 and v2 switch
-	deferFn              deferFn
-	mdlCheckCh           chan struct{}
-	serverInfoRestoredCh chan struct{}
-	mdlCheckTableInfo    *mdlCheckTableInfo
-	schemaValidator      validatorapi.Validator
-	loader               *Loader
-	logger               *zap.Logger
-	crossKS              bool
+	deferFn           deferFn
+	mdlCheckCh        chan struct{}
+	reloadHintCh      chan struct{}
+	mdlCheckTableInfo *mdlCheckTableInfo
+	schemaValidator   validatorapi.Validator
+	loader            *Loader
+	logger            *zap.Logger
+	crossKS           bool
 
 	// below fields are set when running background routines
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator
@@ -137,8 +136,8 @@ func newSyncer(
 		schemaLease:    schemaLease,
 		sysSessionPool: sysSessionPool,
 
-		mdlCheckCh:           make(chan struct{}),
-		serverInfoRestoredCh: make(chan struct{}, 1),
+		mdlCheckCh:   make(chan struct{}),
+		reloadHintCh: make(chan struct{}, 1),
 		mdlCheckTableInfo: &mdlCheckTableInfo{
 			mu:   sync.Mutex{},
 			jobs: make(map[int64]*mdldef.JobMDL),
@@ -163,24 +162,16 @@ func (s *Syncer) InitRequiredFields(
 	s.loader.initFields(autoidClient, sysExecutorFactory)
 	if svrInfoSyncer != nil {
 		if s.schemaValidator != nil {
-			s.schemaValidator.SetMembershipChecker(svrInfoSyncer)
+			s.schemaValidator.SetMembershipProvider(svrInfoSyncer)
 		}
-		svrInfoSyncer.SetLeaseCallbacks(
-			func() {
-				if s.schemaValidator != nil {
-					s.schemaValidator.StopFor(validatorapi.StopReasonServerInfo)
-				}
-			},
-			func() {
-				// Non-blocking notification to SyncLoop so ServerInfoSyncLoop never blocks
-				// ReportMinStartTS or subsequent lease-loss handling, and SyncLoop remains
-				// the sole caller of refreshMDLCheckTableInfo.
-				select {
-				case s.serverInfoRestoredCh <- struct{}{}:
-				default:
-				}
-			},
-		)
+		// Optional wake-up hint so SyncLoop reloads promptly after server-info
+		// restarts instead of waiting for the next schemaLease/2 ticker.
+		svrInfoSyncer.SetReloadHint(func() {
+			select {
+			case s.reloadHintCh <- struct{}{}:
+			default:
+			}
+		})
 	}
 }
 
@@ -347,28 +338,9 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 	}()
 	syncer := s.schemaVerSyncer
 
-	var restoreRetryTimer *time.Timer
-	var restoreRetryCh <-chan time.Time
-	stopRestoreRetry := func() {
-		if restoreRetryTimer != nil {
-			restoreRetryTimer.Stop()
-			restoreRetryTimer = nil
-			restoreRetryCh = nil
-		}
-	}
-	defer stopRestoreRetry()
-	tryHandleServerInfoRestored := func() {
-		stopRestoreRetry()
-		if !s.tryReloadForServerInfoRestore(ctx) && ctx.Err() == nil {
-			restoreRetryTimer = time.NewTimer(200 * time.Millisecond)
-			restoreRetryCh = restoreRetryTimer.C
-		}
-	}
-
 	for {
-		// Prioritize shutdown, schema-version session loss, and server-info restore
-		// before running ticker/watch reloads, because Go's select picks randomly
-		// among ready cases.
+		// Prioritize shutdown and schema-version session loss before running
+		// ticker/watch reloads, because Go's select picks randomly among ready cases.
 		select {
 		case <-ctx.Done():
 			return
@@ -376,23 +348,19 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 			if s.handleSchemaSyncerDone(ctx) {
 				return
 			}
-		case <-s.serverInfoRestoredCh:
-			tryHandleServerInfoRestored()
-		case <-restoreRetryCh:
-			tryHandleServerInfoRestored()
 		default:
 			select {
 			case <-ticker.C:
 				failpoint.Inject("disableOnTickReload", func() {
 					failpoint.Continue()
 				})
-				err := s.reload(ctx, 0, 0)
+				err := s.reload(ctx, false)
 				if err != nil {
 					s.logger.Error("reload schema in loop failed", zap.Error(err))
 				}
 				s.deferFn.check()
 			case _, ok := <-syncer.GlobalVersionCh():
-				err := s.reload(ctx, 0, 0)
+				err := s.reload(ctx, false)
 				if err != nil {
 					s.logger.Error("reload schema in loop failed", zap.Error(err))
 				}
@@ -401,14 +369,15 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 					// Make sure the rewatch doesn't affect load schema, so we watch the global schema version asynchronously.
 					syncer.WatchGlobalSchemaVer(context.Background())
 				}
+			case <-s.reloadHintCh:
+				err := s.reload(ctx, false)
+				if err != nil {
+					s.logger.Error("reload schema after server info restart failed", zap.Error(err))
+				}
 			case <-syncer.Done():
 				if s.handleSchemaSyncerDone(ctx) {
 					return
 				}
-			case <-s.serverInfoRestoredCh:
-				tryHandleServerInfoRestored()
-			case <-restoreRetryCh:
-				tryHandleServerInfoRestored()
 			case <-ctx.Done():
 				return
 			}
@@ -423,26 +392,6 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 	}
 }
 
-// tryReloadForServerInfoRestore performs a single non-blocking reload attempt
-// after server-info recovery, returning true when no further retry is needed.
-func (s *Syncer) tryReloadForServerInfoRestore(ctx context.Context) bool {
-	if s.svrInfoSyncer == nil {
-		return true
-	}
-	targetLeaseID := s.svrInfoSyncer.CurrentLeaseID()
-	if targetLeaseID == 0 {
-		return true
-	}
-	err := s.reload(ctx, validatorapi.StopReasonServerInfo, targetLeaseID)
-	if err == nil {
-		s.logger.Info("mustReload for server info restore succeed")
-		return true
-	}
-	s.logger.Info("reload the schema for server info restore failed", zap.Error(err))
-	// Stop retrying if the lease was already lost or superseded.
-	return s.svrInfoSyncer.CurrentLeaseID() != targetLeaseID
-}
-
 func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
 	// The schema syncer stops, we need stop the schema validator to synchronize the schema version.
 	s.logger.Info("reload schema in loop, schema syncer need restart")
@@ -452,7 +401,7 @@ func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
 	// Say the schema version now is 1, the owner is changing the schema version to 2, it will not wait for this down TiDB syncing the schema,
 	// then continue to change the TiDB schema to version 3. Unfortunately, this down TiDB schema version will still be version 1.
 	// And version 1 is not consistent to version 3. So we need to stop the schema validator to prohibit the DML executing.
-	s.schemaValidator.StopFor(validatorapi.StopReasonSchemaSyncer)
+	s.schemaValidator.Stop()
 	err := s.mustRestartSyncer(ctx)
 	if err != nil {
 		s.logger.Error("reload schema in loop, schema syncer restart failed", zap.Error(err))
@@ -464,7 +413,7 @@ func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
 	s.lastPublishedSchemaVer = 0
 	s.m.Unlock()
 	// The schema maybe changed, must reload schema then the schema validator can restart.
-	if s.mustReloadAndRestart(ctx, validatorapi.StopReasonSchemaSyncer) {
+	if s.mustReloadAndRestart(ctx) {
 		s.logger.Error("domain is closed, exit info schema sync loop")
 		return true
 	}
@@ -492,11 +441,11 @@ func (s *Syncer) mustRestartSyncer(ctx context.Context) error {
 }
 
 // mustReloadAndRestart tries to reload the schema and atomically restart the
-// schema validator for reason once a reload succeeds.
+// schema validator once a reload succeeds.
 // It returns false when successful, and true when ctx is canceled.
-func (s *Syncer) mustReloadAndRestart(ctx context.Context, reason validatorapi.StopReason) (exitLoop bool) {
+func (s *Syncer) mustReloadAndRestart(ctx context.Context) (exitLoop bool) {
 	for {
-		err := s.reload(ctx, reason, 0)
+		err := s.reload(ctx, true)
 		if err == nil {
 			s.logger.Info("mustReload succeed")
 			return false
@@ -523,10 +472,10 @@ func (s *Syncer) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 // Reload reloads InfoSchema.
 // It's public in order to do the test.
 func (s *Syncer) Reload() error {
-	return s.reload(context.Background(), 0, 0)
+	return s.reload(context.Background(), false)
 }
 
-func (s *Syncer) reload(ctx context.Context, restartReason validatorapi.StopReason, targetServerInfoLease clientv3.LeaseID) error {
+func (s *Syncer) reload(ctx context.Context, restartValidator bool) error {
 	// Serialize test failures too, so a failed reload waits for earlier loads.
 	s.m.Lock()
 	defer s.m.Unlock()
@@ -536,6 +485,16 @@ func (s *Syncer) reload(ctx context.Context, restartReason validatorapi.StopReas
 			failpoint.Return(errors.New("mock reload failed"))
 		}
 	})
+
+	// Capture the active /tidb/server/info lease BEFORE reading the schema from TiKV,
+	// so currSchemaVer is guaranteed to include every DDL that could have skipped
+	// this node before leaseBefore was registered.
+	var leaseBefore int64
+	if s.svrInfoSyncer != nil {
+		if id, validUntil, enforced := s.svrInfoSyncer.CurrentMembership(); enforced && id != 0 && !time.Now().After(validUntil) {
+			leaseBefore = id
+		}
+	}
 
 	startTime := time.Now()
 	ver, err := s.store.CurrentVersion(kv.GlobalTxnScope)
@@ -617,21 +576,15 @@ func (s *Syncer) reload(ctx context.Context, restartReason validatorapi.StopReas
 				zap.Uint64("reload ts", currentTS))
 		}
 	}
-	// Advance the restart fence and resume the validator (if no other stop
-	// reason remains) before renewing the lease in Update, so no reload can
-	// publish a valid lease ahead of the fence.
-	if restartReason != 0 && s.schemaValidator != nil {
-		if restartReason == validatorapi.StopReasonServerInfo && s.svrInfoSyncer != nil && targetServerInfoLease != 0 {
-			s.svrInfoSyncer.RunIfCurrentLease(targetServerInfoLease, func() {
-				s.schemaValidator.RestartFor(restartReason, is.SchemaMetaVersion())
-			})
-		} else {
-			s.schemaValidator.RestartFor(restartReason, is.SchemaMetaVersion())
-		}
-	}
-	// lease renew, so it must be executed despite it is cache or not
+	// Advance the restart fence and sync the membership lease epoch before
+	// renewing the schema lease in Update, so no reload can publish a valid
+	// lease ahead of the fence.
 	if s.schemaValidator != nil {
-		s.schemaValidator.Update(version, oldSchemaVersion, is.SchemaMetaVersion(), changes)
+		if restartValidator {
+			s.schemaValidator.Restart(currSchemaVer)
+		}
+		s.schemaValidator.SyncMembershipLease(leaseBefore, currSchemaVer)
+		s.schemaValidator.Update(version, oldSchemaVersion, currSchemaVer, changes)
 	}
 	s.postReload(oldSchemaVersion, is.SchemaMetaVersion(), changes)
 
