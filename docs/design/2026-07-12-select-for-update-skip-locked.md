@@ -1,4 +1,4 @@
-# TiDB Design Documents
+# Proposal: SELECT ... FOR UPDATE SKIP LOCKED
 
 - Author(s): [takaidohigasi](https://github.com/takaidohigasi)
 - Discussion PR: https://github.com/pingcap/tidb/pull/69783
