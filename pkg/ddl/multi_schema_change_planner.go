@@ -403,6 +403,10 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			}
 			prevCharset = n
 			// A rename publishes a column definition built with the old charset.
+			// TODO(joechenrh): Once RENAME COLUMN updates only the column name on the
+			// owner (e.g. via a RenameOnly flag in ModifyColumnArgs), remove these
+			// rename -> CONVERT TO edges and the key-flag preservation in
+			// adjustTableInfoAfterModifyColumn.
 			if NeedToOverwriteColCharset(n.spec.Options) {
 				for _, id := range renameColumns {
 					p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeCharsetOrder})
