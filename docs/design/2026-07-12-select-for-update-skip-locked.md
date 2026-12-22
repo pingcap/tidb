@@ -360,6 +360,11 @@ unsafe-for-SBR warning.
 - Queue-pop workload (N workers, SKIP LOCKED LIMIT 1) throughput vs. NOWAIT-with-retry
   and plain FOR UPDATE baselines; no regression for non-skip-locked pessimistic
   workloads (the new field defaults to false everywhere).
+- The queue-pop benchmark also reports, per statement, the number of statement
+  retries caused by `WriteConflict` and the number of lock RPCs and skipped keys. A
+  `WriteConflict` on one key retries the whole statement (Semantics 2), and workers
+  that pop and commit quickly make it more likely, so throughput alone does not
+  show the cost.
 
 ## Impacts & Risks
 
