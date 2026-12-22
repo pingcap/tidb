@@ -7828,7 +7828,7 @@ impl StmtContext {
             .runaway
             .checker
             .get_or_init(|| {
-                deriver.manager.derive_checker(
+                Arc::clone(&deriver.manager).derive_checker(
                     &self.scope.resource_group_name,
                     &deriver.original_sql,
                     &self.runaway.sql_digest,
