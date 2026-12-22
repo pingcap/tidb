@@ -30,7 +30,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/channel"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
+	"github.com/pingcap/tidb/pkg/util/size"
+	"go.uber.org/zap"
 )
 
 // PROTOTYPE: helper scan for an ordered IndexLookUp that stops early.
@@ -80,6 +83,11 @@ type indexLookUpHelper struct {
 	wg sync.WaitGroup
 	// launch starts the helper scan; it is nil once that has happened. Only Next uses it.
 	launch func()
+	// memTracker tracks the helper handle set, the handles of the returned rows and the
+	// fallback's work list. It is a child of the executor's tracker.
+	memTracker *memory.Tracker
+	// quotaTracker is the session's tracker, which carries the statement's memory quota.
+	quotaTracker *memory.Tracker
 	// handles is published once, when the helper has read its whole range.
 	handles atomic.Pointer[kv.HandleMap]
 	// ready is closed after handles is published, to wake a Next that waits for the walk.
@@ -124,6 +132,7 @@ func (e *IndexLookUpExecutor) startHelper(ctx context.Context) {
 	h.ready = make(chan struct{})
 	h.woken = false
 	h.handles.Store(nil)
+	h.resetMemTracker(e.memTracker)
 	h.emitted = kv.NewHandleMap()
 	h.consumedEntries = 0
 	h.returned.Store(0)
@@ -159,6 +168,20 @@ func (e *IndexLookUpExecutor) loadHelperHandles() *kv.HandleMap {
 func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 	h := e.helper
 	defer h.wg.Done()
+	// tracked is the memory consumed for the handle set. It is given back unless the set
+	// is published, whichever way the helper ends.
+	var tracked int64
+	published := false
+	defer func() {
+		// A panic here would take the server down. The memory quota action is one source:
+		// it has already sent the kill signal, which the walk reports.
+		if r := recover(); r != nil {
+			logutil.Logger(ctx).Warn("IndexLookUp helper scan panicked", zap.Error(util.GetRecoverError(r)), zap.Stack("stack"))
+		}
+		if !published {
+			h.memTracker.Consume(-tracked)
+		}
+	}()
 	failpoint.Inject("indexLookUpHelperNever", func() {
 		// The helper never finishes: the walk must complete on its own.
 		<-ctx.Done()
@@ -186,23 +209,55 @@ func (e *IndexLookUpExecutor) runHelper(ctx context.Context) {
 		if chk.NumRows() == 0 {
 			break
 		}
+		var delta int64
 		for i := range chk.NumRows() {
 			handle, err := e.getHandle(chk.GetRow(i), handleIdx, e.isCommonHandle(), getHandleFromIndex)
 			if err != nil {
 				return
 			}
 			handles.Set(handle, struct{}{})
+			delta += handleMapEntryMemUsage(handle)
 		}
 		if handles.Len() > indexLookUpHelperMaxHandles {
 			return
 		}
+		// The helper is optional: give it up before it is the reason the statement
+		// exceeds its memory quota.
+		if limit := h.quotaTracker.GetBytesLimit(); limit > 0 && h.quotaTracker.BytesConsumed()+delta > limit {
+			return
+		}
+		h.memTracker.Consume(delta)
+		tracked += delta
 	}
 	if e.stats != nil {
 		atomic.StoreInt64(&e.stats.helperBuild, int64(time.Since(start)))
 		atomic.StoreInt64(&e.stats.helperHandles, int64(handles.Len()))
 	}
+	published = true
 	h.handles.Store(handles)
 	close(h.ready)
+}
+
+// handleMapEntryMemUsage is the memory one handle takes in a kv.HandleMap, following
+// HandleMap.MemUsage.
+func handleMapEntryMemUsage(handle kv.Handle) int64 {
+	if handle.IsInt() {
+		return size.SizeOfInt64 + size.SizeOfInterface
+	}
+	return size.SizeOfString + int64(len(handle.Encoded())) + kv.SizeofStrHandleVal + int64(handle.MemUsage())
+}
+
+// resetMemTracker releases what the previous run tracked and starts a new tracker under
+// parent; a nil parent only releases.
+func (h *indexLookUpHelper) resetMemTracker(parent *memory.Tracker) {
+	if h.memTracker != nil {
+		h.memTracker.Detach()
+		h.memTracker = nil
+	}
+	if parent != nil {
+		h.memTracker = memory.NewTracker(memory.LabelForIndexWorker, -1)
+		h.memTracker.AttachTo(parent)
+	}
 }
 
 // filteredBudget returns how many more handles the index worker may hand to the table
@@ -275,13 +330,16 @@ func (e *IndexLookUpExecutor) recordEmitted(task *lookupTableTask, rows []chunk.
 	if task.helperFiltered {
 		e.helper.filteredReturned.Add(int64(len(rows)))
 	}
+	var emittedMem int64
 	for _, row := range rows {
 		handle, err := e.getHandle(row, e.handleIdx, e.isCommonHandle(), getHandleFromTable)
 		if err != nil {
 			return err
 		}
 		e.helper.emitted.Set(handle, struct{}{})
+		emittedMem += handleMapEntryMemUsage(handle)
 	}
+	e.helper.memTracker.Consume(emittedMem)
 	return nil
 }
 
@@ -362,6 +420,7 @@ func (e *IndexLookUpExecutor) switchToFallback(ctx context.Context, helperHandle
 	e.finished = make(chan struct{})
 	h.fallbackActive = true
 
+	h.memTracker.Consume(int64(helperHandles.Len()) * size.SizeOfInterface)
 	todo := make([]kv.Handle, 0, helperHandles.Len())
 	helperHandles.Range(func(handle kv.Handle, _ any) bool {
 		if _, ok := h.emitted.Get(handle); !ok {

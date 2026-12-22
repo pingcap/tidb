@@ -824,10 +824,8 @@ func (e *IndexLookUpExecutor) startWorkers(ctx context.Context, initBatchSize in
 			if e.helper.launch != nil {
 				e.helper.launch()
 			}
-			select {
-			case <-e.helper.ready:
-			case <-e.workerCtx.Done():
-			}
+			// The helper ends by publishing its result or by giving up.
+			e.helper.wg.Wait()
 		})
 	}
 	if err := e.startIndexWorker(idxCtx, initBatchSize); err != nil {
@@ -1341,6 +1339,7 @@ func (e *IndexLookUpExecutor) Close() error {
 		e.helper.wg.Wait()
 		e.helper.handles.Store(nil)
 		e.helper.fallbackRows = nil
+		e.helper.resetMemTracker(nil)
 	}
 	e.finished = nil
 	e.workerStarted = false

@@ -339,6 +339,28 @@ func TestIndexLookUpHelperScan(t *testing.T) {
 	require.NotContains(t, analyze, "fallback:{", analyze)
 	require.NoError(t, failpoint.Disable(fpNever))
 
+	// The helper handle set is memory-tracked: 4,000 integer handles take at least 96,000
+	// bytes, far more than the walk needs for 10 rows on its own.
+	half := query("t", 500, "created, id", "10")
+	maxMem := func() int64 { return tk.Session().GetSessionVars().StmtCtx.MemTracker.MaxConsumed() }
+	require.NoError(t, failpoint.Enable(fpFirst, "return"))
+	tk.MustQuery(half)
+	withHelper := maxMem()
+	require.GreaterOrEqual(t, withHelper, int64(96000))
+	require.Contains(t, planText("explain analyze "+half), "handles:4000")
+	// A helper that would take the statement over its memory quota gives up, and the walk
+	// finishes without it.
+	oomAction := tk.MustQuery("select @@global.tidb_mem_oom_action").Rows()[0][0]
+	tk.MustExec("set global tidb_mem_oom_action = 'LOG'")
+	tk.MustExec("set tidb_mem_quota_query = 60000")
+	tk.MustQuery(half).Check(tk.MustQuery("select /*+ set_var(tidb_enable_adaptive_plan=0) */ id, created, v from t where grp = 1 and v < 500 order by created, id limit 10").Rows())
+	tk.MustQuery(half)
+	require.Less(t, maxMem(), withHelper)
+	require.NotContains(t, planText("explain analyze "+half), "handles:4000")
+	tk.MustExec("set tidb_mem_quota_query = default")
+	tk.MustExec(fmt.Sprintf("set global tidb_mem_oom_action = '%s'", oomAction))
+	require.NoError(t, failpoint.Disable(fpFirst))
+
 	// A statement in a transaction that changed the table gets no helper at run time.
 	tk.MustExec("begin")
 	tk.MustExec("update t set v = 0 where id = 4000")
