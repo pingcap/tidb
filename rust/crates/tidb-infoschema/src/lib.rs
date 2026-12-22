@@ -484,7 +484,7 @@ pub struct SessionExtendedInfoSchema {
     /// The `TableInfo` facts a statistics cache miss reads, by table /
     /// partition id; the statistics themselves live in the domain's
     /// `StatsHandle`, not in this image.
-    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
+    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>, foldhash::fast::FixedState>>>,
     /// Go `mdlPolicySchemas`: for a table a transaction's image took from a
     /// newer schema under a new table or column ID (`UpdateTableInfo` after
     /// TRUNCATE TABLE, EXCHANGE PARTITION or a column-rewriting MODIFY
