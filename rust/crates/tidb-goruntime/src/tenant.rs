@@ -215,8 +215,10 @@ const CPU_MEASURED_POLL_NS: u64 = 1_000_000;
 
 /// How old the last read of the thread's CPU clock may be when a poll
 /// starts. The read is a system call, and only a poll of
-/// [`CPU_MEASURED_POLL_NS`] uses it; such a poll is charged the scheduler's
-/// and transport tasks' CPU since then too, at most up to its wall time.
+/// [`CPU_MEASURED_POLL_NS`] uses it. Its CPU at the poll's start is taken
+/// from the wall clock since the read, less what the worker was parked; time
+/// the OS took the thread away in between is taken for CPU, which this
+/// bounds.
 const CPU_MARK_NS: u64 = 4_000_000;
 
 /// One worker's ledger. The worker alone writes it, on every poll, and
@@ -234,10 +236,10 @@ pub(crate) struct Ledger {
     pub(crate) poll_started: AtomicU64,
     pub(crate) poll_tenant: AtomicU16,
     /// The worker thread's CPU clock as last read ([`Ledger::mark`]), when
-    /// (`proc::nanotime`), and the wall time of the polls since.
+    /// (`proc::nanotime`), and how long the worker was parked since.
     cpu_mark: AtomicU64,
     cpu_mark_at: AtomicU64,
-    wall_since_mark: AtomicU64,
+    parked_since_mark: AtomicU64,
 }
 
 impl Default for Ledger {
@@ -248,7 +250,7 @@ impl Default for Ledger {
             poll_tenant: AtomicU16::new(UNTAGGED),
             cpu_mark: AtomicU64::new(0),
             cpu_mark_at: AtomicU64::new(0),
-            wall_since_mark: AtomicU64::new(0),
+            parked_since_mark: AtomicU64::new(0),
         }
     }
 }
@@ -272,22 +274,30 @@ impl Ledger {
     fn set_mark(&self, cpu: u64, now: u64) {
         self.cpu_mark.store(cpu, Ordering::Relaxed);
         self.cpu_mark_at.store(now, Ordering::Relaxed);
-        self.wall_since_mark.store(0, Ordering::Relaxed);
+        self.parked_since_mark.store(0, Ordering::Relaxed);
+    }
+
+    /// The idle worker was parked for `ns`, on no CPU.
+    pub(crate) fn parked(&self, ns: u64) {
+        self.parked_since_mark.store(self.parked_since_mark.load(Ordering::Relaxed) + ns, Ordering::Relaxed);
     }
 
     /// The ledger time of the running poll (part), which ends at `ended`:
     /// its wall time, or the thread CPU over it once it ran
-    /// [`CPU_MEASURED_POLL_NS`] (the CPU clock now, less its last read and
-    /// the polls' wall time since, at most the poll's wall time).
+    /// [`CPU_MEASURED_POLL_NS`] (the CPU clock now, less what it was at the
+    /// poll's start ([`CPU_MARK_NS`]), at most the poll's wall time).
     #[inline]
     pub(crate) fn poll_cost(&self, ended: u64, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
-        let wall = ended.saturating_sub(self.poll_started.load(Ordering::Relaxed));
+        let started = self.poll_started.load(Ordering::Relaxed);
+        let wall = ended.saturating_sub(started);
         if wall < CPU_MEASURED_POLL_NS {
-            self.wall_since_mark.store(self.wall_since_mark.load(Ordering::Relaxed) + wall, Ordering::Relaxed);
             return wall;
         }
         let Some(cpu) = thread_cpu() else { return wall };
-        let before = self.cpu_mark.load(Ordering::Relaxed) + self.wall_since_mark.load(Ordering::Relaxed);
+        let ran = started
+            .saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed))
+            .saturating_sub(self.parked_since_mark.load(Ordering::Relaxed));
+        let before = self.cpu_mark.load(Ordering::Relaxed) + ran;
         self.set_mark(cpu, ended);
         cpu.saturating_sub(before).min(wall)
     }
@@ -765,6 +775,7 @@ mod tests {
             referenced[3]
         );
         blocked_poll_phase();
+        short_blocked_polls_phase();
     }
 
     /// One worker shared by a tenant whose polls block the thread in the OS
@@ -823,5 +834,54 @@ mod tests {
             charged[0],
             referenced[0]
         );
+    }
+
+    /// Polls that block for 2 ms, less than [`CPU_MARK_NS`], on a worker that
+    /// otherwise turns over the shortest polls: most of the CPU between two
+    /// of them is the scheduler's, and none of it is the blocked tenant's.
+    /// Then the same on a worker that parks between them.
+    fn short_blocked_polls_phase() {
+        const POLLS: u32 = 100;
+        for busy in [true, false] {
+            let name = if busy { "busy" } else { "parking" };
+            let blocked = register(&format!("short-blocked-{name}"), None);
+            let chatty = register(&format!("chatty-{name}"), None);
+            let (before, reference_before) = (cpu_ns(blocked), reference(blocked));
+            proc::spawn_connection(STACK, move || {
+                proc::set_tenant(blocked);
+                let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                let over = std::rc::Rc::clone(&done);
+                let blocker = proc::spawn_local(STACK, move || {
+                    for _ in 0..POLLS {
+                        std::thread::sleep(Duration::from_millis(2));
+                        proc::sleep(Duration::from_millis(3));
+                    }
+                    over.set(true);
+                })
+                .unwrap();
+                proc::set_tenant(chatty);
+                let chatter = proc::spawn_local(STACK, move || {
+                    while busy && !done.get() {
+                        proc::yield_now();
+                    }
+                })
+                .unwrap();
+                proc::set_tenant(UNTAGGED);
+                blocker.join().unwrap();
+                chatter.join().unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            let charged = cpu_ns(blocked) - before;
+            let referenced = reference(blocked) - reference_before;
+            println!("ledger short blocked ({name}): charged {charged} reference {referenced}");
+            // Of the 200 ms the polls took.
+            assert!(
+                charged.abs_diff(referenced) < 10_000_000,
+                "{name}: a tenant blocked in short polls was charged {charged} ns, its polls used {referenced}"
+            );
+        }
     }
 }

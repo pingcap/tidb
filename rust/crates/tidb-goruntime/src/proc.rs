@@ -2595,6 +2595,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             && !workers.shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns()))
         {
             let wait = shared.timers.remaining();
+            let parked_at = nanotime();
             // With a socket to wait for, sleep in the selector: the kernel
             // wakes this thread for its own sockets. Without one, park.
             let polled = shared.net.waiting() && shared.net.poll(wait, parking);
@@ -2605,6 +2606,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
                 }
             }
             last_poll = nanotime();
+            shared.ledger.parked(last_poll.saturating_sub(parked_at));
         }
         parking.state.store(RUNNING_WORKER, Ordering::SeqCst);
         shared.idle.store(false, Ordering::SeqCst);
