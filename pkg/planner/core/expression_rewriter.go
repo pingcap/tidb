@@ -2557,10 +2557,16 @@ func (er *expressionRewriter) rewriteUserVariable(v *ast.VariableExpr) {
 		if er.checkMaskingStateWrite(er.ctxStack[stkLen-1], "user variable assignment"); er.err != nil {
 			return
 		}
-		tp := er.ctxStack[stkLen-1].GetType(er.sctx.GetEvalCtx())
+		// A user variable holds a geometry's bare value, as SET gives it.
+		arg, err := expression.ToBareIfGeometry(er.sctx, er.ctxStack[stkLen-1])
+		if err != nil {
+			er.err = err
+			return
+		}
+		tp := arg.GetType(er.sctx.GetEvalCtx())
 		er.ctxStack[stkLen-1], er.err = er.newFunction(ast.SetVar, tp,
 			expression.DatumToConstant(types.NewDatum(name), mysql.TypeString, 0),
-			er.ctxStack[stkLen-1])
+			arg)
 		er.ctxNameStk[stkLen-1] = types.EmptyName
 		// Store the field type of the variable into SessionVars.UserVarTypes.
 		// Normally we can infer the type from SessionVars.User, but we need SessionVars.UserVarTypes when
