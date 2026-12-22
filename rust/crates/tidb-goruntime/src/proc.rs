@@ -1545,8 +1545,16 @@ pub enum Priority {
 const CLASSES: usize = 3;
 /// Every this many picks, a worker scans the classes from the lowest.
 const STARVATION_PICK: u32 = 16;
-/// Poll periodically under saturation even when there is no idle worker.
-const RUN_SLICE_NS: u64 = 100_000;
+/// Poll periodically under saturation even when there is no idle worker:
+/// Go's sysmon backstop, which polls the network when nothing has for
+/// 10 ms. A busy Go P never polls on its own; replies reach it through the
+/// Ps that run out of work (here the idle workers' polls of a busy worker's
+/// sockets, [`THIEF_POLL_AFTER_NS`]). At 100 us a busy worker made about
+/// 15 `epoll_wait` calls per write transaction (Go: under 1); 10 ms measured
+/// on the testbed at 256 threads, alternating against 100 us: write_only
+/// +5.1%, read_write +3.3% with p95 121 -> 104 ms, read_only even, point
+/// select -1.4% (within its noise).
+const RUN_SLICE_NS: u64 = 10_000_000;
 
 /// How long an idle worker spins for work before parking, by default
 /// (`TIDB_GOROUTINE_IDLE_SPIN_US` for a measurement; zero parks at once). A
@@ -4557,8 +4565,9 @@ mod tests {
         .unwrap();
         let mut sorted = delays.clone();
         sorted.sort();
-        // A slice, the poll in progress and the two queued ahead: ~3 ms.
-        assert!(sorted[sorted.len() / 2] < Duration::from_millis(8), "readable socket noticed after {delays:?}");
+        // A slice, the poll in progress and the two queued ahead.
+        let bound = Duration::from_nanos(RUN_SLICE_NS) + Duration::from_millis(8);
+        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?}");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving
