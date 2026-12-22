@@ -45,88 +45,71 @@ func (s *CorrelateSolver) Optimize(ctx context.Context, p base.LogicalPlan) (ret
 			retErr = fmt.Errorf("CorrelateSolver panic: %v", r)
 		}
 	}()
-	return s.correlate(ctx, p)
+	result, err := s.correlate(ctx, p)
+	return result.plan, result.changed, err
 }
 
-func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (base.LogicalPlan, bool, error) {
-	// CTE's logical optimization is independent.
-	if _, ok := p.(*logicalop.LogicalCTE); ok {
-		return p, false, nil
+type correlateResult struct {
+	plan           base.LogicalPlan
+	changed        bool
+	hasTableSample bool
+}
+
+func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (correlateResult, error) {
+	result := correlateResult{plan: p}
+	switch op := p.(type) {
+	case *logicalop.LogicalCTE:
+		// CTEs are optimized independently.
+		return result, nil
+	case *logicalop.DataSource:
+		result.hasTableSample = op.SampleInfo != nil
 	}
 
-	// First recurse into children.
-	planChanged := false
+	// Report samples anywhere in this subtree to the parent. Only the
+	// inner child would be reopened for each outer key at this join.
+	var innerHasTableSample bool
 	newChildren := make([]base.LogicalPlan, 0, len(p.Children()))
-	for _, child := range p.Children() {
-		np, changed, err := s.correlate(ctx, child)
+	for i, child := range p.Children() {
+		childResult, err := s.correlate(ctx, child)
 		if err != nil {
-			return nil, false, err
+			return correlateResult{}, err
 		}
-		planChanged = planChanged || changed
-		newChildren = append(newChildren, np)
+		result.changed = result.changed || childResult.changed
+		result.hasTableSample = result.hasTableSample || childResult.hasTableSample
+		if i == 1 {
+			innerHasTableSample = childResult.hasTableSample
+		}
+		newChildren = append(newChildren, childResult.plan)
 	}
 	p.SetChildren(newChildren...)
 
 	// Check if this node is a LogicalApply — if so, skip (already correlated).
 	if _, isApply := p.(*logicalop.LogicalApply); isApply {
-		return p, planChanged, nil
+		return result, nil
 	}
 
-	// Check if this node is a LogicalJoin with a semi-join type that was
-	// marked for re-correlation (from a non-correlated IN subquery).
 	join, isJoin := p.(*logicalop.LogicalJoin)
 	if !isJoin || !join.JoinType.IsSemiJoin() || !join.PreferCorrelate {
-		return p, planChanged, nil
+		return result, nil
+	}
+
+	// TableSample does not reset its sampler on Open.
+	if innerHasTableSample {
+		return result, nil
 	}
 
 	// Must have EqualConditions to correlate (skip if only NAEQConditions).
 	if len(join.EqualConditions) == 0 {
-		return p, planChanged, nil
+		return result, nil
 	}
 
 	// For v1: skip null-aware conditions, LeftConditions, and OtherConditions.
 	if len(join.NAEQConditions) > 0 || len(join.LeftConditions) > 0 || len(join.OtherConditions) > 0 {
-		return p, planChanged, nil
+		return result, nil
 	}
 
 	leftSchema := join.Children()[0].Schema()
 	rightSchema := join.Children()[1].Schema()
-
-	// Left outer semi joins (scalar IN / NOT IN) require 3-valued NULL
-	// semantics: the joiner must distinguish "no match" (→ 0) from "unknown
-	// due to NULL" (→ NULL). It does this by evaluating the equality join
-	// condition and tracking whether any comparison returned NULL.
-	//
-	// When we push the equality into the inner side as a correlated filter
-	// (rightCol = CorCol(leftCol)), two problems arise:
-	//  1. If the inner column is nullable, NULL inner values are silently
-	//     filtered out (NULL = X → NULL → filtered), so the joiner never
-	//     sees them and returns 0 instead of NULL.
-	//  2. If the outer column is nullable and its value is NULL, the
-	//     correlated filter becomes rightCol = NULL, which filters out all
-	//     inner rows, and the joiner returns 0 instead of NULL.
-	//
-	// Skip unless ALL equality columns on both sides are proven NOT NULL.
-	if join.JoinType == base.LeftOuterSemiJoin || join.JoinType == base.AntiLeftOuterSemiJoin {
-		for _, eqCond := range join.EqualConditions {
-			col0, col1, ok := expression.IsColOpCol(eqCond)
-			if !ok {
-				return p, planChanged, nil
-			}
-			leftCol := leftSchema.RetrieveColumn(col0)
-			rightCol := rightSchema.RetrieveColumn(col1)
-			if leftCol == nil || rightCol == nil {
-				leftCol = leftSchema.RetrieveColumn(col1)
-				rightCol = rightSchema.RetrieveColumn(col0)
-			}
-			if leftCol == nil || rightCol == nil {
-				return p, planChanged, nil
-			}
-			if !mysql.HasNotNullFlag(leftCol.RetType.GetFlag()) || !mysql.HasNotNullFlag(rightCol.RetType.GetFlag()) {
-				return p, planChanged, nil
-			}
-		}
-	}
 
 	selConds := make([]expression.Expression, 0, len(join.EqualConditions)+len(join.RightConditions))
 	corCols := make([]*expression.CorrelatedColumn, 0, len(join.EqualConditions))
@@ -136,7 +119,7 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 		cond, corCol := s.buildCorrelatedCond(eqCond, leftSchema, rightSchema, join)
 		if cond == nil {
 			// Can't correlate this condition; abort.
-			return p, planChanged, nil
+			return result, nil
 		}
 		selConds = append(selConds, cond)
 		corCols = append(corCols, corCol)
@@ -150,7 +133,7 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 	// If the subtree contains an unhandled operator type, abort to avoid corruption.
 	clonedInner, ok := cloneLogicalSubtree(join.Children()[1])
 	if !ok {
-		return p, planChanged, nil
+		return result, nil
 	}
 
 	// Lift DataSource conditions back into Selection nodes. The original PPD
@@ -174,7 +157,7 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 	if err != nil {
 		// PPD failed (e.g., conditions reference columns pruned from the
 		// DataSource schema); abort the correlate optimization.
-		return p, planChanged, nil
+		return result, nil
 	}
 
 	// Reset stats on DataSources that received correlated conditions so DeriveStats
@@ -211,7 +194,9 @@ func (s *CorrelateSolver) correlate(ctx context.Context, p base.LogicalPlan) (ba
 	// Replace the Join with the Apply. In the alternative logical plans framework,
 	// this round produces a complete plan; the top-level cost comparison across
 	// rounds selects the winner.
-	return ap, true, nil
+	result.plan = ap
+	result.changed = true
+	return result, nil
 }
 
 // buildCorrelatedCond converts an equal condition from the join into a correlated condition
@@ -237,6 +222,16 @@ func (*CorrelateSolver) buildCorrelatedCond(
 		rightCol = rightSchema.RetrieveColumn(col0)
 	}
 	if leftCol == nil || rightCol == nil {
+		return nil, nil
+	}
+
+	// A positive IN under OR can also use an existence probe when its marker
+	// only feeds the filter. NOT IN and other scalar uses must preserve UNKNOWN.
+	// Check the current schemas, including outer-join null extension.
+	canTreatUnknownAsFalse := join.JoinType == base.SemiJoin ||
+		(join.JoinType == base.LeftOuterSemiJoin && join.CanTreatUnknownAsFalse)
+	if !canTreatUnknownAsFalse &&
+		(!mysql.HasNotNullFlag(leftCol.RetType.GetFlag()) || !mysql.HasNotNullFlag(rightCol.RetType.GetFlag())) {
 		return nil, nil
 	}
 
