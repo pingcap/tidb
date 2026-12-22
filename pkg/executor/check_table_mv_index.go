@@ -323,21 +323,21 @@ func buildMVHashPushdown(
 	if err != nil {
 		return nil
 	}
-	cond, err := expression.NewFunction(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), remainder, expression.NewUInt64ConstWithFieldType(offset, ft))
-	if err != nil || !expression.CanExprsPushDown(pc, []expression.Expression{cond}, kv.TiKV) {
-		return nil
-	}
-	pb, err := expression.ExpressionsToPBList(eval, []expression.Expression{cond}, client)
-	if err != nil {
-		return nil
-	}
 	var exprs []expression.Expression
 	if len(projection) == 0 {
 		for i, field := range fields {
 			exprs = append(exprs, &expression.Column{Index: i, RetType: field})
 		}
 	}
-	cols, err := expression.ProjectionExpressionsToPBList(eval, append(exprs, hash), client)
+	cond, err := expression.NewFunction(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), remainder, expression.NewUInt64ConstWithFieldType(offset, ft))
+	if err != nil || !expression.CanExprsPushDown(pc, append([]expression.Expression{cond}, exprs...), kv.TiKV) {
+		return nil
+	}
+	pb, err := expression.ExpressionsToPBList(eval, []expression.Expression{cond}, client)
+	if err != nil {
+		return nil
+	}
+	cols, err := expression.ExpressionsToPBList(eval, append(exprs, hash), client)
 	if err != nil {
 		return nil
 	}

@@ -3088,18 +3088,29 @@ func TestFastAdminCheckMVHashPushdown(t *testing.T) {
 	tk.MustExec(`create table g (id int primary key, j json, unique index m ((cast(j as unsigned array))) global) partition by hash(id) partitions 2`)
 	tk.MustExec(`insert into g values (1,'[1,2]'),(2,'[3,4]')`)
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed", "return(true)")
-	for _, name := range []string{"p", "g"} {
+	checkLocalHashing := func(t *testing.T, sql string) {
+		t.Helper()
 		var indexes atomic.Int32
 		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
 			var dag tipb.DAGRequest
 			if assert.NoError(t, dag.Unmarshal(req.Data)) {
-				assert.Len(t, dag.Executors, 1)
+				assert.Len(t, dag.Executors, 1, "expected a scan without projection")
 				if dag.Executors[0].IdxScan != nil {
 					indexes.Add(1)
 				}
 			}
 		})
-		tk.MustExecWithContext(ctx, "admin check index "+name+" m")
+		tk.MustExecWithContext(ctx, sql)
+		// The forced bucket pass must run after the initial checksum scan.
 		require.Equal(t, int32(2), indexes.Load())
 	}
+	for _, name := range []string{"p", "g"} {
+		checkLocalHashing(t, "admin check index "+name+" m")
+	}
+	t.Run("SET column prevents hash pushdown", func(t *testing.T) {
+		tk.MustExec(`create table mv_set (id int primary key, s set('a','b','c'), j json,
+			key idx (s, (cast(j as unsigned array))))`)
+		tk.MustExec(`insert into mv_set values (1, 'a,c', '[1,2]')`)
+		checkLocalHashing(t, "admin check table mv_set")
+	})
 }
