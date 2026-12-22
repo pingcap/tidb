@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !intest
+
 package constructor_test
 
 import (
@@ -19,16 +21,18 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/build/linter/constructor"
-	"github.com/pingcap/tidb/build/linter/util/linttest"
 	cutil "github.com/pingcap/tidb/pkg/util/linter/constructor"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
 
+// TODO: investigate the CI environment and check how to run this test in CI.
+// The CI environment doesn't have `go` executable in $PATH.
+
 func TestAnalyzer(t *testing.T) {
 	testdata := analysistest.TestData()
 	pkgs := []string{"t", constructor.ConstructorUtilPath}
-	linttest.Run(t, testdata, constructor.UnfilteredAnalyzer, pkgs...)
+	analysistest.Run(t, testdata, constructor.Analyzer, pkgs...)
 }
 
 func TestUtilPath(t *testing.T) {
