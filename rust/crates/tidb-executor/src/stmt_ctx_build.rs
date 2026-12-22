@@ -2886,7 +2886,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn tiflash_fallback(&self) -> bool;
     /// The TiFlash cluster Go's `handleFineGrainedShuffle` asks, where the
     /// session has one.
-    fn tiflash_cluster_info(&self) -> Option<Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>;
+    fn tiflash_cluster_info(&self) -> Option<&Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>;
     /// Go `StmtCtx.WeakConsistency`, decided when the statement started.
     fn stmt_weak_consistency(&self) -> bool;
     /// Go `SessionVars.IsAutocommit()`: whether each statement stands on its

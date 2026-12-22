@@ -3281,7 +3281,6 @@ impl StmtContextData {
         self.txn_store = None;
         self.for_update_store = None;
         self.txn_plan_advisor = None;
-        self.tiflash_cluster_info = None;
         self.query_cop_store_limiter = None;
         self.latest_info_schema = None;
         self.hypo_indexes = None;
@@ -3923,10 +3922,10 @@ context_configuration! {
     pub fn with_tiflash_fine_grained_shuffle(
         mut self,
         session: TiFlashFineGrainedShuffleSession,
-        cluster: Option<Arc<dyn TiFlashClusterInfo>>,
+        cluster: Option<&Arc<dyn TiFlashClusterInfo>>,
     ) -> Self {
         self.tiflash_fine_grained_shuffle = session;
-        self.tiflash_cluster_info = cluster;
+        keep_or_set(&mut self.tiflash_cluster_info, cluster);
         self
     }
 
@@ -4923,6 +4922,7 @@ statement_context_fields! {
         connection_info: None,
         active_roles: None,
         column_stats_usage: None,
+        tiflash_cluster_info: None,
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -5003,7 +5003,6 @@ statement_context_fields! {
             rc_check_ts: false,
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
-            tiflash_cluster_info: None,
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
             query_cop_store_limiter: None,

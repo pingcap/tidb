@@ -536,7 +536,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_plan_advisor(self)
     }
 
-    fn tiflash_cluster_info(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
+    fn tiflash_cluster_info(&self) -> Option<&std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
         self.statement_handles
             .tiflash_cluster
             .get_or_init(|| {
@@ -547,7 +547,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
                     }) as std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>
                 })
             })
-            .clone()
+            .as_ref()
     }
 
     fn stmt_weak_consistency(&self) -> bool {
