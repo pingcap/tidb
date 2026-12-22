@@ -31,7 +31,8 @@ func TestGeometryToBareCorruptValue(t *testing.T) {
 	tp := types.NewFieldType(mysql.TypeGeometry)
 	tp.SetCharset(charset.CharsetBin)
 	tp.SetCollate(charset.CollationBin)
-	f := BuildGeometryToBareFunction(ctx, &Column{RetType: tp, Index: 0})
+	f, err := BuildGeometryToBareFunction(ctx, &Column{RetType: tp, Index: 0})
+	require.NoError(t, err)
 	require.True(t, f.Vectorized())
 	// No version byte, and an unknown one.
 	for _, stored := range [][]byte{{}, {0x02, 0, 0, 0, 0}} {
