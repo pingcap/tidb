@@ -524,7 +524,7 @@ func TestCreateViewRemovesNestedSelectLocks(t *testing.T) {
 			&restored,
 		)))
 		require.NotContains(t, restored.String(), "FOR UPDATE", sql)
-		require.NotContains(t, restored.String(), "LOCK IN SHARE MODE", sql)
+		require.NotContains(t, restored.String(), "FOR SHARE", sql)
 	}
 }
 
