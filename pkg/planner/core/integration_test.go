@@ -1464,10 +1464,11 @@ func TestGetFormatPushDownToTiFlash(t *testing.T) {
 		// Set the hacked TiFlash replica for explain tests.
 		tbl.Meta().TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1, Available: true}
 
+		// TiFlash returns an empty string for unknown locations. Evaluate GET_FORMAT at the root.
 		testKit.MustQuery("explain format = 'plan_tree' select GET_FORMAT(DATE, location) from t;").Check(testkit.Rows(
-			"TableReader root  MppVersion: 3, data:ExchangeSender",
-			"└─ExchangeSender mpp[tiflash]  ExchangeType: PassThrough",
-			"  └─Projection mpp[tiflash]  get_format(DATE, test.t.location)->Column",
+			"Projection root  get_format(DATE, test.t.location)->Column",
+			"└─TableReader root  MppVersion: 3, data:ExchangeSender",
+			"  └─ExchangeSender mpp[tiflash]  ExchangeType: PassThrough",
 			"    └─TableFullScan mpp[tiflash] table:t keep order:false, stats:pseudo"))
 	})
 }
