@@ -1286,9 +1286,14 @@ fn shortcut_type_error(spec: &ShortcutSpec) -> prometheus::Error {
     ))
 }
 
+/// The registry's maps by Go global name: the transaction paths look their
+/// shortcuts up by name on every lock and commit, and FxHash folds a name 8
+/// bytes per step where std's SipHash ran its full rounds.
+type ByName<V> = crate::util::fx_hash::FxHashMap<&'static str, V>;
+
 fn bind_shortcut(
     spec: &ShortcutSpec,
-    collectors: &HashMap<&'static str, ClientGoCollector>,
+    collectors: &ByName<ClientGoCollector>,
 ) -> prometheus::Result<Option<ClientGoShortcut>> {
     let Some(metric_source_name) = spec.metric_source_name else {
         return Ok(None);
@@ -1324,8 +1329,8 @@ pub struct ClientGoMetrics {
     namespace: String,
     subsystem: String,
     const_labels: HashMap<String, String>,
-    collectors: HashMap<&'static str, ClientGoCollector>,
-    shortcuts: HashMap<&'static str, ClientGoShortcut>,
+    collectors: ByName<ClientGoCollector>,
+    shortcuts: ByName<ClientGoShortcut>,
 }
 
 impl ClientGoMetrics {
@@ -1341,7 +1346,7 @@ impl ClientGoMetrics {
     ) -> prometheus::Result<Self> {
         let namespace = namespace.into();
         let subsystem = subsystem.into();
-        let mut collectors = HashMap::with_capacity(97);
+        let mut collectors = ByName::with_capacity_and_hasher(97, Default::default());
         for spec in CLIENT_GO_METRIC_SPECS {
             if spec.initialized {
                 collectors.insert(
@@ -1351,7 +1356,7 @@ impl ClientGoMetrics {
             }
         }
 
-        let mut shortcuts = HashMap::with_capacity(149);
+        let mut shortcuts = ByName::with_capacity_and_hasher(149, Default::default());
         for spec in CLIENT_GO_SHORTCUT_SPECS {
             if let Some(shortcut) = bind_shortcut(spec, &collectors)? {
                 shortcuts.insert(spec.source_name, shortcut);

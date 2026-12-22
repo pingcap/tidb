@@ -114,10 +114,10 @@ thread_local! {
     static RESOLVED_OBSERVERS: std::cell::RefCell<ResolvedSeries<crate::metrics::ClientGoObserver>> =
         std::cell::RefCell::default();
     static RESOLVED_STATIC_INT_COUNTERS: std::cell::RefCell<
-        std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
+        crate::util::fx_hash::FxHashMap<(usize, &'static str), prometheus::IntCounter>,
     > = std::cell::RefCell::default();
     static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
-        std::collections::HashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
+        crate::util::fx_hash::FxHashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
     > = std::cell::RefCell::default();
 }
 

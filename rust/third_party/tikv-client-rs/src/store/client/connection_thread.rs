@@ -137,7 +137,7 @@ fn homed() -> &'static arc_swap::ArcSwap<Homed> {
 /// identity and the home), so a request does not load and scan the list of
 /// every thread's pools for every store.
 fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpcClient>> {
-    type Found = std::collections::HashMap<(usize, usize), (Arc<ConnectionInfo>, Arc<KvRpcClient>)>;
+    type Found = crate::util::fx_hash::FxHashMap<(usize, usize), (Arc<ConnectionInfo>, Arc<KvRpcClient>)>;
     thread_local! {
         static FOUND: std::cell::RefCell<Found> = std::cell::RefCell::default();
     }
