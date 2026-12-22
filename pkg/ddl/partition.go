@@ -3023,7 +3023,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 			return ver, errors.Trace(err)
 		}
 
-		err = checkTableDefCompatible(pt, nt)
+		err = checkExchangePartitionTableDefCompatible(pt, nt)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
