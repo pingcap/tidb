@@ -75,6 +75,12 @@ which is exactly the workload TiDB users request it for (#18207 is `feature/acce
    `WakeUpModeForceLock` path forces locking through write conflicts, which is
    incompatible with (2), and it is a hot-single-row optimization while SKIP LOCKED
    targets the opposite access pattern.
+7. Skip-locked needs a pessimistic transaction. In an optimistic transaction
+   `LockKeys` sends no pessimistic lock request, so nothing could be skipped and
+   concurrent workers would read the same rows; the statement returns
+   `ErrNotSupportedYet` instead.
+8. An autocommit statement outside a transaction takes no locks, as with plain
+   `FOR UPDATE` in TiDB: it returns all matching rows and skips nothing.
 
 Known v1 divergences from MySQL (documented, to be narrowed later):
 
@@ -87,6 +93,9 @@ Known v1 divergences from MySQL (documented, to be narrowed later):
   filled. If the required ordering cannot be provided by the child (no usable index),
   the fallback is a TopN above the lock, which locks all matching rows before sorting
   — analogous to MySQL locking all rows examined by a filesort.
+- An autocommit `FOR UPDATE SKIP LOCKED` outside a transaction skips nothing
+  (Semantics 8); MySQL takes the locks for the duration of the statement and skips
+  rows locked by others.
 - MySQL skips on gap/next-key lock conflicts; TiDB's pessimistic model has no gap
   locks, so only record locks are considered.
 
@@ -223,7 +232,8 @@ Planner:
 - `getLockWaitTime` treats SkipLocked as `lock = true` (the skip behavior travels via
   the lock type, not the wait time).
 - Plan-build gates: multi-table `FOR UPDATE SKIP LOCKED` → `ErrNotSupportedYet`;
-  sysvar disabled → `ErrNotSupportedYet`; TiKV min-version check (below).
+  sysvar disabled → `ErrNotSupportedYet`; optimistic transaction →
+  `ErrNotSupportedYet`; TiKV min-version check (below).
 - Bug fixes shipped ahead of the feature (PR 0): SKIP LOCKED errors deterministically
   instead of silently not locking (#69720), and `LogicalLock.PruneColumns` preserves
   handle columns for unsupported lock types, fixing the `_tidb_rowid` resolution crash
@@ -312,7 +322,8 @@ unsafe-for-SBR warning.
   locked by an earlier statement of the same transaction staying locked when the
   other key of the pair is skipped, snapshot-read
   visibility of skipped rows, write-conflict retry recomputing the skip set, sysvar
-  and FOR SHARE matrices, EXPLAIN output.
+  and FOR SHARE matrices, the error in optimistic transactions, the no-lock
+  behavior of autocommit statements, EXPLAIN output.
 - Port the scenario catalog from MySQL's own MTR suites (`locking_clause.test`,
   `innodb/skip_locked_nowait.test`, `skip_locked_nowait_isolation.test`,
   `locking_part.test`) where applicable.
