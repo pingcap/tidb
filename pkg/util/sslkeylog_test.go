@@ -80,13 +80,20 @@ func TestOpenSSLKeyLogPathRejectsSymlink(t *testing.T) {
 	link := filepath.Join(dir, "keylog.txt")
 	require.NoError(t, os.Symlink(target, link))
 
+	// The target itself can be opened, so the failure below is caused by the
+	// symlink. The errno is not checked because it differs per platform:
+	// ELOOP on Linux and macOS, EMLINK on FreeBSD, EFTYPE on NetBSD.
+	f, err := openSSLKeyLogPath(target)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
 	// openSSLKeyLogFile rejects a symlink with Lstat first; call the open
 	// directly to cover a symlink swapped in after that check.
-	f, err := openSSLKeyLogPath(link)
+	f, err = openSSLKeyLogPath(link)
 	if f != nil {
 		_ = f.Close()
 	}
-	require.ErrorIs(t, err, syscall.ELOOP)
+	require.Error(t, err)
 
 	_, err = openSSLKeyLogFile(link)
 	require.ErrorContains(t, err, "not a regular file")
