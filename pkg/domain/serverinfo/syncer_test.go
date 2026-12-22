@@ -1418,6 +1418,62 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	require.False(t, preWatchSyncer.IsLeaseValid(time.Now()))
 	require.Empty(t, preWatchRestored, "deleted registration must never trigger onLeaseRestored")
 
+	// Watch interruption after initial confirmation must fence validation while
+	// replacement watch establishment is stalled, and restore once re-established.
+	rewatchClient, err := cluster.NewClientV3(0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rewatchClient.Close()) })
+	firstWatchCh := make(chan clientv3.WatchResponse, 2)
+	secondWatchStarted, unblockSecondWatch := make(chan struct{}), make(chan struct{})
+	rewatchClient.Watcher = &interruptibleWatcher{
+		Watcher:            rewatchClient.Watcher,
+		firstWatchCh:       firstWatchCh,
+		secondWatchStarted: secondWatchStarted,
+		unblockSecondWatch: unblockSecondWatch,
+	}
+	rewatchSyncer := NewCrossKSSyncer("rewatch-fence-node", func() uint64 { return 1 }, rewatchClient, nil, "tenant")
+	rewatchLost := make(chan struct{}, 4)
+	rewatchRestored := make(chan struct{}, 4)
+	rewatchSyncer.SetLeaseCallbacks(
+		func() { rewatchLost <- struct{}{} },
+		func() { rewatchRestored <- struct{}{} },
+	)
+	require.NoError(t, rewatchSyncer.NewSessionAndStoreServerInfo(ctx))
+	defer rewatchSyncer.RevokeSession()
+
+	// Complete initial watch creation and confirm membership.
+	firstWatchCh <- clientv3.WatchResponse{Created: true}
+	select {
+	case <-rewatchRestored:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected initial watch confirmation to invoke onLeaseRestored")
+	}
+	require.True(t, rewatchSyncer.IsLeaseValid(time.Now()))
+
+	// Drop the first watch while second watch creation is blocked.
+	close(firstWatchCh)
+	select {
+	case <-rewatchLost:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected watch interruption to invoke onLeaseLost")
+	}
+	select {
+	case <-secondWatchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected replacement watch attempt to start")
+	}
+	require.False(t, rewatchSyncer.IsLeaseValid(time.Now()))
+	require.False(t, rewatchSyncer.RunIfCurrentLease(rewatchSyncer.CurrentLeaseID(), func() {}))
+
+	// Unblock replacement watch: ownership reconciles and membership resumes.
+	close(unblockSecondWatch)
+	select {
+	case <-rewatchRestored:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected replacement watch confirmation to invoke onLeaseRestored")
+	}
+	require.True(t, rewatchSyncer.IsLeaseValid(time.Now()))
+
 	// Failed lease CAS on StoreServerInfo and UpdateServerLabel with a stale lease
 	// must reject the update without reattaching the key to the stale lease.
 	casSyncer := NewCrossKSSyncer("cas-stale-node", func() uint64 { return 1 }, client, nil, "tenant")
@@ -1469,7 +1525,7 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	// A delayed stale-lease handleLeaseLost for oldLease must never invoke onLeaseLost
 	// or invalidate the newly recovered lease.
 	syncer.handleLeaseLost(oldLease)
-	syncer.notifyLostIfInvalid()
+	syncer.notifyLostIfUnconfirmed()
 	require.True(t, syncer.IsLeaseValid(time.Now()))
 	require.True(t, syncer.RunIfCurrentLease(newLease, func() {}))
 	require.False(t, syncer.RunIfCurrentLease(oldLease, func() {}))
@@ -1557,4 +1613,35 @@ func (w *blockingWatcher) Watch(ctx context.Context, key string, opts ...clientv
 		close(ch)
 		return ch
 	}
+}
+
+type interruptibleWatcher struct {
+	clientv3.Watcher
+	mu                 sync.Mutex
+	calls              int
+	firstWatchCh       chan clientv3.WatchResponse
+	secondWatchStarted chan struct{}
+	unblockSecondWatch <-chan struct{}
+}
+
+func (w *interruptibleWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+	w.mu.Lock()
+	w.calls++
+	call := w.calls
+	w.mu.Unlock()
+	if call == 1 {
+		return w.firstWatchCh
+	}
+	if call == 2 {
+		close(w.secondWatchStarted)
+		select {
+		case <-w.unblockSecondWatch:
+			return w.Watcher.Watch(ctx, key, opts...)
+		case <-ctx.Done():
+			ch := make(chan clientv3.WatchResponse)
+			close(ch)
+			return ch
+		}
+	}
+	return w.Watcher.Watch(ctx, key, opts...)
 }

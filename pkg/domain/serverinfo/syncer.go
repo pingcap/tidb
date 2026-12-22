@@ -605,14 +605,14 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 	go s.watchLeaseLoop(watchCtx, watchCancel, session, leaseID, watchRev, renewInterval)
 }
 
-func (s *Syncer) openWatchAsync(watchCtx context.Context, rev int64) <-chan clientv3.WatchChan {
+func (s *Syncer) openWatchAsync(attemptCtx context.Context, rev int64) <-chan clientv3.WatchChan {
 	ch := make(chan clientv3.WatchChan, 1)
 	go func() {
 		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
 		if rev > 0 {
 			opts = append(opts, clientv3.WithRev(rev))
 		}
-		ch <- s.etcdCli.Watch(watchCtx, s.serverInfoPath, opts...)
+		ch <- s.etcdCli.Watch(attemptCtx, s.serverInfoPath, opts...)
 	}()
 	return ch
 }
@@ -629,6 +629,18 @@ func (s *Syncer) confirmLease(leaseID clientv3.LeaseID) bool {
 	return newlyConfirmed
 }
 
+func (s *Syncer) unconfirmLease(leaseID clientv3.LeaseID) {
+	s.leaseMu.Lock()
+	if s.leaseID != leaseID || !s.leaseConfirmed {
+		s.leaseMu.Unlock()
+		return
+	}
+	s.leaseConfirmed = false
+	s.leaseMu.Unlock()
+
+	s.notifyLostIfUnconfirmed()
+}
+
 func (s *Syncer) watchLeaseLoop(
 	watchCtx context.Context,
 	watchCancel context.CancelFunc,
@@ -642,7 +654,24 @@ func (s *Syncer) watchLeaseLoop(
 	defer ticker.Stop()
 
 	var keyWatchCh clientv3.WatchChan
-	pendingWatchCh := s.openWatchAsync(watchCtx, initialRev)
+	var currentWatchCancel context.CancelFunc
+	cancelCurrentWatch := func() {
+		if currentWatchCancel != nil {
+			currentWatchCancel()
+			currentWatchCancel = nil
+		}
+		keyWatchCh = nil
+	}
+	defer cancelCurrentWatch()
+
+	startWatchAttempt := func(rev int64) <-chan clientv3.WatchChan {
+		cancelCurrentWatch()
+		attemptCtx, attemptCancel := context.WithCancel(watchCtx)
+		currentWatchCancel = attemptCancel
+		return s.openWatchAsync(attemptCtx, rev)
+	}
+
+	pendingWatchCh := startWatchAttempt(initialRev)
 	var retryWatchTimer *time.Timer
 	var retryWatchCh <-chan time.Time
 	stopRetryTimer := func() {
@@ -674,7 +703,7 @@ func (s *Syncer) watchLeaseLoop(
 			}
 			return false
 		}
-		pendingWatchCh = s.openWatchAsync(watchCtx, rev+1)
+		pendingWatchCh = startWatchAttempt(rev + 1)
 		return true
 	}
 
@@ -696,11 +725,14 @@ func (s *Syncer) watchLeaseLoop(
 			}
 		case wresp, ok := <-keyWatchCh:
 			if !ok || wresp.Err() != nil {
-				keyWatchCh = nil
+				cancelCurrentWatch()
 				if watchCtx.Err() != nil {
 					s.handleLeaseLost(leaseID)
 					return
 				}
+				// Fence validation while watch coverage is interrupted; it will
+				// resume via notifyLeaseRestored after reconciliation and re-watch.
+				s.unconfirmLease(leaseID)
 				if !reconcileAndRewatch() {
 					return
 				}
@@ -726,7 +758,8 @@ func (s *Syncer) watchLeaseLoop(
 				// notifying SyncLoop to resume validation.
 				_, alive, err := s.reconcileKeyOwnership(watchCtx, leaseID, renewInterval)
 				if err != nil {
-					keyWatchCh = nil
+					cancelCurrentWatch()
+					s.unconfirmLease(leaseID)
 					scheduleWatchRetry()
 					continue
 				}
@@ -752,7 +785,7 @@ func (s *Syncer) watchLeaseLoop(
 			}
 			if keyWatchCh == nil && pendingWatchCh == nil && getRev > 0 {
 				stopRetryTimer()
-				pendingWatchCh = s.openWatchAsync(watchCtx, getRev+1)
+				pendingWatchCh = startWatchAttempt(getRev + 1)
 			}
 		}
 	}
@@ -836,7 +869,7 @@ func (s *Syncer) handleLeaseLost(leaseID clientv3.LeaseID) {
 	s.leaseValidUntil = time.Time{}
 	s.leaseMu.Unlock()
 
-	s.notifyLostIfInvalid()
+	s.notifyLostIfUnconfirmed()
 }
 
 func (s *Syncer) invalidateCurrentLease(notify bool) {
@@ -851,18 +884,18 @@ func (s *Syncer) invalidateCurrentLease(notify bool) {
 		prevCancel()
 	}
 	if notify {
-		s.notifyLostIfInvalid()
+		s.notifyLostIfUnconfirmed()
 	}
 }
 
-func (s *Syncer) notifyLostIfInvalid() {
+func (s *Syncer) notifyLostIfUnconfirmed() {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	s.leaseMu.RLock()
-	stillInvalid := s.leaseID == 0
+	unconfirmed := s.leaseID == 0 || !s.leaseConfirmed
 	onLost := s.onLeaseLost
 	s.leaseMu.RUnlock()
-	if stillInvalid && onLost != nil {
+	if unconfirmed && onLost != nil {
 		onLost()
 	}
 }
