@@ -868,6 +868,19 @@ func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
 	tk.MustQuery(predQuery).Check(testkit.Rows("1 2"))
 	tk.MustQuery("select * from mv_pred").Check(testkit.Rows("1 2"))
 
+	tk.MustExec("create table t_add (k int not null, a int, b int)")
+	tk.MustExec("create materialized view log on t_add (k, a, b)")
+	tk.MustExec("insert into t_add values (1, 1, 2), (1, null, 1)")
+	const addQuery = "select k, count(1) from t_add as t where abs(t.a + b) > 1 and a + b + 1 > b group by k"
+	tk.MustExec("create materialized view mv_add (k, cnt) as " + addQuery)
+	// Replay both an old log entry and a value outside the old column range.
+	tk.MustExec("update t_add set a = -2 where a = 1")
+	tk.MustExec("alter table t_add modify column a bigint")
+	tk.MustExec("insert into t_add values (1, 2147483648, 1), (1, 0, 0), (1, 1, 1)")
+	tk.MustExec("refresh materialized view mv_add fast")
+	tk.MustQuery(addQuery).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv_add").Check(testkit.Rows("1 2"))
+
 	tk.MustExec(`create table t_gen (
 		v int, ts datetime(6), g int as (v + 1) virtual,
 		d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,

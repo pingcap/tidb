@@ -1948,7 +1948,10 @@ func extractSingleTableNameAndAliasFromSelect(sel *ast.SelectStmt) (*ast.TableNa
 	return tbl, ts.AsName, nil
 }
 
-func buildMViewSingleTableExpr(sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr, baseTableInfo *model.TableInfo, expr ast.ExprNode) (expression.Expression, error) {
+func buildMViewSingleTableExpr(
+	sctx sessionctx.Context, baseTableName *ast.TableName, fromAlias ast.CIStr,
+	baseTableInfo *model.TableInfo, expr ast.ExprNode, opts ...expression.BuildOption,
+) (expression.Expression, error) {
 	resolveTableName := baseTableName.Name
 	if fromAlias.L != "" {
 		resolveTableName = fromAlias
@@ -1957,11 +1960,8 @@ func buildMViewSingleTableExpr(sctx sessionctx.Context, baseTableName *ast.Table
 	if err != nil {
 		return nil, err
 	}
-	return expression.BuildSimpleExpr(
-		sctx.GetExprCtx(),
-		expr,
-		expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo),
-	)
+	opts = append(opts, expression.WithInputSchemaAndNames(expression.NewSchema(cols...), names, baseTableInfo))
+	return expression.BuildSimpleExpr(sctx.GetExprCtx(), expr, opts...)
 }
 
 func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, fromAlias ast.CIStr, baseColMap map[string]*model.ColumnInfo) (string, error) {

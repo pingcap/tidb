@@ -18,8 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -42,7 +42,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/parser/opcode"
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -552,14 +551,6 @@ func (change *mvColumnChange) nullabilityChanged() bool {
 	return mysql.HasNotNullFlag(change.oldCol.GetFlag()) != mysql.HasNotNullFlag(change.newCol.GetFlag())
 }
 
-func (change *mvColumnChange) isPredicateWidening() bool {
-	oldCol, newCol := change.oldCol, change.newCol
-	if isIntegerTypeWidening(oldCol, newCol) {
-		return mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag())
-	}
-	return oldCol.GetType() == mysql.TypeVarchar && isStringLengthExtension(oldCol, newCol)
-}
-
 func buildMaterializedViewRelatedTableInfoForModifyColumn(
 	ctx context.Context,
 	sctx sessionctx.Context,
@@ -767,6 +758,9 @@ func updateDependentMaterializedViewColumns(
 	}
 	defer restore()
 	baseName := &ast.TableName{Schema: db.Name, Name: base.Name}
+	if err := checker.checkPredicate(sctx, baseName, base, sel); err != nil {
+		return nil, err
+	}
 	if _, err := validateCreateMaterializedViewQuery(sctx, baseName, base, mlogColumns, sel); err != nil {
 		return nil, errors.Annotatef(err, "%s makes materialized view %s invalid", op, mview.Name.O)
 	}
@@ -865,19 +859,27 @@ func parseSelectFromSQL(sql string, sqlMode mysql.SQLMode) (*ast.SelectStmt, err
 	return sel, nil
 }
 
-// A metadata-only change can still alter existing expression results, e.g.
-// LENGTH(dt) after increasing DATETIME precision. Check each use in its AST
-// context before deciding whether an unchanged MV schema stops propagation.
+// Record dependencies before expression rewriting can fold them away.
+// Only affected WHERE clauses need scalar compatibility checks.
 type mvExprChangeChecker struct {
-	changes  map[string]*mvColumnChange
-	op       string
-	viewName string
-	affected bool
+	changes      map[string]*mvColumnChange
+	op           string
+	viewName     string
+	affected     bool
+	whereColumns []string
 }
 
 func (c *mvExprChangeChecker) checkSelect(sel *ast.SelectStmt) error {
 	// Direct SELECT columns are group keys even when GROUP BY uses an alias or ordinal.
 	for _, field := range sel.Fields.Fields {
+		if agg, ok := field.Expr.(*ast.AggregateFuncExpr); ok {
+			for _, arg := range agg.Args {
+				if err := c.checkValue(arg, false); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if err := c.checkValue(field.Expr, true); err != nil {
 			return err
 		}
@@ -889,17 +891,40 @@ func (c *mvExprChangeChecker) checkSelect(sel *ast.SelectStmt) error {
 			}
 		}
 	}
-	return c.checkExpr(sel.Where)
+	if sel.Where != nil {
+		for _, name := range collectColumnNamesInExpr(sel.Where) {
+			change, err := c.checkColumn(name, false)
+			if err != nil {
+				return err
+			}
+			if change != nil && !slices.Contains(c.whereColumns, change.oldCol.Name.O) {
+				c.whereColumns = append(c.whereColumns, change.oldCol.Name.O)
+			}
+		}
+	}
+	return nil
 }
 
-// Direct group keys and aggregate inputs have separate result-column checks.
-// In a predicate even a bare column may undergo implicit conversion.
+// CREATE permits only direct group keys and column or constant aggregate
+// inputs. Fail closed if a more complex input depends on a changed column.
 func (c *mvExprChangeChecker) checkValue(expr ast.ExprNode, groupKey bool) error {
-	if col, ok := unwrapParentheses(expr).(*ast.ColumnNameExpr); ok {
-		_, err := c.checkColumn(col.Name, groupKey)
+	switch e := unwrapParentheses(expr).(type) {
+	case nil, ast.ValueExpr:
+		return nil
+	case *ast.ColumnNameExpr:
+		_, err := c.checkColumn(e.Name, groupKey)
 		return err
 	}
-	return c.checkExpr(expr)
+	for _, name := range collectColumnNamesInExpr(expr) {
+		change, err := c.checkColumn(name, false)
+		if err != nil {
+			return err
+		}
+		if change != nil {
+			return c.unsupportedChange(change.oldCol.Name.O)
+		}
+	}
+	return nil
 }
 
 // checkColumn records the dependency and returns a change only if scalar
@@ -925,7 +950,7 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	// widening its type can expose values that were truncated in the MV.
 	if (oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated()) &&
 		(!sameType || oldCol.GeneratedExprString != newCol.GeneratedExprString) {
-		return nil, c.unsupportedChange(change)
+		return nil, c.unsupportedChange(change.oldCol.Name.O)
 	}
 	if sameType {
 		return nil, nil
@@ -933,122 +958,41 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	return change, nil
 }
 
-func (c *mvExprChangeChecker) checkExpr(expr ast.ExprNode) error {
-	switch e := unwrapParentheses(expr).(type) {
-	case nil, ast.ValueExpr:
+func (c *mvExprChangeChecker) checkPredicate(
+	sctx sessionctx.Context, baseName *ast.TableName, base *model.TableInfo, sel *ast.SelectStmt,
+) error {
+	if len(c.whereColumns) == 0 {
 		return nil
-	case *ast.IsNullExpr:
-		col, ok := unwrapParentheses(e.Expr).(*ast.ColumnNameExpr)
-		if !ok {
-			return c.checkUnsupportedExpr(expr)
-		}
-		change, err := c.checkColumn(col.Name, false)
-		if err != nil || change == nil {
-			return err
-		}
-		if change.nullabilityChanged() || !change.isPredicateWidening() {
-			return c.unsupportedChange(change)
-		}
-		return nil
-	case *ast.AggregateFuncExpr:
-		switch strings.ToLower(e.F) {
-		case ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
-			for _, arg := range e.Args {
-				if err := c.checkValue(arg, false); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	case *ast.UnaryOperationExpr:
-		if e.Op == opcode.Not || e.Op == opcode.Not2 {
-			return c.checkExpr(e.V)
-		}
-	case *ast.BinaryOperationExpr:
-		switch e.Op {
-		case opcode.LogicAnd, opcode.LogicOr:
-			if err := c.checkExpr(e.L); err != nil {
-				return err
-			}
-			return c.checkExpr(e.R)
-		case opcode.EQ, opcode.NE, opcode.LT, opcode.LE, opcode.GT, opcode.GE, opcode.NullEQ:
-			return c.checkComparison(e)
-		}
 	}
-	return c.checkUnsupportedExpr(expr)
-}
-
-func mvComparisonLiteralType(expr ast.ExprNode) (types.EvalType, bool) {
-	unary, hasSign := expr.(*ast.UnaryOperationExpr)
-	if hasSign {
-		if unary.Op != opcode.Plus && unary.Op != opcode.Minus {
-			return 0, false
-		}
-		expr = unwrapParentheses(unary.V)
-	}
-	lit, ok := expr.(ast.ValueExpr)
-	if !ok {
-		return 0, false
-	}
-	// TiDB promotes overflowing integer negation to DECIMAL.
-	negate := hasSign && unary.Op == opcode.Minus
-	switch v := lit.GetValue().(type) {
-	case int64:
-		return types.ETInt, !negate || v != math.MinInt64
-	case uint64:
-		return types.ETInt, !negate || v <= -math.MinInt64
-	case string:
-		return types.ETString, !hasSign
-	default:
-		return 0, false
-	}
-}
-
-func (c *mvExprChangeChecker) checkComparison(expr *ast.BinaryOperationExpr) error {
-	left, right := unwrapParentheses(expr.L), unwrapParentheses(expr.R)
-	if _, ok := right.(*ast.ColumnNameExpr); ok {
-		left, right = right, left
-	}
-	col, isCol := left.(*ast.ColumnNameExpr)
-	litType, isLit := mvComparisonLiteralType(right)
-	if !isCol || !isLit {
-		return c.checkUnsupportedExpr(expr)
-	}
-	change, err := c.checkColumn(col.Name, false)
-	if err != nil || change == nil {
+	_, alias, err := extractSingleTableNameAndAliasFromSelect(sel)
+	if err != nil {
 		return err
 	}
-
-	oldCol, newCol := change.oldCol, change.newCol
-	matchesLiteral := (litType == types.ETInt && mysql.IsIntegerType(oldCol.GetType())) ||
-		(litType == types.ETString && oldCol.GetType() == mysql.TypeVarchar)
-	if !matchesLiteral {
-		return c.unsupportedChange(change)
-	}
-	// Only these comparisons can drop NOT NULL without widening the column.
-	dropsNotNull := mysql.HasNotNullFlag(oldCol.GetFlag()) && !mysql.HasNotNullFlag(newCol.GetFlag())
-	if change.isPredicateWidening() || (dropsNotNull && change.sameTypeIgnoring(mysql.NotNullFlag|mysql.NoDefaultValueFlag)) {
-		return nil
-	}
-	return c.unsupportedChange(change)
-}
-
-// An unknown subtree only constrains its own inputs, not sibling expressions.
-func (c *mvExprChangeChecker) checkUnsupportedExpr(expr ast.ExprNode) error {
-	for _, name := range collectColumnNamesInExpr(expr) {
-		change, err := c.checkColumn(name, false)
-		if err != nil {
-			return err
+	// The candidate may itself be a modified parent MV. Restore all old
+	// column types together rather than looking up a published table.
+	before := base.Clone()
+	for _, col := range before.Columns {
+		if change := c.changes[col.Name.L]; change != nil {
+			col.FieldType = change.oldCol.FieldType
 		}
-		if change != nil {
-			return c.unsupportedChange(change)
-		}
+	}
+	// Preserve dependencies such as IS NULL on a previously NOT NULL column.
+	oldExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, before, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	newExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, base, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	if !expression.IsPredicateCompatible(oldExpr, newExpr) {
+		return c.unsupportedChange(strings.Join(c.whereColumns, ", "))
 	}
 	return nil
 }
 
-func (c *mvExprChangeChecker) unsupportedChange(change *mvColumnChange) error {
-	return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", c.op, change.oldCol.Name.O, c.viewName)
+func (c *mvExprChangeChecker) unsupportedChange(column string) error {
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", c.op, column, c.viewName)
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.

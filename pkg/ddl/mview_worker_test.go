@@ -229,7 +229,7 @@ func TestAnalyzeMVColumnUsageScalarExpressions(t *testing.T) {
 		{"group_expression", expressions, []string{"a"}, true, "a"},
 		{"aggregate_expression", expressions, []string{"b"}, true, "b"},
 		{"unrelated_expressions", expressions, []string{"c"}, true, ""},
-		{"mixed_comparisons", expressions, []string{"c", "d"}, true, "d"},
+		{"mixed_comparisons", expressions, []string{"c", "d"}, true, "c, d"},
 		{"null_predicates", "select count(1) from t where (a) is null or b is not null group by k", []string{"a", "b"}, true, ""},
 		{"null_expression", "select count(1) from t where abs(b) is null group by k", []string{"b"}, true, "b"},
 		{"signed_literals", "select count(1) from t where b > -1 and +(2) >= b group by k", []string{"b"}, true, ""},
@@ -237,22 +237,34 @@ func TestAnalyzeMVColumnUsageScalarExpressions(t *testing.T) {
 		{"negative_overflow", "select count(1) from t where b > -9223372036854775809 group by k", []string{"b"}, true, "b"},
 		{"signed_decimal", "select count(1) from t where b > -1.5 group by k", []string{"b"}, true, "b"},
 		{"negated_column", "select count(1) from t where -b > 0 group by k", []string{"b"}, true, "b"},
-		{"signed_expression", "select count(1) from t where b > -(1 + 2) group by k", []string{"b"}, true, "b"},
-		{"column_comparison", "select count(1) from t where a > b group by k", []string{"b"}, true, "b"},
+		{"signed_expression", "select count(1) from t where b > -(1 + 2) group by k", []string{"b"}, true, ""},
+		{"column_comparison", "select count(1) from t where a > b group by k", []string{"b"}, true, ""},
+		{"nested_arithmetic", "select count(1) from t where abs(a + b) - (a * b) > 0 group by k", []string{"a", "b"}, true, ""},
+		{"unsupported_child", "select count(1) from t where a + abs(b) > 0 group by k", []string{"a", "b"}, true, "a, b"},
+		{"unrelated_child", "select count(1) from t where a + abs(b) > 0 group by k", []string{"a"}, true, ""},
 		{"bare_predicate", "select count(1) from t where b group by k", []string{"b"}, true, "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sel, err := parseSelectFromSQL(tc.sql, 0)
 			require.NoError(t, err)
+			base := &model.TableInfo{Name: ast.NewCIStr("t")}
+			for i, name := range []string{"a", "b", "c", "d", "k", "unused"} {
+				base.Columns = append(base.Columns, &model.ColumnInfo{
+					ID: int64(i + 1), Offset: i, State: model.StatePublic, Name: ast.NewCIStr(name),
+					FieldType: *parser_types.NewFieldType(mysql.TypeLong),
+				})
+			}
 			changes := make(map[string]*mvColumnChange, len(tc.columns))
 			for _, name := range tc.columns {
-				changes[name] = &mvColumnChange{
-					oldCol: &model.ColumnInfo{Name: ast.NewCIStr(name), FieldType: *parser_types.NewFieldType(mysql.TypeLong)},
-					newCol: &model.ColumnInfo{Name: ast.NewCIStr(name), FieldType: *parser_types.NewFieldType(mysql.TypeLonglong)},
-				}
+				col := model.FindColumnInfo(base.Columns, name)
+				changes[name] = &mvColumnChange{oldCol: col.Clone(), newCol: col}
+				col.FieldType = *parser_types.NewFieldType(mysql.TypeLonglong)
 			}
 			checker := mvExprChangeChecker{changes: changes, op: "MODIFY COLUMN", viewName: "mv"}
 			err = checker.checkSelect(sel)
+			if err == nil {
+				err = checker.checkPredicate(mock.NewContext(), &ast.TableName{Name: base.Name}, base, sel)
+			}
 			if tc.rejectCol != "" {
 				require.ErrorContains(t, err, "on column "+tc.rejectCol+" may change")
 			} else {
