@@ -515,12 +515,15 @@ impl<S: StoreClient> MaxTsSnapshot<S> {
     }
 
     /// The read options of the direct read, with the statement ctx values
-    /// bound to this snapshot unless the point reader supplied them.
-    fn read_options(&self) -> tidb_kv::SnapshotReadOptions {
-        let settings = self.settings();
-        let mut options = settings.read_options.clone();
+    /// bound to this snapshot unless the point reader supplied them. Taken,
+    /// not cloned: the snapshot serves one read ([`Self::consume`] refuses a
+    /// second), so the options' shared handles move instead of being counted
+    /// up and down.
+    fn take_read_options(&self) -> tidb_kv::SnapshotReadOptions {
+        let mut settings = self.settings();
+        let mut options = std::mem::take(&mut settings.read_options);
         if options.kv_context.is_none() {
-            options.kv_context.clone_from(&settings.kv_context);
+            options.kv_context = settings.kv_context.take();
         }
         options
     }
@@ -566,7 +569,7 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
         let call = self.cancellation.clone();
         let (value, rpc_count) = self
             .opener
-            .snapshot_get_at_max_ts(key.as_bytes(), &call, &self.read_options())
+            .snapshot_get_at_max_ts(key.as_bytes(), &call, &self.take_read_options())
             .map_err(classify)?;
         self.get_rpc_count
             .fetch_add(rpc_count, std::sync::atomic::Ordering::AcqRel);
@@ -590,7 +593,7 @@ impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
                 end.as_bytes(),
                 limit,
                 &call,
-                &self.read_options(),
+                &self.take_read_options(),
             )
             .map_err(classify)
     }
