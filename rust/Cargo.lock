@@ -13733,6 +13733,7 @@ dependencies = [
 name = "tidb-sem-v2"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "serde",
  "serde_json",
  "tempfile",
