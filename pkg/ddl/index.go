@@ -2647,7 +2647,7 @@ func checkBaseTableDependentMViewMinMaxIndexConstraintsInOwner(
 	indexName ast.CIStr,
 	op string,
 ) error {
-	// Multi-schema changes validate against the final effective table shape.
+	// onMultiSchemaChange validates the effective table after the entire batch.
 	// Checking each sub-job here would inspect an intermediate owner state.
 	if job.MultiSchemaInfo != nil || !hasMaterializedViewDependsOnBaseTable(baseTableInfo) {
 		return nil

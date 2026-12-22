@@ -914,5 +914,5 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 			}
 		}
 	}
-	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info)
+	return checkMViewMinMaxIndexes(is, sctx, schema, baseTable, t, info, nil)
 }

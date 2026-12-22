@@ -192,6 +192,23 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 	}
 	require.ErrorContains(t, p.validate(info, is, nil, ast.NewCIStr("test"), base), "required by materialized view mv")
 
+	// The owner must also recognize destructive changes with only persisted arguments.
+	for _, version := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		for _, sub := range []*model.SubJob{
+			info.SubJobs[1],
+			{Type: model.ActionAlterIndexVisibility, JobArgs: &model.AlterIndexVisibilityArgs{IndexName: ia, Invisible: true}},
+		} {
+			proxy := &model.Job{Type: sub.Type, Version: version}
+			proxy.FillArgs(sub.JobArgs)
+			_, err := proxy.Encode(true)
+			require.NoError(t, err)
+			parent := &model.Job{Version: version, MultiSchemaInfo: model.NewMultiSchemaInfo()}
+			parent.MultiSchemaInfo.SubJobs = []*model.SubJob{{Type: sub.Type, RawArgs: proxy.RawArgs}}
+			err = checkMViewMinMaxIndexes(is, nil, ast.NewCIStr("test"), base, p.projectedTable, parent.MultiSchemaInfo, parent)
+			require.ErrorContains(t, err, "index ia required by materialized view mv")
+		}
+	}
+
 	ddl, err := parser.New().ParseOneStmt("create table t (a varchar(10))", "", "")
 	require.NoError(t, err)
 	for _, tc := range []struct {
