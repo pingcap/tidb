@@ -441,6 +441,58 @@ func TestGreatestLeastFunc(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestGreatestLeastFreezesWarningArgs(t *testing.T) {
+	for _, funcName := range []string{ast.Greatest, ast.Least} {
+		for _, tp := range []byte{mysql.TypeDate, mysql.TypeDatetime} {
+			for _, vectorized := range []bool{false, true} {
+				t.Run(funcName+"/"+types.TypeToStr(tp, "")+"/"+map[bool]string{false: "scalar", true: "vectorized"}[vectorized], func(t *testing.T) {
+					ctx := createContext(t)
+					strType := types.NewFieldType(mysql.TypeVarString)
+					date := types.NewTime(types.FromDate(2026, 1, 1, 12, 0, 0, 123456), tp, types.MaxFsp)
+					if tp == mysql.TypeDate {
+						date = types.NewTime(types.FromDate(2026, 1, 1, 0, 0, 0, 0), tp, types.MinFsp)
+					}
+					args := []Expression{&Column{Index: 0, RetType: strType}}
+					args = append(args, primitiveValsToConstants(ctx, []any{date})...)
+					f, err := funcs[funcName].getFunction(ctx, args)
+					require.NoError(t, err)
+					input := chunk.NewChunkWithCapacity([]*types.FieldType{strType}, 1)
+					result := chunk.NewColumn(f.getRetTp(), 1)
+					eval := func(value string) {
+						input.Reset()
+						input.AppendString(0, value)
+						expected := date.String()
+						if funcName == ast.Greatest {
+							expected = value
+						}
+						if vectorized {
+							require.True(t, f.isChildrenVectorized())
+							require.NoError(t, f.vecEvalString(ctx, input, result))
+							require.False(t, result.IsNull(0))
+							require.Equal(t, expected, result.GetString(0))
+						} else {
+							got, err := evalBuiltinFunc(f, ctx, input.GetRow(0))
+							require.NoError(t, err)
+							require.False(t, got.IsNull())
+							require.Equal(t, expected, got.GetString())
+						}
+					}
+					sc := ctx.GetSessionVars().StmtCtx
+					eval("invalid-one")
+					warnings := sc.GetWarnings()
+					require.Len(t, warnings, 1)
+					before := warnings[0].Err.Error()
+					require.Contains(t, before, "invalid-one")
+					eval("invalid-two")
+					require.Len(t, sc.GetWarnings(), 2)
+					require.Equal(t, before, warnings[0].Err.Error())
+					require.Contains(t, sc.GetWarnings()[1].Err.Error(), "invalid-two")
+				})
+			}
+		}
+	}
+}
+
 func TestRefineArgsWithCastEnum(t *testing.T) {
 	ctx := createContext(t)
 	zeroUintConst := primitiveValsToConstants(ctx, []any{uint64(0)})[0]
