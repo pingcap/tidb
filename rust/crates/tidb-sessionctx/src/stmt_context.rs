@@ -3264,16 +3264,16 @@ impl StmtContextData {
         // The session's own handles (user, connection, roles, column-usage
         // updater) stay for its next statement, which sets the same ones
         // again without a count written (`keep_or_set`).
+        // So do the checks and recorders the session caches across statements
+        // (privilege checks, the sequence read-only check, the MDL recorder,
+        // the sequence snapshot, the pipelined-DML decision): the next
+        // statement's reset replaces each with the session's current one,
+        // usually the same object, whose count line its clone just loaded,
+        // where a release here would touch it cold after the statement ran.
         self.table_lock_context = None;
         self.selected_lock_keys = None;
         self.statement_clock = None;
-        self.dynamic_privilege = None;
-        self.schema_read_only_write = None;
-        self.sequence_read_only_check = None;
-        self.view_definer_privilege = None;
-        self.session_privilege = None;
         self.plan_privilege_check = None;
-        self.mdl_related_table = None;
         self.locked_tables = None;
         self.protected_table_mode = None;
         self.user_vars = None;
@@ -3288,7 +3288,6 @@ impl StmtContextData {
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
-        self.sequences = None;
         self.index_usage_collector = None;
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;

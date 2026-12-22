@@ -655,6 +655,10 @@ pub struct Session {
     /// [`Self::resource_group`] at every statement boundary and may be
     /// replaced by that statement's last `RESOURCE_GROUP` hint.
     active_resource_group: String,
+    /// The group and goroutine priority the statement last published
+    /// ([`Self::publish_statement_resource_group`]): the statement's second
+    /// publication, after its hints, is skipped when neither changed.
+    published_resource_group: (String, tidb_goruntime::proc::Priority),
     /// Go: the statement's accepted `RESOURCE_GROUP` hint (`optimize.go`)
     /// or the rebind of a dropped session group
     /// (`rebindDroppedResourceGroup`), the statement events that move an
@@ -1242,6 +1246,7 @@ impl Session {
             exec_stmt: None,
             pessimistic_retry: false,
             active_resource_group: "default".to_owned(),
+            published_resource_group: (String::new(), tidb_goruntime::proc::Priority::Normal),
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,

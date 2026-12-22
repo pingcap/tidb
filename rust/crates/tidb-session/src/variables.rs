@@ -306,16 +306,25 @@ impl Session {
         // `ResetContextOfStmt`, before the statement compiles.
         self.rebind_dropped_resource_group();
         self.resolve_statement_resource_group(stmt);
-        self.publish_statement_resource_group();
+        // The statement published the session's group when it began; with no
+        // hint or rebinding since, that publication stands (unless something
+        // run on this goroutine meanwhile changed its priority).
+        let (group, priority) = &self.published_resource_group;
+        if *group != self.active_resource_group || *priority != tidb_goruntime::proc::priority() {
+            self.publish_statement_resource_group();
+        }
     }
 
     /// Publishes the statement's resource group to this connection's
     /// process-list entry.
-    pub(crate) fn publish_statement_resource_group(&self) {
+    pub(crate) fn publish_statement_resource_group(&mut self) {
         if let Some(guard) = &self.process {
             guard.statement_resource_group(&self.active_resource_group);
         }
-        tidb_goruntime::proc::set_priority(self.statement_goroutine_priority());
+        let priority = self.statement_goroutine_priority();
+        tidb_goruntime::proc::set_priority(priority);
+        self.published_resource_group.0.clone_from(&self.active_resource_group);
+        self.published_resource_group.1 = priority;
     }
 
     /// The scheduling class of the session's goroutine for this statement
