@@ -450,5 +450,18 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("reload hung indefinitely on expired schemaVerSyncer lease with MDL disabled")
 		}
+
+		// After schemaVerSyncer recovers (which resets /tidb/ddl/all_schema_versions/<id> to "0"),
+		// a subsequent cache-hit Reload() must still publish v2 to etcd so WaitVersionSynced succeeds.
+		require.NoError(t, schemaVerSyncer.Restart(ctx))
+		syncer.m.Lock()
+		syncer.lastPublishedSchemaVer = 0
+		syncer.m.Unlock()
+		require.NoError(t, syncer.Reload())
+
+		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer waitCancel()
+		_, err = schemaVerSyncer.WaitVersionSynced(waitCtx, 0, v2, false)
+		require.NoError(t, err, "cache-hit reload after recovery must republish self schema version when MDL is disabled")
 	})
 }

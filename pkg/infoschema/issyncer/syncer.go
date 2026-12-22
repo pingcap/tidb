@@ -87,6 +87,10 @@ type Syncer struct {
 	schemaVerSyncer     schemaver.Syncer
 	svrInfoSyncer       *serverinfo.Syncer
 	minJobIDRefresher   *systable.MinJobIDRefresher
+	// lastPublishedSchemaVer tracks the highest schema version successfully
+	// published to /tidb/ddl/all_schema_versions/<id> when MDL is disabled.
+	// Protected by s.m.
+	lastPublishedSchemaVer int64
 }
 
 // New creates a new Syncer instance.
@@ -446,6 +450,11 @@ func (s *Syncer) handleSchemaSyncerDone(ctx context.Context) (exitLoop bool) {
 		s.logger.Error("reload schema in loop, schema syncer restart failed", zap.Error(err))
 		return false
 	}
+	// schemaVerSyncer.Restart resets /tidb/ddl/all_schema_versions/<id> to "0",
+	// so force the next reload (even on a cache hit) to republish when MDL is off.
+	s.m.Lock()
+	s.lastPublishedSchemaVer = 0
+	s.m.Unlock()
 	// The schema maybe changed, must reload schema then the schema validator can restart.
 	if s.mustReloadAndRestart(ctx, validatorapi.StopReasonSchemaSyncer) {
 		s.logger.Error("domain is closed, exit info schema sync loop")
@@ -544,27 +553,28 @@ func (s *Syncer) reload(ctx context.Context, restartReason validatorapi.StopReas
 	if hitCache {
 		s.loader.preloadMaskingPolicies(is, startTime)
 	}
-	// only update if it is not from cache
-	if !hitCache {
-		// loaded newer schema
-		if oldSchemaVersion < is.SchemaMetaVersion() {
-			// Bound UpdateSelfVersion so an expired schema-version lease when MDL is
-			// disabled cannot stall reload indefinitely while holding s.m.
-			updateCtx, cancel := context.WithTimeout(ctx, etcd.KeyOpDefaultTimeout)
-			err = s.schemaVerSyncer.UpdateSelfVersion(updateCtx, 0, is.SchemaMetaVersion())
-			cancel()
-			if err != nil {
-				s.logger.Info("update self version failed",
-					zap.Int64("oldSchemaVersion", oldSchemaVersion),
-					zap.Int64("neededSchemaVersion", is.SchemaMetaVersion()), zap.Error(err))
-			}
+	// When MDL is disabled, publish self schema version whenever our cached
+	// schema is ahead of what has been confirmed written to etcd—including on
+	// cache hits after a transient etcd failure or schema-syncer restart.
+	currSchemaVer := is.SchemaMetaVersion()
+	if !vardef.IsMDLEnabled() && currSchemaVer > s.lastPublishedSchemaVer && s.schemaVerSyncer != nil {
+		// Bound UpdateSelfVersion so an expired schema-version lease when MDL is
+		// disabled cannot stall reload indefinitely while holding s.m.
+		updateCtx, cancel := context.WithTimeout(ctx, etcd.KeyOpDefaultTimeout)
+		err = s.schemaVerSyncer.UpdateSelfVersion(updateCtx, 0, currSchemaVer)
+		cancel()
+		if err != nil {
+			s.logger.Info("update self version failed",
+				zap.Int64("lastPublishedSchemaVer", s.lastPublishedSchemaVer),
+				zap.Int64("neededSchemaVersion", currSchemaVer), zap.Error(err))
+		} else {
+			s.lastPublishedSchemaVer = currSchemaVer
 		}
-
-		// it is full load
-		if changes == nil {
-			s.logger.Info("full load and reset schema validator")
-			s.schemaValidator.Reset()
-		}
+	}
+	// only reset validator on full load when not served from cache
+	if !hitCache && changes == nil {
+		s.logger.Info("full load and reset schema validator")
+		s.schemaValidator.Reset()
 	}
 
 	lease := s.schemaLease
