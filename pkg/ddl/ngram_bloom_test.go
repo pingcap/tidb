@@ -97,6 +97,76 @@ func TestTiFlashNgramBloomModifyColumn(t *testing.T) {
 	rebuilt := getClonedTableInfoFromDomain(t, "test", "t", dom)
 	require.NotEqual(t, before.Columns[0].ID, rebuilt.Columns[0].ID)
 	require.Empty(t, rebuilt.TiFlashNgramBloom)
+
+	for _, replicas := range []int{0, 1} {
+		t.Run(fmt.Sprintf("replica%d", replicas), func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set session sql_mode='STRICT_TRANS_TABLES'")
+			tk.MustExec("create table cfg(s varchar(20), other varchar(20)) charset utf8mb4 collate utf8mb4_bin")
+			defer tk.MustExec("drop table cfg")
+			tk.MustExec("alter table cfg set tiflash replica 1")
+			tk.MustExec("alter table cfg set tiflash ngram_bloom on column s gram_size 3")
+			if replicas == 0 {
+				tk.MustExec("alter table cfg set tiflash replica 0")
+			}
+
+			// BR can replay the same MODIFY with a different replica count.
+			before := getClonedTableInfoFromDomain(t, "test", "cfg", dom)
+			version := dom.InfoSchema().SchemaMetaVersion()
+			tk.MustContainErrMsg("alter table cfg modify s varchar(10)", "UNSET TIFLASH NGRAM_BLOOM")
+			require.Equal(t, version, dom.InfoSchema().SchemaMetaVersion())
+			diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(version + 1)
+			require.NoError(t, err)
+			require.Nil(t, diff)
+			require.Equal(t, before, getClonedTableInfoFromDomain(t, "test", "cfg", dom))
+			tk.MustQuery(bloomConfig).Check(testkit.Rows("cfg s 3"))
+
+			tk.MustExec("alter table cfg modify other varchar(10)")
+			tk.MustExec("alter table cfg modify s varchar(30)")
+			tk.MustExec("alter table cfg modify s varchar(30) not null")
+			tk.MustExec("alter table cfg modify s varchar(30) null")
+			if collate.NewCollationEnabled() {
+				tk.MustExec("alter table cfg add index idx(s)")
+				tk.MustContainErrMsg("alter table cfg modify s varchar(30) collate utf8mb4_general_ci", "UNSET TIFLASH NGRAM_BLOOM")
+			}
+			tk.MustExec("alter table cfg rename column s to renamed")
+			after := getClonedTableInfoFromDomain(t, "test", "cfg", dom)
+			require.Equal(t, before.Columns[0].ID, after.Columns[0].ID)
+			require.Equal(t, before.TiFlashNgramBloom, after.TiFlashNgramBloom)
+			tk.MustQuery(bloomConfig).Check(testkit.Rows("cfg renamed 3"))
+
+			tk.MustExec("alter table cfg unset tiflash ngram_bloom on column renamed")
+			tk.MustExec("alter table cfg modify renamed varchar(10)")
+			tk.MustQuery(bloomConfig).Check(testkit.Rows())
+		})
+	}
+
+	t.Run("resume range check", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set session sql_mode='STRICT_TRANS_TABLES'")
+		tk.MustExec("create table legacy(s varchar(20)) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("alter table legacy set tiflash replica 1")
+		tk.MustExec("alter table legacy set tiflash ngram_bloom on column s gram_size 3")
+		tk.MustExec("alter table legacy set tiflash replica 0")
+		// An earlier owner may already have installed a write guard in StateNone.
+		info := getClonedTableInfoFromDomain(t, "test", "legacy", dom)
+		col := info.Columns[0]
+		col.ChangingFieldType = col.FieldType.Clone()
+		col.ChangingFieldType.SetFlen(10)
+		ctx := kv.WithInternalSourceType(t.Context(), kv.InternalTxnDDL)
+		require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+			return meta.NewMutator(txn).UpdateTable(info.DBID, info)
+		}))
+		tk.MustContainErrMsg("alter table legacy modify s varchar(10)", "UNSET TIFLASH NGRAM_BLOOM")
+		after, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable(info.DBID, info.ID)
+		require.NoError(t, err)
+		require.Nil(t, after.Columns[0].ChangingFieldType)
+		require.Equal(t, 20, after.Columns[0].GetFlen())
+		require.Equal(t, info.TiFlashNgramBloom, after.TiFlashNgramBloom)
+		tk.MustExec("insert into legacy values ('longer than ten')")
+	})
 }
 
 func TestTiFlashNgramBloomDDL(t *testing.T) {
@@ -191,6 +261,35 @@ func TestTiFlashNgramBloomDDL(t *testing.T) {
 	tk.MustExec("grant alter on test.t to reader@'%'")
 	reader.MustExec(set + "2")
 	reader.MustQuery(bloomConfig).Check(testkit.Rows("t a 2"))
+
+	t.Run("materialized view", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_mview_enable=on")
+		tk.MustExec("create table base_t(s varchar(20) not null) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("alter table base_t set tiflash replica 1")
+		const set = "alter table base_t set tiflash ngram_bloom on column s gram_size 3"
+		const unset = "alter table base_t unset tiflash ngram_bloom on column s"
+		const config = "select column_name,gram_size from information_schema.tiflash_ngram_bloom where table_schema='test' and table_name='base_t'"
+		tk.MustExec(set)
+		tk.MustExec("create materialized view log on base_t(s)")
+		tk.MustExec("create materialized view mv(s,cnt) as select s,count(1) from base_t group by s")
+		tk.MustExec("alter table base_t set tiflash replica 0")
+		tk.MustQuery(config).Check(testkit.Rows("s 3"))
+		tk.MustExec(unset)
+		tk.MustQuery(config).Check(testkit.Rows())
+		tk.MustContainErrMsg(set, "TiFlash replica")
+		tk.MustExec("alter table base_t set tiflash replica 1")
+		tk.MustExec(set)
+		tk.MustQuery(config).Check(testkit.Rows("s 3"))
+		tk.MustExec(unset)
+		tk.MustQuery(config).Check(testkit.Rows())
+
+		for _, op := range []string{"set tiflash ngram_bloom on column s gram_size 3", "unset tiflash ngram_bloom on column s"} {
+			tk.MustContainErrMsg("alter table mv "+op, "ALTER TABLE on materialized view table")
+			tk.MustContainErrMsg("alter table `$mlog$base_t` "+op, "ALTER TABLE on materialized view log table")
+		}
+	})
 }
 
 func TestTiFlashNgramBloomLogicalRestore(t *testing.T) {

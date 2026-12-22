@@ -50,11 +50,15 @@ ALTER TABLE assets SET TIFLASH NGRAM_BLOOM ON COLUMN label GRAM_SIZE 2;
   a warning. The setting still incurs write CPU and storage costs. A COLLATE
   clause may introduce a CAST and can change matching semantics.
 - A rename keeps the column ID. Dropping a column removes its setting. Adding
-  another column with the same name starts without it. Remove the setting before
-  a conversion that rebuilds the column or makes it ineligible. TRUNCATE retains
-  the configuration. CREATE TABLE LIKE copies it independently for a regular
+  another column with the same name starts without it. TRUNCATE retains the
+  configuration. CREATE TABLE LIKE copies it independently for a regular
   table. Partition exchange uses the configuration of the new logical owner.
-  Replica count zero retains the settings and permits UNSET.
+- Setting the replica count to zero retains the configuration and permits UNSET.
+  Even at zero replicas, run `UNSET TIFLASH NGRAM_BLOOM` before a type conversion
+  that might require checking existing values, rebuilding the column or an index,
+  or making the column ineligible. For example, narrowing `VARCHAR(20)` to
+  `VARCHAR(10)` requires UNSET. Widening it to `VARCHAR(30)` with the same
+  character set and collation keeps the setting.
 
 ## When settings take effect
 

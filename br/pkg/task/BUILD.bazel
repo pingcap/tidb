@@ -183,6 +183,7 @@ go_test(
         "//pkg/store/mockstore",
         "//pkg/tablecodec",
         "//pkg/testkit",
+        "//pkg/testkit/testfailpoint",
         "//pkg/types",
         "//pkg/util/codec",
         "//pkg/util/table-filter",

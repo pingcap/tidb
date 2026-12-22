@@ -284,16 +284,25 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if job.SchemaState == model.StateNone {
 		for _, cfg := range tblInfo.TiFlashNgramBloom {
 			if cfg.ColumnID != oldCol.ID {
 				continue
 			}
-			// A row reorganization can replace the column ID. Never transfer settings by name.
-			if args.ModifyColumnType == model.ModifyTypeReorg || args.ModifyColumnType == model.ModifyTypePrecheck ||
+			// BR skips replica DDL, so a range check here can require a rebuild on restore.
+			// Check the conversion separately from the saved plan and NOT NULL validation.
+			if !noReorg || !isMetaOnlyChange(tblInfo, oldCol, args.Column) ||
 				!isNgramBloomColumn(args.Column) || ngramBloomColumnTooShort(args.Column, cfg.GramSize) {
-				job.State = model.JobStateCancelled
-				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("UNSET TIFLASH NGRAM_BLOOM before rebuilding or changing the column to an unsupported type or length")
+				// A previous owner may already have installed temporary write guards.
+				if hasModifyFlag(oldCol) {
+					job.State = model.JobStateRollingback
+				} else {
+					job.State = model.JobStateCancelled
+				}
+				return ver, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+					"UNSET TIFLASH NGRAM_BLOOM before a type change that requires data checks, rebuilds the column or an index, or makes the column ineligible")
 			}
 			if args.Column.GetCollate() != oldCol.GetCollate() {
 				warnNgramBloomCollation(job, args.Column.Name.O, args.Column.GetCollate())
@@ -309,8 +318,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
-		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
 		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
 		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {

@@ -1818,7 +1818,7 @@ func ResolveAlterTableSpec(ctx sessionctx.Context, specs []*ast.AlterTableSpec) 
 	validSpecs := make([]*ast.AlterTableSpec, 0, len(specs))
 	algorithm := ast.AlgorithmTypeDefault
 	for _, spec := range specs {
-		if len(specs) != 1 && (spec.Tp == ast.AlterTableSetTiFlashNgramBloom || spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom) {
+		if len(specs) != 1 && isTiFlashNgramBloomSpec(spec) {
 			return nil, dbterror.ErrRunMultiSchemaChanges.GenWithStackByArgs("TIFLASH NGRAM_BLOOM")
 		}
 		if spec.Tp == ast.AlterTableAlgorithm {
@@ -2055,6 +2055,9 @@ func checkAlterTableMaterializedViewConstraints(
 		return err
 	}
 	if tblInfo.MaterializedViewBase != nil && len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
+		if len(specs) == 1 && isTiFlashNgramBloomSpec(specs[0]) {
+			return nil
+		}
 		if isAlterTiFlashReplica(specs) || isAlterTableOnlyIndexOperations(specs) || isAlterTableOnlyAddColumnsAtEnd(specs) {
 			return nil
 		}

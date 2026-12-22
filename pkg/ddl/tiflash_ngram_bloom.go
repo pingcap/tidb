@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/types"
@@ -32,6 +33,10 @@ import (
 // BR filters replica DDL and restores placement separately. Carry the trusted
 // request source to the DDL owner without changing the SET/UNSET job arguments.
 const ngramBloomRestore = "tiflash_ngram_bloom_restore"
+
+func isTiFlashNgramBloomSpec(spec *ast.AlterTableSpec) bool {
+	return spec.Tp == ast.AlterTableSetTiFlashNgramBloom || spec.Tp == ast.AlterTableUnsetTiFlashNgramBloom
+}
 
 // Match the stored types accepted by TiFlash's LIKE filter parser. IsString
 // also accepts an unspecified type, which cannot produce a summary.
@@ -116,6 +121,35 @@ func (e *executor) modifyTiFlashNgramBloom(ctx sessionctx.Context, ident ast.Ide
 	return e.doDDLJob2(ctx, job, &model.ModifyTiFlashNgramBloomArgs{ColumnID: col.ID, GramSize: spec.Num})
 }
 
+// BR replays the SQL by name. A RENAME ahead of this job can change the
+// column name after submission, while the owner's binding by ID stays valid.
+func rebindTiFlashNgramBloomJob(job *model.Job, table, column ast.CIStr, size uint64) error {
+	// Preserve the submitted SQL if BR can replay it with its empty SQL mode.
+	// Otherwise rebuild the standalone statement from the validated job arguments.
+	p := parser.New()
+	p.SetSQLMode(0)
+	stmt, err := p.ParseOneStmt(job.Query, job.Charset, job.Collate)
+	if alter, ok := stmt.(*ast.AlterTableStmt); err == nil && ok && len(alter.Specs) == 1 {
+		spec := alter.Specs[0]
+		if isTiFlashNgramBloomSpec(spec) && spec.Name == column.O && spec.Num == size {
+			return nil
+		}
+	}
+	spec := &ast.AlterTableSpec{Tp: ast.AlterTableSetTiFlashNgramBloom, Name: column.O, Num: size}
+	if size == 0 {
+		spec.Tp = ast.AlterTableUnsetTiFlashNgramBloom
+	}
+	query, err := restoreNodeToCanonicalSQL(&ast.AlterTableStmt{
+		Table: &ast.TableName{Schema: ast.NewCIStr(job.SchemaName), Name: table},
+		Specs: []*ast.AlterTableSpec{spec},
+	})
+	if err != nil {
+		return err
+	}
+	job.Query = query
+	return nil
+}
+
 func onModifyTiFlashNgramBloom(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	args, err := model.GetModifyTiFlashNgramBloomArgs(job)
 	if err != nil {
@@ -130,6 +164,10 @@ func onModifyTiFlashNgramBloom(jobCtx *jobContext, job *model.Job) (ver int64, e
 	_, restoring := job.GetSystemVars(ngramBloomRestore)
 	col := tbl.FindColumnByID(args.ColumnID)
 	if err = checkTiFlashNgramBloom(tbl, col, args.GramSize, restoring); err != nil {
+		job.State = model.JobStateCancelled
+		return 0, err
+	}
+	if err = rebindTiFlashNgramBloomJob(job, tbl.Name, col.Name, args.GramSize); err != nil {
 		job.State = model.JobStateCancelled
 		return 0, err
 	}
