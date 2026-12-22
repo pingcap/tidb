@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 )
 
@@ -545,7 +546,7 @@ func (a *AggregationPushDownSolver) aggPushDown(p base.LogicalPlan) (_ base.Logi
 			// For example, we can optimize 'select sum(a.id) from t as a,t as b where a.id = b.id;' as
 			// 'select sum(agg) from (select sum(id) as agg,id from t group by id) as a, t as b where a.id = b.id;'
 			// by pushing down sum aggregation functions.
-			if join, ok1 := child.(*logicalop.LogicalJoin); ok1 && a.checkValidJoin(join) && p.SCtx().GetSessionVars().AllowAggPushDown {
+			if join, ok1 := child.(*logicalop.LogicalJoin); ok1 && a.checkValidJoin(join) && allowAggPushDown(p.SCtx()) {
 				if valid, leftAggFuncs, rightAggFuncs, leftGbyCols, rightGbyCols := a.splitAggFuncsAndGbyCols(agg, join); valid {
 					var lChild, rChild base.LogicalPlan
 					// If there exist count or sum functions in left join path, we can't push any
@@ -714,7 +715,7 @@ func (a *AggregationPushDownSolver) aggPushDown(p base.LogicalPlan) (_ base.Logi
 					child = projChild
 				}
 			}
-			if union, ok1 := child.(*logicalop.LogicalUnionAll); ok1 && p.SCtx().GetSessionVars().AllowAggPushDown {
+			if union, ok1 := child.(*logicalop.LogicalUnionAll); ok1 && allowAggPushDown(p.SCtx()) {
 				err := a.tryAggPushDownForUnion(union, agg)
 				if err != nil {
 					return nil, err
@@ -742,4 +743,13 @@ func (a *AggregationPushDownSolver) aggPushDown(p base.LogicalPlan) (_ base.Logi
 // Name implements the base.LogicalOptRule.<1st> interface.
 func (*AggregationPushDownSolver) Name() string {
 	return "aggregation_push_down"
+}
+
+// allowAggPushDown reports whether tidb_opt_agg_push_down is enabled. It is only called once an
+// aggregation sits on a join or union that the rule could push through, so the variable is
+// recorded as relevant only for queries whose plan it can change.
+func allowAggPushDown(sctx base.PlanContext) bool {
+	vars := sctx.GetSessionVars()
+	vars.RecordRelevantOptVar(vardef.TiDBOptAggPushDown)
+	return vars.AllowAggPushDown
 }

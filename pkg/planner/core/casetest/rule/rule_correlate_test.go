@@ -163,6 +163,25 @@ func TestCorrelateNotInOuterAggregation(t *testing.T) {
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
 }
 
+func TestCorrelateInOuterAggregation(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table u (a bigint not null, key(a))")
+	tk.MustExec("insert into u values (0)")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// The INs under OR request the correlate round for the whole statement.
+	// The outer IN must still probe the zero produced by COUNT on empty input.
+	const derived = ` from (select count(*) as c from u where a = 42
+		and (a in (select a from u) or a in (select a from u where a < 1))) d`
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+		tk.MustQuery("select c, c in (select a from u)" + derived).Check(testkit.Rows("0 1"))
+		require.Equal(t, mode == "on", tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+		tk.MustQuery("select c" + derived + " where c in (select a from u)").Check(testkit.Rows("0"))
+	}
+}
+
 func TestCorrelateInVolatileSubquery(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
@@ -196,6 +215,33 @@ func TestCorrelateInVolatileSubquery(t *testing.T) {
 			tk.MustExec("drop sequence seq")
 		}
 	}
+
+	// Rebuilding for IN must not evaluate a sibling scalar subquery twice (#75121).
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = on")
+	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
+	tk.MustExec("create sequence seq start with 1 nocache")
+	tk.MustQuery("select 42 where 1 in (select 1) and (select nextval(seq)) = 1").Check(testkit.Rows("42"))
+	tk.MustQuery("select lastval(seq)").Check(testkit.Rows("1"))
+	tk.MustExec("set @n = 0")
+	tk.MustQuery("select 42 where 1 in (select 1) and (select @n := @n + 1) = 1").Check(testkit.Rows("42"))
+	tk.MustQuery("select @n").Check(testkit.Rows("1"))
+
+	tk.MustExec("create sequence s_def start with 1 nocache")
+	tk.MustExec("create table t_def (a bigint default next value for s_def)")
+	tk.MustExec("insert into t_def values (99)")
+	tk.MustQuery("select 42 where 1 in (select 1) and (select default(a) from t_def) = 1").Check(testkit.Rows("42"))
+	tk.MustQuery("select lastval(s_def)").Check(testkit.Rows("1"))
+	tk.MustQuery("select nextval(s_def)").Check(testkit.Rows("2"))
+
+	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
+	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
+	tk.MustQuery("select (select release_lock('alt_plan')) from t join s using (a) order by a limit 1").Check(testkit.Rows("1"))
+	tk.MustQuery("select release_lock('alt_plan')").Check(testkit.Rows("1"))
+
+	tk.MustExec("create table docs (body text)")
+	tk.MustExec("create view v_seq as select nextval(seq) as n")
+	tk.MustGetErrMsg("select (select n from v_seq) from docs where match(body) against ('tidb')", "failed to build logical plan")
+	tk.MustQuery("select lastval(seq)").Check(testkit.Rows("2"))
 }
 
 func TestCorrelateNotInEligibility(t *testing.T) {
@@ -273,6 +319,62 @@ func TestCorrelateNotInEligibility(t *testing.T) {
 	require.Regexp(t, `Apply .*anti semi join`, plan)
 	tk.MustQuery(query).Check(testkit.Rows("1"))
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+}
+
+// TestCorrelateInOrIn covers the two nullable membership checks in issue #73614.
+func TestCorrelateInOrIn(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table tasks(id int primary key, g int, key(g))")
+	tk.MustExec("create table parts(id int primary key, task_id int, key(task_id))")
+	tk.MustExec("create table a(part_id int, key(part_id))")
+	tk.MustExec("create table b like a")
+	tk.MustExec("insert into tasks values (1,7),(2,7),(3,7),(4,8)")
+	tk.MustExec("insert into parts values (1,1),(2,2),(3,null),(4,1)")
+	tk.MustExec("insert into a values (1),(3),(4)")
+	tk.MustExec("insert into b values (2)")
+	const pred = `(t.id in (select p.task_id from a join parts p on p.id=a.part_id)
+		or t.id in (select p.task_id from b join parts p on p.id=b.part_id))`
+	const sql = "select t.id from tasks t where t.g=7 and " + pred + " order by t.id desc"
+	for _, mode := range []string{"OFF", "ON"} {
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=" + mode)
+		tk.MustQuery(sql).Check(testkit.Rows("2", "1"))
+		tk.MustQuery(sql + " limit 1").Check(testkit.Rows("2"))
+		// A filtering IN may trigger the round, but a sibling NOT IN must
+		// still reject the row if it finds only NULL.
+		const mixed = "select t.id from tasks t where t.g=7 and " + pred + " and t.id not in "
+		tk.MustQuery(mixed + "(select id from parts where id=1)").Check(testkit.Rows("2"))
+		tk.MustQuery(mixed + "(select task_id from parts where id=3)").Check(testkit.Rows())
+		rows := tk.MustQuery("explain format='brief' " + sql + " limit 1").Rows()
+		plan := fmt.Sprint(rows)
+		if mode == "OFF" {
+			require.NotContains(t, plan, "Apply")
+		} else {
+			require.Equal(t, 2, strings.Count(joinExplainRows(rows), "Apply"), plan)
+			require.Equal(t, 2, strings.Count(plan, "range: decided by [eq(test.parts.task_id, test.tasks.id)]"), plan)
+		}
+	}
+
+	// A separate filtering IN can trigger the round for the entire statement.
+	// The projected marker and predicates that observe UNKNOWN must still see NULL.
+	const outer = " from tasks t where t.id in (select id from parts) and t.g=7"
+	tk.MustQuery("select t.id, " + pred + outer + " order by t.id").Check(testkit.Rows("1 1", "2 1", "3 <nil>"))
+	tk.MustQuery("select t.id" + outer + " and " + pred + " is null").Check(testkit.Rows("3"))
+	tk.MustQuery("select t.id" + outer + " and not " + pred).Check(testkit.Rows())
+	tk.MustQuery("select t.id from tasks t where t.g=9 and " + pred).Check(testkit.Rows())
+
+	// With a nullable outer key, the other OR branch can still retain the row.
+	tk.MustQuery("select id from parts where task_id in (select part_id from b) or id=3 order by id").Check(testkit.Rows("2", "3"))
+
+	// Neither a volatile predicate nor a subquery LIMIT can be probed per key.
+	for _, inner := range []string{
+		"select task_id from parts where rand() < 0.5",
+		"select task_id from parts order by id limit 1",
+		"select task_id from parts tablesample regions()",
+	} {
+		tk.MustQuery("explain format='brief' select id from tasks where id in (" + inner + ") or g=8")
+		require.False(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate, inner)
+	}
 }
 
 func TestCorrelatedInApplyEliminatesDistinct(t *testing.T) {

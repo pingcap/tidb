@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	utilhint "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -100,6 +101,9 @@ type LogicalJoin struct {
 
 	// PreferCorrelate marks an IN or NOT IN join for conversion to a correlated Apply.
 	PreferCorrelate bool
+	// CanTreatUnknownAsFalse allows CorrelateSolver to treat an IN result of
+	// UNKNOWN as FALSE when doing so preserves the rows that pass the filter.
+	CanTreatUnknownAsFalse bool
 
 	// EqualCondOutCnt indicates the estimated count of joined rows after evaluating `EqualConditions`.
 	EqualCondOutCnt float64
@@ -1980,6 +1984,7 @@ func (p *LogicalJoin) outerJoinPropConst(predicates []expression.Expression, vai
 	exprCtx := p.SCtx().GetExprCtx()
 	outerTableSchema := outerTable.Schema()
 	innerTableSchema := innerTable.Schema()
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptAlwaysKeepJoinKey)
 	joinConds, predicates = expression.PropConstForOuterJoin(exprCtx, joinConds, predicates, outerTableSchema,
 		innerTableSchema, p.SCtx().GetSessionVars().AlwaysKeepJoinKey, nullSensitive, vaildExprFunc)
 	p.AttachOnConds(joinConds)
