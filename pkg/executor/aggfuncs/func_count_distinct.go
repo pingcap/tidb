@@ -702,7 +702,7 @@ func appendFloat64(encodedBytes, buf []byte, val float64) []byte {
 
 func appendDecimal(encodedBytes []byte, val *types.MyDecimal) ([]byte, error) {
 	hash, err := val.ToHashKey()
-	encodedBytes = append(encodedBytes, hash...)
+	encodedBytes = codec.EncodeCompactBytes(encodedBytes, hash)
 	return encodedBytes, err
 }
 
