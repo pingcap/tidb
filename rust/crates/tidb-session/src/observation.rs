@@ -70,26 +70,36 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    let mut tables = Vec::new();
+    // Written over the previous statement's list in place: a statement on
+    // the same tables as the last one allocates nothing.
+    let mut phases = phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tables = &mut phases.tables;
+    let mut kept = 0;
     for (db, table) in names {
         if db.is_empty() && table.is_empty() {
             continue;
         }
         // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
-        if !tables
-            .iter()
-            .any(|entry: &tidb_stmtsummary::statement_summary::TableEntry| entry.db == db && entry.table == table)
-        {
-            tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+        if tables[..kept].iter().any(|entry| entry.db == db && entry.table == table) {
+            continue;
+        }
+        match tables.get_mut(kept) {
+            Some(entry) => {
+                if entry.db != db {
+                    db.clone_into(&mut entry.db);
+                }
+                if entry.table != table {
+                    table.clone_into(&mut entry.table);
+                }
+            }
+            None => tables.push(tidb_stmtsummary::statement_summary::TableEntry {
                 db: db.to_owned(),
                 table: table.to_owned(),
-            });
+            }),
         }
+        kept += 1;
     }
-    phases
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tables = tables;
+    tables.truncate(kept);
 }
 
 impl Session {
