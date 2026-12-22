@@ -5410,6 +5410,9 @@ func (b *PlanBuilder) buildDistributeTable(node *ast.DistributeTableStmt) (base.
 	if node.Engine == "tiflash" && node.Rule != "learner-scatter" {
 		return nil, plannererrors.ErrWrongArguments.GenWithStackByArgs("the rule of tiflash must be learner-scatter")
 	}
+	if len(node.PartitionNames) > 0 && tblInfo.GetPartitionInfo() == nil {
+		return nil, plannererrors.ErrPartitionClauseOnNonpartitioned
+	}
 	plan := &DistributeTable{
 		TableInfo:      tblInfo,
 		PartitionNames: node.PartitionNames,
