@@ -20,7 +20,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/statistics"
@@ -208,7 +207,7 @@ type GlobalStatsInfo struct {
 type GlobalStatsMerger interface {
 	// MergePartitionStats2GlobalStatsByTableID merges partition stats to global stats by table ID.
 	MergePartitionStats2GlobalStatsByTableID(sc sessionctx.Context,
-		opts map[ast.AnalyzeOptionType]uint64, is infoschema.InfoSchema,
+		opts statistics.HistogramOptions, is infoschema.InfoSchema,
 		info *GlobalStatsInfo,
 		physicalID int64,
 	) (err error)
@@ -228,7 +227,7 @@ type PhysicalIDsOfTable []int64
 type AnalyzeVersionChecker interface {
 	// AnalyzeVersionMatches reports whether the stats of each ID in physicalIDs are missing, pseudo,
 	// unanalyzed, or of requestedVersion.
-	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) bool
+	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) (bool, error)
 }
 
 // NonPseudoPhysicalTableStatsGetter gives the cached statistics of a table or partition.
