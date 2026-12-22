@@ -412,6 +412,18 @@ func TestIssue74269ExchangePartitionOriginDefault(t *testing.T) {
 		tk.MustQuery(`SELECT id, s FROM nt_ci`).Check(testkit.Rows("1 a"))
 	})
 
+	t.Run("unnormalized decimal origin default rejected", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt_dec (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_dec (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_dec VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1`)
+		tk.MustExec(`ALTER TABLE nt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1.00`)
+		tk.MustGetErrCode(`ALTER TABLE pt_dec EXCHANGE PARTITION p0 WITH TABLE nt_dec`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, d FROM nt_dec`).Check(testkit.Rows("1 1.00"))
+	})
+
 	t.Run("compatible cases succeed", func(t *testing.T) {
 		tk := newKit(t)
 
@@ -425,15 +437,15 @@ func TestIssue74269ExchangePartitionOriginDefault(t *testing.T) {
 		tk.MustExec(`ALTER TABLE pt_same EXCHANGE PARTITION p0 WITH TABLE nt_same`)
 		tk.MustQuery(`SELECT id, status FROM pt_same`).Check(testkit.Rows("1 5"))
 
-		// Equivalent DECIMAL origin defaults ("1" vs "1.00").
-		tk.MustExec(`CREATE TABLE pt_dec (id INT PRIMARY KEY)
+		// Normalized INT origin defaults ("5" vs "'05'").
+		tk.MustExec(`CREATE TABLE pt_int_norm (id INT PRIMARY KEY)
 			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
-		tk.MustExec(`CREATE TABLE nt_dec (id INT PRIMARY KEY)`)
-		tk.MustExec(`INSERT INTO nt_dec VALUES (1)`)
-		tk.MustExec(`ALTER TABLE pt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1`)
-		tk.MustExec(`ALTER TABLE nt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1.00`)
-		tk.MustExec(`ALTER TABLE pt_dec EXCHANGE PARTITION p0 WITH TABLE nt_dec`)
-		tk.MustQuery(`SELECT id, d FROM pt_dec`).Check(testkit.Rows("1 1.00"))
+		tk.MustExec(`CREATE TABLE nt_int_norm (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_int_norm VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_int_norm ADD COLUMN n INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE nt_int_norm ADD COLUMN n INT DEFAULT '05'`)
+		tk.MustExec(`ALTER TABLE pt_int_norm EXCHANGE PARTITION p0 WITH TABLE nt_int_norm`)
+		tk.MustQuery(`SELECT id, n FROM pt_int_norm`).Check(testkit.Rows("1 5"))
 
 		// CREATE TABLE ... LIKE preserves origin defaults.
 		tk.MustExec(`CREATE TABLE pt_like (id INT PRIMARY KEY)

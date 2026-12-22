@@ -663,24 +663,25 @@ func TestCheckColumnOriginDefaultCompatible(t *testing.T) {
 		require.False(t, checkColumnOriginDefaultCompatible(b1, b2))
 	})
 
-	t.Run("decimal normalization", func(t *testing.T) {
+	t.Run("decimal strict comparison", func(t *testing.T) {
 		d1 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1", nil)
 		d2 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
-		d3 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.01", nil)
+		d3 := makeCol(mysql.TypeNewDecimal, 0, 10, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
 		d4 := makeCol(mysql.TypeNewDecimal, 0, 12, 2, "", "", nil, model.ColumnInfoVersion1, "1.00", nil)
-		d5 := makeCol(mysql.TypeNewDecimal, 0, 12, 2, "", "", nil, model.ColumnInfoVersion1, "1.01", nil)
-		require.True(t, checkColumnOriginDefaultCompatible(d1, d2))
-		require.False(t, checkColumnOriginDefaultCompatible(d2, d3))
-		require.True(t, checkColumnOriginDefaultCompatible(d1, d4))
-		require.False(t, checkColumnOriginDefaultCompatible(d2, d5))
+		require.False(t, checkColumnOriginDefaultCompatible(d1, d2))
+		require.True(t, checkColumnOriginDefaultCompatible(d2, d3))
+		require.True(t, checkColumnOriginDefaultCompatible(d2, d4))
+		require.False(t, checkColumnOriginDefaultCompatible(d1, d4))
 	})
 
-	t.Run("bit normalization", func(t *testing.T) {
+	t.Run("bit strict comparison", func(t *testing.T) {
 		b1 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x01", []byte{1})
-		b2 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x00\x01", []byte{0, 1})
-		b3 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x02", []byte{2})
+		b2 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x01", []byte{1})
+		b3 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x00\x01", []byte{0, 1})
+		b4 := makeCol(mysql.TypeBit, 0, 16, 0, "", "", nil, model.ColumnInfoVersion1, "\x02", []byte{2})
 		require.True(t, checkColumnOriginDefaultCompatible(b1, b2))
 		require.False(t, checkColumnOriginDefaultCompatible(b1, b3))
+		require.False(t, checkColumnOriginDefaultCompatible(b1, b4))
 	})
 
 	t.Run("varchar ci collation and trailing spaces", func(t *testing.T) {
@@ -702,8 +703,12 @@ func TestCheckColumnOriginDefaultCompatible(t *testing.T) {
 	t.Run("uncomparable values do not panic", func(t *testing.T) {
 		c1 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, []byte("1"), nil)
 		c2 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, []byte("1"), nil)
+		c3 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, []byte("2"), nil)
+		c4 := makeCol(mysql.TypeLong, 0, 11, 0, "", "", nil, model.ColumnInfoVersion1, "1", nil)
 		require.NotPanics(t, func() {
-			_ = checkColumnOriginDefaultCompatible(c1, c2)
+			require.True(t, checkColumnOriginDefaultCompatible(c1, c2))
+			require.False(t, checkColumnOriginDefaultCompatible(c1, c3))
+			require.False(t, checkColumnOriginDefaultCompatible(c1, c4))
 		})
 	})
 }

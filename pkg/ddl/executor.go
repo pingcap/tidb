@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3612,6 +3613,13 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
+// checkColumnOriginDefaultCompatible checks whether two columns have identical
+// stored origin default metadata. It intentionally uses strict equality rather
+// than decoding and comparing semantic values (consistent with other strict
+// metadata checks in checkTableDefCompatible). If we want to relax this in the
+// future for equivalent literal forms (e.g., DECIMAL "1" vs "1.00" or BIT
+// leading zeros), normalize the origin default when the DDL writes the schema
+// instead of relaxing the check here.
 func checkColumnOriginDefaultCompatible(sourceCol, targetCol *model.ColumnInfo) bool {
 	sourceVal := sourceCol.GetOriginDefaultValue()
 	targetVal := targetCol.GetOriginDefaultValue()
@@ -3628,37 +3636,12 @@ func checkColumnOriginDefaultCompatible(sourceCol, targetCol *model.ColumnInfo) 
 		return false
 	}
 	if sStr, ok := sourceVal.(string); ok {
-		if tStr, ok := targetVal.(string); ok && sStr == tStr {
-			return true
+		if tStr, ok := targetVal.(string); ok {
+			return sStr == tStr
 		}
-	}
-	// Compare the encoded default values sent to storage so equivalent textual
-	// forms (e.g., DECIMAL "1" vs "1.00", BIT "\x01" vs "\x00\x01") match while
-	// distinct stored values (e.g., 'a' vs 'A' under CI collation, trailing spaces
-	// in VARCHAR) do not.
-	ctx := newReorgExprCtx()
-	sourceDatum, err := table.GetColOriginDefaultValueWithoutStrictSQLMode(ctx, sourceCol)
-	if err != nil {
 		return false
 	}
-	targetDatum, err := table.GetColOriginDefaultValueWithoutStrictSQLMode(ctx, targetCol)
-	if err != nil {
-		return false
-	}
-	if sourceDatum.Kind() == types.KindMysqlDecimal && targetDatum.Kind() == types.KindMysqlDecimal {
-		// checkFieldTypeCompatible already requires equal DECIMAL scale. Compare values,
-		// because the encoded precision depends on the column flen.
-		return sourceDatum.GetMysqlDecimal().Compare(targetDatum.GetMysqlDecimal()) == 0
-	}
-	sourceBytes, err := tablecodec.EncodeValue(ctx.GetEvalCtx().Location(), nil, sourceDatum)
-	if err != nil {
-		return false
-	}
-	targetBytes, err := tablecodec.EncodeValue(ctx.GetEvalCtx().Location(), nil, targetDatum)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(sourceBytes, targetBytes)
+	return reflect.DeepEqual(sourceVal, targetVal)
 }
 
 func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
