@@ -564,9 +564,11 @@ func TestTiFlashSystemTableQueryEscaping(t *testing.T) {
 	require.NoError(t, failpoint.Enable(fpName, fpExpr))
 	defer func() { require.NoError(t, failpoint.Disable(fpName)) }()
 
-	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test\' or 1=1 -- ') AND tidb_table IN ('t\' or 1=1 -- ') LIMIT 0, 1024`
+	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test\'\x1a or 1=1 -- ') AND tidb_table IN ('t\'\x1a or 1=1 -- ') LIMIT 0, 1024`
+	called := false
 	mocker := newGetTiFlashSystemTableRequestMocker(t)
 	mocker.MockQuery(expectedSQL, func(req *kvrpcpb.TiFlashSystemTableRequest) (*kvrpcpb.TiFlashSystemTableResponse, error) {
+		called = true
 		require.EqualValues(t, expectedSQL, req.Sql)
 		return &kvrpcpb.TiFlashSystemTableResponse{
 			Data: []byte(`{"meta":[],"data":[]}`),
@@ -575,7 +577,8 @@ func TestTiFlashSystemTableQueryEscaping(t *testing.T) {
 
 	store := testkit.CreateMockStore(t, withMockTiFlash(1), mocker.AsOpt())
 	tk := testkit.NewTestKit(t, store)
-	tk.MustQuery(`select * from information_schema.TIFLASH_TABLES where tidb_database = 'test'' or 1=1 -- ' and tidb_table = 't'' or 1=1 -- '`).Check(testkit.Rows())
+	tk.MustQuery("select * from information_schema.TIFLASH_TABLES where tidb_database = 'test''\x1a or 1=1 -- ' and tidb_table = 't''\x1a or 1=1 -- '").Check(testkit.Rows())
+	require.True(t, called)
 }
 
 func TestTiFlashSystemTableWithTiFlashV640(t *testing.T) {

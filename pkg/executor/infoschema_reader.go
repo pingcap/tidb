@@ -3582,6 +3582,40 @@ var tiflashTargetTableName = map[string]string{
 	"tiflash_indexes":  "dt_local_indexes",
 }
 
+// escapeTiFlashStringLiteral escapes value as a SQL string literal for queries sent to TiFlash.
+// TiFlash's parser does not recognize MySQL's \Z escape for ASCII SUB (0x1a) and decodes it
+// as a literal 'Z', so rewrite that escape to \x1a.
+func escapeTiFlashStringLiteral(value string) string {
+	escaped := sqlescape.MustEscapeSQL("%?", value)
+	if !strings.ContainsRune(value, '\x1a') {
+		return escaped
+	}
+	var b strings.Builder
+	b.Grow(len(escaped) + 2)
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '\\' && i+1 < len(escaped) {
+			if escaped[i+1] == 'Z' {
+				b.WriteString(`\x1a`)
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(escaped[i+1])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(escaped[i])
+	}
+	return b.String()
+}
+
+func escapeTiFlashStringList(values []string) string {
+	escaped := make([]string, len(values))
+	for i, value := range values {
+		escaped[i] = escapeTiFlashStringLiteral(value)
+	}
+	return strings.Join(escaped, ",")
+}
+
 func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases set.StringSet, tidbTables set.StringSet) ([][]types.Datum, error) {
 	maxCount := 1024
 	targetTable := tiflashTargetTableName[e.table.Name.L]
@@ -3597,7 +3631,7 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 			dbNames = append(dbNames, db)
 		}
 		slices.Sort(dbNames)
-		filters = append(filters, sqlescape.MustEscapeSQL("tidb_database IN (%?)", dbNames))
+		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", escapeTiFlashStringList(dbNames)))
 	}
 	if len(tidbTables) > 0 {
 		tableNames := make([]string, 0, len(tidbTables))
@@ -3605,7 +3639,7 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 			tableNames = append(tableNames, table)
 		}
 		slices.Sort(tableNames)
-		filters = append(filters, sqlescape.MustEscapeSQL("tidb_table IN (%?)", tableNames))
+		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", escapeTiFlashStringList(tableNames)))
 	}
 	sql := fmt.Sprintf("SELECT * FROM system.%s", targetTable)
 	if len(filters) > 0 {
