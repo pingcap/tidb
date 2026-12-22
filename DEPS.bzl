@@ -3558,6 +3558,13 @@ def go_deps():
         version = "v1.0.2-0.20181231171920-c182affec369",
     )
     go_repository(
+        name = "com_github_mdempsky_unconvert",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/mdempsky/unconvert",
+        sum = "h1:KXBP3ozzczYKdX6aHLYRxr0RVkc4Zt2wZk2hZP5yTqc=",
+        version = "v0.0.0-20250216222326-4a038b3d31f5",
+    )
+    go_repository(
         name = "com_github_mdlayher_socket",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/mdlayher/socket",
