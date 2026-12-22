@@ -63,7 +63,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/slice"
-	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/tikv/client-go/v2/tikv"
 	kvutil "github.com/tikv/client-go/v2/util"
 	"github.com/tikv/pd/client/clients/router"
@@ -2164,7 +2163,7 @@ func formatListPartitionValue(ctx expression.BuildContext, tblInfo *model.TableI
 					}
 					if colTps[k].EvalType() == types.ETString {
 						s = string(hack.String(collate.GetCollator(cols[k].GetCollate()).Key(s)))
-						s = driver.WrapInSingleQuotes(s)
+						s = format.QuoteString(s)
 					}
 				}
 				inValueStrs = append(inValueStrs, s)
@@ -5375,7 +5374,7 @@ func hexIfNonPrint(s string) string {
 		switch runeVal {
 		case 0: // Null
 			res += `\0`
-		case 7: // Bell
+		case '\b': // Backspace (8)
 			res += `\b`
 		case '\t': // 9
 			res += `\t`
@@ -5405,8 +5404,9 @@ func writeColumnListToBuffer(partitionInfo *model.PartitionInfo, sqlMode mysql.S
 	if partitionInfo.IsEmptyColumns {
 		return
 	}
+	ansiQuotes := sqlMode.HasANSIQuotesMode()
 	for i, col := range partitionInfo.Columns {
-		buf.WriteString(stringutil.Escape(col.O, sqlMode))
+		buf.WriteString(format.QuoteIdentWithANSIQuotes(col.O, ansiQuotes))
 		if i < len(partitionInfo.Columns)-1 {
 			buf.WriteString(",")
 		}
@@ -5473,11 +5473,12 @@ func AppendPartitionInfo(partitionInfo *model.PartitionInfo, buf *bytes.Buffer, 
 // as well as needed for generating the ADD PARTITION query for INTERVAL partitioning of ALTER TABLE t LAST PARTITION
 // and generating the CREATE TABLE query from CREATE TABLE ... INTERVAL
 func AppendPartitionDefs(partitionInfo *model.PartitionInfo, buf *bytes.Buffer, sqlMode mysql.SQLMode) {
+	ansiQuotes := sqlMode.HasANSIQuotesMode()
 	for i, def := range partitionInfo.Definitions {
 		if i > 0 {
 			fmt.Fprintf(buf, ",\n ")
 		}
-		fmt.Fprintf(buf, "PARTITION %s", stringutil.Escape(def.Name.O, sqlMode))
+		fmt.Fprintf(buf, "PARTITION %s", format.QuoteIdentWithANSIQuotes(def.Name.O, ansiQuotes))
 		// PartitionTypeHash and PartitionTypeKey do not have any VALUES definition
 		if partitionInfo.Type == ast.PartitionTypeRange {
 			lessThans := make([]string, len(def.LessThan))
@@ -5514,11 +5515,11 @@ func AppendPartitionDefs(partitionInfo *model.PartitionInfo, buf *bytes.Buffer, 
 			}
 		}
 		if len(def.Comment) > 0 {
-			fmt.Fprintf(buf, " COMMENT '%s'", format.OutputFormat(def.Comment))
+			fmt.Fprintf(buf, " COMMENT %s", format.QuoteString(def.Comment))
 		}
 		if def.PlacementPolicyRef != nil {
 			// add placement ref info here
-			fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(def.PlacementPolicyRef.Name.O, sqlMode))
+			fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", format.QuoteIdentWithANSIQuotes(def.PlacementPolicyRef.Name.O, ansiQuotes))
 		}
 	}
 }
@@ -5542,9 +5543,9 @@ func generatePartValuesWithTp(partVal types.Datum, tp types.FieldType) (string, 
 		if tp.GetCharset() == charset.CharsetBin && len(s) != 0 {
 			return fmt.Sprintf("_binary 0x%x", s), nil
 		}
-		return driver.WrapInSingleQuotes(s), nil
+		return format.QuoteString(s), nil
 	case types.ETDatetime, types.ETDuration:
-		return driver.WrapInSingleQuotes(s), nil
+		return format.QuoteString(s), nil
 	}
 
 	return "", dbterror.ErrWrongTypeColumnValue.GenWithStackByArgs()

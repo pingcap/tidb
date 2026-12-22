@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -566,7 +567,7 @@ func checkStorageClassLessThanValue(tbInfo *model.TableInfo, lessThan string) er
 	if len(tbInfo.Partition.Columns) > 0 {
 		left = lessThan
 		if !isSingleQuotedPartitionValue(left) && !strings.EqualFold(left, partitionMaxValue) {
-			left = driver.WrapInSingleQuotes(left)
+			left = format.QuoteString(left)
 		}
 	}
 	_, err := compareRangePartitionValues(tbInfo, left, lessThan)
@@ -647,7 +648,7 @@ func compareRangeColumnsPartitionValues(tbInfo *model.TableInfo, left, right str
 	}
 	ctx := exprstatic.NewExprContext()
 	if !isSingleQuotedPartitionValue(right) {
-		right = driver.WrapInSingleQuotes(right)
+		right = format.QuoteString(right)
 	}
 	cmp, err := parseAndEvalBoolExpr(ctx, left, right, colInfo, tbInfo)
 	if err != nil {

@@ -152,7 +152,7 @@ func TestResourceGroupBasic(t *testing.T) {
 	re.Equal(ast.WatchSimilar, g.Runaway.WatchType)
 	re.Equal(int64(time.Minute*10/time.Millisecond), g.Runaway.WatchDurationMs)
 
-	tk.MustQuery("select * from information_schema.resource_groups where name = 'x'").Check(testkit.Rows("x UNLIMITED MEDIUM OFF EXEC_ELAPSED='15s', ACTION=SWITCH_GROUP(y), WATCH=SIMILAR DURATION='10m0s' <nil>"))
+	tk.MustQuery("select * from information_schema.resource_groups where name = 'x'").Check(testkit.Rows("x UNLIMITED MEDIUM OFF EXEC_ELAPSED='15s', ACTION=SWITCH_GROUP(`y`), WATCH=SIMILAR DURATION='10m0s' <nil>"))
 	re.Equal(int64(-1), g.GetBurstLimitAdjusted())
 
 	tk.MustExec("drop resource group x")
