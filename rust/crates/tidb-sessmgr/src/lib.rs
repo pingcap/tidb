@@ -1795,6 +1795,16 @@ impl Drop for ProcessGuard {
                     retained
                 });
         }
+        // The last deferred plan can retain this entry via a transaction
+        // observer. Once the row is unregistered only existing snapshots
+        // need its plan. Release it outside the entry lock.
+        let plan = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .process_plan_info
+            .take();
+        drop(plan);
     }
 }
 
@@ -1879,6 +1889,31 @@ mod tests {
         assert_eq!(status.len(), 1);
         assert_eq!(status[&2]["Ssl_version"], "TLSv1.3");
         assert_eq!(status[&2]["Ssl_cipher"], "TLS_AES_128_GCM_SHA256");
+    }
+
+    /// A deferred brief plan can reach its process entry through the
+    /// statement's transaction observer. Disconnect must break that cycle.
+    #[test]
+    fn closing_a_process_releases_its_deferred_plan() {
+        let registry = ProcessRegistry::default();
+        for guard in [
+            registry.register(7, "root".to_owned(), "%".to_owned(), String::new(), None),
+            registry.register_internal(8, String::new()),
+        ] {
+            let observer = guard.transaction_observer();
+            let source = tidb_stmtctx::BriefPlanSource::from_fn(move || {
+                let _ = &observer;
+                "plan".to_owned()
+            });
+            let plan = Arc::new(Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
+            plan.lock().unwrap().brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::pending(source);
+            let weak = Arc::downgrade(&plan);
+            guard.set_process_plan_info(plan);
+            let snapshot = guard.registry.process_info(guard.id()).unwrap();
+            drop(guard);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(&*snapshot.brief_binary_plan.get(), "plan");
+        }
     }
 
     /// Go `ProcessInfo.StmtCtx.IsDDLJobInQueue`: the process list shows the
