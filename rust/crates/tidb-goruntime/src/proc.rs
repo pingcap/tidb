@@ -1739,6 +1739,8 @@ struct G {
     /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
     /// lane ([`LocalSched::push_woken`]).
     run_avg_ns: AtomicU32,
+    /// Its last poll was a long one, for the tenant ledger.
+    long_poll: crate::tenant::LongPoll,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
     /// recorded.
@@ -1772,6 +1774,7 @@ impl G {
                 *entry.tenant.get_mut() = tenant;
                 *entry.deferred.get_mut() = false;
                 *entry.run_avg_ns.get_mut() = 0;
+                entry.long_poll = crate::tenant::LongPoll::default();
                 *entry.woken_at.get_mut() = 0;
                 *entry.woken_kind.get_mut() = 0;
                 debug_assert!(entry.next_wake.get_mut().is_null());
@@ -1788,6 +1791,7 @@ impl G {
             tenant: AtomicU16::new(tenant),
             deferred: AtomicBool::new(false),
             run_avg_ns: AtomicU32::new(0),
+            long_poll: crate::tenant::LongPoll::default(),
             woken_at: AtomicU64::new(0),
             woken_kind: AtomicU8::new(0),
             shared: Arc::clone(&sched.shared),
@@ -2633,9 +2637,11 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
-    let started = sched.shared.ledger.mark(nanotime(), g.run_avg_ns.load(Ordering::Relaxed), || sched.shared.thread_cpu());
+    let long = g.long_poll.expected();
+    let started = sched.shared.ledger.mark(nanotime(), long, || sched.shared.thread_cpu().map(|cpu| (cpu, nanotime())));
     let (polled, ended) = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed), started);
     g.note_run(ended.saturating_sub(started));
+    g.long_poll.note(long, ended.saturating_sub(started));
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -2892,6 +2898,13 @@ pub fn tenant() -> crate::tenant::TenantSlot {
     }
     // SAFETY: as above.
     unsafe { &*g }.tenant.load(Ordering::Relaxed)
+}
+
+/// How often the calling goroutine's worker read its CPU clock for the
+/// tenant ledger.
+#[cfg(test)]
+pub(crate) fn clock_reads() -> u64 {
+    SCHED.with(|sched| sched.get().expect("a goroutine runs on a worker").shared.ledger.reads.load(Ordering::Relaxed))
 }
 
 /// The test build's reference for the tenant ledger: the worker thread's

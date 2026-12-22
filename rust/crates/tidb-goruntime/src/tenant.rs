@@ -218,14 +218,32 @@ const CPU_MEASURED_POLL_NS: u64 = 1_000_000;
 /// [`CPU_MEASURED_POLL_NS`] uses it. Its CPU at the poll's start is taken
 /// from the wall clock since the read, less what the worker was parked; time
 /// the OS took the thread away in between is taken for CPU, which this
-/// bounds. A goroutine whose polls run long on average
-/// ([`LONG_RUN_AVG_NS`]) does not rely on that: its polls start with a read.
+/// bounds. A goroutine whose last poll was a long one ([`LongPoll`]) does
+/// not rely on that: its next poll starts with a read.
 const CPU_MARK_NS: u64 = 4_000_000;
 
-/// A goroutine whose average run is this long is likely to need the CPU
-/// clock at the end of its next poll, which is then long enough to pay for
-/// a read at its start.
-const LONG_RUN_AVG_NS: u32 = 500_000;
+/// Whether a goroutine's last poll ran [`CPU_MEASURED_POLL_NS`] or more: the
+/// next one is then likely to need the CPU clock too, and to be long enough
+/// to pay for a read at its start. (The scheduler's own average of the runs
+/// counts each for 40 us at most.) Written on the owning thread.
+#[derive(Default)]
+pub(crate) struct LongPoll(AtomicBool);
+
+impl LongPoll {
+    #[inline]
+    pub(crate) fn expected(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// A poll ended that ran for `ns` and was expected to be long or not.
+    #[inline]
+    pub(crate) fn note(&self, expected: bool, ns: u64) {
+        let long = ns >= CPU_MEASURED_POLL_NS;
+        if long != expected {
+            self.0.store(long, Ordering::Relaxed);
+        }
+    }
+}
 
 /// One worker's ledger. The worker alone writes it, on every poll, and
 /// sysmon reads it: it has cache lines of its own (two, for the adjacent
@@ -246,6 +264,9 @@ pub(crate) struct Ledger {
     cpu_mark: AtomicU64,
     cpu_mark_at: AtomicU64,
     parked_since_mark: AtomicU64,
+    /// Reads of the CPU clock.
+    #[cfg(test)]
+    pub(crate) reads: AtomicU64,
 }
 
 impl Default for Ledger {
@@ -257,30 +278,33 @@ impl Default for Ledger {
             cpu_mark: AtomicU64::new(0),
             cpu_mark_at: AtomicU64::new(0),
             parked_since_mark: AtomicU64::new(0),
+            #[cfg(test)]
+            reads: AtomicU64::new(0),
         }
     }
 }
 
 impl Ledger {
     /// At a poll's start (`now`): reads the worker thread's CPU clock
-    /// (`thread_cpu`) when the last read is [`CPU_MARK_NS`] old, so that a
-    /// long poll's CPU is measured from at most that far back, or when the
-    /// goroutine's average run `run_avg_ns` says that this poll is a long
-    /// one. Answers the poll's start.
+    /// (`thread_cpu`, with the `proc::nanotime` of the read) when the last
+    /// read is [`CPU_MARK_NS`] old, so that a long poll's CPU is measured
+    /// from at most that far back, or when this poll is expected to be long
+    /// ([`LongPoll`]). Answers the poll's start.
     #[inline]
-    pub(crate) fn mark(&self, now: u64, run_avg_ns: u32, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
-        if run_avg_ns < LONG_RUN_AVG_NS
+    pub(crate) fn mark(&self, now: u64, long: bool, thread_cpu: impl FnOnce() -> Option<(u64, u64)>) -> u64 {
+        if !long
             && now.saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed)) < CPU_MARK_NS
         {
             return now;
         }
-        let Some(cpu) = thread_cpu() else { return now };
-        let now = crate::proc::nanotime();
+        let Some((cpu, now)) = thread_cpu() else { return now };
         self.set_mark(cpu, now);
         now
     }
 
     fn set_mark(&self, cpu: u64, now: u64) {
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.cpu_mark.store(cpu, Ordering::Relaxed);
         self.cpu_mark_at.store(now, Ordering::Relaxed);
         self.parked_since_mark.store(0, Ordering::Relaxed);
@@ -646,6 +670,51 @@ mod tests {
         assert_eq!(cpu_ns(b) - b0, 3 * MS / 10 + 5 * MS + MS);
     }
 
+    /// The reads of the CPU clock and the charges of a goroutine's polls, by
+    /// the calls the scheduler makes around each, on a clock of the test:
+    /// the thread runs for `run` ns of a poll's `wall`, and is off its core
+    /// for all of the 300 us between polls, which no park shows.
+    #[test]
+    fn a_poll_after_a_long_one_starts_with_a_clock_read() {
+        let ledger = Ledger::default();
+        let long = LongPoll::default();
+        let (mut now, mut cpu) = (1_000 * MS, 50 * MS);
+        let mut poll = |wall: u64, run: u64| {
+            now += 300_000;
+            let reads = ledger.reads.load(Ordering::Relaxed);
+            let expected = long.expected();
+            let started = ledger.mark(now, expected, || Some((cpu, now)));
+            let at_start = ledger.reads.load(Ordering::Relaxed) - reads;
+            ledger.poll_started.store(started, Ordering::Relaxed);
+            now += wall;
+            cpu += run;
+            let used = ledger.poll_cost(now, || Some(cpu));
+            long.note(expected, now - started);
+            (at_start, ledger.reads.load(Ordering::Relaxed) - reads - at_start, used)
+        };
+        // (reads at the start, reads at the end, charge). The first read is
+        // the one of a worker that has none yet.
+        assert_eq!(poll(100_000, 100_000), (1, 0, 100_000));
+        // A first long poll is measured from the last read: the 300 us off
+        // the core are taken for CPU.
+        assert_eq!(poll(2 * MS, 2 * MS), (0, 1, 2 * MS - 300_000));
+        // The ones after it from their own start, 0.3 ms after a read: all
+        // their CPU, and only that.
+        for _ in 0..150 {
+            assert_eq!(poll(2 * MS, 2 * MS), (1, 1, 2 * MS));
+        }
+        assert_eq!(poll(2 * MS, MS / 10), (1, 1, MS / 10));
+        // A short poll ends it.
+        assert_eq!(poll(20_000, 20_000), (1, 0, 20_000));
+        for _ in 0..9 {
+            assert_eq!(poll(20_000, 20_000), (0, 0, 20_000));
+        }
+        // Short polls read at the first start 4 ms after the last read: 40
+        // ms of them, a poll each 0.32 ms, read ten times.
+        let reads: u64 = (0..125).map(|_| poll(20_000, 20_000).0).sum();
+        assert_eq!(reads, 10);
+    }
+
     /// The accuracy gate (plan step 2), in a process of its own so its
     /// process CPU is this test's: two tenants with known CPU loads on two
     /// workers. Tenant CPU plus unattributed is within 3% of the process
@@ -786,6 +855,7 @@ mod tests {
         blocked_poll_phase();
         short_blocked_polls_phase();
         contended_polls_phase();
+        long_poll_reads_phase();
     }
 
     /// One worker shared by a tenant whose polls block the thread in the OS
@@ -957,5 +1027,40 @@ mod tests {
         println!("ledger contended: wall {wall:?} charged {charged} reference {referenced}");
         let within = charged as f64 / referenced as f64;
         assert!((0.90..=1.10).contains(&within), "charged {charged} vs reference {referenced}: {within:.4}");
+    }
+
+    /// The scheduler's own polls: a goroutine's long polls read the CPU
+    /// clock at both ends, and the next goroutine to use its entry does not
+    /// start as one with long polls. Within [`CPU_MARK_NS`] of a read, so it
+    /// is tried again when the OS took the worker away for longer.
+    fn long_poll_reads_phase() {
+        const POLLS: u64 = 20;
+        let tried: Vec<(u64, u64)> = (0..20)
+            .map(|_| {
+                proc::spawn_connection(STACK, || {
+                    let before = proc::clock_reads();
+                    proc::spawn_local(STACK, || {
+                        for _ in 0..POLLS {
+                            burn(1500);
+                            proc::yield_now();
+                        }
+                        burn(1500);
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                    let after_long = proc::clock_reads();
+                    proc::spawn_local(STACK, || ()).unwrap().join().unwrap();
+                    (after_long - before, proc::clock_reads() - after_long)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+            })
+            .collect();
+        println!("ledger clock reads (21 long polls, then a new goroutine): {tried:?}");
+        // Each long poll reads at its end, and all but the first at its start.
+        assert!(tried.iter().all(|(long, _)| *long >= 2 * POLLS + 1), "{tried:?}");
+        assert!(tried.iter().any(|(_, next)| *next == 0), "{tried:?}");
     }
 }
