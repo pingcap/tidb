@@ -381,6 +381,12 @@ pub(crate) struct ParallelHashAggSpillHelper {
     pub(crate) mem_tracker: Arc<Tracker>,
     pub(crate) disk_tracker: tidb_goruntime::sync::Mutex<Option<Arc<tidb_disk::Tracker>>>,
     has_error: AtomicBool,
+    /// Whether `spilled_chunks_io` holds any file: set (under the lock) when
+    /// the first one is added, and never cleared, as no file leaves the
+    /// lists (a restore puts its partition's files back; `close` keeps
+    /// them). Go `isSpilledChunksIOEmpty` scans all 256 lists under the
+    /// lock, and the workers ask once per chunk.
+    has_spilled_files: AtomicBool,
     /// The partial functions, used only to restore what partial workers
     /// spilled.
     agg_funcs_for_restoring: Arc<Vec<Box<dyn tidb_executor_aggfuncs::agg_func::AggFunc>>>,
@@ -417,6 +423,7 @@ impl ParallelHashAggSpillHelper {
             mem_tracker: Arc::clone(tracker),
             disk_tracker: tidb_goruntime::sync::Mutex::new(None),
             has_error: AtomicBool::new(false),
+            has_spilled_files: AtomicBool::new(false),
             agg_funcs_for_restoring,
             final_worker_agg_funcs,
             spill_chunk_field_types,
@@ -446,7 +453,7 @@ impl ParallelHashAggSpillHelper {
 
     /// Go `isSpilledChunksIOEmpty`.
     pub(crate) fn is_spilled_chunks_io_empty(&self) -> bool {
-        self.locked().spilled_chunks_io.iter().all(Vec::is_empty)
+        !self.has_spilled_files.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Go `getNextPartition`.
@@ -463,6 +470,9 @@ impl ParallelHashAggSpillHelper {
     /// Go `addListInDisks`.
     pub(crate) fn add_list_in_disks(&self, data_in_disk: Vec<tidb_chunk::chunk_in_disk::DataInDiskByChunks>) {
         let mut lock = self.locked();
+        if !data_in_disk.is_empty() {
+            self.has_spilled_files.store(true, std::sync::atomic::Ordering::Release);
+        }
         for (i, data) in data_in_disk.into_iter().enumerate() {
             lock.spilled_chunks_io[i].push(data);
         }
