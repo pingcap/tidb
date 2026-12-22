@@ -38,41 +38,45 @@ func IsGeometry(ctx EvalContext, e Expression) bool {
 }
 
 // WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
-func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
+func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) (bool, error) {
 	// IS NULL reads no byte.
 	if funcName == ast.IsNull {
-		return false
+		return false, nil
 	}
 	wrapped := false
 	for i, a := range args {
 		if IsGeometry(ctx.GetEvalCtx(), a) {
-			args[i] = BuildGeometryToBareFunction(ctx, a)
+			bare, err := BuildGeometryToBareFunction(ctx, a)
+			if err != nil {
+				return false, err
+			}
+			args[i] = bare
 			wrapped = true
 		}
 	}
-	return wrapped
+	return wrapped, nil
 }
 
 // ToBareIfGeometry wraps expr in geometry_to_bare if it is typed GEOMETRY.
-func ToBareIfGeometry(ctx BuildContext, expr Expression) Expression {
+func ToBareIfGeometry(ctx BuildContext, expr Expression) (Expression, error) {
 	if IsGeometry(ctx.GetEvalCtx(), expr) {
 		return BuildGeometryToBareFunction(ctx, expr)
 	}
-	return expr
+	return expr, nil
 }
 
 // BuildGeometryToBareFunction builds geometry_to_bare(expr).
-func BuildGeometryToBareFunction(ctx BuildContext, expr Expression) Expression {
+func BuildGeometryToBareFunction(ctx BuildContext, expr Expression) (Expression, error) {
 	fc := &geometryToBareFunctionClass{baseFunctionClass{InternalFuncGeometryToBare, 1, 1}}
 	f, err := fc.getFunction(ctx, []Expression{expr})
 	if err != nil {
-		return expr
+		return nil, err
 	}
 	return FoldConstant(ctx, &ScalarFunction{
 		FuncName: ast.NewCIStr(InternalFuncGeometryToBare),
 		RetType:  f.getRetTp(),
 		Function: f,
-	})
+	}), nil
 }
 
 type geometryToBareFunctionClass struct {
