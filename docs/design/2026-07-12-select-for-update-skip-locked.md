@@ -23,8 +23,12 @@
 ## Introduction
 
 This document proposes an implementation of MySQL 8.0's `SELECT ... FOR UPDATE SKIP
-LOCKED` for TiDB: a locking read that never waits for row locks and silently removes
-rows locked by other transactions from the result set.
+LOCKED` for TiDB: a locking read that never waits to acquire a row lock and silently
+removes rows locked by other transactions from the result set.
+
+The read that finds the candidate rows is unchanged. It ignores pessimistic locks,
+but like any read it can wait for a transaction that is committing (prewrite locks)
+to finish before it sees the row.
 
 It supersedes the unmerged 2022 proposal (#32625), which predates the modern
 pessimistic lock protocol (`wake_up_mode`, per-key `PessimisticLockKeyResult`,
