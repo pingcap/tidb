@@ -128,10 +128,21 @@ func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context,
 		return false
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
+	u, h := user.Username, user.Hostname
+	if len(user.AuthUsername) > 0 || len(user.AuthHostname) > 0 {
+		u, h = user.AuthUsername, user.AuthHostname
+	}
+	terror.Log(p.Handle.ensureActiveUser(ctx, u))
 	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestDynamicVerification(roles, user.Username, user.Hostname, privName, grantable)
+	account := mysqlPriv.connectionVerificationCaseInsensitive(u, h)
+	if account == nil && user.AuthHostname == "" {
+		account = mysqlPriv.matchUser(u, h)
+	}
+	if account == nil {
+		return false
+	}
+	roles := mysqlPriv.getDefaultRoles(account.User, account.Host)
+	return mysqlPriv.requestDynamicVerificationExactAccount(roles, account.User, account.Host, privName, grantable)
 }
 
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
@@ -158,7 +169,7 @@ func (p *UserPrivileges) RequestDynamicVerification(activeRoles []*auth.RoleIden
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestDynamicVerification(activeRoles, p.user, p.host, privName, grantable) {
+	if !mysqlPriv.requestDynamicVerificationExactAccount(activeRoles, p.user, p.host, privName, grantable) {
 		return false
 	}
 	return p.authPluginRequestDynamicVerification == nil || p.authPluginRequestDynamicVerification(activeRoles, p.user, p.host, privName, grantable)
@@ -221,7 +232,7 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
+	if !mysqlPriv.requestVerificationExactAccount(activeRoles, p.user, p.host, db, table, column, priv) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
@@ -247,8 +258,15 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 
 	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
 	mysqlPriv := p.Handle.Get()
-	roles := mysqlPriv.getDefaultRoles(user.Username, user.Hostname)
-	return mysqlPriv.RequestVerification(roles, user.Username, user.Hostname, db, table, column, priv)
+	account := mysqlPriv.connectionVerificationCaseInsensitive(user.Username, user.Hostname)
+	if account == nil {
+		account = mysqlPriv.matchUser(user.Username, user.Hostname)
+	}
+	if account == nil {
+		return false
+	}
+	roles := mysqlPriv.getDefaultRoles(account.User, account.Host)
+	return mysqlPriv.requestVerificationExactAccount(roles, account.User, account.Host, db, table, column, priv)
 }
 
 func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authentication, salt []byte, sessionVars *variable.SessionVars, authConn conn.AuthConn, authPlugin *extension.AuthPlugin, pwd string) error {
@@ -1012,12 +1030,12 @@ func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string
 		}
 	}
 	mysqlPriv := p.Handle.Get()
-	if mysqlPriv.DBIsVisible(p.user, p.host, db) {
+	if mysqlPriv.dbIsVisible(p.user, p.host, db, true, false) {
 		return true
 	}
-	allRoles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
+	allRoles := mysqlPriv.findAllUserEffectiveRolesExact(p.user, p.host, activeRoles)
 	for _, role := range allRoles {
-		if mysqlPriv.DBIsVisible(role.Username, role.Hostname, db) {
+		if mysqlPriv.dbIsVisible(role.Username, role.Hostname, db, true, true) {
 			return true
 		}
 	}
@@ -1026,8 +1044,14 @@ func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string
 
 // UserPrivilegesTable implements the Manager interface.
 func (p *UserPrivileges) UserPrivilegesTable(activeRoles []*auth.RoleIdentity, user, host string) [][]types.Datum {
+	canSeeAll := SkipWithGrant || (p.user == "" && p.host == "") ||
+		p.RequestVerification(activeRoles, mysql.SystemDB, "", "", mysql.SelectPriv)
+	targetUser, targetHost := user, host
+	if p.user != "" || p.host != "" {
+		targetUser, targetHost = p.user, p.host
+	}
 	mysqlPriv := p.Handle.Get()
-	return mysqlPriv.UserPrivilegesTable(activeRoles, user, host)
+	return mysqlPriv.userPrivilegesTable(targetUser, targetHost, canSeeAll)
 }
 
 // ShowGrants implements privilege.Manager ShowGrants interface.
