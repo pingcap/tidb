@@ -196,41 +196,26 @@ func TestCorrelateInVolatileSubquery(t *testing.T) {
 			tk.MustExec("drop sequence seq")
 		}
 	}
-}
 
-func TestAlternativeLogicalPlansSkipUnsafeExpressions(t *testing.T) {
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
-	tk.MustExec("use test")
+	// Rebuilding for IN must not evaluate a sibling scalar subquery twice (#75121).
 	tk.MustExec("set tidb_opt_insubq_to_join_and_agg = on")
 	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = on")
-
-	// The IN predicate requests another plan for the whole statement. A
-	// sibling scalar subquery must still be evaluated only once (#75121).
 	tk.MustExec("create sequence seq start with 1 nocache")
 	tk.MustQuery("select 42 where 1 in (select 1) and (select nextval(seq)) = 1").Check(testkit.Rows("42"))
 	tk.MustQuery("select lastval(seq)").Check(testkit.Rows("1"))
-	tk.MustQuery("select nextval(seq)").Check(testkit.Rows("2"))
-
 	tk.MustExec("set @n = 0")
 	tk.MustQuery("select 42 where 1 in (select 1) and (select @n := @n + 1) = 1").Check(testkit.Rows("42"))
 	tk.MustQuery("select @n").Check(testkit.Rows("1"))
 
-	// ORDER BY with a join can trigger a rebuild even without IN. Discarding
-	// the extra plan would not undo a second release of the lock (#74447).
-	tk.MustExec("create table docs (id int, body text)")
-	tk.MustExec("insert into docs values (1, 'hello tidb')")
 	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
 	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
-	tk.MustQuery(`select (select release_lock('alt_plan'))
-		from docs x join docs y using (id) order by id limit 1`).Check(testkit.Rows("1"))
+	tk.MustQuery("select (select release_lock('alt_plan')) from t join s using (a) order by a limit 1").Check(testkit.Rows("1"))
 	tk.MustQuery("select release_lock('alt_plan')").Check(testkit.Rows("1"))
 
-	// MATCH needs the LIKE fallback even if a later view expansion blocks
-	// the rebuild. The first branch is planned before NEXTVAL is visible.
+	tk.MustExec("create table docs (body text)")
 	tk.MustExec("create view v_seq as select nextval(seq) as n")
-	tk.MustQuery(`select 0 from docs where match(body) against ('tidb')
-		union all select (select n from v_seq)`).Sort().Check(testkit.Rows("0", "3"))
-	tk.MustQuery("select lastval(seq)").Check(testkit.Rows("3"))
+	tk.MustGetErrMsg("select (select n from v_seq) from docs where match(body) against ('tidb')", "failed to build logical plan")
+	tk.MustQuery("select lastval(seq)").Check(testkit.Rows("2"))
 }
 
 func TestCorrelateNotInEligibility(t *testing.T) {

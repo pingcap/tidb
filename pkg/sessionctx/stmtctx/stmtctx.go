@@ -503,8 +503,7 @@ type StatementContext struct {
 	UseDynamicPruneMode bool
 	// ColRefFromPlan mark the column ref used by assignment in update statement.
 	ColRefFromUpdatePlan intset.FastIntSet
-	// SkipAlternativeLogicalPlans prevents a rebuild from repeating expressions
-	// that can be evaluated during plan construction.
+	// SkipAlternativeLogicalPlans prevents re-evaluating unsafe expressions during plan rebuilds.
 	SkipAlternativeLogicalPlans bool
 	// AlternativeLogicalPlanDecorrelatedApply indicates whether the current logical
 	// optimization round decorrelated at least one Apply into Join.
@@ -529,10 +528,21 @@ type StatementContext struct {
 	// its plan, and greedy join reorder then costs each join group input by its
 	// estimated output rows only.
 	AlternativeLogicalPlanGreedyOutputRows AlternativeRoundState
-	// AlternativeLogicalPlanFTSLikeFallback forces the LIKE rewrite for all
-	// direct predicate MATCHes in a fallback round. With alternative plans
-	// enabled, the first build also rewrites individual MATCHes that cannot
-	// run natively, in case the statement cannot be rebuilt.
+	// AlternativeLogicalPlanFTSLikeFallback is a mode flag controlling how the
+	// expression rewriter handles MATCH...AGAINST in predicate contexts. When
+	// false (the default, matching Alt-disabled behavior) the rewriter emits
+	// the native FTSMysqlMatchAgainst builtin. When true, the rewriter emits
+	// ILIKE-based predicates instead.
+	//
+	// Round 1 always runs with this flag false. The "fts-like-fallback"
+	// alternative round flips it to true (via its setup/cleanup) while it
+	// builds a competing ILIKE-based plan; the cost-cheapest plan wins via the
+	// normal alt-rounds cost comparison. If round 1's build records a
+	// predicate-context MATCH that cannot be served natively (no FTS index on a
+	// matched column / no TiFlash replica / modifier not pushdown-supported),
+	// optimize.go additionally invalidates round 1's plan and forces this flag
+	// true outside the round so any intervening rounds (correlate, etc.) also
+	// produce executable LIKE-based plans.
 	AlternativeLogicalPlanFTSLikeFallback bool
 	// AlternativeLogicalPlanHasPredicateContextMatch indicates that round 1
 	// encountered a direct-boolean-context MATCH...AGAINST. The round driver

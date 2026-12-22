@@ -593,10 +593,14 @@ func buildAndOptimizeLogicalPlanRound(
 		sctx.GetSessionVars().StmtCtx.AlternativeLogicalPlanHasPredicateContextMatch = true
 	}
 
-	// When rebuilding is safe, keep the existing uniform LIKE fallback
-	// across all subsequent rounds. Otherwise the first plan already has
-	// a local fallback for each MATCH that could not run natively.
-	if builder.HasNonViableFTSMatch() && !sctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans {
+	// If this round saw a predicate-context MATCH that cannot be served by the
+	// native FTSMysqlMatchAgainst builtin, the produced plan would fail at
+	// execution. Discard it and arm AlternativeLogicalPlanFTSLikeFallback so
+	// any intervening rounds (correlate, etc.) re-rewrite with ILIKE too. The
+	// fts-like-fallback round below also forces this flag during setup; this
+	// outer assignment covers the non-viable case where the flag must stay
+	// true across all subsequent rounds, not just inside the LIKE round.
+	if builder.HasNonViableFTSMatch() {
 		sctx.GetSessionVars().StmtCtx.AlternativeLogicalPlanFTSLikeFallback = true
 		return p, names, false, nil
 	}
@@ -823,6 +827,18 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	if needRestoreLogicalPlanCtx {
 		initialLogicalPlanCtx = saveLogicalPlanBuildCtx(sessVars)
 		sessVars.StmtCtx.ResetAlternativeLogicalPlanSignals()
+		// Round 1 always uses the native FTSMysqlMatchAgainst builtin — same as
+		// the Alt-disabled default. The build records two signals on the
+		// planBuilder when MATCH...AGAINST is seen:
+		//   * HasPredicateMatch: any direct-boolean-context MATCH. The round
+		//     driver propagates this into stmtctx to trigger the
+		//     fts-like-fallback alternative round, which builds a competing
+		//     ILIKE-based plan; the cheaper of the two wins.
+		//   * HasNonViableFTSMatch: a predicate-context MATCH whose native form
+		//     cannot execute (no FTS index / no TiFlash replica / unsupported
+		//     modifier). The round driver discards round 1's plan and forces
+		//     AlternativeLogicalPlanFTSLikeFallback true so all subsequent
+		//     rounds (correlate, etc.) re-rewrite with ILIKE.
 	}
 
 	p, names, nonLogical, err := buildAndOptimizeLogicalPlanRound(
@@ -847,9 +863,6 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	if nonLogical {
 		// keep compatible with the old.
 		return p, names, 0, nil
-	}
-	if sessVars.StmtCtx.SkipAlternativeLogicalPlans {
-		return bestPlan, bestNames, bestCost, nil
 	}
 
 	// The engine-restricted rounds (tikv-only / tiflash-only) arm on the shape
@@ -880,7 +893,7 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 	// original build's signals.
 	enabledRounds := make([]alternativeRound, 0, len(alternativeRounds))
 	for _, round := range alternativeRounds {
-		if round.enabled(sessVars) {
+		if !sessVars.StmtCtx.SkipAlternativeLogicalPlans && round.enabled(sessVars) {
 			enabledRounds = append(enabledRounds, round)
 		}
 	}
@@ -920,9 +933,12 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 			)
 		}()
 		if err != nil {
-			// A non-viable MATCH may have caused the first plan to be
-			// discarded in favor of a uniform LIKE fallback. Remember the
-			// last error in case no round produces a plan.
+			// Alternative rounds are optional optimizations. If one fails,
+			// log and continue — the first round's plan is still valid in
+			// the general case. fts-like-fallback is the exception: the
+			// first round's plan may have been discarded as non-executable,
+			// so we remember the last alt-round error in case bestPlan
+			// remains nil after the loop.
 			logutil.BgLogger().Warn("alternative logical plan round failed",
 				zap.String("round", round.name),
 				zap.Error(err))

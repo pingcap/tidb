@@ -492,7 +492,8 @@ func TestSQLCalcFoundRowsUnsupported(t *testing.T) {
 		tk.MustExec("create table fr_fts(id int primary key, txt varchar(32))")
 		tk.MustExec("insert into fr_fts values (1, 'hello world'), (2, 'hello tidb')")
 		tk.MustExec("set tidb_opt_enable_alternative_logical_plans=ON")
-		altViewSQL := "select SQL_CALC_FOUND_ROWS f.id from fr_fts f join fr_v_rand_nested v on f.id = v.id where match(f.txt) against ('hello') order by f.id limit 1"
+		tk.MustExec("create view fr_v_win as select id, row_number() over (order by id) as rn from fr_t")
+		altViewSQL := "select SQL_CALC_FOUND_ROWS f.id from fr_fts f join fr_v_win v on f.id = v.id where match(f.txt) against ('hello') order by f.id limit 1"
 		tk.MustGetErrCode(altViewSQL, mysql.ErrNotSupportedYet)
 		tk.MustExec("set tidb_enable_noop_functions=WARN")
 		tk.MustQuery(altViewSQL).Check(testkit.Rows("1"))
