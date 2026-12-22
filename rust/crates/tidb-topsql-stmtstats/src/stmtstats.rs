@@ -77,6 +77,10 @@ pub fn new_sql_plan_digest(sql_digest: &[u8], plan_digest: &[u8]) -> SqlPlanDige
     }
 }
 
+/// Executions per TiKV target, counted on every statement: foldhash, and no
+/// random keys read per new map (`std`'s `RandomState`).
+pub type KvExecCountMap = HashMap<String, u64, foldhash::fast::RandomState>;
+
 /// Go `KvStatementStatsItem`: the part of [`StatementStatsItem`] holding kv
 /// layer indicators.
 ///
@@ -88,7 +92,7 @@ pub fn new_sql_plan_digest(sql_digest: &[u8], plan_digest: &[u8]) -> SqlPlanDige
 pub struct KvStatementStatsItem {
     /// Go `KvStatementStatsItem.KvExecCount`: the number of SQL executions of
     /// TiKV, per target.
-    pub kv_exec_count: HashMap<String, u64>,
+    pub kv_exec_count: KvExecCountMap,
 }
 
 impl KvStatementStatsItem {
@@ -635,13 +639,13 @@ mod tests {
     #[test]
     fn kv_statement_stats_item_merge() {
         let mut item1 = KvStatementStatsItem {
-            kv_exec_count: HashMap::from([
+            kv_exec_count: KvExecCountMap::from_iter([
                 ("127.0.0.1:10001".to_owned(), 1),
                 ("127.0.0.1:10002".to_owned(), 2),
             ]),
         };
         let item2 = KvStatementStatsItem {
-            kv_exec_count: HashMap::from([
+            kv_exec_count: KvExecCountMap::from_iter([
                 ("127.0.0.1:10002".to_owned(), 2),
                 ("127.0.0.1:10003".to_owned(), 3),
             ]),
@@ -685,7 +689,7 @@ mod tests {
     #[test]
     fn statement_stats_map_merge() {
         let kv = || KvStatementStatsItem {
-            kv_exec_count: HashMap::from([("KV-1".to_owned(), 1), ("KV-2".to_owned(), 2)]),
+            kv_exec_count: KvExecCountMap::from_iter([("KV-1".to_owned(), 1), ("KV-2".to_owned(), 2)]),
         };
         let mut m1 = StatementStatsMap(StatementStatsTable::from_iter([
             (

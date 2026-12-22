@@ -81,7 +81,7 @@ impl TsItem {
             timestamp_sec: self.timestamp,
             cpu_time_ms: self.cpu_time_ms,
             stmt_exec_count: self.stmt_stats.exec_count,
-            stmt_kv_exec_count: self.stmt_stats.kv_stats_item.kv_exec_count.clone(),
+            stmt_kv_exec_count: self.stmt_stats.kv_stats_item.kv_exec_count.iter().map(|(target, count)| (target.clone(), *count)).collect(),
             stmt_duration_sum_ns: self.stmt_stats.sum_duration_ns,
             stmt_duration_count: self.stmt_stats.duration_count,
             stmt_network_in_bytes: self.stmt_stats.network_in_bytes,
