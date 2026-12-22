@@ -986,7 +986,18 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 		// set cloud storage uri to empty string to force uses local sort when
 		// the global variable is set.
 		if v != "" {
-			b, err := objstore.ParseBackend(v, nil)
+			u, err := objstore.ParseRawURL(v)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			if !allowed {
+				return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a cloud_storage_uri endpoint outside the allowed domains")
+			}
+			b, err := objstore.ParseBackendFromURL(u, nil)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}

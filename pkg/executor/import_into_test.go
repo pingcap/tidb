@@ -94,6 +94,93 @@ func TestSecurityEnhancedMode(t *testing.T) {
 	}
 }
 
+func TestImportIntoEndpointDomains(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int)")
+	// An unknown option stops accepted sources before any storage access.
+	checkSource := func(t *testing.T, uri string, allowed bool) {
+		t.Helper()
+		sql := "IMPORT INTO test.t FROM '" + uri + "' WITH unknown_option=1"
+		if allowed {
+			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, objstore.RedactURL(uri))
+		} else {
+			err := tk.ExecToErr(sql)
+			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, objstore.RedactURL(uri))
+			require.ErrorContains(t, err, "endpoint")
+			require.NotContains(t, err.Error(), "secret-value")
+		}
+	}
+	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
+	const custom = "https://bucket.region.example.com"
+	checkSource(t, source+custom, true)
+	for version, fns := range semTestPatternFns {
+		t.Run(version, func(t *testing.T) {
+			fns[0](t, tk)
+			t.Cleanup(func() { fns[1](t, tk) })
+			checkSource(t, "gs://bucket/data.csv", true)
+			checkSource(t, source, true)
+			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+			require.NotContains(t, err.Error(), "secret-value")
+			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+			t.Run("malformed source query", func(t *testing.T) {
+				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+			})
+			for _, endpoint := range []string{
+				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
+				"https://storage.googleapis.com", "https://account.blob.core.windows.net",
+				"https://ks3-cn-beijing.ksyuncs.com", "https://tos-cn-beijing.ivolces.com",
+				"https://tos-cn-shanghai.volces.com", "https://oss-cn-hangzhou.aliyuncs.com",
+				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+				"http%3A%2F%2FS3.AMAZONAWS.COM%3A8080%2F",
+			} {
+				checkSource(t, source+endpoint, true)
+			}
+			for _, endpoint := range []string{
+				custom, "http://127.0.0.1", "http://[::1]", "https://amazonaws.com",
+				"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
+				"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
+				"https://s3.amazonaws.com&ENDPOINT=http://localhost",
+				"https://s3.amazonaws.com&endpoint=http://localhost", "https://%25zz",
+				"https://user:secret-value@s3.amazonaws.com", "file://s3.amazonaws.com",
+			} {
+				checkSource(t, source+endpoint, false)
+			}
+			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
+			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
+			if kerneltype.IsClassic() {
+				t.Run("malformed sort query", func(t *testing.T) {
+					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+					require.NotContains(t, err.Error(), "secret-value")
+				})
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.ErrorContains(t, err, "endpoint")
+			}
+		})
+	}
+
+	t.Run("SEM v2 additional domains", func(t *testing.T) {
+		var cfg semv2.Config
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"tidb_version": "v0.0.0",
+			"cloud_storage_domains": ["*.internal.example", "*.Example.COM"]
+		}`), &cfg))
+		require.NoError(t, semv2.EnableBy(&cfg))
+		t.Cleanup(semv2.Disable)
+		checkSource(t, source+custom, true)
+		checkSource(t, source+"https://storage.internal.example:8443", true)
+		checkSource(t, source+"https://s3.amazonaws.com", true)
+		checkSource(t, source+"https://example.com", false)
+		checkSource(t, source+"https://notexample.com", false)
+		checkSource(t, source+"https://storage.example.com.other.org", false)
+	})
+}
+
 func TestClassicS3ExternalID(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("only for classic")
@@ -212,10 +299,25 @@ func TestNextGenS3ExternalID(t *testing.T) {
 					require.NoError(t, err)
 					require.Contains(t, u.Query(), s3like.S3ExternalID)
 					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
+<<<<<<< HEAD
 					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 				})
 				for _, schema := range []string{"s3", "oss"} {
 					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=sk'", schema))
+=======
+					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
+					if u.Scheme == "tos" {
+						backend, err := objstore.ParseBackend(plan.Path, nil)
+						require.NoError(t, err)
+						s, err := objstore.New(context.Background(), backend, nil)
+						require.NoError(t, err)
+						s.Close()
+					}
+					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
+				})
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
+					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?region=cn-beijing&access-key=ak&secret-access-key=s+k'", schema))
+>>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 				}
 			})
