@@ -557,8 +557,10 @@ impl std::hash::Hasher for LabelHasher {
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
 pub struct Tracker {
-    parent: Mutex<Weak<Tracker>>,
-    // Published under the parent lock so unattached trackers can skip it.
+    /// Read on every consume walk up the tree: swapped without a lock, so
+    /// the walk reads it without one.
+    parent: arc_swap::ArcSwapWeak<Tracker>,
+    // Published with the parent so unattached trackers can skip it.
     has_parent: AtomicBool,
     children: Mutex<Children>,
     action_for_hard_limit: ActionSlot,
@@ -616,7 +618,7 @@ impl Tracker {
 
     fn build(label: i64, bytes_limit: i64, is_global: bool) -> Tracker {
         Tracker {
-            parent: Mutex::new(Weak::new()),
+            parent: arc_swap::ArcSwapWeak::new(Weak::new()),
             has_parent: AtomicBool::new(false),
             children: Mutex::new(Children::default()),
             action_for_hard_limit: ActionSlot::default_log(),
@@ -652,7 +654,7 @@ impl Tracker {
                     return false;
                 }
                 if child.has_parent.load(SeqCst)
-                    && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
+                    && std::ptr::eq(child.parent.load().as_ptr(), Arc::as_ptr(self))
                 {
                     child_weak_refs += 1;
                 }
@@ -677,7 +679,7 @@ impl Tracker {
                         return false;
                     }
                     if child.has_parent.load(SeqCst)
-                        && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
+                        && std::ptr::eq(child.parent.load().as_ptr(), Arc::as_ptr(self))
                     {
                         child_weak_refs += 1;
                     }
@@ -1385,15 +1387,14 @@ impl Tracker {
 
     fn get_parent(&self) -> Option<Arc<Tracker>> {
         if self.has_parent.load(SeqCst) {
-            lock_unpoison(&self.parent).upgrade()
+            self.parent.load().upgrade()
         } else {
             None
         }
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        let mut current = lock_unpoison(&self.parent);
-        *current = parent.map(Arc::downgrade).unwrap_or_default();
+        self.parent.store(parent.map(Arc::downgrade).unwrap_or_default());
         self.has_parent.store(parent.is_some(), SeqCst);
     }
 
