@@ -87,6 +87,107 @@ func (*oversizedChunkSelectResult) IntoIter([][]*types.FieldType) (distsql.Selec
 	return nil, nil
 }
 
+func TestMVScanParallelChunkMemory(t *testing.T) {
+	t.Run("hash_zero_alloc", func(t *testing.T) {
+		// Exceed the former fixed buffers even on builds that kept them on the stack.
+		key, handle := make([]byte, 256), make([]byte, 129)
+		_, _, entryBuf := mvIndexEntryHash(nil, key, handle, 42, true)
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			_, _, entryBuf = mvIndexEntryHash(entryBuf, key, handle, 42, true)
+		}))
+
+		_, handleBuf := mvIndexHandleHash(nil, handle, 42, true)
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			_, handleBuf = mvIndexHandleHash(handleBuf, handle, 42, true)
+		}))
+	})
+
+	t.Run("concurrency", func(t *testing.T) {
+		se := mock.NewContext()
+		se.GetSessionVars().ExecutorConcurrency = 5
+		se.GetSessionVars().SetDistSQLScanConcurrency(15)
+		for _, tc := range []struct{ indexes, workers, streams int }{
+			{0, 5, 15},
+			{1, 5, 15},
+			{2, 3, 7},
+			{3, 2, 5},
+		} {
+			scan := &mvScan{se: se, concurrentIndexes: tc.indexes}
+			require.Equal(t, tc.workers, scan.chunkWorkerConcurrency(), "indexes=%d", tc.indexes)
+			require.Equal(t, tc.streams, scan.distSQLScanConcurrency(), "indexes=%d", tc.indexes)
+		}
+	})
+
+	se := mock.NewContext()
+	se.GetSessionVars().ExecutorConcurrency = 2
+	tracker := memory.NewTracker(-1, -1)
+	scan := &mvScan{se: se, idxInfo: &model.IndexInfo{}, memTracker: tracker}
+	fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+	var charged, usage, grownCharge, grownUsage int64
+	run := func() error {
+		result := &oversizedChunkSelectResult{rows: []int64{1}}
+		return scan.processChunks(t.Context(), result, fields, mvScanPass{}, newMVBucketResult(1), func(common mvChunkWorker) func(*chunk.Chunk) error {
+			return func(chk *chunk.Chunk) error {
+				charged = tracker.BytesConsumed()
+				usage = chk.MemoryUsage()
+				chk.Column(0).ResizeInt64(4096, false)
+				grownUsage = chk.MemoryUsage()
+				common.trackChunk(grownUsage)
+				grownCharge = tracker.BytesConsumed()
+				return nil
+			}
+		})
+	}
+	require.NoError(t, run())
+	require.Positive(t, usage)
+	require.Equal(t, usage, charged)
+	require.Greater(t, grownUsage, usage)
+	require.Equal(t, grownUsage, grownCharge)
+	require.Zero(t, tracker.BytesConsumed())
+
+	// Only the growth during processing should exceed this quota.
+	tracker.SetBytesLimit(grownUsage - 1)
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.Error(t, run())
+	require.Zero(t, tracker.BytesConsumed())
+
+	tracker.SetBytesLimit(1)
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.Error(t, run())
+	require.Zero(t, tracker.BytesConsumed())
+
+	tbl := &model.TableInfo{Columns: []*model.ColumnInfo{{FieldType: *fields[0]}}}
+	idx, err := tables.NewIndex(1, tbl,
+		&model.IndexInfo{Columns: []*model.IndexColumn{{Offset: 0, Length: types.UnspecifiedLength}}})
+	require.NoError(t, err)
+	worker := mvTableChunkWorker{
+		mvChunkWorker: mvChunkWorker{
+			sc: se.GetSessionVars().StmtCtx, idx: idx,
+			idxVals: types.MakeDatums(int64(1)), out: newMVBucketResult(1),
+		},
+		rowSeenKeys: newMVRowKeySet(tracker),
+	}
+	// A small row should stay below the reporting threshold even with a one-byte quota.
+	tracker.SetActionOnExceed(&memory.PanicOnExceed{Killer: &se.GetSessionVars().SQLKiller})
+	require.NoError(t, worker.processRowKeys(kv.IntHandle(1), 0))
+	require.Zero(t, tracker.BytesConsumed())
+	require.Zero(t, worker.rowSeenKeys.charged)
+	require.Zero(t, worker.rowSeenKeys.pending)
+	require.Empty(t, worker.rowSeenKeys.keys)
+
+	tracker.ResetMaxConsumed()
+	worker.idxVals = types.MakeDatums(make([]byte, mvRowSeenKeysMemBatch))
+	require.Panics(t, func() {
+		defer worker.rowSeenKeys.reset() // Match processChunk's cleanup on panic.
+		_ = worker.processRowKeys(kv.IntHandle(1), 0)
+	})
+	require.GreaterOrEqual(t, tracker.MaxConsumed(), int64(mvRowSeenKeysMemBatch))
+	require.Zero(t, tracker.BytesConsumed())
+	require.Zero(t, worker.rowSeenKeys.charged)
+	require.Zero(t, worker.rowSeenKeys.pending)
+	require.Empty(t, worker.rowSeenKeys.keys)
+}
+
 // CancelAndWaitImportJobForTest exposes cancelAndWaitImportJob to external package tests.
 func CancelAndWaitImportJobForTest(ctx context.Context, jobID int64) error {
 	return cancelAndWaitImportJob(ctx, jobID)
@@ -391,7 +492,7 @@ func TestIndexReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, ranges, 1)
 		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
-		groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs, scan.NullsHighColIdxs)
 		require.NoError(t, err)
 		require.Same(t, ranges[0], groupedRanges[0][0])
 		return &IndexReaderExecutor{
@@ -437,7 +538,7 @@ func TestIndexLookUpCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, ranges, 1)
 				require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
-				groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs)
+				groupedRanges, err := plannercore.GroupRangesByCols(ranges, scan.GroupByColIdxs, scan.NullsHighColIdxs)
 				require.NoError(t, err)
 				return &IndexLookUpExecutor{
 					BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
@@ -516,7 +617,7 @@ func TestTableReaderCorrelatedRangesReleaseOuterBuffer(t *testing.T) {
 		require.Len(t, ranges, 1)
 		require.Same(t, &outer.Column(0).GetBytes(0)[0], &ranges[0].LowVal[0].GetBytes()[0])
 		require.Same(t, ranges[0], scan.Ranges[0])
-		groupedRanges, err := plannercore.GroupRangesByCols(ranges, []int{0})
+		groupedRanges, err := plannercore.GroupRangesByCols(ranges, []int{0}, nil)
 		require.NoError(t, err)
 		return &TableReaderExecutor{
 			BaseExecutorV2: exec.NewBaseExecutorV2(sctx.GetSessionVars(), nil, 0),
