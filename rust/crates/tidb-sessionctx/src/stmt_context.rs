@@ -3281,7 +3281,6 @@ impl StmtContextData {
         self.txn_store = None;
         self.for_update_store = None;
         self.txn_plan_advisor = None;
-        self.query_cop_store_limiter = None;
         self.latest_info_schema = None;
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
@@ -3890,6 +3889,21 @@ context_configuration! {
         limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
     ) -> Self {
         self.query_cop_store_limiter = limiter;
+        self
+    }
+
+    /// The statement's limiter for `limit` (Go `NewQueryCopStoreLimiter`):
+    /// a reused context empties the one it kept, when nothing else holds it
+    /// and its limit is the same, instead of allocating another.
+    #[must_use]
+    pub fn with_query_cop_store_limit(mut self, limit: isize) -> Self {
+        if let Some(kept) = self.query_cop_store_limiter.as_mut().and_then(tidb_hack::shared::unique_mut) {
+            if limit > 0 && kept.limit() == limit as usize {
+                kept.reset_unshared();
+                return self;
+            }
+        }
+        self.query_cop_store_limiter = tidb_kv::new_query_cop_store_limiter(limit);
         self
     }
 
@@ -4949,6 +4963,7 @@ statement_context_fields! {
         column_stats_usage: None,
         tiflash_cluster_info: None,
         index_usage_collector: None,
+        query_cop_store_limiter: None,
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -5031,7 +5046,6 @@ statement_context_fields! {
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
-            query_cop_store_limiter: None,
             pessimistic_lazy_dup_check: false,
             pessimistic_transaction: false,
             in_transaction: false,
@@ -10559,6 +10573,34 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })
+}
+
+#[cfg(test)]
+mod cop_store_limiter_reuse_tests {
+    use super::StmtContext;
+
+    /// A statement given the same limit reuses its context's limiter,
+    /// emptied as a new one; a different limit or a shared one gets another.
+    #[test]
+    fn a_reused_context_empties_its_limiter() {
+        let ctx = StmtContext::default().with_query_cop_store_limit(3);
+        let first = ctx.query_cop_store_limiter().unwrap();
+        assert!(first.get_store_limiter(7).is_some());
+        assert!(format!("{first:?}").contains("stores: 1"));
+        let first_ptr = std::sync::Arc::as_ptr(&first);
+        drop(first);
+        let ctx = ctx.with_query_cop_store_limit(3);
+        let second = ctx.query_cop_store_limiter().unwrap();
+        assert_eq!(std::sync::Arc::as_ptr(&second), first_ptr);
+        assert!(format!("{second:?}").contains("stores: 0"));
+        // Still held by `second`: the next statement gets its own.
+        let ctx = ctx.with_query_cop_store_limit(3);
+        assert_ne!(std::sync::Arc::as_ptr(&ctx.query_cop_store_limiter().unwrap()), first_ptr);
+        drop(second);
+        let ctx = ctx.with_query_cop_store_limit(4);
+        assert_eq!(ctx.query_cop_store_limiter().unwrap().limit(), 4);
+        assert!(ctx.with_query_cop_store_limit(0).query_cop_store_limiter().is_none());
+    }
 }
 
 #[cfg(test)]

@@ -2124,9 +2124,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                     
                     
-                    .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
-                        self.session_vars().query_cop_store_limit() as isize,
-                    ))
+                    .with_query_cop_store_limit(self.session_vars().query_cop_store_limit() as isize)
                     .with_enable_check_constraint(self.enable_check_constraint())
                 .with_enable_mview(self.session_vars().enable_mview())
                     .with_placement_mode_ignore(self.placement_mode_ignore())
@@ -2307,9 +2305,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                 
                 
-                .with_query_cop_store_limiter(tidb_kv::new_query_cop_store_limiter(
-                    self.session_vars().query_cop_store_limit() as isize,
-                ))
+                .with_query_cop_store_limit(self.session_vars().query_cop_store_limit() as isize)
                 .with_auto_increment_step(increment, offset)
                 .with_foreign_key_checks(self.foreign_key_checks())
                 .with_enable_check_constraint(self.enable_check_constraint())
