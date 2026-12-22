@@ -305,19 +305,20 @@ func TestDDLConstraintRestore(t *testing.T) {
 		"CREATE TABLE child (id INT, parent_id INT, %s)",
 		extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
 
-	// The delimiter is restored in the SQL mode it was parsed in, both for
-	// column-level and index-level parser definitions.
+	// Restore always emits canonically backslash-escaped literals, even when
+	// the source statement was parsed under NO_BACKSLASH_ESCAPES.
+	defaultParser := parser.New()
 	for _, testCase := range []struct {
 		source string
 		expect string
 	}{
 		{
 			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT full_id (id WITH (PATH_HIERARCHY(DELIMITER = '\'))))`,
-			"FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\')))",
+			"FULLTEXT `full_id`(`id` WITH (PATH_HIERARCHY(DELIMITER = '\\\\')))",
 		},
 		{
 			`CREATE TABLE child (id INT, parent_id INT, FULLTEXT INDEX full_id (id) WITH PARSER PATH_HIERARCHY(DELIMITER = '\'))`,
-			"FULLTEXT `full_id`(`id`) WITH PARSER PATH_HIERARCHY(DELIMITER = '\\')",
+			"FULLTEXT `full_id`(`id`) WITH PARSER PATH_HIERARCHY(DELIMITER = '\\\\')",
 		},
 	} {
 		p := parser.New()
@@ -327,8 +328,27 @@ func TestDDLConstraintRestore(t *testing.T) {
 		var sb strings.Builder
 		require.NoError(t, stmt.(*CreateTableStmt).Constraints[0].Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
 		require.Equal(t, testCase.expect, sb.String())
-		_, err = p.ParseOneStmt("CREATE TABLE child (id INT, parent_id INT, "+sb.String()+")", "", "")
+		_, err = defaultParser.ParseOneStmt("CREATE TABLE child (id INT, parent_id INT, "+sb.String()+")", "", "")
 		require.NoError(t, err)
+	}
+
+	// Table and index COMMENT with trailing and middle backslashes must round-trip.
+	for _, sql := range []string{
+		`CREATE TABLE t_cmt (a INT, KEY idx_a(a) COMMENT 'idx\\') COMMENT = 'tbl\\'`,
+		`CREATE TABLE t_cmt (a INT, KEY idx_a(a) COMMENT 'a\\b') COMMENT = 'x\\y'`,
+	} {
+		stmt, err := defaultParser.ParseOneStmt(sql, "", "")
+		require.NoError(t, err)
+		var sb strings.Builder
+		require.NoError(t, stmt.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
+		reparsed, err := defaultParser.ParseOneStmt(sb.String(), "", "")
+		require.NoError(t, err, sb.String())
+		origTbl, ok := stmt.(*CreateTableStmt)
+		require.True(t, ok)
+		gotTbl, ok := reparsed.(*CreateTableStmt)
+		require.True(t, ok)
+		require.Equal(t, origTbl.Options[0].StrValue, gotTbl.Options[0].StrValue)
+		require.Equal(t, origTbl.Constraints[0].Option.Comment, gotTbl.Constraints[0].Option.Comment)
 	}
 }
 
@@ -414,12 +434,14 @@ func TestDDLColumnDefRestore(t *testing.T) {
 		{"id enum('a','b')", "`id` ENUM('a','b')"},
 		{"id enum('''a''','''b''')", "`id` ENUM('''a''','''b''')"},
 		{"id enum('a\\nb','a\\tb','a\\rb')", "`id` ENUM('a\nb','a\tb','a\rb')"},
+		{"id enum('a\\\\b','\\\\N','a\\\\''b','a\\\\')", "`id` ENUM('a\\\\b','\\\\N','a\\\\''b','a\\\\')"},
 		{"id enum('a','b') binary", "`id` ENUM('a','b') BINARY"},
 		{"id enum(0x61, 0b01100010)", "`id` ENUM('a','b')"},
 		{"id set('a','b')", "`id` SET('a','b')"},
 		{"id set('''a''','''b''')", "`id` SET('''a''','''b''')"},
 		{"id set('a\\nb','a''	\\r\\nb','a\\rb')", "`id` SET('a\nb','a''	\r\nb','a\rb')"},
 		{`id set("a'\nb","a'b\tc")`, "`id` SET('a''\nb','a''b\tc')"},
+		{"id set('a\\\\b','\\\\N','a\\\\''b','a\\\\')", "`id` SET('a\\\\b','\\\\N','a\\\\''b','a\\\\')"},
 		{"id set('a','b') binary", "`id` SET('a','b') BINARY"},
 		{"id set(0x61, 0b01100010)", "`id` SET('a','b')"},
 		{"id TEXT CHARACTER SET UTF8 COLLATE UTF8_UNICODE_CI", "`id` TEXT CHARACTER SET UTF8 COLLATE utf8_unicode_ci"},

@@ -6361,8 +6361,8 @@ func TestUnionOrderBy(t *testing.T) {
 func TestLikeEscape(t *testing.T) {
 	table := []testCase{
 		// for like escape
-		{`select "abc_" like "abc\\_" escape ''`, true, "SELECT _UTF8MB4'abc_' LIKE _UTF8MB4'abc\\_' ESCAPE ''"},
-		{`select "abc_" like "abc\\_" escape '\\'`, true, "SELECT _UTF8MB4'abc_' LIKE _UTF8MB4'abc\\_'"},
+		{`select "abc_" like "abc\\_" escape ''`, true, "SELECT _UTF8MB4'abc_' LIKE _UTF8MB4'abc\\\\_' ESCAPE ''"},
+		{`select "abc_" like "abc\\_" escape '\\'`, true, "SELECT _UTF8MB4'abc_' LIKE _UTF8MB4'abc\\\\_'"},
 		{`select "abc_" like "abc\\_" escape '||'`, false, ""},
 		{`select "abc" like "escape" escape '+'`, true, "SELECT _UTF8MB4'abc' LIKE _UTF8MB4'escape' ESCAPE '+'"},
 		{"select '''_' like '''_' escape ''''", true, "SELECT _UTF8MB4'''_' LIKE _UTF8MB4'''_' ESCAPE ''''"},
@@ -9199,16 +9199,15 @@ func TestTableAffinityPolicy(t *testing.T) {
 		})
 	}
 
+	defaultParser := parser.New()
 	for _, tc := range []struct {
 		name        string
 		mode        mysql.SQLMode
-		escapeFlag  RestoreFlags
 		literal     string
 		restoredLit string
 	}{
-		{"default mode", mysql.ModeNone, 0, `'fi\\xed'`, `'fi\\xed'`},
-		{"explicit escaping", mysql.ModeNone, RestoreStringEscapeBackslash, `'fi\\xed'`, `'fi\\xed'`},
-		{"no backslash escapes", mysql.ModeNoBackslashEscapes, 0, `'fi\xed'`, `'fi\xed'`},
+		{"default mode", mysql.ModeNone, `'fi\\xed'`, `'fi\\xed'`},
+		{"no backslash escapes", mysql.ModeNoBackslashEscapes, `'fi\xed'`, `'fi\\xed'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := parser.New()
@@ -9219,8 +9218,8 @@ func TestTableAffinityPolicy(t *testing.T) {
 			require.Equal(t, `fi\xed`, spec.AffinityPolicy)
 
 			var sql strings.Builder
-			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags|tc.escapeFlag, &sql)))
-			reparsed, err := p.ParseOneStmt(sql.String(), "", "")
+			require.NoError(t, stmt.Restore(NewRestoreCtx(DefaultRestoreFlags, &sql)))
+			reparsed, err := defaultParser.ParseOneStmt(sql.String(), "", "")
 			require.NoError(t, err)
 			require.Equal(t, spec.AffinityPolicy, reparsed.(*ast.AlterTableStmt).Specs[0].AffinityPolicy)
 			require.Equal(t, "ALTER TABLE `t` AFFINITY_POLICY = "+tc.restoredLit, sql.String())

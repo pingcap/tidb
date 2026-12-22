@@ -775,16 +775,6 @@ type FullTextParserSpec struct {
 	ParserType    FullTextParserType                 `json:"parser_type"`
 	Ngram         *FullTextNgramParserParams         `json:"ngram,omitempty"`
 	PathHierarchy *FullTextPathHierarchyParserParams `json:"path_hierarchy,omitempty"`
-
-	// noBackslashEscapes records whether NO_BACKSLASH_ESCAPES was active when
-	// this specification was parsed, so Restore escapes literals consistently.
-	noBackslashEscapes bool
-}
-
-// SetNoBackslashEscapes records the SQL mode used when parsing this
-// specification.
-func (n *FullTextParserSpec) SetNoBackslashEscapes(val bool) {
-	n.noBackslashEscapes = val
 }
 
 // ValidateParams returns the first parser-parameter conflict, or an empty string
@@ -878,14 +868,7 @@ func (n *FullTextParserSpec) restorePathHierarchyParams(ctx *format.RestoreCtx) 
 	ctx.WritePlain("(")
 	ctx.WriteKeyWord("DELIMITER")
 	ctx.WritePlain(" = ")
-	// Round-trip the delimiter in the source SQL mode. DefaultRestoreFlags does
-	// not escape backslashes, so a delimiter of `\` would otherwise restore to
-	// an invalid literal.
-	valueCtx := *ctx
-	if !n.noBackslashEscapes {
-		valueCtx.Flags |= format.RestoreStringEscapeBackslash
-	}
-	valueCtx.WriteString(*n.PathHierarchy.Delimiter)
+	ctx.WriteString(*n.PathHierarchy.Delimiter)
 	ctx.WritePlain(")")
 	return nil
 }
@@ -5259,12 +5242,7 @@ func (n *AlterTableSpec) Restore(ctx *format.RestoreCtx) error {
 		}
 		ctx.WriteKeyWord("AFFINITY_POLICY ")
 		ctx.WritePlain("= ")
-		// Round-trip the policy in the source SQL mode unless escaping was requested.
-		valueCtx := *ctx
-		if !n.noBackslashEscapes {
-			valueCtx.Flags |= format.RestoreStringEscapeBackslash
-		}
-		valueCtx.WriteString(n.AffinityPolicy)
+		ctx.WriteString(n.AffinityPolicy)
 	case AlterTableCache:
 		ctx.WriteKeyWord("CACHE")
 	case AlterTableNoCache:
