@@ -1,0 +1,389 @@
+# Next-gen integration tests for `multi-keyspace`: upstream's SQL corpus
+# (tests/integrationtest) run against the Rust tidb-server built with the
+# nextgen kernel, on a next-gen cluster (3 PD, 3 TiKV with the cloud storage
+# engine, tikv-worker, MinIO) started by
+# tests/realtikvtest/scripts/next-gen/bootstrap-test-with-cluster.sh, the script
+# PingCAP's own next-gen CI uses.
+#
+#   build             cargo build -p tidb-server --features nextgen --profile gate
+#   integrationtest   the cases split into 4 shards that run in parallel,
+#                     each on a cluster of its own (~30 min per shard)
+#   report            one summary of all shards: passed, failed, why
+#
+# Report-only: failing cases never fail the run (they are listed in the
+# summary and counted in a notice). A job fails only when the setup breaks:
+# the build, the cluster, a tidb-server that does not start or exits mid-run.
+#
+# PD, TiKV and tikv-worker come from PingCAP's public OCI registry (anonymous,
+# no secret, so pull requests from forks run this too). The newest next-gen
+# builds there are from late 2025, older than the code under test, and the
+# recorded results were made with the classic kernel, so some cases cannot
+# pass here.
+name: multi-keyspace-nextgen-it
+
+on:
+  pull_request:
+    branches: [multi-keyspace]
+    paths:
+      - "rust/**"
+      - "tests/integrationtest/**"
+      - "tests/realtikvtest/scripts/next-gen/**"
+      - "tests/realtikvtest/configs/next-gen/**"
+      - ".github/workflows/multi-keyspace-nextgen-it.yml"
+  # Pushes to the branch run the same tests and are the only runs that save
+  # the dependency cache.
+  push:
+    branches: [multi-keyspace]
+    paths:
+      - "rust/**"
+      - "tests/integrationtest/**"
+      - "tests/realtikvtest/scripts/next-gen/**"
+      - "tests/realtikvtest/configs/next-gen/**"
+      - ".github/workflows/multi-keyspace-nextgen-it.yml"
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: cases to run, space-separated (empty = all)
+        default: ""
+      pd_tag:
+        description: tag of tikv/pd/package
+        default: master-next-gen_linux_amd64
+      tikv_tag:
+        description: tag of tikv/tikv/package (tikv-server and tikv-worker)
+        default: v8.5.4-nextgen.202510.10_linux_amd64
+      setup_sql:
+        description: extra SQL run once before the cases (e.g. set global tidb_server_memory_limit = '4GB')
+        default: ""
+
+concurrency:
+  # A new push to a pull request replaces its running tests; manual runs never
+  # cancel anything.
+  group: multi-keyspace-nextgen-it-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  OCI_HUB: https://us-docker.pkg.dev/v2/pingcap-testing-account/hub
+  PD_TAG: ${{ inputs.pd_tag || 'master-next-gen_linux_amd64' }}
+  TIKV_TAG: ${{ inputs.tikv_tag || 'v8.5.4-nextgen.202510.10_linux_amd64' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        working-directory: rust
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: nextgen-it
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build tidb-server (nextgen kernel)
+        working-directory: rust
+        run: |
+          cargo build --locked -p tidb-server --features nextgen --profile gate
+          mkdir -p "$RUNNER_TEMP/server"
+          cp target/gate/tidb-server "$RUNNER_TEMP/server/"
+          ls -la "$RUNNER_TEMP/server"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tidb-server-nextgen
+          path: ${{ runner.temp }}/server/tidb-server
+          retention-days: 1
+
+  integrationtest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends psmisc mysql-client
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tidb-server-nextgen
+          path: ${{ runner.temp }}/server
+      - name: tidb-server
+        run: |
+          chmod +x "$RUNNER_TEMP/server/tidb-server"
+          echo "TIDB_SERVER=$RUNNER_TEMP/server/tidb-server" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build mysql-tester (the commit run-tests.sh pins)
+        working-directory: tests/integrationtest
+        run: |
+          rev=$(grep -o 'mysql-tester/src@[0-9a-f]*' run-tests.sh | head -1 | cut -d@ -f2)
+          GOBIN=$PWD go install "github.com/pingcap/mysql-tester/src@$rev"
+          mv src mysql_tester
+      - name: Download PD, TiKV and tikv-worker
+        run: |
+          mkdir -p bin
+          layer() { # <repo> <tag> <title regex> -> extracts the tarball into bin/
+            local digest
+            digest=$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+                "$OCI_HUB/$1/manifests/$2" | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          print(next(l["digest"] for l in m["layers"]
+                     if re.match(sys.argv[1], l["annotations"]["org.opencontainers.image.title"])))' "$3")
+            curl -fsSL --retry 3 "$OCI_HUB/$1/blobs/$digest" | tar xz -C bin
+          }
+          layer tikv/pd/package "$PD_TAG" '^pd-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-v.*\.tar\.gz$'
+          layer tikv/tikv/package "$TIKV_TAG" '^tikv-worker-v.*\.tar\.gz$'
+          bin/pd-server -V; bin/tikv-server -V
+      - name: Pick this shard's cases
+        working-directory: tests/integrationtest
+        env:
+          IT_TESTS: ${{ inputs.tests }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: |
+          python3 -I - <<'PY'
+          import os, pathlib
+          # Seconds per case measured on this cluster (bb7133/tidb run 50592746432);
+          # every other case counts as 5 s. Longest-first onto the lightest shard.
+          weight = {
+              "ddl/partition": 1181, "ddl/reorg_partition": 976, "ddl/integration": 732,
+              "table/partition": 648, "planner/core/issuetest/planner_issue": 295,
+              "executor/split_table": 244, "executor/foreign_key": 175, "infoschema/tables": 142,
+              "globalindex/ddl": 127, "ddl/modify_column": 111, "executor/infoschema_reader": 107,
+              "partition": 87, "explain_complex_stats": 82, "globalindex/information_schema": 69,
+              "session/common": 57, "infoschema/v2": 50, "planner/core/partition_pruner": 49,
+              "ddl/db_partition": 44, "executor/sample": 43,
+              "planner/core/memtable_predicate_extractor": 42, "planner/core/plan_cache": 33,
+              "statistics/lock_table_stats": 33, "session/privileges": 32, "expression/builtin": 30,
+          }
+          # ddl/bdr_mode stops at an ADD INDEX that next-gen refuses here and leaves the
+          # cluster in a BDR role, which then fails every DROP and TRUNCATE. It runs
+          # alone after its shard's other cases.
+          last = {"ddl/bdr_mode"}
+          if os.environ.get("IT_TESTS", "").strip():
+              cases = os.environ["IT_TESTS"].split()
+          else:
+              cases = sorted(str(p.relative_to("t").with_suffix(""))
+                             for p in pathlib.Path("t").rglob("*.test"))
+          n, me = int(os.environ["SHARDS"]), int(os.environ["SHARD"]) - 1
+          load, shards = [0] * n, [[] for _ in range(n)]
+          for case in sorted(cases, key=lambda c: (-weight.get(c, 5), c)):
+              i = min(range(n), key=lambda i: (load[i], i))
+              load[i] += weight.get(case, 5)
+              shards[i].append(case)
+          mine = sorted(shards[me])
+          main = [c for c in mine if c not in last]
+          tail = [c for c in mine if c in last]
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"IT_CASES={' '.join(main)}\nIT_LAST={' '.join(tail)}\n")
+          print(f"shard {me + 1}/{n}: {len(mine)} of {len(cases)} cases, ~{load[me]} s")
+          print(" ".join(mine))
+          PY
+      - name: Integration tests
+        working-directory: tests/integrationtest
+        env:
+          IT_SETUP_SQL: ${{ inputs.setup_sql }}
+          # mysql-tester prints "run test [...] ok" only at info level.
+          LOG_LEVEL: info
+        run: |
+          # The cluster script ends with `make failpoint-disable` (a step for the Go
+          # tree); skip it without editing the script.
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\n[ "$1" = failpoint-disable ] && exit 0\nexec /usr/bin/make "$@"\n' > "$RUNNER_TEMP/shim/make"
+          chmod +x "$RUNNER_TEMP/shim/make"
+          export PATH="$RUNNER_TEMP/shim:$PATH"
+          # TiKV refuses to start below 82920 open files; the runner's hard limit is 65536.
+          sudo prlimit --pid $$ --nofile=1048576:1048576
+          ulimit -n 1048576
+          # Runs inside the cluster script (cwd tests/integrationtest, NEXT_GEN=1).
+          cat > "$RUNNER_TEMP/run-it.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          # The recorded results assume a server in Asia/Shanghai (run-tests.sh sets TZ
+          # only for a server it starts itself).
+          export TZ=Asia/Shanghai
+          # split-table off: on this cluster every pre-split waits out a 40 s backoff.
+          { echo "split-table = false"; cat config.toml; } > "$RUNNER_TEMP/it-config.toml"
+          # The flags run-tests.sh passes when it starts a NEXT_GEN server itself.
+          # tidb-server runs in a cgroup of its own capped at 10 GB: past that the
+          # kernel stops tidb-server alone, not the whole runner, and the cases run
+          # so far still get reported.
+          cg=/sys/fs/cgroup/it-tidb-server
+          if sudo mkdir -p "$cg" && echo 10G | sudo tee "$cg/memory.max" > /dev/null; then
+            echo 0 | sudo tee "$cg/memory.swap.max" > /dev/null 2>&1 || true
+            capped=$cg
+          else
+            echo "::warning::no memory cgroup; tidb-server runs without a memory cap"
+            capped=
+          fi
+          sh -c '[ -z "$1" ] || echo $$ | sudo tee "$1/cgroup.procs" > /dev/null; shift; exec "$@"' sh "$capped" \
+            "$TIDB_SERVER" -P 4000 -status 10080 -config "$RUNNER_TEMP/it-config.toml" \
+            -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
+            > tidb-server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 900); do
+            if (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null; then break; fi
+            kill -0 $pid 2>/dev/null || { echo "::error::tidb-server exited before it accepted connections"; exit 2; }
+            sleep 1
+          done
+          (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null || { echo "::error::tidb-server not ready after 900 s"; exit 2; }
+          echo "tidb-server accepts connections after ${i}s"
+          # Upstream's init.sql: the recorded results need literal values in errors
+          # and EXPLAIN output (tidb_redact_log defaults to ON).
+          mysql -h127.0.0.1 -P4000 -uroot -e "SET GLOBAL tidb_redact_log = OFF" \
+            || { echo "::error::could not turn tidb_redact_log off"; exit 2; }
+          if [ -n "${IT_SETUP_SQL:-}" ]; then
+            echo "setup SQL: $IT_SETUP_SQL"
+            mysql -h127.0.0.1 -P4000 -uroot -e "$IT_SETUP_SQL" || { echo "::error::setup SQL failed"; exit 2; }
+          fi
+          ./run-tests.sh -P 4000 -d y -t "$IT_CASES" > "$RUNNER_TEMP/it-main.out" 2>&1
+          echo "main run exit $?"
+          if [ -n "$IT_LAST" ]; then
+            ./run-tests.sh -P 4000 -d y -t "$IT_LAST" > "$RUNNER_TEMP/it-last.out" 2>&1
+            echo "last run ($IT_LAST) exit $?"
+          fi
+          if ! kill -0 $pid 2>/dev/null; then
+            echo "::error::tidb-server exited during the run"
+            [ -n "$capped" ] && grep -E '^(oom|oom_kill) ' "$capped/memory.events" | tr '\n' ' ' && echo
+            exit 3
+          fi
+          kill $pid
+          exit 0
+          SH
+          chmod +x "$RUNNER_TEMP/run-it.sh"
+          # The cluster script and configs, copied so TiKV can be capped without
+          # editing upstream files: by default each of the three TiKVs sizes itself
+          # for the whole machine (12 GB memory limit, 5.6 GB block cache), and a
+          # runner has 16 GB. The script finds the configs relative to itself.
+          rt="$RUNNER_TEMP/realtikvtest"
+          mkdir -p "$rt/scripts" "$rt/configs"
+          cp -r ../realtikvtest/scripts/next-gen "$rt/scripts/"
+          cp -r ../realtikvtest/configs/next-gen "$rt/configs/"
+          { echo 'memory-usage-limit = "3GiB"'; cat ../realtikvtest/configs/next-gen/tikv.toml
+            printf '\n[storage.block-cache]\ncapacity = "1GiB"\n'; } > "$rt/configs/next-gen/tikv.toml"
+          # Memory and disk once a minute, so a runner that dies shows why.
+          ( while sleep 60; do
+              mem=$(free -m | awk '/^Mem:/ {print $7}'); disk=$(df -m --output=avail / | tail -1)
+              rss=$(ps -C tidb-server -o rss= | awk '{s += $1} END {print int(s / 1024)}')
+              echo "$(date -u +%T) available memory ${mem} MB, disk ${disk} MB, tidb-server ${rss} MB" >> "$RUNNER_TEMP/resources.out"
+              if [ "$mem" -lt 1500 ]; then
+                echo "::warning::low memory: ${mem} MB available"
+                ps -eo rss=,comm= --sort=-rss | head -8 | awk '{printf "  %s %d MB\n", $2, $1/1024}'
+              fi
+            done ) &
+          ln -sfn "$GITHUB_WORKSPACE/bin" bin
+          set -o pipefail
+          timeout --signal=INT 65m \
+            "$rt/scripts/next-gen/bootstrap-test-with-cluster.sh" "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/cluster.out"
+      - name: Results
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/result"
+          python3 -I - "$RUNNER_TEMP" <<'PY'
+          import os, re, sys
+          tmp = sys.argv[1]
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          line = re.compile(r"^\w+\[(\d+)\] run test \[([^]]+)\] (ok|err)(?:: (.*))?$")
+          rows = {}
+          for name in ("it-main.out", "it-last.out"):
+              path = os.path.join(tmp, name)
+              if not os.path.exists(path):
+                  continue
+              prev = 0
+              for raw in open(path, errors="replace"):
+                  m = line.match(ansi.sub("", raw).strip())
+                  if not m or m.group(2) in rows:  # failures are printed again at the end
+                      continue
+                  t = int(m.group(1))
+                  rows[m.group(2)] = (m.group(3), t - prev, (m.group(4) or "")[:300])
+                  prev = t
+          with open(os.path.join(tmp, "result", f"shard-{os.environ['SHARD']}.tsv"), "w") as out:
+              for case, (status, secs, err) in sorted(rows.items()):
+                  err = err.replace("\t", " ").replace("\n", " ")
+                  out.write(f"{case}\t{status}\t{secs}\t{err}\n")
+          ok = sum(1 for r in rows.values() if r[0] == "ok")
+          print(f"shard {os.environ['SHARD']}: {ok} passed, {len(rows) - ok} failed")
+          PY
+          mkdir -p "$RUNNER_TEMP/logs"
+          cp "$RUNNER_TEMP"/*.out tests/integrationtest/*.log "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          # Profiles tidb-server writes when its memory use crosses the alarm ratio.
+          # (tarred: their directory names contain ':', which artifacts refuse).
+          [ -d tests/integrationtest/oom_record ] && tar czf "$RUNNER_TEMP/logs/oom_record.tar.gz" -C tests/integrationtest oom_record || true
+          echo "--- memory and disk"; cat "$RUNNER_TEMP/resources.out" || true
+          echo "--- tail of tidb-server.log"; tail -30 tests/integrationtest/tidb-server.log || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: nextgen-it-result-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: nextgen-it-logs-${{ matrix.shard }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
+
+  report:
+    needs: integrationtest
+    if: always() && needs.integrationtest.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: nextgen-it-result-*
+          path: result
+          merge-multiple: true
+      - name: Summary
+        run: |
+          python3 -I - <<'PY'
+          import glob, os
+          rows, shards = [], []
+          for path in sorted(glob.glob("result/shard-*.tsv")):
+              part = [l.rstrip("\n").split("\t") for l in open(path) if l.strip()]
+              shards.append((os.path.basename(path)[6:-4], len(part), sum(int(r[2]) for r in part)))
+              rows += part
+          ok = [r for r in rows if r[1] == "ok"]
+          bad = sorted((r for r in rows if r[1] != "ok"), key=lambda r: r[0])
+          s = [f"### integrationtest on next-gen: {len(ok)} of {len(rows)} cases passed",
+               "",
+               f"PD `{os.environ['PD_TAG']}`, TiKV `{os.environ['TIKV_TAG']}`. Report-only.",
+               "",
+               "| shard | cases | seconds |", "|---|---|---|"]
+          s += [f"| {n} | {c} | {t} |" for n, c, t in shards]
+          if len(shards) < 4:
+              s += ["", f"**Only {len(shards)} of 4 shards produced results.**"]
+          if bad:
+              s += ["", f"<details><summary>{len(bad)} failed cases</summary>", "",
+                    "| case | first error |", "|---|---|"]
+              s += [f"| {r[0]} | {r[3][:200].replace('|', '/')} |" for r in bad]
+              s += ["", "</details>"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(s) + "\n")
+          print(f"::notice title=next-gen integrationtest::{len(ok)} of {len(rows)} cases passed ({len(bad)} failed, report-only)")
+          if len(shards) < 4:
+              print(f"::error::only {len(shards)} of 4 shards produced results")
+              raise SystemExit(1)
+          PY
