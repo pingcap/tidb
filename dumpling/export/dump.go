@@ -1312,94 +1312,111 @@ func selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, meta TableMet
 		return nil, nil, errors.Trace(err)
 	}
 
-	pkVals, err = selectTiDBTableSampleForPartition(tctx, conn, meta, pkFields, pkColTypes, partitions...)
-	return pkFields, pkVals, err
-}
-
-// Only text columns before the last key need collation-aware prefix comparisons.
-func sampleWeightColumns(pkColTypes []string) []int {
-	var cols []int
-	for i := 0; i+1 < len(pkColTypes); i++ {
-		switch strings.ToUpper(pkColTypes[i]) {
-		case "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "CHARACTER", "VAR_STRING",
-			"TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT":
-			cols = append(cols, i)
-		}
-	}
-	return cols
-}
-
-func selectTiDBTableSampleForPartition(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partitions ...string) ([][]string, error) {
-	weightCols := sampleWeightColumns(pkColTypes)
-	query := buildTiDBTableSampleQueryWithWeights(pkFields, weightCols, meta.DatabaseName(), meta.TableName(), partitions...)
+	query := buildTiDBTableSampleQuery(pkFields, meta.DatabaseName(), meta.TableName(), partitions...)
+	pkValNum := len(pkFields)
+	var iter SQLRowIter
+	rowRec := MakeRowReceiver(pkColTypes)
 	pkKinds := columnKinds(pkColTypes)
-	rawRow := make([]sql.RawBytes, len(pkFields))
-	// Scan into strings so empty weights are valid, but unexpected NULLs fail the scan.
-	weights := make([]string, len(weightCols))
-	prevWeights := make([]string, len(weightCols))
-	args := make([]any, len(rawRow)+len(weights))
-	for i := range rawRow {
-		args[i] = &rawRow[i]
-	}
-	for i := range weights {
-		args[len(rawRow)+i] = &weights[i]
-	}
+	var (
+		rawRow []sql.RawBytes
+		valBuf []byte
+	)
 
-	var valBuf []byte
-	var pkVals [][]string
-	err := conn.QuerySQL(tctx, func(rows *sql.Rows) error {
-		if err := rows.Scan(args...); err != nil {
-			return errors.Trace(err)
-		}
-		pkValRow := make([]string, len(rawRow))
-		for i, raw := range rawRow {
-			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
-			pkValRow[i] = string(valBuf)
-		}
-		// buildBetweenClause compares SQL literals. Reuse a literal only while the
-		// preceding key columns and this column's source collation weight agree.
-		if len(pkVals) > 0 {
-			prev := pkVals[len(pkVals)-1]
-			for j, col := range weightCols {
-				if weights[j] != prevWeights[j] || !slices.Equal(prev[:col], pkValRow[:col]) {
-					break
-				}
-				pkValRow[col] = prev[col]
+	err = conn.QuerySQL(tctx, func(rows *sql.Rows) error {
+		if iter == nil {
+			iter = &rowIter{
+				rows: rows,
+				args: make([]any, pkValNum),
 			}
 		}
-		copy(prevWeights, weights)
+		err = iter.Decode(rowRec)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		rawRow = rowRec.appendRawBytes(rawRow[:0])
+		pkValRow := make([]string, 0, pkValNum)
+		for i, raw := range rawRow {
+			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
+			pkValRow = append(pkValRow, string(valBuf))
+		}
 		pkVals = append(pkVals, pkValRow)
 		return nil
 	}, func() {
+		if iter != nil {
+			_ = iter.Close()
+			iter = nil
+		}
+		rowRec = MakeRowReceiver(pkColTypes)
 		pkVals = pkVals[:0]
 	}, query)
+	if err == nil && iter != nil && iter.Error() != nil {
+		err = iter.Error()
+	}
+
+	return pkFields, pkVals, err
+}
+
+func selectTiDBTableSampleForPartition(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partition string) ([][]string, error) {
+	query := buildTiDBTableSampleQuery(pkFields, meta.DatabaseName(), meta.TableName(), partition)
+	pkValNum := len(pkFields)
+	var iter SQLRowIter
+	rowRec := MakeRowReceiver(pkColTypes)
+	pkKinds := columnKinds(pkColTypes)
+	var (
+		rawRow []sql.RawBytes
+		valBuf []byte
+	)
+
+	var pkVals [][]string
+	err := conn.QuerySQL(tctx, func(rows *sql.Rows) error {
+		if iter == nil {
+			iter = &rowIter{
+				rows: rows,
+				args: make([]any, pkValNum),
+			}
+		}
+		if err := iter.Decode(rowRec); err != nil {
+			return errors.Trace(err)
+		}
+		rawRow = rowRec.appendRawBytes(rawRow[:0])
+		pkValRow := make([]string, 0, pkValNum)
+		for i, raw := range rawRow {
+			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
+			pkValRow = append(pkValRow, string(valBuf))
+		}
+		pkVals = append(pkVals, pkValRow)
+		return nil
+	}, func() {
+		if iter != nil {
+			_ = iter.Close()
+			iter = nil
+		}
+		rowRec = MakeRowReceiver(pkColTypes)
+		pkVals = pkVals[:0]
+	}, query)
+	if err == nil && iter != nil && iter.Error() != nil {
+		err = iter.Error()
+	}
+
 	return pkVals, err
 }
 
 func buildTiDBTableSampleQuery(pkFields []string, dbName, tblName string, partitions ...string) string {
-	return buildTiDBTableSampleQueryWithWeights(pkFields, nil, dbName, tblName, partitions...)
-}
-
-func buildTiDBTableSampleQueryWithWeights(pkFields []string, weightCols []int, dbName, tblName string, partitions ...string) string {
-	fields := make([]string, len(pkFields), len(pkFields)+len(weightCols))
-	for i, field := range pkFields {
-		fields[i] = fmt.Sprintf("`%s`", escapeString(field))
+	template := "SELECT %s FROM `%s`.`%s` TABLESAMPLE REGIONS() ORDER BY %s"
+	quotaPk := make([]string, len(pkFields))
+	for i, s := range pkFields {
+		quotaPk[i] = fmt.Sprintf("`%s`", escapeString(s))
 	}
-	orderBy := strings.Join(fields, ",")
-	// HEX transports TiDB's binary sort keys independently of character_set_results.
-	for _, col := range weightCols {
-		fields = append(fields, fmt.Sprintf("HEX(WEIGHT_STRING(%s))", fields[col]))
-	}
-	partitionClause := ""
+	pks := strings.Join(quotaPk, ",")
 	if len(partitions) > 0 {
+		template = "SELECT %s FROM `%s`.`%s` PARTITION(%s) TABLESAMPLE REGIONS() ORDER BY %s"
 		quotedPartitions := make([]string, len(partitions))
 		for i, partition := range partitions {
 			quotedPartitions[i] = fmt.Sprintf("`%s`", escapeString(partition))
 		}
-		partitionClause = " PARTITION(" + strings.Join(quotedPartitions, ",") + ")"
+		return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), strings.Join(quotedPartitions, ","), pks)
 	}
-	return fmt.Sprintf("SELECT %s FROM `%s`.`%s`%s TABLESAMPLE REGIONS() ORDER BY %s",
-		strings.Join(fields, ","), escapeString(dbName), escapeString(tblName), partitionClause, orderBy)
+	return fmt.Sprintf(template, pks, escapeString(dbName), escapeString(tblName), pks)
 }
 
 func selectTiDBRowKeyFields(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, checkPkFields func([]string, []string) error) (pkFields, pkColTypes []string, err error) {
