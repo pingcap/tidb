@@ -1556,7 +1556,7 @@ mod test {
         let store = RegionStore::new(region, Arc::new(MockKvClient::default()))
             .with_target("proxy:20160")
             .with_forwarded_host("leader:20160")
-            .with_store_token_count(Arc::new(std::sync::atomic::AtomicI64::new(0)))
+            .with_store_token_count(Some(Box::leak(Box::new(std::sync::atomic::AtomicI64::new(0)))))
             .with_restored_suspect_leader();
         let mut dispatch = Dispatch {
             request: kvrpcpb::GetRequest::default(),
@@ -1616,9 +1616,9 @@ mod test {
         assert_eq!(dispatch.target, "proxy:20160");
         assert_eq!(dispatch.forwarded_host, "leader:20160");
         assert_eq!(dispatch.store_token_store_id, 3);
-        assert!(Arc::ptr_eq(
-            dispatch.store_token_count.as_ref().expect("store_token_count set"),
-            store.store_token_count.as_ref().expect("the route has its store's counter")
+        assert!(std::ptr::eq(
+            dispatch.store_token_count.expect("store_token_count set"),
+            store.store_token_count.expect("the route has its store's counter")
         ));
         assert!(dispatch.replica_selector_state.is_leader_selectable(2));
     }

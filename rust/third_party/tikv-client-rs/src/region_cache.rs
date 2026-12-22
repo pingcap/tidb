@@ -687,8 +687,9 @@ pub(crate) struct RouteTarget {
     pub(crate) address: crate::store::StoreAddr,
     pub(crate) endpoint_type: EndpointType,
     pub(crate) access_location: crate::kv::AccessLocationType,
-    pub(crate) health_status: Option<Arc<StoreHealthStatus>>,
-    pub(crate) token_count: Arc<AtomicI64>,
+    pub(crate) health_status: Option<&'static StoreHealthStatus>,
+    /// `None` for a store this cache does not hold (no counter to share).
+    pub(crate) token_count: Option<&'static AtomicI64>,
     pub(crate) access_index: usize,
 }
 
@@ -701,7 +702,10 @@ struct CachedStore {
     /// metadata for the access location each route records.
     zone_label: Box<str>,
     resolve_state: AtomicU8,
-    health_status: Arc<StoreHealthStatus>,
+    /// Leaked once per store id (a cached store is updated in place, never
+    /// replaced or removed), so a route copies a reference: every request
+    /// cloned and dropped an `Arc` here, a count all connections share.
+    health_status: &'static StoreHealthStatus,
     epoch: AtomicU32,
     liveness: AtomicU8,
     health_check_running: AtomicBool,
@@ -710,7 +714,7 @@ struct CachedStore {
     replica_flows: [AtomicU64; 2],
     /// client-go `Store.tokenCount`: the store's in-flight requests under
     /// the store limit.
-    token_count: Arc<AtomicI64>,
+    token_count: &'static AtomicI64,
 }
 
 /// Source `resolveState`. A failed store remains routable with its last known
@@ -980,7 +984,7 @@ impl CachedStore {
             StoreResolveState::Resolved
         };
         Self {
-            health_status: Arc::new(StoreHealthStatus::new(meta.id)),
+            health_status: Box::leak(Box::new(StoreHealthStatus::new(meta.id))),
             endpoint_type: EndpointType::from_store(&meta),
             zone_label: crate::store::store_zone_label(&meta).into(),
             meta: Arc::new(meta),
@@ -991,7 +995,7 @@ impl CachedStore {
             unreachable_since: StdMutex::new(None),
             load_stats: StdMutex::new(StoreLoadStats::default()),
             replica_flows: std::array::from_fn(|_| AtomicU64::new(0)),
-            token_count: Arc::new(AtomicI64::new(0)),
+            token_count: Box::leak(Box::new(AtomicI64::new(0))),
         }
     }
 
@@ -3539,7 +3543,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .read()
             .unwrap()
             .get(&feedback.store_id)
-            .map(|store| store.health_status.clone());
+            .map(|store| store.health_status);
         match health_status {
             Some(health_status) => {
                 health_status.record_tikv_slow_score(i64::from(feedback.slow_score), now)
@@ -3561,7 +3565,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     #[cfg(test)]
-    pub(crate) fn store_health_status(&self, store_id: StoreId) -> Option<Arc<StoreHealthStatus>> {
+    pub(crate) fn store_health_status(&self, store_id: StoreId) -> Option<&'static StoreHealthStatus> {
         self.store_cache
             .read()
             .unwrap()
@@ -3715,8 +3719,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     self_zone_label,
                     &store.zone_label,
                 ),
-                health_status: Some(store.health_status.clone()),
-                token_count: store.token_count.clone(),
+                health_status: Some(store.health_status),
+                token_count: Some(store.token_count),
                 access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
             })),
             StoreResolveState::Tombstone => Some(Err(store_tombstone_error(target_peer.store_id))),
@@ -3757,12 +3761,12 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         region: &RegionWithLeader,
         target_peer: &metapb::Peer,
         endpoint_type: EndpointType,
-    ) -> (Option<Arc<StoreHealthStatus>>, Arc<AtomicI64>, usize) {
+    ) -> (Option<&'static StoreHealthStatus>, Option<&'static AtomicI64>, usize) {
         let stores = self.store_cache.read().unwrap();
         let target = stores.get(&target_peer.store_id);
         (
-            target.map(|store| store.health_status.clone()),
-            target.map_or_else(|| Arc::new(AtomicI64::new(0)), |store| store.token_count.clone()),
+            target.map(|store| store.health_status),
+            target.map(|store| store.token_count),
             access_index_in(&stores, region, target_peer, endpoint_type),
         )
     }
@@ -3912,7 +3916,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .read()
             .unwrap()
             .values()
-            .map(|store| (store.meta.id, store.health_status.clone()))
+            .map(|store| (store.meta.id, store.health_status))
             .collect::<Vec<_>>();
         for (store_id, health_status) in health_statuses {
             crate::stats::increment_health_feedback_operation(store_id, "tick");
@@ -3933,7 +3937,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     store.meta.id,
                     store.meta.address.clone(),
                     StoreLiveness::from_encoded(store.liveness.load(Ordering::Acquire)),
-                    store.health_status.clone(),
+                    store.health_status,
                 )
             })
             .collect::<Vec<_>>();
@@ -5422,7 +5426,7 @@ mod test {
             first.store_token_count.expect("a routed store has its counter"),
             second.store_token_count.expect("a routed store has its counter"),
         );
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(std::ptr::eq(first, second));
         first.fetch_add(1, SeqCst);
         assert_eq!(second.load(SeqCst), 1);
         Ok(())
@@ -5466,11 +5470,8 @@ mod test {
         assert_eq!(fast.resource_control_replica_number, slow.resource_control_replica_number);
         assert!(fast.resource_control_access_location == slow.resource_control_access_location);
         assert!(Arc::ptr_eq(&fast.client, &slow.client));
-        assert!(Arc::ptr_eq(
-            fast.store_token_count.as_ref().unwrap(),
-            slow.store_token_count.as_ref().unwrap()
-        ));
-        assert!(Arc::ptr_eq(fast.health_status.as_ref().unwrap(), slow.health_status.as_ref().unwrap()));
+        assert!(std::ptr::eq(fast.store_token_count.unwrap(), slow.store_token_count.unwrap()));
+        assert!(std::ptr::eq(fast.health_status.unwrap(), slow.health_status.unwrap()));
         assert!(fast.region_with_leader == slow.region_with_leader);
 
         // Inputs route_replica sends elsewhere: a stale read, a follower or
@@ -6826,7 +6827,7 @@ mod test {
         let unchanged = cache.refresh_store_by_id(7).await?.unwrap();
         assert_eq!(unchanged.peer_address, "new-peer");
         assert_eq!(unchanged.status_address, "new-status");
-        assert!(Arc::ptr_eq(&health, &cache.store_health_status(7).unwrap()));
+        assert!(std::ptr::eq(health, cache.store_health_status(7).unwrap()));
         assert_eq!(cache.store_health(7).unwrap().tikv_side_slow_score, 80);
         assert_eq!(cache.store_liveness(7), Some(StoreLiveness::Unreachable));
         assert_eq!(
@@ -9331,7 +9332,7 @@ mod test {
         });
         client.stores.lock().await[0].address = "new".to_owned();
         cache.refresh_store_by_id(7).await?;
-        assert!(Arc::ptr_eq(&health, &cache.store_health_status(7).unwrap()));
+        assert!(std::ptr::eq(health, cache.store_health_status(7).unwrap()));
         assert_eq!(cache.store_health(7).unwrap().tikv_side_slow_score, 80);
         Ok(())
     }

@@ -101,14 +101,14 @@ pub struct RegionStore {
     pub(crate) restores_suspect_leader: bool,
     /// Source prefer-leader latency sampling targets the logical store even
     /// when an RPC is physically sent through a forwarding proxy.
-    pub(crate) health_status: Option<Arc<StoreHealthStatus>>,
+    pub(crate) health_status: Option<&'static StoreHealthStatus>,
     pub(crate) record_client_side_slow_score: bool,
     /// Source resource-control replica count: voters and learners in the
     /// selected region, or one when PD omitted peer metadata.
     pub(crate) resource_control_replica_number: i64,
     /// Source resource-control traffic zone for selector-owned TiKV routes.
     pub(crate) resource_control_access_location: AccessLocationType,
-    pub(crate) store_token_count: Option<Arc<AtomicI64>>,
+    pub(crate) store_token_count: Option<&'static AtomicI64>,
 }
 
 impl RegionStore {
@@ -209,7 +209,7 @@ impl RegionStore {
         self
     }
 
-    pub fn with_health_status(mut self, health_status: Arc<StoreHealthStatus>) -> Self {
+    pub fn with_health_status(mut self, health_status: &'static StoreHealthStatus) -> Self {
         self.health_status = Some(health_status);
         self
     }
@@ -240,8 +240,8 @@ impl RegionStore {
         self
     }
 
-    pub(crate) fn with_store_token_count(mut self, store_token_count: Arc<AtomicI64>) -> Self {
-        self.store_token_count = Some(store_token_count);
+    pub(crate) fn with_store_token_count(mut self, store_token_count: Option<&'static AtomicI64>) -> Self {
+        self.store_token_count = store_token_count;
         self
     }
 
@@ -277,34 +277,41 @@ impl RegionStore {
     }
 }
 
+/// client-go's store token. A store the region cache does not hold has no
+/// counter: its requests always fit, as a fresh counter at 0 did.
 pub(crate) struct StoreToken {
-    count: Arc<AtomicI64>,
+    count: Option<&'static AtomicI64>,
 }
 
 impl StoreToken {
     pub(crate) fn acquire(
-        count: Arc<AtomicI64>,
+        count: Option<&'static AtomicI64>,
         store_id: StoreId,
         store_addr: &str,
         limit: i64,
     ) -> Result<Self> {
-        let current = count.load(Ordering::Relaxed);
+        let current = count.map_or(0, |count| count.load(Ordering::Relaxed));
         if current >= limit {
             crate::stats::increment_store_limit_error(store_addr, store_id);
             return Err(crate::Error::TokenLimit(crate::error::TokenLimitError {
                 store_id,
             }));
         }
-        count.fetch_add(1, Ordering::Relaxed);
+        if let Some(count) = count {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Self { count })
     }
 }
 
 impl Drop for StoreToken {
     fn drop(&mut self) {
-        let current = self.count.load(Ordering::Relaxed);
+        let Some(count) = self.count else {
+            return;
+        };
+        let current = count.load(Ordering::Relaxed);
         if current > 0 {
-            self.count.fetch_sub(1, Ordering::Relaxed);
+            count.fetch_sub(1, Ordering::Relaxed);
         } else {
             log::warn!("release store token failed, count equals to 0");
         }
@@ -602,13 +609,13 @@ mod tests {
     #[test]
     #[allow(non_snake_case)]
     fn source_go_region_request3_TestStoreTokenLimit() {
-        let count = Arc::new(AtomicI64::new(0));
+        let count: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
         let address = "store-42:20160";
         let metric_before = crate::stats::store_limit_error_count(address, 42);
-        let token = StoreToken::acquire(count.clone(), 42, address, 1).unwrap();
+        let token = StoreToken::acquire(Some(count), 42, address, 1).unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 1);
         assert!(matches!(
-            StoreToken::acquire(count.clone(), 42, address, 1),
+            StoreToken::acquire(Some(count), 42, address, 1),
             Err(crate::Error::TokenLimit(error)) if error.store_id == 42
         ));
         assert_eq!(

@@ -225,7 +225,7 @@ pub struct Dispatch<Req: KvRequest> {
     /// step and into the boxed execution future. This remains internal so public
     /// replica-read configuration stays stable across independent requests.
     pub(crate) replica_selector_state: crate::locate::ReplicaSelectorSlot,
-    pub(crate) store_health: Option<Arc<crate::locate::StoreHealthStatus>>,
+    pub(crate) store_health: Option<&'static crate::locate::StoreHealthStatus>,
     pub(crate) record_client_side_slow_score: bool,
     /// Physical endpoint classification used by transport-side accounting.
     /// Client-go only charges completed RU-v2 RPC counts to ordinary TiKV.
@@ -233,7 +233,7 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) resource_control_replica_number: i64,
     pub(crate) resource_control_access_location: AccessLocationType,
     pub(crate) predicted_read_bytes: u64,
-    pub(crate) store_token_count: Option<Arc<AtomicI64>>,
+    pub(crate) store_token_count: Option<&'static AtomicI64>,
     pub(crate) store_token_store_id: StoreId,
     pub(crate) logical_peer_id: Option<u64>,
     pub(crate) logical_store_id: Option<StoreId>,
@@ -737,12 +737,8 @@ impl<Req: KvRequest> Dispatch<Req> {
         };
         (store_token_limit > 0)
             .then(|| {
-                let counter = self
-                    .store_token_count
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(AtomicI64::new(0)));
                 crate::store::StoreToken::acquire(
-                    counter,
+                    self.store_token_count,
                     self.store_token_store_id,
                     store_token_addr,
                     store_token_limit,
@@ -7051,7 +7047,7 @@ mod test {
         .unwrap();
         assert_eq!(busy, RegionErrorRetry::Backoff(BO_TIKV_SERVER_BUSY));
 
-        let health = Arc::new(crate::locate::StoreHealthStatus::default());
+        let health: &'static crate::locate::StoreHealthStatus = Box::leak(Box::new(crate::locate::StoreHealthStatus::default()));
         let estimated_busy = handle_region_error(
             pd_client.clone(),
             errorpb::Error {
@@ -7061,7 +7057,7 @@ mod test {
                 }),
                 ..Default::default()
             },
-            region_store().with_health_status(health.clone()),
+            region_store().with_health_status(health),
         )
         .await
         .unwrap();
@@ -7077,7 +7073,7 @@ mod test {
                 server_is_busy: Some(Default::default()),
                 ..Default::default()
             },
-            region_store().with_health_status(health.clone()),
+            region_store().with_health_status(health),
         )
         .await
         .unwrap();
