@@ -94,7 +94,10 @@ func (e *SetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 		name := strings.ToLower(v.Name)
 		if !v.IsSystem {
 			// Set user variable.
-			expr := expression.ToBareIfGeometry(sctx.GetExprCtx(), v.Expr)
+			expr, err := expression.ToBareIfGeometry(sctx.GetExprCtx(), v.Expr)
+			if err != nil {
+				return err
+			}
 			value, err := expr.Eval(sctx.GetExprCtx().GetEvalCtx(), chunk.Row{})
 			if err != nil {
 				return err
