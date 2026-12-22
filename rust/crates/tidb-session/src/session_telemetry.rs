@@ -177,6 +177,16 @@ impl Session {
         &self,
         stmt: &tidb_ast::Stmt,
     ) -> Option<tidb_executor::compiler::count_stmt_node::StmtNodeCount> {
+        self.stmt_node_count_in_group(stmt, None)
+    }
+
+    /// [`Self::stmt_node_count`] with the counted statement's resource group
+    /// already resolved by the caller (`None` resolves it here).
+    pub(crate) fn stmt_node_count_in_group(
+        &self,
+        stmt: &tidb_ast::Stmt,
+        resource_group: Option<&str>,
+    ) -> Option<tidb_executor::compiler::count_stmt_node::StmtNodeCount> {
         let counted = match stmt {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
@@ -194,7 +204,7 @@ impl Session {
             counted,
             &self.vars.current_db,
             self.vars.restricted_sql,
-            &self.statement_resource_group(stmt),
+            &resource_group.map_or_else(|| self.statement_resource_group(counted), std::borrow::Cow::Borrowed),
             &|schema, table| {
                 tidb_telemetry::Session::info_schema(self)
                     .table_info_by_name(schema, table)
