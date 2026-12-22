@@ -17,8 +17,10 @@ package ddl_test
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +170,73 @@ func check(t *testing.T, record []int64, ids ...int64) {
 			}
 		}
 	}
+}
+
+func TestDDLReorgTaskConcurrencyLimit(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	defaultLimit := min(max(runtime.GOMAXPROCS(0)/4, 1), 10)
+	total := defaultLimit + 2
+	for i := range total {
+		tk.MustExec(fmt.Sprintf("create table t%d (a int)", i))
+	}
+
+	// Count dispatch synchronously in the scheduler and hold each worker before its first transaction.
+	var dispatched atomic.Int32
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", func(job *model.Job) {
+		if job.Type == model.ActionAddIndex {
+			dispatched.Add(1)
+		}
+	})
+	release := make(chan struct{}, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", func(job *model.JobW) {
+		if job.Type == model.ActionAddIndex && job.IsQueueing() {
+			<-release
+		}
+	})
+	var wg util.WaitGroupWrapper
+	defer func() {
+		close(release)
+		wg.Wait()
+	}()
+	for i := range total {
+		worker := testkit.NewTestKit(t, store)
+		wg.Run(func() {
+			worker.MustExec(fmt.Sprintf("alter table test.t%d add index idx(a)", i))
+		})
+	}
+	tk.EventuallyMustQueryAndCheck("select count(*) from mysql.tidb_ddl_job where reorg = 1",
+		nil, testkit.Rows(fmt.Sprint(total)), 10*time.Second, 10*time.Millisecond)
+	// A later general DDL can finish only after the scheduler has considered the earlier index jobs.
+	tk.MustExec("create table at_default (a int)")
+	require.Equal(t, defaultLimit, int(dispatched.Load()))
+
+	tk.MustExec(fmt.Sprintf("set global tidb_ddl_reorg_task_concurrency_limit = %d", defaultLimit+1))
+	defer tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 0")
+	require.Eventually(t, func() bool {
+		return int(dispatched.Load()) == defaultLimit+1
+	}, 10*time.Second, 10*time.Millisecond)
+
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 0")
+	tk.MustExec("create table after_reset (a int)")
+	// The job leaves the queue before the worker returns. Wait for the physical slot to be free.
+	var returned atomic.Bool
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterDDLWorkerReturned", func(reorg bool) {
+		if reorg {
+			returned.Store(true)
+		}
+	})
+	release <- struct{}{}
+	require.Eventually(t, returned.Load, 10*time.Second, 10*time.Millisecond)
+	// The default number of jobs are still running, so the free slot must stay idle.
+	tk.MustExec("create table after_completion (a int)")
+	require.Equal(t, defaultLimit+1, int(dispatched.Load()))
+	// Dropping below the default limit must admit the last job without another SET GLOBAL.
+	release <- struct{}{}
+	require.Eventually(t, func() bool {
+		return int(dispatched.Load()) == total
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 func TestUpgradingRelatedJobState(t *testing.T) {

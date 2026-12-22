@@ -178,7 +178,7 @@ func (s *jobScheduler) start() {
 	}
 	// reorg worker count at least 1 at most 10.
 	reorgCnt := min(max(runtime.GOMAXPROCS(0)/4, 1), reorgWorkerCnt)
-	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), reorgCnt, reorgCnt, 0), jobTypeReorg)
+	s.reorgWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(addIdxWorker), reorgCnt, variable.MaxDDLReorgTaskConcurrency, 0), jobTypeReorg)
 	s.generalDDLWorkerPool = newDDLWorkerPool(pools.NewResourcePool(workerFactory(generalWorker), generalWorkerCnt, generalWorkerCnt, 0), jobTypeGeneral)
 	s.wg.RunWithLog(s.scheduleLoop)
 	s.wg.RunWithLog(func() {
@@ -372,6 +372,9 @@ func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 }
 
 func (s *jobScheduler) loadAndDeliverJobs(se *sess.Session) error {
+	if err := s.reorgWorkerPool.resize(int(variable.DDLReorgTaskConcurrencyLimit.Load())); err != nil {
+		return err
+	}
 	if s.generalDDLWorkerPool.available() == 0 && s.reorgWorkerPool.available() == 0 {
 		return nil
 	}
@@ -489,6 +492,7 @@ func (s *jobScheduler) deliveryJob(wk *worker, pool *workerPool, jobW *model.Job
 			asyncNotify(s.ddlJobNotifyCh)
 			metrics.DDLRunningJobCount.WithLabelValues(pool.tp().String()).Dec()
 			pool.put(wk)
+			failpoint.InjectCall("afterDDLWorkerReturned", pool == s.reorgWorkerPool)
 		}()
 		for {
 			err := s.transitOneJobStepAndWaitSync(wk, jobCtx, jobW)

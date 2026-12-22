@@ -540,6 +540,11 @@ const (
 	// TiDBDDLReorgWorkerCount defines the count of ddl reorg workers.
 	TiDBDDLReorgWorkerCount = "tidb_ddl_reorg_worker_cnt"
 
+	// TiDBDDLReorgTaskConcurrencyLimit raises the number of concurrent DDL reorg jobs.
+	TiDBDDLReorgTaskConcurrencyLimit = "tidb_ddl_reorg_task_concurrency_limit"
+	// TiDBDXFTaskConcurrencyLimit raises the number of concurrent DXF tasks of all types.
+	TiDBDXFTaskConcurrencyLimit = "tidb_dxf_task_concurrency_limit"
+
 	// TiDBDDLFlashbackConcurrency defines the count of ddl flashback workers.
 	TiDBDDLFlashbackConcurrency = "tidb_ddl_flashback_concurrency"
 
@@ -1258,6 +1263,11 @@ const (
 	// for any type of configuration item that has concurrent workers.
 	MaxConfigurableConcurrency = 256
 
+	// MaxDDLReorgTaskConcurrency caps the number of reorg workers on the DDL owner.
+	MaxDDLReorgTaskConcurrency = 128
+	// MaxDXFTaskConcurrency bounds the Classic SQL override for the DXF scheduler.
+	MaxDXFTaskConcurrency = 1000
+
 	// MaxShardRowIDBits is the maximum number of bits that can be used for row-id sharding.
 	MaxShardRowIDBits = 15
 
@@ -1677,6 +1687,8 @@ var (
 	InstancePlanCacheReservedPercentage = atomic.NewFloat64(0.1)
 	InstancePlanCacheMaxMemSize         = atomic.NewInt64(int64(DefTiDBInstancePlanCacheMaxMemSize))
 	EnableDistTask                      = atomic.NewBool(DefTiDBEnableDistTask)
+	DDLReorgTaskConcurrencyLimit        = atomic.NewInt32(0)
+	DXFTaskConcurrencyLimit             = atomic.NewInt32(0)
 	EnableFastCreateTable               = atomic.NewBool(DefTiDBEnableFastCreateTable)
 	DDLForce2Queue                      = atomic.NewBool(false)
 	EnableNoopVariables                 = atomic.NewBool(DefTiDBEnableNoopVariables)
