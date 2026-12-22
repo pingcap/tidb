@@ -430,7 +430,8 @@ impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
     }
 }
 
-/// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes.
+/// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes. Every
+/// keyspace of the process shares it, so only the process closes it.
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
     current_keyspace: String,
@@ -531,15 +532,6 @@ impl StoreFactory {
                     dyn tidb_domain_crossks::SessionManager<dyn tidb_dxf_storage::SessionContext>,
                 >
         })
-    }
-}
-impl Drop for StoreFactory {
-    /// Go `store.CloseAll` releases the retained SYSTEM store at shutdown.
-    fn drop(&mut self) {
-        if let Some(store) = self.system.get_mut().unwrap().take() {
-            let native = store.store().clone();
-            let _ = store.block_on(native.close());
-        }
     }
 }
 

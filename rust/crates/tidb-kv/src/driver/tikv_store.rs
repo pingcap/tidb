@@ -423,6 +423,18 @@ impl TikvStore {
         Ok(store)
     }
 
+    /// Go `kvstore.GetSystemStorage().Close()`: closes the process's SYSTEM
+    /// store, if one is open. The process calls it once, after every keyspace.
+    pub fn close_system() -> Result<(), String> {
+        let system = STORE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|store| store.get_keyspace() == "SYSTEM")
+            .cloned();
+        system.map_or(Ok(()), |store| store.close())
+    }
+
     /// Go `tikvStore.EtcdAddrs` returns the etcd-compatible metadata endpoints
     /// for the current keyspace. (Go's `ldflagGetEtcdAddrsFromConfig` test
     /// build, which answers the configured path instead, has no counterpart.)

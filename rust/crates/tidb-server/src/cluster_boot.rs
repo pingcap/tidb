@@ -285,6 +285,16 @@ pub(crate) fn run_cluster_session_node_with_spill(
         runtime.release();
         // The SYSTEM reservation outlives every runtime's.
         drop(process_id);
+        // Go `closeDDLOwnerMgrDomainAndStorage`: a user keyspace's node also
+        // closes the SYSTEM store its keyspaces shared.
+        if config.global_config.keyspace_name != tidb_keyspace::SYSTEM {
+            if let Err(error) = tidb_kv::driver::tikv_store::TikvStore::close_system() {
+                tidb_logutil::bg_logger().warn(
+                    "close system storage",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                );
+            }
+        }
         outcome
     })
 }
