@@ -108,6 +108,12 @@ enum PessimisticLockKeyResultType {
   // skip_locked is set.
   LockResultSkipped = 3;
 }
+
+message PessimisticLockKeyResult {
+  // ...
+  // The lock that made the key skipped. Only set for LockResultSkipped.
+  LockInfo skipped_lock = 12;
+}
 ```
 
 Contract: when `skip_locked = true`, `wake_up_mode` must be `WakeUpModeNormal`, and the
@@ -117,6 +123,14 @@ together with `allow_lock_with_conflict`/`WakeUpModeForceLock` is rejected. Unli
 `WakeUpModeForceLock`, multi-key batches are allowed: since skipped keys neither wait
 nor abandon the request, each key's disposition is independent (the same key-by-key
 model as `AcquirePessimisticLockResumed`).
+
+A `LockResultSkipped` result carries the conflicting lock in `skipped_lock` (the
+`LockInfo` that the `KeyIsLocked` error would have carried). The client needs it to
+tell a live lock from an abandoned one: a lock whose TTL has expired is not removed
+by TiKV, it only becomes resolvable, and today the transactions that resolve it are
+the ones blocked on it. Without the lock info, a table read only by skip-locked
+statements would keep skipping a row whose owner is gone until GC resolves the lock
+(at least `tidb_gc_life_time`, 10 minutes by default).
 
 Two contract details implementations must uphold:
 
@@ -135,8 +149,8 @@ Two contract details implementations must uphold:
 
 In `AcquirePessimisticLock::process_write`:
 
-- On `Err(KeyIsLocked)` for a key: push `PessimisticLockKeyResult::Skipped` and
-  **continue** the loop — do not clear previously succeeded keys, do not push the lock
+- On `Err(KeyIsLocked)` for a key: push `PessimisticLockKeyResult::Skipped` with the
+  lock info of the error and **continue** the loop — do not clear previously succeeded keys, do not push the lock
   into `encountered_locks`, do not break. Locks already acquired in the same request
   stay acquired.
 - On `Err(NotInShrinkMode)` (exclusive request meets shared locks): push `Skipped` and
@@ -161,10 +175,18 @@ field (as `WakeUpModeForceLock` does today).
   PointGet/BatchPointGet pessimistic lock cache) never observe skipped keys as
   readable values.
 - The pessimistic lock action sets the request field and consumes the per-key
-  `Results` with a dedicated response handler. Key errors are terminal (no lock
-  resolving / waiting); a legacy-shaped response (no `results`) is converted into a
-  hard "TiKV does not support skip locked" error — the backstop against old TiKV
-  versions that ignore the unknown field.
+  `Results` with a dedicated response handler. Key errors are terminal (the request
+  is not retried after resolving or waiting); a legacy-shaped response (no
+  `results`) is converted into a hard "TiKV does not support skip locked" error —
+  the backstop against old TiKV versions that ignore the unknown field.
+- **Abandoned locks**: for each skipped key, the client checks the TTL of
+  `skipped_lock`. If it has expired, the client hands the lock to the lock resolver
+  in the background — the path a blocked locker uses: check the status of the lock's
+  transaction and roll it back if it is no longer alive. The statement does not wait
+  for the result, so the key stays skipped in this statement and is lockable by a
+  later one. Live locks are never touched. This matters when the lock owner cannot
+  roll back by itself (a TiDB instance that crashed or lost its connection to TiKV);
+  a client that only disconnects from TiDB has its transaction rolled back by TiDB.
 - Accounting: skipped keys are not flagged as locked in the memory buffer and are not
   counted into `lockedCnt` (mirrors `LockOnlyIfExists`).
 - **Primary key safety**: secondary pessimistic locks refer to the primary for
@@ -267,7 +289,10 @@ unsafe-for-SBR warning.
 - client-go integration tests (unistore + real TiKV): two-session skip scenarios,
   partial skip, commit excludes skipped keys, `PessimisticRollbackKeys` releases only
   targeted keys, skipped-primary handling (primary reselection; all-skipped resets
-  primary), old-TiKV backstop via mock RPC.
+  primary), old-TiKV backstop via mock RPC, abandoned-lock handling (a lock whose
+  owner stopped without rolling back is skipped until its TTL expires, then
+  resolved, and a later skip-locked statement locks the row without waiting for GC;
+  a live lock is left alone).
 - TiDB `tests/realtikvtest/pessimistictest`: the queue-worker pattern (N sessions
   locking disjoint rows), RR + RC, clustered and nonclustered PK, unique-index
   PointGet/BatchPointGet including index-lock rollback verification, snapshot-read
