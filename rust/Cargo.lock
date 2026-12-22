@@ -8260,6 +8260,7 @@ dependencies = [
 name = "tidb-execdetails"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "prost",
  "tidb-allocator-stats",
  "tidb-cgroup",

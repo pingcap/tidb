@@ -54,6 +54,9 @@
 use tidb_kv::store_type::StoreType;
 use std::any::Any;
 use std::collections::HashMap;
+
+/// A statement's per-plan-ID records, read on every cop response: foldhash.
+type PlanMap<V> = HashMap<i64, V, foldhash::fast::RandomState>;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -1085,15 +1088,15 @@ pub(crate) struct RuntimeStatsCollInner {
     /// keep `RootRuntimeStats.basic == None`.
     spare_basics: Vec<Arc<BasicRuntimeStats>>,
     /// Go `RuntimeStatsColl.rootStats` (overflow map when >8 root operators exist).
-    root_stats: HashMap<i64, Arc<Mutex<RootRuntimeStats>>>,
+    root_stats: PlanMap<Arc<Mutex<RootRuntimeStats>>>,
     /// Go `RuntimeStatsColl.copStats`.
-    cop_stats: HashMap<i64, Arc<Mutex<CopRuntimeStats>>>,
+    cop_stats: PlanMap<Arc<Mutex<CopRuntimeStats>>>,
     /// Go `RuntimeStatsColl.analyzeScanBytes`.
-    analyze_scan_bytes: HashMap<i64, f64>,
+    analyze_scan_bytes: PlanMap<f64>,
     /// Go `RuntimeStatsColl.tiFlashExecutionUnits`.
-    pub(crate) tiflash_execution_units: HashMap<i64, crate::tiflash_execution_units::TiFlashExecutionUnits>,
+    pub(crate) tiflash_execution_units: PlanMap<crate::tiflash_execution_units::TiFlashExecutionUnits>,
     /// Go `RuntimeStatsColl.copResponseSummaryExpected`.
-    cop_response_summary_expected: HashMap<i64, CopResponseSummaryExpectation>,
+    cop_response_summary_expected: PlanMap<CopResponseSummaryExpectation>,
     /// Go `RuntimeStatsColl.stmtCopStats`.
     stmt_cop_stats: StmtCopRuntimeStats,
 }
