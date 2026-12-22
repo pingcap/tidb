@@ -10606,6 +10606,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "foldhash 0.2.0",
  "futures",
  "h2",
  "hashbrown 0.17.1",

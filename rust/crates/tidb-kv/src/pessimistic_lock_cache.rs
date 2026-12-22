@@ -32,11 +32,15 @@ pub struct PessimisticLockCache {
 #[derive(Debug, Default)]
 struct CacheState {
     /// Go `pessimisticLockCache`: the successful statements' values.
-    pessimistic_lock_cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    pessimistic_lock_cache: KeyMap,
     /// Go `CurrentStmtPessimisticLockCache`: the running statement's values,
     /// merged when it succeeds ("failed statement need to rollback").
-    current_stmt_pessimistic_lock_cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    current_stmt_pessimistic_lock_cache: KeyMap,
 }
+
+/// Every lock and point read of a pessimistic statement looks keys up here:
+/// foldhash (seeded per process, as Go seeds its map hash), not SipHash.
+type KeyMap = HashMap<Vec<u8>, Option<Vec<u8>>, foldhash::quality::RandomState>;
 
 impl PessimisticLockCache {
     fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, CacheState> {
