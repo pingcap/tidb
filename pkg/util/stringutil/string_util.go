@@ -23,7 +23,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
@@ -394,23 +393,6 @@ type StringerStr string
 // String implements fmt.Stringer
 func (i StringerStr) String() string {
 	return string(i)
-}
-
-// Escape the identifier for pretty-printing.
-// For instance, the identifier
-/*
-	"foo `bar`" will become "`foo ``bar```".
-*/
-// The sqlMode controls whether to escape with backquotes (`) or double quotes
-// (`"`) depending on whether mysql.ModeANSIQuotes is enabled.
-func Escape(str string, sqlMode mysql.SQLMode) string {
-	var quote string
-	if sqlMode&mysql.ModeANSIQuotes != 0 {
-		quote = `"`
-	} else {
-		quote = "`"
-	}
-	return quote + strings.ReplaceAll(str, quote, quote+quote) + quote
 }
 
 // BuildStringFromLabels construct config labels into string by following format:
