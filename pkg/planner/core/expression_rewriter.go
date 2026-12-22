@@ -1827,7 +1827,7 @@ func canCorrelateInInner(p base.LogicalPlan) bool {
 }
 
 // A global aggregate returns one row even on empty input. NestedLoopApplyExec
-// treats that row as unmatched without probing, so NOT IN could wrongly keep it.
+// treats that row as unmatched without probing, which can change the IN result.
 func hasOuterScalarAggregation(p base.LogicalPlan) bool {
 	if agg, ok := p.(*logicalop.LogicalAggregation); ok && len(agg.GroupByItems) == 0 {
 		return true
@@ -1837,9 +1837,16 @@ func hasOuterScalarAggregation(p base.LogicalPlan) bool {
 	return slices.ContainsFunc(p.Children(), hasOuterScalarAggregation)
 }
 
-// buildInSubqueryConditions marks nullable comparisons with InOperand.
-// Only correlate a single ordinary column equality without type coercion.
-func canCorrelateNotIn(conds []expression.Expression, outer, inner base.LogicalPlan) bool {
+// canCorrelateInFilter checks whether a filtering NOT IN or one IN predicate
+// under OR can probe the inner plan by outer key in a correlated Apply. For example,
+//
+//	WHERE t.id IN (SELECT task_id FROM a) OR t.id IN (SELECT task_id FROM b)
+//
+// Each IN produces a match flag because the other branch can still keep the row.
+// The caller checks that the filter treats UNKNOWN like FALSE for positive IN.
+// For NOT IN, buildInSubqueryConditions marks nullable comparisons with InOperand,
+// so they cannot use an ordinary equality probe.
+func canCorrelateInFilter(conds []expression.Expression, outer, inner base.LogicalPlan) bool {
 	if len(conds) != 1 {
 		return false
 	}
@@ -1851,12 +1858,12 @@ func canCorrelateNotIn(conds []expression.Expression, outer, inner base.LogicalP
 	if !ok || left.InOperand || right.InOperand || !left.RetType.Equal(right.RetType) {
 		return false
 	}
-	return !hasOuterScalarAggregation(outer) && canProbeNotInInner(inner)
+	return !hasOuterScalarAggregation(outer) && canProbeInFilterInner(inner)
 }
 
 // Probing per outer key can change how often expressions run. Accept only
 // simple joins and filters, without barriers such as LIMIT or aggregation.
-func canProbeNotInInner(p base.LogicalPlan) bool {
+func canProbeInFilterInner(p base.LogicalPlan) bool {
 	stable := func(e expression.Expression) bool {
 		return !e.IsCorrelated() && expression.IsImmutableFunc(e)
 	}
@@ -1885,7 +1892,7 @@ func canProbeNotInInner(p base.LogicalPlan) bool {
 	default:
 		return false
 	}
-	return sliceutil.AllOf(p.Children(), canProbeNotInInner)
+	return sliceutil.AllOf(p.Children(), canProbeInFilterInner)
 }
 
 func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, v *ast.PatternInExpr) bool {
@@ -2031,13 +2038,16 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		// A different subquery may have requested the correlate round for the
 		// whole statement. Check eligibility separately for each SemiApply.
 		preferCorrelate := false
-		if len(corCols) == 0 && !v.Not {
+		// An IN under OR needs a marker, but a positive AND/OR filter only
+		// observes whether it is TRUE. Check each branch independently.
+		filterMarker := asScalar && !markInOperand
+		if len(corCols) == 0 && !v.Not && !filterMarker {
 			sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
 			preferCorrelate = sessVars.EnableCorrelateSubquery && canCorrelateInInner(np)
-		} else if len(corCols) == 0 && v.Not && !asScalar && lLen == 1 {
+		} else if len(corCols) == 0 && lLen == 1 && (filterMarker || (v.Not && !asScalar)) {
 			evalCtx := er.sctx.GetEvalCtx()
 			lhs, rhs := lexpr.GetType(evalCtx), np.Schema().Columns[0].GetType(evalCtx)
-			if collate.CompatibleCollate(lhs.GetCollate(), rhs.GetCollate()) && canCorrelateNotIn(onConds, outer, np) {
+			if collate.CompatibleCollate(lhs.GetCollate(), rhs.GetCollate()) && canCorrelateInFilter(onConds, outer, np) {
 				sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
 				if sessVars.EnableAlternativeLogicalPlans {
 					sessVars.StmtCtx.MarkAlternativeLogicalPlanPreferCorrelate()
@@ -2052,6 +2062,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		}
 		if ap, ok := planCtx.plan.(*logicalop.LogicalApply); ok {
 			ap.PreferCorrelate = preferCorrelate
+			ap.CanTreatUnknownAsFalse = preferCorrelate && filterMarker
 		}
 	}
 

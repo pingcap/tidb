@@ -225,10 +225,12 @@ func (*CorrelateSolver) buildCorrelatedCond(
 		return nil, nil
 	}
 
-	// Only a filtering IN can treat UNKNOWN like FALSE. Pushing a nullable
-	// equality into the inner plan would hide NULLs from NOT IN and scalar
-	// subqueries. Check the current schemas, including outer-join null extension.
-	if join.JoinType != base.SemiJoin &&
+	// A positive IN under OR can also use an existence probe when its marker
+	// only feeds the filter. NOT IN and other scalar uses must preserve UNKNOWN.
+	// Check the current schemas, including outer-join null extension.
+	canTreatUnknownAsFalse := join.JoinType == base.SemiJoin ||
+		(join.JoinType == base.LeftOuterSemiJoin && join.CanTreatUnknownAsFalse)
+	if !canTreatUnknownAsFalse &&
 		(!mysql.HasNotNullFlag(leftCol.RetType.GetFlag()) || !mysql.HasNotNullFlag(rightCol.RetType.GetFlag())) {
 		return nil, nil
 	}
