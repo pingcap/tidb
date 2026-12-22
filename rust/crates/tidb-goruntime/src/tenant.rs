@@ -39,7 +39,7 @@
 // never across a suspend, and taken by sysmon and thread exits too.
 #![allow(clippy::disallowed_types)]
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// A tenant's slot in the process table.
@@ -206,6 +206,98 @@ pub fn snapshot() -> Vec<Tenant> {
             reported_milli_ru: table.reported_milli_ru[index].load(Ordering::Relaxed),
         })
         .collect()
+}
+
+/// A poll (or the part of one a tenant change splits) that runs this long
+/// is charged the worker thread's CPU over it rather than its wall time: a
+/// poll that blocks the thread in the OS is charged only the CPU it used.
+const CPU_MEASURED_POLL_NS: u64 = 1_000_000;
+
+/// How old the last read of the thread's CPU clock may be when a poll
+/// starts. The read is a system call, and only a poll of
+/// [`CPU_MEASURED_POLL_NS`] uses it; such a poll is charged the scheduler's
+/// and transport tasks' CPU since then too, at most up to its wall time.
+const CPU_MARK_NS: u64 = 4_000_000;
+
+/// One worker's ledger. The worker alone writes it, on every poll, and
+/// sysmon reads it: it has cache lines of its own (two, for the adjacent
+/// line prefetch of x86-64 and Apple's 128-byte lines), so that a poll does
+/// not take away a line that other workers read or write to reach this one.
+#[repr(align(128))]
+pub(crate) struct Ledger {
+    /// The time of the polls that ended, by tenant slot: a poll's wall
+    /// time, or its thread CPU when it ran [`CPU_MEASURED_POLL_NS`] or more
+    /// ([`Ledger::poll_cost`]).
+    pub(crate) wall: Box<[AtomicU64; MAX_TENANTS]>,
+    /// `proc::nanotime` when the running poll (part) started, and its
+    /// tenant.
+    pub(crate) poll_started: AtomicU64,
+    pub(crate) poll_tenant: AtomicU16,
+    /// The worker thread's CPU clock as last read ([`Ledger::mark`]), when
+    /// (`proc::nanotime`), and the wall time of the polls since.
+    cpu_mark: AtomicU64,
+    cpu_mark_at: AtomicU64,
+    wall_since_mark: AtomicU64,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            wall: Box::new([const { AtomicU64::new(0) }; MAX_TENANTS]),
+            poll_started: AtomicU64::new(0),
+            poll_tenant: AtomicU16::new(UNTAGGED),
+            cpu_mark: AtomicU64::new(0),
+            cpu_mark_at: AtomicU64::new(0),
+            wall_since_mark: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Ledger {
+    /// At a poll's start (`now`): reads the worker thread's CPU clock
+    /// (`thread_cpu`) when the last read is [`CPU_MARK_NS`] old, so that a
+    /// long poll's CPU is measured from at most that far back. Answers the
+    /// poll's start.
+    #[inline]
+    pub(crate) fn mark(&self, now: u64, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
+        if now.saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed)) < CPU_MARK_NS {
+            return now;
+        }
+        let Some(cpu) = thread_cpu() else { return now };
+        let now = crate::proc::nanotime();
+        self.set_mark(cpu, now);
+        now
+    }
+
+    fn set_mark(&self, cpu: u64, now: u64) {
+        self.cpu_mark.store(cpu, Ordering::Relaxed);
+        self.cpu_mark_at.store(now, Ordering::Relaxed);
+        self.wall_since_mark.store(0, Ordering::Relaxed);
+    }
+
+    /// The ledger time of the running poll (part), which ends at `ended`:
+    /// its wall time, or the thread CPU over it once it ran
+    /// [`CPU_MEASURED_POLL_NS`] (the CPU clock now, less its last read and
+    /// the polls' wall time since, at most the poll's wall time).
+    #[inline]
+    pub(crate) fn poll_cost(&self, ended: u64, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
+        let wall = ended.saturating_sub(self.poll_started.load(Ordering::Relaxed));
+        if wall < CPU_MEASURED_POLL_NS {
+            self.wall_since_mark.store(self.wall_since_mark.load(Ordering::Relaxed) + wall, Ordering::Relaxed);
+            return wall;
+        }
+        let Some(cpu) = thread_cpu() else { return wall };
+        let before = self.cpu_mark.load(Ordering::Relaxed) + self.wall_since_mark.load(Ordering::Relaxed);
+        self.set_mark(cpu, ended);
+        cpu.saturating_sub(before).min(wall)
+    }
+
+    /// Adds `used` nanoseconds to `tenant`.
+    #[inline]
+    pub(crate) fn add(&self, tenant: TenantSlot, used: u64) {
+        let wall = &self.wall[index(tenant)];
+        wall.store(wall.load(Ordering::Relaxed) + used, Ordering::Release);
+    }
 }
 
 /// The poll (or the part of one since a tenant change) running on a worker

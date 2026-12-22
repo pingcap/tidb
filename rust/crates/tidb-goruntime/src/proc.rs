@@ -326,7 +326,7 @@ struct Task {
 
 impl Task {
     /// One poll of the goroutine (Go `execute`) for tenant `tenant`, which
-    /// the caller started at `started` ([`Shared::mark_thread_cpu`]);
+    /// the caller started at `started` ([`crate::tenant::Ledger::mark`]);
     /// answers when it ended too. `current` is the worker's [`RUNNING`]
     /// cell, read once by the caller for many polls.
     fn resume(
@@ -345,8 +345,8 @@ impl Task {
         let tick = shared.schedtick.load(Ordering::Relaxed);
         shared.preempt.store(false, Ordering::Relaxed);
         shared.running_at.store(std::ptr::from_ref(task.spawned_at).cast_mut(), Ordering::Relaxed);
-        shared.poll_started.store(started, Ordering::Relaxed);
-        shared.poll_tenant.store(tenant, Ordering::Relaxed);
+        shared.ledger.poll_started.store(started, Ordering::Relaxed);
+        shared.ledger.poll_tenant.store(tenant, Ordering::Relaxed);
         #[cfg(test)]
         reference::start();
         shared.schedtick.store(tick + 1, Ordering::Release);
@@ -368,13 +368,12 @@ impl Task {
         // ledger value that includes this poll is never read as still
         // running.
         let ended = nanotime();
-        let tenant = crate::tenant::index(shared.poll_tenant.load(Ordering::Relaxed));
+        let tenant = shared.ledger.poll_tenant.load(Ordering::Relaxed);
         #[cfg(test)]
-        reference::end(tenant);
-        let used = shared.segment_cost(shared.poll_started.load(Ordering::Relaxed), ended);
+        reference::end(crate::tenant::index(tenant));
+        let used = shared.ledger.poll_cost(ended, || shared.thread_cpu());
         shared.schedtick.store(shared.schedtick.load(Ordering::Relaxed) + 1, Ordering::Release);
-        let wall = &shared.tenant_wall[tenant];
-        wall.store(wall.load(Ordering::Relaxed) + used, Ordering::Release);
+        shared.ledger.add(tenant, used);
         let polled = match resumed {
             CoroutineResult::Yield(()) => Poll::Pending,
             CoroutineResult::Return(()) => Poll::Ready(()),
@@ -1235,65 +1234,14 @@ struct Shared {
     /// network loops ([`reserve_worker_for_netpoll`]): [`place`] puts other
     /// goroutines elsewhere.
     netpoll: AtomicBool,
-    /// The tenant ledger ([`crate::tenant`]): the time of the polls that
-    /// ended, by tenant slot (written by the worker alone): a poll's wall
-    /// time, or its thread CPU when it ran [`CPU_MEASURED_POLL_NS`] or more
-    /// ([`Shared::segment_cost`]).
-    tenant_wall: Box<[AtomicU64]>,
-    /// [`nanotime`] when the running poll started, and its tenant.
-    poll_started: AtomicU64,
-    poll_tenant: AtomicU16,
-    /// The worker thread's CPU clock as last read ([`Shared::mark_thread_cpu`]),
-    /// when ([`nanotime`]), and the wall time of the polls since (worker
-    /// alone).
-    cpu_mark: AtomicU64,
-    cpu_mark_at: AtomicU64,
-    wall_since_mark: AtomicU64,
+    /// The tenant ledger ([`crate::tenant`]), written by the worker alone.
+    ledger: crate::tenant::Ledger,
 }
 
-/// A poll (or the part of one a tenant change splits) that runs this long
-/// is charged the worker thread's CPU over it rather than its wall time: a
-/// poll that blocks the thread in the OS is charged only the CPU it used.
-/// The thread's CPU clock is read at most once per this much wall time for
-/// the shorter polls.
-const CPU_MEASURED_POLL_NS: u64 = 1_000_000;
-
 impl Shared {
-    /// At a poll's start (`now`): reads the worker thread's CPU clock when
-    /// the last read is [`CPU_MEASURED_POLL_NS`] old, so a long poll's CPU
-    /// is measured from at most that far back. Answers the poll's start.
-    fn mark_thread_cpu(&self, now: u64) -> u64 {
-        if now.saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed)) < CPU_MEASURED_POLL_NS {
-            return now;
-        }
-        let Some(cpu) = self.thread.get().and_then(|thread| thread.cpu.nanos()) else {
-            return now;
-        };
-        let now = nanotime();
-        self.cpu_mark.store(cpu, Ordering::Relaxed);
-        self.cpu_mark_at.store(now, Ordering::Relaxed);
-        self.wall_since_mark.store(0, Ordering::Relaxed);
-        now
-    }
-
-    /// The ledger time of a poll (part) that ran from `started` to `ended`:
-    /// its wall time, or the thread CPU over it once it ran
-    /// [`CPU_MEASURED_POLL_NS`] (the CPU clock now, less its last read and
-    /// the polls' wall time since, at most the poll's wall time).
-    fn segment_cost(&self, started: u64, ended: u64) -> u64 {
-        let wall = ended.saturating_sub(started);
-        if wall < CPU_MEASURED_POLL_NS {
-            self.wall_since_mark.store(self.wall_since_mark.load(Ordering::Relaxed) + wall, Ordering::Relaxed);
-            return wall;
-        }
-        let Some(cpu) = self.thread.get().and_then(|thread| thread.cpu.nanos()) else {
-            return wall;
-        };
-        let before = self.cpu_mark.load(Ordering::Relaxed) + self.wall_since_mark.load(Ordering::Relaxed);
-        self.cpu_mark.store(cpu, Ordering::Relaxed);
-        self.cpu_mark_at.store(ended, Ordering::Relaxed);
-        self.wall_since_mark.store(0, Ordering::Relaxed);
-        cpu.saturating_sub(before).min(wall)
+    /// The worker thread's CPU clock.
+    fn thread_cpu(&self) -> Option<u64> {
+        self.thread.get().and_then(|thread| thread.cpu.nanos())
     }
 }
 
@@ -2683,7 +2631,7 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
-    let started = sched.shared.mark_thread_cpu(nanotime());
+    let started = sched.shared.ledger.mark(nanotime(), || sched.shared.thread_cpu());
     let (polled, ended) = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed), started);
     g.note_run(ended.saturating_sub(started));
     sched.polling.set(false);
@@ -2896,13 +2844,12 @@ pub fn set_tenant(slot: crate::tenant::TenantSlot) {
     let now = nanotime();
     #[cfg(test)]
     reference::split(usize::from(previous));
-    let used = shared.segment_cost(shared.poll_started.load(Ordering::Relaxed), now);
+    let used = shared.ledger.poll_cost(now, || shared.thread_cpu());
     let tick = shared.schedtick.load(Ordering::Relaxed);
     shared.schedtick.store(tick + 1, Ordering::Relaxed);
-    let wall = &shared.tenant_wall[crate::tenant::index(previous)];
-    wall.store(wall.load(Ordering::Relaxed) + used, Ordering::Release);
-    shared.poll_started.store(now, Ordering::Release);
-    shared.poll_tenant.store(slot, Ordering::Release);
+    shared.ledger.add(previous, used);
+    shared.ledger.poll_started.store(now, Ordering::Release);
+    shared.ledger.poll_tenant.store(slot, Ordering::Release);
     shared.schedtick.store(tick + 2, Ordering::Release);
 }
 
@@ -2990,11 +2937,11 @@ fn read_tenant_wall(shared: &Shared, slots: usize, wall: &mut Vec<u64>) -> (Opti
         let tick = shared.schedtick.load(Ordering::Acquire);
         let running = (tick % 2 == 1).then(|| crate::tenant::RunningPoll {
             tick,
-            started: shared.poll_started.load(Ordering::Acquire),
-            tenant: crate::tenant::index(shared.poll_tenant.load(Ordering::Acquire)),
+            started: shared.ledger.poll_started.load(Ordering::Acquire),
+            tenant: crate::tenant::index(shared.ledger.poll_tenant.load(Ordering::Acquire)),
         });
         wall.clear();
-        wall.extend(shared.tenant_wall[..slots].iter().map(|wall| wall.load(Ordering::Acquire)));
+        wall.extend(shared.ledger.wall[..slots].iter().map(|wall| wall.load(Ordering::Acquire)));
         now = nanotime();
         if shared.schedtick.load(Ordering::Relaxed) == tick {
             return (running, now);
@@ -3153,12 +3100,7 @@ fn workers() -> &'static Workers {
                     idle: AtomicBool::new(false),
                     thief_woken_at: AtomicU64::new(0),
                     netpoll: AtomicBool::new(false),
-                    tenant_wall: (0..crate::tenant::MAX_TENANTS).map(|_| AtomicU64::new(0)).collect(),
-                    poll_started: AtomicU64::new(0),
-                    poll_tenant: AtomicU16::new(0),
-                    cpu_mark: AtomicU64::new(0),
-                    cpu_mark_at: AtomicU64::new(0),
-                    wall_since_mark: AtomicU64::new(0),
+                    ledger: crate::tenant::Ledger::default(),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
