@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Go clientConn.addQueryMetrics command counters.
-use prometheus::{IntCounterVec, Opts};
+use prometheus::Opts;
+use tikv_client::metrics::{ShardedCounter, ShardedCounterVec};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -30,8 +31,10 @@ tidb_goruntime::goroutine_local! {
     static CONNECTION_RESOURCE_GROUP: RefCell<String> = RefCell::new(String::from("default"));
 }
 
-static QUERIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    let metric = IntCounterVec::new(
+/// Sharded per thread: every connection counts every command, and one
+/// shared counter's line moved between all their CPUs.
+static QUERIES: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    let metric = ShardedCounterVec::new(
         Opts::new("tidb_server_query_total", "Counter of queries."),
         &["type", "result", "resource_group"],
     )
@@ -44,8 +47,8 @@ static QUERIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 struct GroupMetrics {
     name: String,
-    fast_counters: RefCell<[Option<(prometheus::IntCounter, prometheus::IntCounter)>; 32]>,
-    counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter), foldhash::fast::FixedState>>,
+    fast_counters: RefCell<[Option<(ShardedCounter, ShardedCounter)>; 32]>,
+    counters: RefCell<HashMap<u8, (ShardedCounter, ShardedCounter), foldhash::fast::FixedState>>,
     durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 
@@ -224,7 +227,7 @@ impl Drop for CommandMetrics {
                 durations.push((sql_type, hist));
             }
             let failed = COMMAND_FAILED.get();
-            let count = |(ok, error): &(prometheus::IntCounter, prometheus::IntCounter)| {
+            let count = |(ok, error): &(ShardedCounter, ShardedCounter)| {
                 if failed { error.inc() } else { ok.inc() }
             };
             if (self.code as usize) < 32 {
@@ -257,8 +260,8 @@ mod tests {
         }
         let fast = group.fast_counters.borrow();
         let (ok, error) = fast[3].as_ref().unwrap();
-        assert_eq!(ok.get(), 1);
-        assert_eq!(error.get(), 1);
+        assert_eq!(ok.get(), 1.0);
+        assert_eq!(error.get(), 1.0);
         assert_eq!(
             group
                 .durations
@@ -318,6 +321,6 @@ mod tests {
         }
         GROUPS.with(|groups| assert!(groups.borrow().len() <= 64));
         // Cache eviction must not remove registered collectors or invalidate handles.
-        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().0.get(), 2);
+        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().0.get(), 2.0);
     }
 }
