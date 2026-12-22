@@ -66,6 +66,7 @@ type Syncer struct {
 
 	leaseMu          sync.RWMutex
 	leaseID          clientv3.LeaseID
+	leaseConfirmed   bool
 	leaseValidUntil  time.Time
 	leaseWatchCancel context.CancelFunc
 	onLeaseLost      func()
@@ -527,7 +528,7 @@ func (s *Syncer) SetLeaseCallbacks(onLost func(), onRestored func()) {
 }
 
 // RunIfCurrentLease executes fn serialized against lease-loss notifications if
-// and only if leaseID is still the active server-info lease.
+// and only if leaseID is still the active, watch-confirmed server-info lease.
 func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 	if leaseID == 0 {
 		return false
@@ -535,7 +536,7 @@ func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	s.leaseMu.RLock()
-	current := s.leaseID == leaseID
+	current := s.leaseID == leaseID && s.leaseConfirmed
 	s.leaseMu.RUnlock()
 	if !current {
 		return false
@@ -545,13 +546,14 @@ func (s *Syncer) RunIfCurrentLease(leaseID clientv3.LeaseID, fn func()) bool {
 }
 
 // IsLeaseValid reports whether this server's /tidb/server/info etcd lease is
-// currently confirmed live within its fail-closed safety margin at now.
+// currently confirmed live (watch-established and key-verified) within its
+// fail-closed safety margin at now.
 func (s *Syncer) IsLeaseValid(now time.Time) bool {
 	if s.etcdCli == nil || diagnosticmode.Enabled() {
 		return true
 	}
 	s.leaseMu.RLock()
-	valid := s.leaseID != 0 && !s.leaseValidUntil.IsZero() && !now.After(s.leaseValidUntil)
+	valid := s.leaseID != 0 && s.leaseConfirmed && !s.leaseValidUntil.IsZero() && !now.After(s.leaseValidUntil)
 	s.leaseMu.RUnlock()
 	return valid
 }
@@ -584,6 +586,7 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 	prevCancel := s.leaseWatchCancel
 	s.leaseWatchCancel = watchCancel
 	s.leaseID = leaseID
+	s.leaseConfirmed = false
 	s.leaseValidUntil = leaseValidDeadline(grantStart, initialTTL)
 	s.leaseMu.Unlock()
 	if prevCancel != nil {
@@ -597,19 +600,33 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 	}
 	// Establish the revision-anchored watch inside the worker goroutine so
 	// registration and ServerInfoSyncLoop never block on watch stream setup.
+	// Validation stays fail-closed (leaseConfirmed=false) until the watch is
+	// established and ownership is reconciled.
 	go s.watchLeaseLoop(watchCtx, watchCancel, session, leaseID, watchRev, renewInterval)
 }
 
 func (s *Syncer) openWatchAsync(watchCtx context.Context, rev int64) <-chan clientv3.WatchChan {
 	ch := make(chan clientv3.WatchChan, 1)
 	go func() {
-		var opts []clientv3.OpOption
+		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
 		if rev > 0 {
 			opts = append(opts, clientv3.WithRev(rev))
 		}
 		ch <- s.etcdCli.Watch(watchCtx, s.serverInfoPath, opts...)
 	}()
 	return ch
+}
+
+func (s *Syncer) confirmLease(leaseID clientv3.LeaseID) bool {
+	s.leaseMu.Lock()
+	if s.leaseID != leaseID {
+		s.leaseMu.Unlock()
+		return false
+	}
+	newlyConfirmed := !s.leaseConfirmed
+	s.leaseConfirmed = true
+	s.leaseMu.Unlock()
+	return newlyConfirmed
 }
 
 func (s *Syncer) watchLeaseLoop(
@@ -704,6 +721,26 @@ func (s *Syncer) watchLeaseLoop(
 					return
 				}
 			}
+			if wresp.Created {
+				// Confirm current ownership before opening the membership gate and
+				// notifying SyncLoop to resume validation.
+				_, alive, err := s.reconcileKeyOwnership(watchCtx, leaseID, renewInterval)
+				if err != nil {
+					keyWatchCh = nil
+					scheduleWatchRetry()
+					continue
+				}
+				if !alive {
+					if s.CurrentLeaseID() == leaseID {
+						s.handleLeaseLost(leaseID)
+						session.Orphan()
+					}
+					return
+				}
+				if s.confirmLease(leaseID) {
+					s.notifyLeaseRestored()
+				}
+			}
 		case <-ticker.C:
 			getRev, ok := s.renewAndVerifyLease(watchCtx, leaseID, renewInterval)
 			if !ok {
@@ -795,6 +832,7 @@ func (s *Syncer) handleLeaseLost(leaseID clientv3.LeaseID) {
 		return
 	}
 	s.leaseID = 0
+	s.leaseConfirmed = false
 	s.leaseValidUntil = time.Time{}
 	s.leaseMu.Unlock()
 
@@ -806,6 +844,7 @@ func (s *Syncer) invalidateCurrentLease(notify bool) {
 	prevCancel := s.leaseWatchCancel
 	s.leaseWatchCancel = nil
 	s.leaseID = 0
+	s.leaseConfirmed = false
 	s.leaseValidUntil = time.Time{}
 	s.leaseMu.Unlock()
 	if prevCancel != nil {
@@ -885,7 +924,8 @@ func (s *Syncer) handleSessionDone(ctx context.Context, exitCh <-chan struct{}) 
 		return false
 	}
 	logutil.BgLogger().Info("server info syncer restarted")
-	s.notifyLeaseRestored()
+	// notifyLeaseRestored is invoked by watchLeaseLoop once the revision-anchored
+	// watch is established and key ownership is confirmed.
 	return false
 }
 

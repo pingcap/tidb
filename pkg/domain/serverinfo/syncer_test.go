@@ -1322,6 +1322,17 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	require.NoError(t, syncer.NewSessionAndStoreServerInfo(ctx))
 	defer syncer.RevokeSession()
 
+	// Wait for initial watch establishment and ownership confirmation.
+	require.Eventually(t, func() bool {
+		return syncer.IsLeaseValid(time.Now())
+	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case registeredBeforeCallback := <-restoredCh:
+		require.True(t, registeredBeforeCallback)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected initial ownership confirmation to invoke onLeaseRestored")
+	}
+
 	now := time.Now()
 	require.True(t, syncer.IsLeaseValid(now))
 	// Must fail closed before server-side TTL expiry due to safety margin.
@@ -1330,7 +1341,6 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 
 	// Delayed keepalive responses must anchor validity to reqStart, not receipt time.
 	// Exercise renewAndVerifyLease with a real delayed KeepAliveOnce wrapper.
-	origLease := client.Lease
 	delayedClient, err := cluster.NewClientV3(0)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, delayedClient.Close()) })
@@ -1339,6 +1349,9 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	delayedSyncer := NewCrossKSSyncer("delayed-keepalive-node", func() uint64 { return 1 }, delayedClient, nil, "tenant")
 	require.NoError(t, delayedSyncer.NewSessionAndStoreServerInfo(ctx))
 	defer delayedSyncer.RevokeSession()
+	require.Eventually(t, func() bool {
+		return delayedSyncer.IsLeaseValid(time.Now())
+	}, 5*time.Second, 10*time.Millisecond)
 	beforeRenew := time.Now()
 	_, renewOK := delayedSyncer.renewAndVerifyLease(ctx, delayedSyncer.CurrentLeaseID(), 5*time.Second)
 	afterRenew := time.Now()
@@ -1351,23 +1364,47 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	maxExpectedDeadline := beforeRenew.Add(ttl - ttl/6 + 100*time.Millisecond)
 	require.True(t, !validUntil.After(maxExpectedDeadline),
 		"leaseValidUntil %v must be anchored to reqStart (%v), not receipt time (%v)", validUntil, beforeRenew, afterRenew)
-	_ = origLease
 
-	// Deletion occurring AFTER Put(storeRev) and BEFORE watch creation must still
-	// be caught by the revision-anchored watch (storeRev+1).
-	preWatchSyncer := NewCrossKSSyncer("pre-watch-delete-node", func() uint64 { return 1 }, client, nil, "tenant")
+	// Deletion occurring AFTER Put(storeRev) and BEFORE watch creation must keep
+	// validation fail-closed while watch creation is stalled, and then invalidate
+	// and orphan the session once watch creation unblocks without ever restoring.
+	watchClient, err := cluster.NewClientV3(0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, watchClient.Close()) })
+	watchStarted, unblockWatch := make(chan struct{}), make(chan struct{})
+	watchClient.Watcher = &blockingWatcher{
+		Watcher: watchClient.Watcher,
+		started: watchStarted,
+		unblock: unblockWatch,
+	}
+	preWatchSyncer := NewCrossKSSyncer("pre-watch-delete-node", func() uint64 { return 1 }, watchClient, nil, "tenant")
 	preWatchLost := make(chan struct{}, 4)
-	preWatchSyncer.SetLeaseCallbacks(func() { preWatchLost <- struct{}{} }, nil)
+	preWatchRestored := make(chan struct{}, 4)
+	preWatchSyncer.SetLeaseCallbacks(
+		func() { preWatchLost <- struct{}{} },
+		func() { preWatchRestored <- struct{}{} },
+	)
 	grantStart := time.Now()
-	preWatchSess, err := util2.NewSessionWithMetricLabel(ctx, "pre-watch", "server-info-syncer", client, util2.NewSessionDefaultRetryCnt, util.SessionTTL)
+	preWatchSess, err := util2.NewSessionWithMetricLabel(ctx, "pre-watch", "server-info-syncer", watchClient, util2.NewSessionDefaultRetryCnt, util.SessionTTL)
 	require.NoError(t, err)
 	preWatchSyncer.setSession(preWatchSess)
 	storeRev, err := preWatchSyncer.putInitialServerInfo(ctx, preWatchSess.Lease())
 	require.NoError(t, err)
-	// Delete the key BEFORE startLeaseWatch is even called.
+	// Delete the key BEFORE watch establishment completes.
 	_, err = client.Delete(ctx, preWatchSyncer.serverInfoPath)
 	require.NoError(t, err)
 	preWatchSyncer.startLeaseWatch(ctx, preWatchSess, grantStart, storeRev)
+	select {
+	case <-watchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected async watch attempt to start")
+	}
+	// While watch creation is stalled, membership must remain fail-closed and unconfirmed.
+	require.False(t, preWatchSyncer.IsLeaseValid(time.Now()))
+	require.False(t, preWatchSyncer.RunIfCurrentLease(preWatchSess.Lease(), func() {}))
+	require.Empty(t, preWatchRestored)
+
+	close(unblockWatch)
 	select {
 	case <-preWatchLost:
 	case <-time.After(5 * time.Second):
@@ -1379,6 +1416,7 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 		t.Fatal("expected session to be orphaned after pre-watch deletion")
 	}
 	require.False(t, preWatchSyncer.IsLeaseValid(time.Now()))
+	require.Empty(t, preWatchRestored, "deleted registration must never trigger onLeaseRestored")
 
 	// Failed lease CAS on StoreServerInfo and UpdateServerLabel with a stale lease
 	// must reject the update without reattaching the key to the stale lease.
@@ -1498,4 +1536,25 @@ func (l *delayedKeepAliveLease) KeepAliveOnce(ctx context.Context, id clientv3.L
 		return nil, ctx.Err()
 	}
 	return resp, nil
+}
+
+type blockingWatcher struct {
+	clientv3.Watcher
+	once    sync.Once
+	started chan struct{}
+	unblock <-chan struct{}
+}
+
+func (w *blockingWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+	w.once.Do(func() {
+		close(w.started)
+	})
+	select {
+	case <-w.unblock:
+		return w.Watcher.Watch(ctx, key, opts...)
+	case <-ctx.Done():
+		ch := make(chan clientv3.WatchResponse)
+		close(ch)
+		return ch
+	}
 }

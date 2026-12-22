@@ -451,17 +451,23 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 			t.Fatal("reload hung indefinitely on expired schemaVerSyncer lease with MDL disabled")
 		}
 
-		// After schemaVerSyncer recovers (which resets /tidb/ddl/all_schema_versions/<id> to "0"),
-		// a subsequent cache-hit Reload() must still publish v2 to etcd so WaitVersionSynced succeeds.
-		require.NoError(t, schemaVerSyncer.Restart(ctx))
-		syncer.m.Lock()
-		syncer.lastPublishedSchemaVer = 0
-		syncer.m.Unlock()
-		require.NoError(t, syncer.Reload())
-
+		// After schemaVerSyncer recovers via the production handleSchemaSyncerDone path
+		// (which resets /tidb/ddl/all_schema_versions/<id> to "0" and clears
+		// lastPublishedSchemaVer), the subsequent cache-hit reload must republish v2
+		// to etcd so WaitVersionSynced succeeds—even on a second restart when v2 was
+		// already published before.
+		require.False(t, syncer.handleSchemaSyncerDone(ctx))
 		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer waitCancel()
 		_, err = schemaVerSyncer.WaitVersionSynced(waitCtx, 0, v2, false)
-		require.NoError(t, err, "cache-hit reload after recovery must republish self schema version when MDL is disabled")
+		waitCancel()
+		require.NoError(t, err, "recovery after failed publish must republish self schema version on cache hit")
+
+		// Run handleSchemaSyncerDone a second time when lastPublishedSchemaVer == v2
+		// to prove production restart resets lastPublishedSchemaVer before reloading.
+		require.False(t, syncer.handleSchemaSyncerDone(ctx))
+		waitCtx2, waitCancel2 := context.WithTimeout(ctx, 5*time.Second)
+		defer waitCancel2()
+		_, err = schemaVerSyncer.WaitVersionSynced(waitCtx2, 0, v2, false)
+		require.NoError(t, err, "repeated schema-syncer restart must reset lastPublishedSchemaVer and republish on cache hit")
 	})
 }
