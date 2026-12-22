@@ -1,4 +1,4 @@
-// Copyright 2024 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,10 +16,11 @@ package roaringbytes_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
-	"github.com/RoaringBitmap/roaring"
-	"github.com/RoaringBitmap/roaring/roaring64"
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/pingcap/tidb/pkg/util/roaringbytes"
 	"github.com/stretchr/testify/require"
 )
@@ -163,7 +164,7 @@ func TestStructuralValidation(t *testing.T) {
 	}
 	_, err = roaringbytes.ReadPortable32(crafted32)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "not strictly increasing")
+	require.Contains(t, err.Error(), "invalid bitmap")
 
 	// Empty run container with declared cardinality 1.
 	// cookie=12347 (SERIAL_COOKIE), upper 16 bits = D-1 = 0 → D=1.
@@ -179,6 +180,82 @@ func TestStructuralValidation(t *testing.T) {
 		0x00, 0x00, // 0 runs in the run container
 	}
 	_, err = roaringbytes.ReadPortable32(emptyRun)
+	require.Error(t, err)
+}
+
+// largeBitsetPortable32 returns a valid 32-bit bitmap with three bitset
+// containers (keys 0, 1, 2), 98304 members in total. It is written without a
+// run-container section, so the layout is: cookie(4) | D(4) | D×(key,card-1)
+// | D×offset | container data (8192 bytes per bitset container).
+func largeBitsetPortable32(t *testing.T) []byte {
+	bm := roaring.New()
+	for v := uint32(0); v < 3<<16; v += 2 {
+		bm.Add(v)
+	}
+	require.Greater(t, bm.GetCardinality(), uint64(65536))
+	return buildPortableFrom32(t, bm)
+}
+
+func buildPortableFrom32(t *testing.T, bm *roaring.Bitmap) []byte {
+	buf := &bytes.Buffer{}
+	_, err := bm.WriteTo(buf)
+	require.NoError(t, err)
+	data := buf.Bytes()
+	require.Equal(t, uint32(12346), binary.LittleEndian.Uint32(data[:4]))
+	return data
+}
+
+// TestLargeCorruptBitmaps covers corruptions in bitmaps above 65536 members,
+// which earlier versions did not validate and answered incorrectly.
+func TestLargeCorruptBitmaps(t *testing.T) {
+	valid := largeBitsetPortable32(t)
+	bm, err := roaringbytes.ReadPortable32(valid)
+	require.NoError(t, err)
+	require.Equal(t, uint64(98304), bm.GetCardinality())
+
+	const headerLen = 8 + 3*4 + 3*4
+
+	// Bitset contents zeroed while headers still declare 32768 members each.
+	zeroed := bytes.Clone(valid)
+	clear(zeroed[headerLen:])
+	_, err = roaringbytes.Cardinality32(zeroed)
+	require.Error(t, err)
+
+	// Container keys 0 and 1 swapped: keys are no longer sorted.
+	swapped := bytes.Clone(valid)
+	swapped[8], swapped[12] = swapped[12], swapped[8]
+	_, err = roaringbytes.Contains32(swapped, 2)
+	require.Error(t, err)
+
+	// Trailing junk after a valid bitmap.
+	_, err = roaringbytes.Cardinality32(append(bytes.Clone(valid), 0xAB, 0xCD))
+	require.ErrorContains(t, err, "trailing bytes")
+	_, err = roaringbytes.Cardinality32(append(buildPortable32(1, 2, 3), 0x00))
+	require.ErrorContains(t, err, "trailing bytes")
+
+	// 64-bit: one 32-bit bucket holding the zeroed payload.
+	wrap64 := func(key uint32, payload []byte) []byte {
+		out := binary.LittleEndian.AppendUint64(nil, 1)
+		out = binary.LittleEndian.AppendUint32(out, key)
+		return append(out, payload...)
+	}
+	_, err = roaringbytes.Cardinality64(wrap64(0, valid))
+	require.NoError(t, err)
+	_, err = roaringbytes.Cardinality64(wrap64(0, zeroed))
+	require.Error(t, err)
+	_, err = roaringbytes.Cardinality64(wrap64(0, swapped))
+	require.Error(t, err)
+	_, err = roaringbytes.Cardinality64(append(wrap64(0, valid), 0x01))
+	require.ErrorContains(t, err, "trailing bytes")
+
+	// 64-bit: two buckets with out-of-order high keys.
+	small := buildPortable32(1, 2, 3)
+	twoBuckets := binary.LittleEndian.AppendUint64(nil, 2)
+	twoBuckets = binary.LittleEndian.AppendUint32(twoBuckets, 5)
+	twoBuckets = append(twoBuckets, small...)
+	twoBuckets = binary.LittleEndian.AppendUint32(twoBuckets, 3)
+	twoBuckets = append(twoBuckets, small...)
+	_, err = roaringbytes.Contains64(twoBuckets, 3<<32|1)
 	require.Error(t, err)
 }
 

@@ -1,4 +1,4 @@
-// Copyright 2024 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,8 +15,8 @@
 package expression
 
 import (
-	"github.com/RoaringBitmap/roaring"
-	"github.com/RoaringBitmap/roaring/roaring64"
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/roaringbytes"
@@ -69,7 +69,7 @@ func (b *builtinRoaring64ContainsSig) vecEvalInt(ctx EvalContext, input *chunk.C
 			if constBm == nil {
 				constBm, err = roaringbytes.ReadPortable64(bitmapBytes)
 				if err != nil {
-					return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
+					return errInvalidRoaringBitmap(err, ast.Roaring64Contains)
 				}
 			}
 			if constBm.Contains(uint64(idBuf.GetInt64(i))) {
@@ -96,7 +96,7 @@ func (b *builtinRoaring64ContainsSig) vecEvalInt(ctx EvalContext, input *chunk.C
 		}
 		bm, err := roaringbytes.ReadPortable64(bitmapBuf.GetBytes(i))
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
+			return errInvalidRoaringBitmap(err, ast.Roaring64Contains)
 		}
 		if bm.Contains(uint64(idBuf.GetInt64(i))) {
 			i64s[i] = 1
@@ -131,7 +131,7 @@ func (b *builtinRoaring64CardinalitySig) vecEvalInt(ctx EvalContext, input *chun
 		}
 		card, err := roaringbytes.Cardinality64(buf.GetBytes(i))
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Cardinality)
+			return errInvalidRoaringBitmap(err, ast.Roaring64Cardinality)
 		}
 		i64s[i] = int64(card)
 	}
@@ -184,7 +184,7 @@ func (b *builtinRoaringContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chu
 			if constBm == nil {
 				constBm, err = roaringbytes.ReadPortable32(bitmapBytes)
 				if err != nil {
-					return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
+					return errInvalidRoaringBitmap(err, ast.RoaringContains)
 				}
 			}
 			if constBm.Contains(uint32(id)) {
@@ -216,7 +216,7 @@ func (b *builtinRoaringContainsSig) vecEvalInt(ctx EvalContext, input *chunk.Chu
 		}
 		bm, err := roaringbytes.ReadPortable32(bitmapBuf.GetBytes(i))
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
+			return errInvalidRoaringBitmap(err, ast.RoaringContains)
 		}
 		if bm.Contains(uint32(id)) {
 			i64s[i] = 1
@@ -251,7 +251,7 @@ func (b *builtinRoaringCardinalitySig) vecEvalInt(ctx EvalContext, input *chunk.
 		}
 		card, err := roaringbytes.Cardinality32(buf.GetBytes(i))
 		if err != nil {
-			return errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringCardinality)
+			return errInvalidRoaringBitmap(err, ast.RoaringCardinality)
 		}
 		i64s[i] = int64(card)
 	}

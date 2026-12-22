@@ -1,4 +1,4 @@
-// Copyright 2024 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,9 +18,10 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/RoaringBitmap/roaring"
-	"github.com/RoaringBitmap/roaring/roaring64"
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
@@ -201,6 +202,23 @@ func TestRoaringCorruptBytes(t *testing.T) {
 		_, err = evalBuiltinFunc(f, ctx, chunk.Row{})
 		require.Error(t, err, "expected error for corrupt bitmap in %s", fname)
 	}
+}
+
+// TestRoaringErrorMessage checks that a decode failure keeps error code 1411,
+// carries the reason, and does not echo the input bytes.
+func TestRoaringErrorMessage(t *testing.T) {
+	ctx := createContext(t)
+	f, err := funcs[ast.RoaringContains].getFunction(ctx, datumsToConstants([]types.Datum{
+		types.NewBytesDatum([]byte("SECRETBLOB")),
+		types.NewIntDatum(1),
+	}))
+	require.NoError(t, err)
+	_, err = evalBuiltinFunc(f, ctx, chunk.Row{})
+	require.True(t, terror.ErrorEqual(err, errWrongValueForType), "%v", err)
+	require.ErrorContains(t, err, "roaring: malformed bitmap")
+	require.ErrorContains(t, err, ast.RoaringContains)
+	require.NotContains(t, err.Error(), "SECRETBLOB")
+	require.NotContains(t, err.Error(), "(bitmap)")
 }
 
 func BenchmarkRoaring64ContainsConstBitmap(b *testing.B) {

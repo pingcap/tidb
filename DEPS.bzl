@@ -799,8 +799,8 @@ def go_deps():
         name = "com_github_bits_and_blooms_bitset",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/bits-and-blooms/bitset",
-        sum = "h1:Gd2c8lSNf9pKXom5JtD7AaKO8o7fGQ2LtFj1436qilA=",
-        version = "v1.14.3",
+        sum = "h1:95H15Og1clikBrKr/DuzMXkQzECs1M6hhoGXLwLQOZE=",
+        version = "v1.24.4",
     )
     go_repository(
         name = "com_github_bkielbasa_cyclop",
@@ -4377,11 +4377,11 @@ def go_deps():
         version = "v0.4.7",
     )
     go_repository(
-        name = "com_github_roaringbitmap_roaring",
+        name = "com_github_roaringbitmap_roaring_v2",
         build_file_proto_mode = "disable_global",
-        importpath = "github.com/RoaringBitmap/roaring",
-        sum = "h1:yhEIoH4YezLYT04s1nHehNO64EKFTop/wBhxv2QzDdQ=",
-        version = "v1.9.4",
+        importpath = "github.com/RoaringBitmap/roaring/v2",
+        sum = "h1:skfME6MO8OUV8SHAoYeUqgEm8hYQNNBVH/Y6RkqfdUA=",
+        version = "v2.34.0",
     )
     go_repository(
         name = "com_github_robfig_cron_v3",

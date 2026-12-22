@@ -1,4 +1,4 @@
-// Copyright 2024 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +35,13 @@ var (
 	_ builtinFunc = &builtinRoaringContainsSig{}
 	_ builtinFunc = &builtinRoaringCardinalitySig{}
 )
+
+// errInvalidRoaringBitmap reports a bitmap argument that cannot be decoded as
+// ER_WRONG_VALUE_FOR_TYPE (1411). The value slot carries the decode reason from
+// roaringbytes, which never includes the input bytes.
+func errInvalidRoaringBitmap(err error, funcName string) error {
+	return errWrongValueForType.GenWithStackByArgs("bytes", err.Error(), funcName)
+}
 
 // roaring64_contains(bitmap, id) → 1 if id is in the 64-bit Roaring bitmap, else 0.
 
@@ -81,7 +88,7 @@ func (b *builtinRoaring64ContainsSig) evalInt(ctx EvalContext, row chunk.Row) (i
 	}
 	ok, err := roaringbytes.Contains64([]byte(bitmapBytes), uint64(id))
 	if err != nil {
-		return 0, false, errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Contains)
+		return 0, false, errInvalidRoaringBitmap(err, ast.Roaring64Contains)
 	}
 	if ok {
 		return 1, false, nil
@@ -130,7 +137,7 @@ func (b *builtinRoaring64CardinalitySig) evalInt(ctx EvalContext, row chunk.Row)
 	}
 	card, err := roaringbytes.Cardinality64([]byte(bitmapBytes))
 	if err != nil {
-		return 0, false, errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.Roaring64Cardinality)
+		return 0, false, errInvalidRoaringBitmap(err, ast.Roaring64Cardinality)
 	}
 	return int64(card), false, nil
 }
@@ -185,7 +192,7 @@ func (b *builtinRoaringContainsSig) evalInt(ctx EvalContext, row chunk.Row) (int
 	}
 	ok, err := roaringbytes.Contains32([]byte(bitmapBytes), uint32(id))
 	if err != nil {
-		return 0, false, errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringContains)
+		return 0, false, errInvalidRoaringBitmap(err, ast.RoaringContains)
 	}
 	if ok {
 		return 1, false, nil
@@ -234,7 +241,7 @@ func (b *builtinRoaringCardinalitySig) evalInt(ctx EvalContext, row chunk.Row) (
 	}
 	card, err := roaringbytes.Cardinality32([]byte(bitmapBytes))
 	if err != nil {
-		return 0, false, errWrongValueForType.GenWithStackByArgs("bytes", "(bitmap)", ast.RoaringCardinality)
+		return 0, false, errInvalidRoaringBitmap(err, ast.RoaringCardinality)
 	}
 	return int64(card), false, nil
 }

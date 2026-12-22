@@ -6,8 +6,8 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/util/roaringbytes",
     visibility = ["//visibility:public"],
     deps = [
-        "@com_github_roaringbitmap_roaring//:roaring",
-        "@com_github_roaringbitmap_roaring//roaring64",
+        "@com_github_roaringbitmap_roaring_v2//:roaring",
+        "@com_github_roaringbitmap_roaring_v2//roaring64",
     ],
 )
 
@@ -18,8 +18,8 @@ go_test(
     flaky = True,
     deps = [
         ":roaringbytes",
-        "@com_github_roaringbitmap_roaring//:roaring",
-        "@com_github_roaringbitmap_roaring//roaring64",
+        "@com_github_roaringbitmap_roaring_v2//:roaring",
+        "@com_github_roaringbitmap_roaring_v2//roaring64",
         "@com_github_stretchr_testify//require",
     ],
 )
