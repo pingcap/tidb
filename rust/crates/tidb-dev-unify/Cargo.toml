@@ -20,7 +20,7 @@ aligned-vec = { version = "=0.6.4", features = ["std"] }
 alloc-no-stdlib = { version = "=2.0.4", default-features = false }
 alloc-stdlib = { version = "=0.2.4", default-features = false }
 allocator-api2 = { version = "=0.2.21", default-features = false, features = ["alloc"] }
-arc-swap = { version = "=1.9.2", default-features = false, features = ["weak"] }
+arc-swap = { version = "=1.9.2", default-features = false }
 asn1-rs = { version = "=0.7.2", features = ["datetime", "std", "time"] }
 async-compression = { version = "=0.4.52", default-features = false, features = ["gzip", "tokio", "zlib"] }
 async-lock = { version = "=3.5.0", features = ["std"] }
