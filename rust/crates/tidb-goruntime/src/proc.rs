@@ -2633,7 +2633,7 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
-    let started = sched.shared.ledger.mark(nanotime(), || sched.shared.thread_cpu());
+    let started = sched.shared.ledger.mark(nanotime(), g.run_avg_ns.load(Ordering::Relaxed), || sched.shared.thread_cpu());
     let (polled, ended) = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed), started);
     g.note_run(ended.saturating_sub(started));
     sched.polling.set(false);

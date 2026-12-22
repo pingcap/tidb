@@ -218,8 +218,14 @@ const CPU_MEASURED_POLL_NS: u64 = 1_000_000;
 /// [`CPU_MEASURED_POLL_NS`] uses it. Its CPU at the poll's start is taken
 /// from the wall clock since the read, less what the worker was parked; time
 /// the OS took the thread away in between is taken for CPU, which this
-/// bounds.
+/// bounds. A goroutine whose polls run long on average
+/// ([`LONG_RUN_AVG_NS`]) does not rely on that: its polls start with a read.
 const CPU_MARK_NS: u64 = 4_000_000;
+
+/// A goroutine whose average run is this long is likely to need the CPU
+/// clock at the end of its next poll, which is then long enough to pay for
+/// a read at its start.
+const LONG_RUN_AVG_NS: u32 = 500_000;
 
 /// One worker's ledger. The worker alone writes it, on every poll, and
 /// sysmon reads it: it has cache lines of its own (two, for the adjacent
@@ -258,11 +264,14 @@ impl Default for Ledger {
 impl Ledger {
     /// At a poll's start (`now`): reads the worker thread's CPU clock
     /// (`thread_cpu`) when the last read is [`CPU_MARK_NS`] old, so that a
-    /// long poll's CPU is measured from at most that far back. Answers the
-    /// poll's start.
+    /// long poll's CPU is measured from at most that far back, or when the
+    /// goroutine's average run `run_avg_ns` says that this poll is a long
+    /// one. Answers the poll's start.
     #[inline]
-    pub(crate) fn mark(&self, now: u64, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
-        if now.saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed)) < CPU_MARK_NS {
+    pub(crate) fn mark(&self, now: u64, run_avg_ns: u32, thread_cpu: impl FnOnce() -> Option<u64>) -> u64 {
+        if run_avg_ns < LONG_RUN_AVG_NS
+            && now.saturating_sub(self.cpu_mark_at.load(Ordering::Relaxed)) < CPU_MARK_NS
+        {
             return now;
         }
         let Some(cpu) = thread_cpu() else { return now };
@@ -776,6 +785,7 @@ mod tests {
         );
         blocked_poll_phase();
         short_blocked_polls_phase();
+        contended_polls_phase();
     }
 
     /// One worker shared by a tenant whose polls block the thread in the OS
@@ -883,5 +893,69 @@ mod tests {
                 "{name}: a tenant blocked in short polls was charged {charged} ns, its polls used {referenced}"
             );
         }
+    }
+
+    /// Polls of 2 ms of CPU while more threads than cores want to run: the
+    /// OS takes the worker away in and between polls, which no park shows.
+    /// The tenant is charged its CPU, neither the wall time of its polls nor
+    /// less for the time the worker waited for a core.
+    fn contended_polls_phase() {
+        const POLLS: u32 = 150;
+        let long = register("contended-long", None);
+        let chatty = register("contended-chatty", None);
+        let (before, reference_before) = (cpu_ns(long), reference(long));
+        let over = Arc::new(AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let hogs: Vec<_> = (0..cores * 2)
+            .map(|_| {
+                let over = Arc::clone(&over);
+                std::thread::spawn(move || {
+                    while !over.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let wall = proc::spawn_connection(STACK, move || {
+            proc::set_tenant(long);
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let ended = std::rc::Rc::clone(&done);
+            let burner = proc::spawn_local(STACK, move || {
+                let mut wall = Duration::ZERO;
+                for _ in 0..POLLS {
+                    let started = Instant::now();
+                    burn(2000);
+                    wall += started.elapsed();
+                    proc::yield_now();
+                }
+                ended.set(true);
+                wall
+            })
+            .unwrap();
+            proc::set_tenant(chatty);
+            let chatter = proc::spawn_local(STACK, move || {
+                while !done.get() {
+                    proc::yield_now();
+                }
+            })
+            .unwrap();
+            proc::set_tenant(UNTAGGED);
+            let wall = burner.join().unwrap();
+            chatter.join().unwrap();
+            wall
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        over.store(true, Ordering::Relaxed);
+        for hog in hogs {
+            hog.join().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let charged = cpu_ns(long) - before;
+        let referenced = reference(long) - reference_before;
+        println!("ledger contended: wall {wall:?} charged {charged} reference {referenced}");
+        let within = charged as f64 / referenced as f64;
+        assert!((0.90..=1.10).contains(&within), "charged {charged} vs reference {referenced}: {within:.4}");
     }
 }
