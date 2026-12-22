@@ -35,7 +35,7 @@ pub(crate) struct CursorState {
     current_tso: Option<tidb_exprctx::CurrentTso>,
     _start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     columns: Vec<tidb_server_internal_column::ColumnInfo>,
-    field_types: Vec<tidb_datatype::FieldType>,
+    field_types: Arc<[tidb_datatype::FieldType]>,
     init_chunk_size: usize,
     max_chunk_size: usize,
     memory: tidb_executor::StatementMemory,
@@ -586,7 +586,7 @@ mod tests {
             CursorMaterializationAuthority {
                 current_tso: Some(current_tso),
                 start_ts_guard: None,
-                field_types: fields,
+                field_types: fields.into(),
                 init_chunk_size: 2,
                 max_chunk_size: 8,
                 memory,

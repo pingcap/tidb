@@ -290,7 +290,7 @@ pub struct CursorMaterializationAuthority {
     /// Keeps the statement's start TS from GC while the cursor reads.
     pub start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
     /// The result's column types.
-    pub field_types: Vec<tidb_datatype::FieldType>,
+    pub field_types: Arc<[tidb_datatype::FieldType]>,
     /// Go `SessionVars.InitChunkSize`.
     pub init_chunk_size: usize,
     /// Go `SessionVars.MaxChunkSize`.
@@ -494,7 +494,7 @@ impl<'a> QueryResult<'a> {
     #[must_use]
     pub fn with_cursor_materialization(
         mut self,
-        field_types: Vec<tidb_datatype::FieldType>,
+        field_types: impl Into<Arc<[tidb_datatype::FieldType]>>,
         mut authority: crate::ResultMaterializationAuthority,
     ) -> Self {
         let current_tso = authority.take_current_tso();
@@ -503,7 +503,7 @@ impl<'a> QueryResult<'a> {
         self.cursor_materialization = Some(CursorMaterializationAuthority {
             current_tso,
             start_ts_guard,
-            field_types,
+            field_types: field_types.into(),
             init_chunk_size,
             max_chunk_size,
             memory,

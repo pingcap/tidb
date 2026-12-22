@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use super::*;
 use crate::domain::resultset_source::{ResultSetSource, StatementStatus, TryDetach};
@@ -24,7 +25,8 @@ use crate::{OpenedStatement, StatementRecordSet};
 struct ClusterRecordSet<'a> {
     owner: ClusterServerSession<'a>,
     state: StatementRecordSet,
-    field_types: Vec<FieldType>,
+    /// Shared with the cursor authority: one copy per statement.
+    field_types: Arc<[FieldType]>,
     snapshot: Option<ReadStatement>,
     finished: bool,
     closed: bool,
@@ -126,7 +128,7 @@ impl<'s> ClusterServerSession<'s> {
         };
         match opened {
             OpenedStatement::Rows(state) => {
-                let field_types: Vec<_> = state
+                let field_types: Arc<[FieldType]> = state
                     .columns()
                     .iter()
                     .map(|(_, field)| field.clone())
@@ -135,7 +137,7 @@ impl<'s> ClusterServerSession<'s> {
                 Ok(QueryResult::new(Box::new(ClusterRecordSet {
                     owner: self,
                     state,
-                    field_types: field_types.clone(),
+                    field_types: Arc::clone(&field_types),
                     snapshot,
                     finished: false,
                     closed: false,
@@ -361,7 +363,7 @@ impl ResultSetSource for ClusterRecordSet<'_> {
 /// the detached executor tree with no session behind it.
 struct DetachedRecordSet {
     record_set: tidb_executor::staticrecordset::CursorRecordSet,
-    field_types: Vec<FieldType>,
+    field_types: Arc<[FieldType]>,
     fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
 }
 

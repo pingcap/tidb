@@ -2741,7 +2741,7 @@ impl<'s> ClusterServerSession<'s> {
             .then(|| self.session.result_materialization_authority());
         Ok(match output {
             StmtOutput::Rows { columns, rows } => {
-                let field_types = columns.iter().map(|(_, field)| field.clone()).collect();
+                let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
                 let result = QueryResult::new(Box::new(MaterializedResultSetSource::new(
                     crate::domain::pipeline_session::select_fields(&columns),
                     rows,

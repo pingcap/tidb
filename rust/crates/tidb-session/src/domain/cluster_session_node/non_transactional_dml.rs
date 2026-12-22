@@ -59,7 +59,7 @@ impl<'s> ClusterServerSession<'s> {
                 unreachable!("a BATCH statement answers with a result set")
             }
         };
-        let field_types = columns.iter().map(|(_, field)| field.clone()).collect();
+        let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
         let authority = self.session.result_materialization_authority();
         Ok(QueryResult::new(Box::new(MaterializedResultSetSource::new(
             crate::domain::pipeline_session::select_fields(&columns),
